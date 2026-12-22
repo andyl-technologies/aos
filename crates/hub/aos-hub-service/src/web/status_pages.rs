@@ -70,7 +70,7 @@ pub fn unavailable(message: &str) -> Response {
         &SessionIndicator::default(),
         html! {
             p.lead { (message) }
-            p { "Reload this page in a moment, or " a href="/" { "return to the Hub" } "." }
+            p { "Reload shortly, or " a href="/" { "return to registries" } "." }
         },
     );
     retry_after(response, UNAVAILABLE_RETRY_SECS)
@@ -87,7 +87,7 @@ pub fn not_offered(message: &str) -> Response {
         &SessionIndicator::default(),
         html! {
             p.lead { (message) }
-            p { "An administrator of this Hub can turn it on. You can " a href="/" { "return to the Hub" } "." }
+            p { "An administrator can enable this feature. " a href="/" { "Return to registries" } "." }
         },
     )
 }
@@ -105,11 +105,10 @@ pub fn not_found(session: &SessionIndicator, return_to: Option<&str>) -> Respons
             p.lead { "Nothing is here, or you don't have access to it." }
             @match &session.email {
                 Some(email) => p {
-                    "You're signed in as " strong { (email) } ". If you expected to see something, "
-                    "ask its owner for access, or "
+                    "Signed in as " strong { (email) } " — ask its owner for access, or "
                     a href=(with_query("/logout", &[("next", return_to)])) { "use a different account" } "."
                 },
-                None => p { "If this is private, sign in with an account that can see it." },
+                None => p { "Sign in if this resource is private." },
             }
             div.actions {
                 @if session.email.is_none() {
@@ -147,12 +146,12 @@ pub fn forbidden(title: &str, message: &str, session: &SessionIndicator) -> Resp
 pub fn expired_form() -> Response {
     respond(
         StatusCode::FORBIDDEN,
-        "This page is out of date",
+        "Form expired",
         &SessionIndicator::default(),
         html! {
-            p.lead { "Nothing was changed. You may have signed in or out since you opened it." }
-            p { "Go back, reload the page, and try again." }
-            div.actions { (ui::button_secondary("Go to the home page", "/")) }
+            p.lead { "No changes were made. Session changed or token expired." }
+            p { "Go back, reload the page, and retry." }
+            div.actions { (ui::button_secondary("Browse registries", "/")) }
         },
     )
 }
@@ -185,8 +184,7 @@ pub fn rate_limited(seconds: i64) -> Response {
         "Too many attempts",
         &SessionIndicator::default(),
         html! {
-            p.lead { "Wait " strong { (wait) } ", then go back and try again." }
-            p { "The limit protects accounts and keeps the Hub responsive. Nothing was changed." }
+            p.lead { "Wait " strong { (wait) } ", then retry. No changes were made." }
         },
     );
     retry_after(response, seconds)
@@ -197,12 +195,12 @@ pub fn rate_limited(seconds: i64) -> Response {
 pub fn internal_error() -> Response {
     respond(
         StatusCode::INTERNAL_SERVER_ERROR,
-        "Something went wrong",
+        "Internal error",
         &SessionIndicator::default(),
         html! {
-            p.lead { "The Hub couldn't finish this request." }
-            p { "Go back and try again. If it keeps happening, tell the people who run this Hub what you were doing and when." }
-            div.actions { (ui::button_secondary("Go to the home page", "/")) }
+            p.lead { "Request failed." }
+            p { "Retry, or report the time and action to your Hub administrator." }
+            div.actions { (ui::button_secondary("Browse registries", "/")) }
         },
     )
 }

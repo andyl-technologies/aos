@@ -9,7 +9,7 @@ use crate::web::console::manage::action::{
     Action, Change, Confirmed, Meta, Receipt, Review, Risk, confirm,
 };
 use crate::web::console::manage::cx::Cx;
-use crate::web::console::manage::form::{Choice, Errors, Field, Form, Rule, Step};
+use crate::web::console::manage::form::{Choice, Errors, Field, Form, Rule};
 use crate::web::console::manage::problem::{ActionError, PageError, sentence};
 use crate::web::console::manage::ui::{self, Tone};
 use crate::web::console::manage::values::Values;
@@ -20,18 +20,16 @@ const EVERYTHING: &str = "refs/*";
 
 /// Shows where content is copied from and how that is going.
 pub(super) async fn page(cx: &Cx) -> Result<Page, PageError> {
-    let lead = "A mirror keeps this registry in step with another one, so your machines depend on your Hub instead of a server you don't control.";
     let Some(mirror) = load(cx).await? else {
         return Ok(Page::new(
             "Upstream mirror",
             html! {
                 (ui::empty(
-                    "This registry publishes its own content",
-                    Some(ui::button("Set up mirror", &cx.action_href("mirror-set"))),
+                    "No mirror configured",
+                    Some(ui::button("Configure mirror", &cx.action_href("mirror-set"))),
                 ))
             },
-        )
-        .lead(lead));
+        ));
     };
 
     let pull_through = is_pull_through(mirror.mode);
@@ -39,38 +37,38 @@ pub(super) async fn page(cx: &Cx) -> Result<Page, PageError> {
     let host = host(&mirror.source_url);
     let body = html! {
         @if !mirror.error.is_empty() {
-            (ui::note(Tone::Bad, "The last copy failed", html! {
+            (ui::note(Tone::Bad, "Last sync failed", html! {
                 p { (sentence(&mirror.error)) }
-                p { "Everything copied earlier is still available. The Hub keeps trying on schedule." }
+                p { "Mirrored releases remain available; retries continue on schedule." }
             }))
         }
         (ui::section("Status", html! {
-            (viz::path("How content reaches machines", &[
+            (viz::path("Mirror sync path", &[
                 Stop::new("Upstream", host, tone),
-                Stop::new(if pull_through { "Fetched on request" } else { "Copied on schedule" }, cx.registry_slug()?, Tone::Good),
-                Stop::new("Downloads", "Your machines", Tone::Quiet),
+                Stop::new(if pull_through { "Pull-through" } else { "Scheduled" }, cx.registry_slug()?, Tone::Good),
+                Stop::new("Clients", "Downloads", Tone::Quiet),
             ]))
             (ui::live("mirror-status", mirror.state == "syncing" || mirror.state == "pending" || mirror.state == "running", ui::facts(&[
                 ("State", ui::status(&mirror.state)),
-                ("Last copied", ui::time(mirror.last_sync_at)),
-                ("Upstream version", ui::hash(&mirror.observed_commit)),
+                ("Last sync", ui::time(mirror.last_sync_at)),
+                ("Upstream commit", ui::hash(&mirror.observed_commit)),
             ])))
-            p { a href=(cx.page_href("operations")) { "See copy operations" } }
+            p { a href=(cx.page_href("operations")) { "Operations" } }
         }))
         (ui::section_with("Settings", ui::button_secondary("Edit mirror", &cx.action_href("mirror-set")), ui::facts(&[
-            ("Copies from", html! { (mirror.source_url) }),
-            ("Content", html! { @if mirror.refspec == EVERYTHING { "Everything" } @else { code { (mirror.refspec) } } }),
-            ("How", html! { (mode_label(pull_through)) }),
-            ("Checks for updates", html! { @if pull_through { "When a machine asks" } @else { "Every " (ui::duration(mirror.interval_seconds)) } }),
+            ("Source URL", html! { (mirror.source_url) }),
+            ("Refspec", html! { @if mirror.refspec == EVERYTHING { "All refs" } @else { code { (mirror.refspec) } } }),
+            ("Mode", html! { (mode_label(pull_through)) }),
+            ("Interval", html! { @if pull_through { "On demand" } @else { "Every " (ui::duration(mirror.interval_seconds)) } }),
             ("Signatures", html! { (signature_label(&mirror.signature_policy)) }),
-            ("Sign-in", html! { @if mirror.auth_secret_ref.is_empty() { "None, the upstream is public" } @else { "Uses a stored credential" } }),
+            ("Auth", html! { @if mirror.auth_secret_ref.is_empty() { "None" } @else { "Secret reference" } }),
         ])))
-        (ui::section_with("Stop mirroring",
+        (ui::section_with("Remove mirror",
             ui::button_danger("Remove mirror", &cx.action_href("mirror-remove")), html! {}))
     };
-    Ok(Page::new("Upstream mirror", body).lead(lead).action_if(
+    Ok(Page::new("Upstream mirror", body).action_if(
         !pull_through,
-        ui::button("Copy now", &cx.action_href("mirror-sync")),
+        ui::button("Sync now", &cx.action_href("mirror-sync")),
     ))
 }
 
@@ -95,17 +93,17 @@ fn is_pull_through(mode: i32) -> bool {
 
 fn mode_label(pull_through: bool) -> &'static str {
     if pull_through {
-        "Fetch when requested"
+        "Pull-through"
     } else {
-        "Keep a full copy"
+        "Full sync"
     }
 }
 
 fn signature_label(policy: &str) -> &'static str {
     if policy == "allow_unsigned" {
-        "Unsigned content is accepted"
+        "Allow unsigned"
     } else {
-        "Only signed content is accepted"
+        "Required"
     }
 }
 
@@ -170,7 +168,7 @@ impl Action for SetMirror {
         let title = if current.is_some() {
             "Edit mirror"
         } else {
-            "Set up a mirror"
+            "Configure mirror"
         };
         let current = current.unwrap_or_else(|| pb::RegistryMirror {
             refspec: EVERYTHING.to_string(),
@@ -182,76 +180,71 @@ impl Action for SetMirror {
         let some = current.refspec != EVERYTHING;
         let modes = vec![
             Choice::new("copy", mode_label(false))
-                .about("Recommended. Copies everything on a schedule, so downloads keep working when the upstream is down."),
+                .about("Scheduled full copy; stays available during upstream outages."),
             Choice::new("requested", mode_label(true))
-                .about("Copies each item the first time someone asks for it. Uses less storage, but new items need the upstream to be reachable."),
+                .about("Fetches on first request; requires upstream reachability."),
         ];
         let content = vec![
-            Choice::new("all", "Everything").about("Every release and channel."),
-            Choice::new("some", "Only matching branches or tags")
-                .about("For example, just the stable releases."),
+            Choice::new("all", "All refs"),
+            Choice::new("some", "Matching refs"),
         ];
 
         Ok(Form::new(title, cx.page_href("mirror"))
-            .step(
-                Step::new("Source")
-                    .field(
-                        Field::text("source", "Upstream address")
-                            .hint("The registry to copy from, exactly as its owner publishes it.")
-                            .placeholder("https://packages.example.com/team/tools")
-                            .value(current.source_url)
-                            .required()
-                            .rule(Rule::HttpsUrl),
-                    )
-                    .field(
-                        Field::switch("private", "The upstream needs a password or token")
-                            .on(!current.auth_secret_ref.is_empty()),
-                    )
-                    .field(
-                        Field::text("credential", "Stored credential reference")
-                            .hint("The versioned name your Hub operator gave the credential. Never paste the password itself.")
-                            .help("Hub operators keep passwords in the Hub's own secret storage and hand out a reference to one exact version. Ask them to add yours.")
-                            .value(current.auth_secret_ref)
-                            .required()
-                            .when("private", &["on"]),
-                    ),
+            .field(
+                Field::text("source", "Source URL")
+                    .placeholder("https://packages.example.com/team/tools")
+                    .value(current.source_url)
+                    .required()
+                    .rule(Rule::HttpsUrl),
             )
-            .step(
-                Step::new("Schedule")
-                    .field(
-                        Field::cards("mode", "How should content be copied?", modes)
-                            .value(if is_pull_through(current.mode) { "requested" } else { "copy" })
-                            .required(),
-                    )
-                    .field(
-                        Field::duration("interval", "Check for updates every")
-                            .hint("An hour suits most registries.")
-                            .base_units(if current.interval_seconds > 0 { current.interval_seconds } else { DEFAULT_INTERVAL })
-                            .required()
-                            .when("mode", &["copy"]),
-                    ),
+            .field(
+                Field::switch("private", "Authenticated upstream")
+                    .on(!current.auth_secret_ref.is_empty()),
             )
-            .step(
-                Step::new("Content and safety")
-                    .field(
-                        Field::cards("content", "What should be copied?", content)
-                            .value(if some { "some" } else { "all" })
-                            .required(),
-                    )
-                    .field(
-                        Field::text("refspec", "Pattern")
-                            .hint("A Git reference pattern that starts with refs/.")
-                            .placeholder("refs/tags/v2.*")
-                            .value(if some { current.refspec } else { String::new() })
-                            .required()
-                            .when("content", &["some"]),
-                    )
-                    .field(
-                        Field::switch("unsigned", "Accept content without a trusted signature")
-                            .hint("Leave this off unless the upstream doesn't sign its releases.")
-                            .help("Signatures prove that content comes from the upstream's owner. Without them, anyone who takes over the upstream or the connection could send your machines malicious software.")
-                            .on(current.signature_policy == "allow_unsigned"),
-                    ),
+            .field(
+                Field::text("credential", "Secret reference")
+                    .hint("Versioned secret reference; never paste the raw secret.")
+                    .value(current.auth_secret_ref)
+                    .required()
+                    .when("private", &["on"]),
+            )
+            .field(
+                Field::cards("mode", "Sync mode", modes)
+                    .value(if is_pull_through(current.mode) {
+                        "requested"
+                    } else {
+                        "copy"
+                    })
+                    .required(),
+            )
+            .field(
+                Field::duration("interval", "Sync interval")
+                    .hint("Default: 1 hour.")
+                    .base_units(if current.interval_seconds > 0 {
+                        current.interval_seconds
+                    } else {
+                        DEFAULT_INTERVAL
+                    })
+                    .required()
+                    .when("mode", &["copy"]),
+            )
+            .field(
+                Field::cards("content", "Content", content)
+                    .value(if some { "some" } else { "all" })
+                    .required(),
+            )
+            .field(
+                Field::text("refspec", "Refspec")
+                    .hint("Git ref pattern starting with refs/.")
+                    .placeholder("refs/tags/v2.*")
+                    .value(if some { current.refspec } else { String::new() })
+                    .required()
+                    .when("content", &["some"]),
+            )
+            .field(
+                Field::switch("unsigned", "Allow unsigned content")
+                    .help("Disables upstream signature verification; serves unverified artifacts to clients.")
+                    .on(current.signature_policy == "allow_unsigned"),
             ))
     }
 
@@ -262,20 +255,12 @@ impl Action for SetMirror {
             if !url.username().is_empty() || url.password().is_some() {
                 errors.insert(
                     "source".into(),
-                    "Remove the user name and password, and use a stored credential instead."
-                        .into(),
+                    "Remove credentials from URL; use a secret reference.".into(),
                 );
             } else if url.fragment().is_some() {
-                errors.insert(
-                    "source".into(),
-                    "Leave off everything from the # onward.".into(),
-                );
+                errors.insert("source".into(), "Remove URL fragment (#).".into());
             } else if aos_hub_model::url_guard::is_safe_remote_url(source).is_err() {
-                errors.insert(
-                    "source".into(),
-                    "Use an address on the public internet, not one inside a private network."
-                        .into(),
-                );
+                errors.insert("source".into(), "Publicly reachable URL required.".into());
             }
         }
         if values.get("content") == "some"
@@ -285,7 +270,7 @@ impl Action for SetMirror {
             errors.insert("refspec".into(), message.into());
         }
         if values.get("mode") == "copy" && values.quantity("interval") == Some(0) {
-            errors.insert("interval".into(), "Enter at least 1 second.".into());
+            errors.insert("interval".into(), "Minimum 1 second.".into());
         }
         Ok(errors)
     }
@@ -316,7 +301,7 @@ impl Action for SetMirror {
         let was = |text: String| if creating { String::new() } else { text };
         let schedule = |mode: i32, interval: i64| {
             if is_pull_through(mode) {
-                "When a machine asks".to_string()
+                "On demand".to_string()
             } else {
                 format!("Every {}", ui::duration(interval))
             }
@@ -330,26 +315,26 @@ impl Action for SetMirror {
         };
         let mut review = Review::planned(
             response,
-            format!("copy content from {}.", host(&desired.source_url)),
+            format!("mirror from {}.", host(&desired.source_url)),
         )?
         .changes([
             Change::update(
-                "Copies from",
+                "Source URL",
                 before.source_url.clone(),
                 desired.source_url.clone(),
             ),
             Change::update(
-                "How",
+                "Mode",
                 was(mode_label(is_pull_through(before.mode)).to_string()),
                 mode_label(pull_through),
             ),
             Change::update(
-                "Checks for updates",
+                "Interval",
                 was(schedule(before.mode, before.interval_seconds)),
                 schedule(desired.mode, desired.interval_seconds),
             ),
             Change::update(
-                "Content",
+                "Refspec",
                 content_name(&before.refspec),
                 content_name(&desired.refspec),
             ),
@@ -359,24 +344,24 @@ impl Action for SetMirror {
                 signature_label(&desired.signature_policy),
             ),
             Change::update(
-                "Stored credential",
+                "Auth",
                 was(credential(&before.auth_secret_ref)),
                 credential(&desired.auth_secret_ref),
             ),
         ])
         .consequence(if pull_through {
-            "New items are copied the first time a machine asks for them."
+            "Fetches uncached artifacts on first client request."
         } else {
-            "The first copy starts soon and can take a while for a large registry."
+            "Initial sync runs in background."
         })
         .confirm(if creating {
-            "Set up mirror"
+            "Configure mirror"
         } else {
-            "Save changes"
+            "Save mirror"
         });
         review.warnings.clear();
         Ok(if unsigned {
-            review.warning("content will be served to your machines without proof of who made it")
+            review.warning("Serves unverified content from upstream.")
         } else {
             review
         })
@@ -397,9 +382,9 @@ impl Action for SetMirror {
 
 fn check_pattern(pattern: &str) -> Result<(), &'static str> {
     if !pattern.starts_with("refs/") {
-        Err("Start the pattern with refs/, for example refs/tags/v2.*")
+        Err("Must start with refs/ (e.g. refs/tags/v2.*).")
     } else if pattern.contains("..") || pattern.chars().any(char::is_whitespace) {
-        Err("Remove spaces and double periods from the pattern.")
+        Err("Remove spaces and .. from refspec.")
     } else {
         Ok(())
     }
@@ -420,8 +405,8 @@ impl Action for SyncMirror {
     }
 
     async fn form(&self, cx: &Cx, _values: &Values) -> Result<Form, PageError> {
-        let mirror = existing(cx).await?;
-        Ok(Form::new("Copy from upstream now", cx.page_href("mirror")).submit("Copy now"))
+        let _mirror = existing(cx).await?;
+        Ok(Form::new("Sync mirror", cx.page_href("mirror")).submit("Sync now"))
     }
 
     async fn plan(&self, cx: &Cx, _values: &Values, key: &str) -> Result<Review, ActionError> {
@@ -439,9 +424,9 @@ impl Action for SyncMirror {
             .await?;
         let mut review = Review::planned(
             response,
-            format!("copy new content from {} now.", host(&mirror.source_url)),
+            format!("sync from {} now.", host(&mirror.source_url)),
         )?
-        .confirm("Copy now");
+        .confirm("Sync now");
         // The service's note only says that copying starts after confirmation.
         review.warnings.clear();
         Ok(review)
@@ -456,14 +441,14 @@ impl Action for SyncMirror {
         cx.svc
             .sync_registry_mirror(cx.auth(), confirm!(confirmed, ApplyTopologyPlanRequest))
             .await?;
-        Ok(Receipt::done("Copy started", cx.page_href("mirror")))
+        Ok(Receipt::done("Sync started", cx.page_href("mirror")))
     }
 }
 
 /// Names what a pattern copies.
 fn content_name(refspec: &str) -> &str {
     if refspec == EVERYTHING {
-        "Everything"
+        "All refs"
     } else {
         refspec
     }
@@ -485,7 +470,7 @@ impl Action for RemoveMirror {
 
     async fn form(&self, cx: &Cx, _values: &Values) -> Result<Form, PageError> {
         let mirror = existing(cx).await?;
-        Ok(Form::new("Remove the mirror", cx.page_href("mirror"))
+        Ok(Form::new("Remove mirror", cx.page_href("mirror"))
             .field(Field::hidden("version", mirror.resource_version)))
     }
 
@@ -504,11 +489,11 @@ impl Action for RemoveMirror {
             .await?;
         let mut review = Review::planned(
             response,
-            format!("stop copying from {}.", host(&mirror.source_url)),
+            format!("remove mirror from {}.", host(&mirror.source_url)),
         )?
-        .change(Change::remove("Copies from", mirror.source_url))
-        .consequence("Releases that were already copied stay available.")
-        .consequence("New releases from the upstream won't appear here any more.")
+        .change(Change::remove("Source URL", mirror.source_url))
+        .consequence("Existing mirrored releases remain available.")
+        .consequence("New upstream releases will no longer sync.")
         .confirm("Remove mirror");
         review.warnings.clear();
         Ok(review)

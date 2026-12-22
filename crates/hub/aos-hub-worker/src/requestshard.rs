@@ -369,10 +369,60 @@ fn request_kind(path: &str, body: Option<&[u8]>) -> RequestShardKind {
         }
         return RequestShardKind::Tenant;
     }
+    if is_control_web_path(path) {
+        return RequestShardKind::Control;
+    }
+    if org_cache_management_slug(path).is_some() {
+        return RequestShardKind::Cache;
+    }
+    if org_management_slug(path).is_some() {
+        return RequestShardKind::Tenant;
+    }
     if !is_connect_path(path) && path != "/" && !path.starts_with("/_") {
         return RequestShardKind::Registry;
     }
     RequestShardKind::Control
+}
+
+fn is_control_web_path(path: &str) -> bool {
+    path == "/login"
+        || path.starts_with("/login/")
+        || path == "/logout"
+        || path.starts_with("/auth/")
+        || path == "/activate"
+        || path.starts_with("/activate/")
+        || path.starts_with("/oauth2/")
+        || path == "/-/instance"
+        || path.starts_with("/-/instance/")
+        || path == "/-/orgs"
+        || path.starts_with("/-/orgs/")
+        || path == "/-/caches"
+        || path.starts_with("/-/caches/")
+        || path == "/-/account"
+        || path.starts_with("/-/account/")
+        || path == "/-/search"
+        || path == "/-/runtime-abilities"
+        || path.starts_with("/-/auth/")
+}
+
+fn org_management_slug(path: &str) -> Option<&str> {
+    let rest = path.strip_prefix("/-/org/")?;
+    let org = rest.split('/').next()?;
+    valid_browse_slug(org).then_some(org)
+}
+
+fn org_cache_management_slug(path: &str) -> Option<(&str, &str)> {
+    let rest = path.strip_prefix("/-/org/")?;
+    let mut parts = rest.split('/');
+    let org = parts.next()?;
+    if parts.next()? != "caches" {
+        return None;
+    }
+    let cache = parts.next()?;
+    if cache == "new" {
+        return None;
+    }
+    (valid_browse_slug(org) && valid_browse_slug(cache)).then_some((org, cache))
 }
 
 fn resource_key_from_path(kind: RequestShardKind, path: &str) -> Option<String> {
@@ -387,6 +437,16 @@ fn resource_key_from_path(kind: RequestShardKind, path: &str) -> Option<String> 
         {
             return Some(format!("path-id:{identity}"));
         }
+    }
+    if kind == RequestShardKind::Cache
+        && let Some((org, cache)) = org_cache_management_slug(path)
+    {
+        return Some(format!("cache:{org}/{cache}"));
+    }
+    if kind == RequestShardKind::Tenant
+        && let Some(org) = org_management_slug(path)
+    {
+        return Some(format!("org:{org}"));
     }
     if kind == RequestShardKind::Registry
         && let Some(slug) = browse_registry_slug(path)
@@ -638,6 +698,56 @@ mod tests {
         );
         assert_eq!(tenant.kind, RequestShardKind::Tenant);
         assert!(tenant.read_only);
+    }
+
+    #[test]
+    fn management_pages_and_actions_route_to_their_owning_shards() {
+        let instance = classify_request("GET", "/-/instance/branding", "hub.example", None);
+        assert_eq!(instance.kind, RequestShardKind::Control);
+        assert!(instance.read_only);
+
+        let search = classify_request("GET", "/-/search", "hub.example", None);
+        assert_eq!(search.kind, RequestShardKind::Control);
+
+        let org_page = classify_request("GET", "/-/org/acme/members", "hub.example", None);
+        let org_action = classify_request(
+            "POST",
+            "/-/org/acme/actions/member-add",
+            "hub.example",
+            None,
+        );
+        assert_eq!(org_page.kind, RequestShardKind::Tenant);
+        assert_eq!(org_action.kind, RequestShardKind::Tenant);
+        assert_eq!(org_page.key, org_action.key);
+        assert!(org_page.read_only);
+        assert!(!org_action.read_only);
+
+        let cache_page = classify_request(
+            "GET",
+            "/-/org/acme/caches/builds/retention",
+            "hub.example",
+            None,
+        );
+        let cache_action = classify_request(
+            "POST",
+            "/-/org/acme/caches/builds/actions/gc-policy",
+            "hub.example",
+            None,
+        );
+        assert_eq!(cache_page.kind, RequestShardKind::Cache);
+        assert_eq!(cache_action.kind, RequestShardKind::Cache);
+        assert_eq!(cache_page.key, cache_action.key);
+        assert_ne!(cache_page.key, org_page.key);
+
+        let reg_action = classify_request(
+            "POST",
+            "/acme/cdn/-/settings/actions/visibility",
+            "hub.example",
+            None,
+        );
+        let reg_home = classify_request("GET", "/acme/cdn/", "hub.example", None);
+        assert_eq!(reg_action.kind, RequestShardKind::Registry);
+        assert_eq!(reg_action.key, reg_home.key);
     }
 
     #[test]

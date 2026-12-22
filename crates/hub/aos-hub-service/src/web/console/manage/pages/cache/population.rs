@@ -1,4 +1,4 @@
-//! Copying a registry's releases into the cache before anyone asks for them.
+//! Cache replication settings and manual copy/coverage requests.
 
 use aos_hub_api as pb;
 use maud::html;
@@ -15,39 +15,34 @@ use crate::web::console::manage::values::Values;
 
 const CONFIGURE: &str = "registry.configure";
 
-/// Says plainly what a copy request does today.
-///
-/// Requests are recorded as operations, but no worker performs them.
-pub(super) const NOT_AUTOMATIC: &str = "This Hub records copy requests but doesn't carry them out by itself yet. Until it does, add builds with aos cache push or a browser upload.";
+/// States clearly that replication requests are not executed automatically.
+pub(super) const NOT_AUTOMATIC: &str = "Copy requests are recorded only; no worker executes them yet. Upload with aos cache push or browser upload.";
 
-/// Names when copying is requested.
+/// Names a replication trigger.
 pub(super) fn trigger_label(trigger: &str) -> &str {
     match trigger {
-        "release" => "For each new release",
-        "continuous" => "All the time",
-        "manual" => "Only when asked",
+        "release" => "On release",
+        "continuous" => "Continuous",
+        "manual" => "Manual",
         other => other,
     }
 }
 
 fn check_label(gate: &str) -> &str {
     match gate {
-        "integrity" => "Compare the contents",
-        "presence" => "Check that it's there",
-        "none" => "Don't check",
+        "integrity" => "Integrity",
+        "presence" => "Presence",
+        "none" => "None",
         other => other,
     }
 }
 
-/// Offers the ways copying can start.
-pub(super) fn trigger_choices() -> Vec<Choice> {
+fn trigger_choices() -> Vec<Choice> {
     vec![
-        Choice::new("release", trigger_label("release"))
-            .about("Ask for a copy whenever the registry publishes."),
+        Choice::new("release", trigger_label("release")).about("Record on each publication."),
         Choice::new("continuous", trigger_label("continuous"))
-            .about("Keep asking until everything the keep rule covers is here."),
-        Choice::new("manual", trigger_label("manual"))
-            .about("Someone starts each copy from the Connected registries page."),
+            .about("Reconcile continuously against retention rules."),
+        Choice::new("manual", trigger_label("manual")).about("Triggered manually only."),
     ]
 }
 
@@ -57,11 +52,7 @@ fn slug(cx: &Cx) -> Result<String, RpcError> {
         .map_err(|_| RpcError::NotFound("cache".into()))
 }
 
-/// Loads a registry's copy setting, or `None` when it has none.
-pub(super) async fn find(
-    cx: &Cx,
-    registry: &str,
-) -> Result<Option<pb::PopulationTarget>, RpcError> {
+async fn find(cx: &Cx, registry: &str) -> Result<Option<pb::PopulationTarget>, RpcError> {
     let request = pb::GetPopulationTargetRequest {
         cache_id: slug(cx)?,
         registry_id: registry.to_string(),
@@ -79,8 +70,7 @@ async fn existing(cx: &Cx, values: &Values) -> Result<pb::PopulationTarget, Page
         .ok_or(PageError::NotFound)
 }
 
-/// Plans a new or changed copy setting.
-pub(super) async fn plan_target(
+async fn plan_target(
     cx: &Cx,
     registry: &str,
     desired: pb::PopulationTargetSpec,
@@ -109,13 +99,13 @@ fn review_of(response: pb::TopologyPlanResponse, summary: String) -> Result<Revi
 fn requested(cx: &Cx, operation: &pb::OperationRef, message: &str) -> Receipt {
     Receipt::done(message, cx.page_href("integrations"))
         .page(html! {
-            p { "The request is recorded as operation " code { (operation.operation_id) } "." }
+            p { "Recorded as operation " code { (operation.operation_id) } "." }
             p { (NOT_AUTOMATIC) }
         })
-        .link("See operations", cx.page_href("operations"))
+        .link("View operations", cx.page_href("operations"))
 }
 
-/// Adds or changes a registry's copy setting.
+/// Adds or changes a registry's replication setting.
 pub(super) struct EditCopying;
 
 #[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
@@ -139,31 +129,30 @@ impl Action for EditCopying {
             .and_then(|target| target.desired)
             .unwrap_or_else(recommended);
         let checks = vec![
-            Choice::new("integrity", check_label("integrity"))
-                .about("Recommended. Catches damaged files as well as missing ones."),
+            Choice::new("integrity", check_label("integrity")).about("Verify hashes and presence."),
             Choice::new("presence", check_label("presence"))
-                .about("Faster, but doesn't notice damaged files."),
-            Choice::new("none", check_label("none")).about("Trusts every copy. Not recommended."),
+                .about("Verify presence only; skips corruption checks."),
+            Choice::new("none", check_label("none")).about("Skip verification."),
         ];
-        Ok(Form::new("Copy releases", cx.page_href("integrations"))
-            .field(Field::hidden("registry", registry))
-            .field(
-                Field::cards("trigger", "When?", trigger_choices())
-                    .value(current.trigger)
-                    .required(),
-            )
-            .field(
-                Field::cards("gate", "How should copies be checked?", checks)
-                    .value(current.validation_gate)
-                    .required(),
-            )
-            .field(
-                Field::switch("required", "Treat missing objects as a problem")
-                    .hint(
-                        "Shows a failure when something is missing. It never holds back a release.",
-                    )
-                    .on(current.required),
-            ))
+        Ok(
+            Form::new("Replication settings", cx.page_href("integrations"))
+                .field(Field::hidden("registry", registry))
+                .field(
+                    Field::cards("trigger", "Trigger", trigger_choices())
+                        .value(current.trigger)
+                        .required(),
+                )
+                .field(
+                    Field::cards("gate", "Verification", checks)
+                        .value(current.validation_gate)
+                        .required(),
+                )
+                .field(
+                    Field::switch("required", "Require coverage")
+                        .hint("Report missing objects as errors; does not block releases.")
+                        .on(current.required),
+                ),
+        )
     }
 
     async fn plan(&self, cx: &Cx, values: &Values, key: &str) -> Result<Review, ActionError> {
@@ -181,26 +170,23 @@ impl Action for EditCopying {
                 .unwrap_or_default(),
         };
         if before.as_ref() == Some(&desired) {
-            return Err(ActionError::field(
-                "trigger",
-                "Nothing is different yet. Change a setting to continue.",
-            ));
+            return Err(ActionError::field("trigger", "No changes to save."));
         }
 
         let response = plan_target(cx, registry, desired.clone(), current.as_ref(), key).await?;
         let review = review_of(
             response,
-            format!("change how releases of {registry} are copied here."),
+            format!("update replication settings for {registry}."),
         )?
         .changes(match before {
             Some(before) => vec![
                 Change::update(
-                    "When",
+                    "Trigger",
                     trigger_label(&before.trigger),
                     trigger_label(&desired.trigger),
                 ),
                 Change::update(
-                    "Check",
+                    "Verification",
                     check_label(&before.validation_gate),
                     check_label(&desired.validation_gate),
                 ),
@@ -211,8 +197,11 @@ impl Action for EditCopying {
                 ),
             ],
             None => vec![
-                Some(Change::add("When", trigger_label(&desired.trigger))),
-                Some(Change::add("Check", check_label(&desired.validation_gate))),
+                Some(Change::add("Trigger", trigger_label(&desired.trigger))),
+                Some(Change::add(
+                    "Verification",
+                    check_label(&desired.validation_gate),
+                )),
                 Some(Change::add(
                     "Missing objects",
                     problem_label(desired.required),
@@ -220,12 +209,9 @@ impl Action for EditCopying {
             ],
         })
         .warning(NOT_AUTOMATIC)
-        .consequence("What clients use and what cleanup keeps stay the same.")
-        .confirm("Save");
+        .confirm("Save settings");
         Ok(if desired.validation_gate == "none" {
-            review.warning(
-                "Without a check, a damaged copy is only noticed when a machine rejects it.",
-            )
+            review.warning("Corrupted objects will not be detected until a client rejects them.")
         } else {
             review
         })
@@ -241,22 +227,17 @@ impl Action for EditCopying {
             .set_population_target(cx.auth(), confirm!(confirmed, ApplyCachePlanRequest))
             .await?;
         Ok(Receipt::done(
-            "Copy settings saved",
+            "Replication settings saved",
             cx.page_href("integrations"),
         ))
     }
 }
 
 fn problem_label(required: bool) -> &'static str {
-    if required {
-        "Shown as a problem"
-    } else {
-        "Tolerated"
-    }
+    if required { "Error" } else { "Warning" }
 }
 
-/// Returns the setting suggested for a newly connected registry.
-pub(super) fn recommended() -> pb::PopulationTargetSpec {
+fn recommended() -> pb::PopulationTargetSpec {
     pb::PopulationTargetSpec {
         trigger: "release".into(),
         required: false,
@@ -265,7 +246,7 @@ pub(super) fn recommended() -> pb::PopulationTargetSpec {
     }
 }
 
-/// Removes a registry's copy setting.
+/// Removes a registry's replication setting.
 pub(super) struct StopCopying;
 
 #[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
@@ -281,7 +262,7 @@ impl Action for StopCopying {
 
     async fn form(&self, cx: &Cx, values: &Values) -> Result<Form, PageError> {
         let target = existing(cx, values).await?;
-        Ok(Form::new("Stop copying", cx.page_href("integrations"))
+        Ok(Form::new("Stop replication", cx.page_href("integrations"))
             .field(Field::hidden("registry", target.registry_id)))
     }
 
@@ -300,14 +281,11 @@ impl Action for StopCopying {
             .await?;
         Ok(review_of(
             response,
-            format!("stop copying releases of {} here.", target.registry_id),
+            format!("stop replication for {}.", target.registry_id),
         )?
-        .change(Change::remove("Copying", trigger_label(&desired.trigger)))
-        .consequence(
-            "Objects that are already here stay, as long as a keep rule or pin covers them.",
-        )
-        .consequence("New releases must be uploaded another way.")
-        .confirm("Stop copying"))
+        .change(Change::remove("Trigger", trigger_label(&desired.trigger)))
+        .consequence("Stored objects remain while covered by a retention rule or pin.")
+        .confirm("Stop replication"))
     }
 
     async fn apply(
@@ -320,13 +298,13 @@ impl Action for StopCopying {
             .delete_population_target(cx.auth(), confirm!(confirmed, ApplyCachePlanRequest))
             .await?;
         Ok(Receipt::done(
-            "Copying stopped",
+            "Replication stopped",
             cx.page_href("integrations"),
         ))
     }
 }
 
-/// Requests a copy of one release, or of everything the keep rule covers.
+/// Requests a copy of one release, or of all retained objects.
 pub(super) struct CopyNow;
 
 #[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
@@ -343,19 +321,18 @@ impl Action for CopyNow {
     async fn form(&self, cx: &Cx, values: &Values) -> Result<Form, PageError> {
         let target = existing(cx, values).await?;
         let choices = vec![
-            Choice::new("covered", "Everything the keep rule covers"),
-            Choice::new("release", "One release"),
+            Choice::new("covered", "All retained objects"),
+            Choice::new("release", "Single release"),
         ];
-        Ok(Form::new("Copy now", cx.page_href("integrations"))
+        Ok(Form::new("Request copy", cx.page_href("integrations"))
             .field(Field::hidden("registry", target.registry_id))
             .field(
-                Field::cards("what", "What should be copied?", choices)
+                Field::cards("what", "Scope", choices)
                     .value("covered")
                     .required(),
             )
             .field(
                 Field::combobox("release", "Release")
-                    .hint("Start typing a version.")
                     .required()
                     .when("what", &["release"]),
             ))
@@ -372,7 +349,7 @@ impl Action for CopyNow {
         } else {
             Errors::from([(
                 "release".to_string(),
-                "The registry has no such release. Choose one from the list.".to_string(),
+                "Release not found in registry.".into(),
             )])
         })
     }
@@ -406,7 +383,7 @@ impl Action for CopyNow {
             .then(|| values.optional("release"))
             .flatten();
         let what = release.as_ref().map_or_else(
-            || "Everything the keep rule covers".to_string(),
+            || "All retained objects".to_string(),
             |release| format!("Release {release}"),
         );
         let request = pb::PlanRunPopulationRequest {
@@ -419,11 +396,10 @@ impl Action for CopyNow {
         let response = cx.svc.plan_run_population(cx.auth(), request).await?;
         Ok(review_of(
             response,
-            format!("request a copy from {}.", target.registry_id),
+            format!("request copy from {}.", target.registry_id),
         )?
-        .change(Change::add("Copy", what))
+        .change(Change::add("Scope", what))
         .warning(NOT_AUTOMATIC)
-        .consequence("Objects that are already here aren't copied again.")
         .confirm("Request copy"))
     }
 
@@ -437,7 +413,7 @@ impl Action for CopyNow {
             .svc
             .run_population(cx.auth(), confirm!(confirmed, ApplyTopologyPlanRequest))
             .await?;
-        let operation = started(response, "The copy couldn't start.")?;
+        let operation = started(response, "Copy request failed.")?;
         Ok(requested(cx, &operation, "Copy requested"))
     }
 }
@@ -455,7 +431,7 @@ async fn releases(cx: &Cx, registry: &str) -> Result<Vec<pb::Release>, PageError
     .await?)
 }
 
-/// Builds the request shared by checking and repairing copies.
+/// Builds the request shared by checking and repairing coverage.
 fn coverage_request(
     cx: &Cx,
     target: &pb::PopulationTarget,
@@ -469,7 +445,7 @@ fn coverage_request(
     })
 }
 
-/// Requests a check of every copied object.
+/// Requests a coverage validation check.
 pub(super) struct CheckCopies;
 
 #[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
@@ -485,7 +461,7 @@ impl Action for CheckCopies {
 
     async fn form(&self, cx: &Cx, values: &Values) -> Result<Form, PageError> {
         let target = existing(cx, values).await?;
-        Ok(Form::new("Check copies", cx.page_href("integrations"))
+        Ok(Form::new("Check coverage", cx.page_href("integrations"))
             .field(Field::hidden("registry", target.registry_id)))
     }
 
@@ -498,13 +474,10 @@ impl Action for CheckCopies {
             .await?;
         Ok(review_of(
             response,
-            format!("request a check of the copies from {}.", target.registry_id),
+            format!("request coverage check for {}.", target.registry_id),
         )?
         .warning(NOT_AUTOMATIC)
-        .consequence("A check only reads. Nothing is copied or deleted.")
-        .consequence(
-            "The Connected registries page always shows which objects are missing, even without a check.",
-        )
+        .consequence("Read-only; copies and deletes nothing.")
         .confirm("Request check"))
     }
 
@@ -518,12 +491,12 @@ impl Action for CheckCopies {
             .svc
             .run_coverage_validation(cx.auth(), confirm!(confirmed, ApplyTopologyPlanRequest))
             .await?;
-        let operation = started(response, "The check couldn't start.")?;
+        let operation = started(response, "Coverage check request failed.")?;
         Ok(requested(cx, &operation, "Check requested"))
     }
 }
 
-/// Requests a copy of the objects that are missing.
+/// Requests a copy of missing objects.
 pub(super) struct RepairCopies;
 
 #[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
@@ -540,7 +513,7 @@ impl Action for RepairCopies {
     async fn form(&self, cx: &Cx, values: &Values) -> Result<Form, PageError> {
         let target = existing(cx, values).await?;
         Ok(
-            Form::new("Copy what's missing", cx.page_href("integrations"))
+            Form::new("Copy missing objects", cx.page_href("integrations"))
                 .field(Field::hidden("registry", target.registry_id)),
         )
     }
@@ -552,23 +525,17 @@ impl Action for RepairCopies {
             registry_id: target.registry_id.clone(),
         };
         let coverage = cx.svc.get_coverage(cx.auth(), request).await?;
-        let summary = format!(
-            "request the objects from {} that are missing.",
-            target.registry_id
-        );
+        let summary = format!("request missing objects from {}.", target.registry_id);
         let missing = coverage.missing_store_hashes.len() as u64;
         if missing == 0 {
-            return Ok(
-                Review::direct(summary).blocker("Nothing is missing, so there's nothing to copy.")
-            );
+            return Ok(Review::direct(summary).blocker("No missing objects."));
         }
 
         let request = coverage_request(cx, &target, key)?;
         let response = cx.svc.plan_run_coverage_repair(cx.auth(), request).await?;
         Ok(review_of(response, summary)?
-            .change(Change::add("Copy", count(missing, "missing object")))
+            .change(Change::add("Missing", count(missing, "object")))
             .warning(NOT_AUTOMATIC)
-            .consequence("Nothing that's already stored changes.")
             .confirm("Request copy"))
     }
 
@@ -582,7 +549,7 @@ impl Action for RepairCopies {
             .svc
             .run_coverage_repair(cx.auth(), confirm!(confirmed, ApplyTopologyPlanRequest))
             .await?;
-        let operation = started(response, "The copy couldn't start.")?;
+        let operation = started(response, "Copy request failed.")?;
         Ok(requested(cx, &operation, "Copy requested"))
     }
 }

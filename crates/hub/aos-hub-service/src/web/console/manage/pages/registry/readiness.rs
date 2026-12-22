@@ -9,7 +9,6 @@ use maud::{Html, html};
 
 use crate::web::console::manage::cx::Cx;
 use crate::web::console::manage::ui;
-use crate::web::console::manage::viz::{self, Task};
 
 /// Something only a person can resolve.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -19,6 +18,7 @@ struct Blocker {
     /// Button label and registry page key, when a page can resolve it.
     resolve: Option<(&'static str, &'static str)>,
     count: u64,
+    is_storage: bool,
 }
 
 /// Returns the conditions that stop deletion, in the order to resolve them.
@@ -38,100 +38,115 @@ fn blockers(readiness: &pb::RegistryDeletionReadiness) -> Vec<Blocker> {
     } else {
         0
     };
-    let containers = Some(("Open containers", "containers"));
-    let publications = Some(("Open publish history", "publish-history"));
-    let placements = Some(("Open storage locations", "placements"));
+    let containers = Some(("Containers", "containers"));
+    let publications = Some(("Publications", "publish-history"));
+    let placements = Some(("Storage", "placements"));
 
-    let blocker = |title, advice, resolve, count| Blocker {
+    let blocker = |title, advice, resolve, count, is_storage| Blocker {
         title,
         advice,
         resolve,
         count,
+        is_storage,
     };
     [
         blocker(
-            "Finish or cancel publications",
-            "A release is being published or files are being uploaded.",
+            "Active publications",
+            "Finish or cancel open publications.",
             publications,
             counts.active_publications,
+            false,
         ),
         blocker(
-            "Turn off container downloads",
-            "Container images are still served from this registry's address.",
+            "Container access enabled",
+            "Disable OCI downloads for this registry.",
             containers,
             counts.enabled_oci_namespaces,
+            false,
         ),
         blocker(
-            "Choose another default for the Hub's container address",
-            "The Hub serves this registry when someone doesn't name one. An instance administrator can change that.",
+            "Default container route",
+            "Instance admin must change the default OCI registry.",
             None,
             counts.instance_oci_route_defaults,
+            false,
         ),
         blocker(
-            "Wait for container uploads to finish",
-            "Uploads and publications of container images are still open. Unfinished ones expire by themselves.",
+            "Open container uploads",
+            "Wait for active uploads to finish or expire.",
             containers,
             counts.active_sessions,
+            false,
         ),
         blocker(
-            "Discard staged releases that hold container images",
-            "Images of releases that were never published still take up space.",
-            Some(("Open staged releases", "staged-releases")),
+            "Staged container images",
+            "Discard staged releases holding container images.",
+            Some(("Staged releases", "staged-releases")),
             counts.staged_container_objects,
+            false,
         ),
         blocker(
-            "Delete container repositories",
-            "Empty the container catalog with a cleanup that retires it.",
+            "Container repositories",
+            "Run retiring cleanup to remove all repositories.",
             containers,
             counts.repositories,
+            false,
         ),
         blocker(
-            "Finish cleaning up container images",
-            "Some image data is still recorded. Run a retiring cleanup and wait for it to finish.",
+            "Container catalog objects",
+            "Run retiring cleanup and wait for completion.",
             containers,
             counts.catalog_objects,
+            false,
         ),
         blocker(
-            "Wait for the running container cleanup",
-            "A cleanup is deleting files right now.",
+            "Running container cleanup",
+            "Wait for active cleanup to finish.",
             containers,
             counts.applying_gc_runs,
+            false,
         ),
         blocker(
-            "Finish pending container deletions",
-            "Some files couldn't be deleted yet. Retry the failed ones.",
+            "Pending container deletions",
+            "Retry failed deletions or wait for completion.",
             containers,
             counts.pending_gc_actions,
+            false,
         ),
         blocker(
-            "Wait for stray container files to be removed",
-            "Removal was requested and hasn't finished.",
+            "Active stray removals",
+            "Wait for untracked file removals to finish.",
             containers,
             counts.active_untracked_repairs,
+            false,
         ),
         blocker(
-            "Disconnect binary caches",
-            "Caches still keep builds because releases here need them. Remove this registry from each cache.",
-            Some(("Open binary caches", "caches")),
+            "Connected binary caches",
+            "Remove retention rules referencing this registry.",
+            Some(("Binary caches", "caches")),
             counts.retained_cache_roots,
+            false,
         ),
         blocker(
-            "Wait for image snapshots",
-            "Snapshots still refer to this registry. They expire by themselves.",
+            "Active image snapshots",
+            "Wait for snapshots referencing this registry to expire.",
             None,
             counts.snapshot_references,
+            false,
         ),
         blocker(
-            "Repair storage the Hub can't check",
-            "The Hub must prove every storage location is empty, and it can't reach at least one.",
+            "Unreachable storage",
+            "Repair unreachable storage replicas before deletion.",
             placements,
             counts.unavailable_placements,
+            true,
         ),
         blocker(
-            "Empty the registry's storage",
-            "Files remain in at least one storage location. The Hub never deletes them for you, so nothing is lost by accident.",
+            "Non-empty storage",
+            "Remove remaining files from storage replicas.",
             placements,
             stored,
+            true,
         ),
     ]
     .into_iter()
@@ -152,63 +167,93 @@ pub(super) fn blocking_titles(readiness: &pb::RegistryDeletionReadiness) -> Vec<
     titles
 }
 
-/// Renders the tasks that remain, each linked to where it's done.
-pub(super) fn tasks(cx: &Cx, readiness: &pb::RegistryDeletionReadiness) -> Html {
-    let tasks: Vec<_> = blockers(readiness)
-        .into_iter()
-        .map(|blocker| Task {
-            title: blocker.title.to_string(),
-            about: if blocker.count > 1 {
-                format!("{} ({} remaining)", blocker.advice, blocker.count)
-            } else {
-                blocker.advice.to_string()
-            },
-            done: false,
-            action: blocker
-                .resolve
-                .map(|(label, page)| (label.to_string(), cx.page_href(page))),
-        })
-        .collect();
-    html! {
-        @if !tasks.is_empty() { (viz::checklist(&tasks)) }
-        @else { ul { @for reason in &readiness.blocking_reasons { li { (reason) } } } }
-    }
-}
+/// Renders one unified table of unresolved prerequisite and storage blockers.
+pub(super) fn blockers_table(cx: &Cx, readiness: &pb::RegistryDeletionReadiness) -> Html {
+    let mut rows: Vec<Vec<Html>> = Vec::new();
+    let mut has_storage_rows = false;
 
-/// Lists each storage location and whether it is proven empty.
-pub(super) fn storage(readiness: &pb::RegistryDeletionReadiness) -> Html {
-    let rows: Vec<_> = readiness
-        .placements
-        .iter()
-        .map(|placement| {
-            let (tone, label) = storage_state(&placement.inventory_state);
-            let files = placement
-                .tracked_provider_objects
-                .saturating_add(placement.untracked_provider_objects);
-            vec![
-                html! { (placement.placement_name) },
-                html! { (ui::badge(tone, label)) },
-                html! { (files) },
-                html! { (ui::time(placement.inventory_observed_at)) },
-            ]
-        })
-        .collect();
+    for blocker in blockers(readiness) {
+        if blocker.is_storage {
+            continue;
+        }
+        rows.push(vec![
+            html! { (blocker.title) },
+            html! {
+                (blocker.advice)
+                @if blocker.count > 1 { " (" (blocker.count) ")" }
+            },
+            html! {
+                @if let Some((label, page)) = blocker.resolve {
+                    (ui::button_secondary(label, &cx.page_href(page)))
+                }
+            },
+        ]);
+    }
+
+    for placement in &readiness.placements {
+        if !matches!(
+            placement.inventory_state.as_str(),
+            "has_objects" | "unavailable" | "collecting"
+        ) {
+            continue;
+        }
+        has_storage_rows = true;
+        let (tone, label) = storage_state(&placement.inventory_state);
+        let files = placement
+            .tracked_provider_objects
+            .saturating_add(placement.untracked_provider_objects);
+        rows.push(vec![
+            html! { "Storage: " (placement.placement_name) },
+            html! {
+                (ui::badge(tone, label))
+                @if files > 0 { " " (files) " files" }
+                @if placement.inventory_observed_at > 0 {
+                    small { "Checked " (ui::time(placement.inventory_observed_at)) }
+                }
+            },
+            ui::button_secondary("Storage", &cx.page_href("placements")),
+        ]);
+    }
+
+    if !has_storage_rows {
+        for blocker in blockers(readiness).into_iter().filter(|it| it.is_storage) {
+            rows.push(vec![
+                html! { (blocker.title) },
+                html! {
+                    (blocker.advice)
+                    @if blocker.count > 1 { " (" (blocker.count) ")" }
+                },
+                html! {
+                    @if let Some((label, page)) = blocker.resolve {
+                        (ui::button_secondary(label, &cx.page_href(page)))
+                    }
+                },
+            ]);
+        }
+    }
+
+    if rows.is_empty() && readiness.verdict == "blocked" {
+        for reason in &readiness.blocking_reasons {
+            rows.push(vec![html! { "Blocked" }, html! { (reason) }, html! {}]);
+        }
+    }
+
     ui::table(
-        "Storage locations",
-        &["Storage location", "Status", "Files last seen", "Checked"],
+        "Deletion blockers",
+        &["Blocker", "Status", "Action"],
         &rows,
-        html! { p.dim { "This registry has no storage." } },
+        html! { p.dim { "No blockers." } },
     )
 }
 
 fn storage_state(state: &str) -> (ui::Tone, &'static str) {
     match state {
         "ready" => (ui::Tone::Good, "Empty"),
-        "needs_inventory" => (ui::Tone::Quiet, "Checked during deletion"),
-        "collecting" => (ui::Tone::Busy, "Being checked"),
-        "needs_scan" => (ui::Tone::Quiet, "Scanned during deletion"),
-        "has_objects" => (ui::Tone::Bad, "Still has files"),
-        "unavailable" => (ui::Tone::Bad, "Can't be checked"),
+        "needs_inventory" => (ui::Tone::Quiet, "Checked on delete"),
+        "collecting" => (ui::Tone::Busy, "Checking"),
+        "needs_scan" => (ui::Tone::Quiet, "Scanned on delete"),
+        "has_objects" => (ui::Tone::Bad, "Not empty"),
+        "unavailable" => (ui::Tone::Bad, "Unreachable"),
         _ => (ui::Tone::Warn, "Unknown"),
     }
 }

@@ -63,25 +63,25 @@ pub(super) async fn run_page(cx: &Cx, operation: &str) -> Result<Page, PageError
 
     let progress = html! {
         @if !run.error.is_empty() {
-            (ui::note(Tone::Bad, "This cleanup had a problem", html! { p { (sentence(&run.error)) } }))
+            (ui::note(Tone::Bad, "Cleanup error", html! { p { (sentence(&run.error)) } }))
         }
         (ui::section("Progress", ui::facts(&[
             ("Status", ui::status(&run.state)),
             ("Started", ui::time(run.created_at)),
-            ("Finished", html! { @if let Some(finished) = run.finished_at { (ui::time(finished)) } @else { "Not yet" } }),
-            ("Checked", html! { (count(run.scanned_objects, "object")) }),
-            ("Protected", html! { (count(run.retained_objects, "object")) }),
-            ("Removed from the cache", html! { (count(run.tombstoned_objects, "object")) }),
-            ("Size of removed objects", html! { (bytes(run.logical_bytes_reclaimed)) }),
+            ("Finished", html! { @if let Some(finished) = run.finished_at { (ui::time(finished)) } @else { "In progress" } }),
+            ("Scanned", html! { (count(run.scanned_objects, "object")) }),
+            ("Retained", html! { (count(run.retained_objects, "object")) }),
+            ("Deleted", html! { (count(run.tombstoned_objects, "object")) }),
+            ("Reclaimed", html! { (bytes(run.logical_bytes_reclaimed)) }),
         ])))
         (ui::section("Deletions", html! {
-            (ui::table("Deletions", &["Object", "Status", "Tries", "Last problem", ""], &rows,
-                html! { p.dim { "This cleanup had no files to delete." } }))
+            (ui::table("Deletions", &["Object", "Status", "Attempts", "Error", ""], &rows,
+                html! { p.dim { "No deletions." } }))
             (ui::pager(first.as_deref(), next.as_deref()))
         }))
     };
     Ok(
-        Page::new("Cleanup", ui::live("gc-run", is_active(&run), progress))
+        Page::new("Cleanup run", ui::live("gc-run", is_active(&run), progress))
             .action(ui::button_secondary("All cleanups", &cx.here_with(&[]))),
     )
 }
@@ -94,15 +94,15 @@ fn job_row(cx: &Cx, job: &pb::CacheGcDeletionJob, can_repair: bool, tries: u32) 
     vec![
         html! { @if job.store_hash.is_empty() { span.dim { "Unknown" } } @else { (ui::hash(&job.store_hash)) } },
         html! {
-            @if job.state == "abandoned" { (ui::badge(Tone::Warn, "Given up")) } @else { (ui::status(&job.state)) }
-            @if waits { div.dim { "Next try " (ui::time(job.next_attempt_at)) } }
+            @if job.state == "abandoned" { (ui::badge(Tone::Warn, "Abandoned")) } @else { (ui::status(&job.state)) }
+            @if waits { div.dim { "Retry " (ui::time(job.next_attempt_at)) } }
         },
-        html! { (job.attempts) " of " (tries) },
+        html! { (job.attempts) " / " (tries) },
         html! { @if job.last_error.is_empty() { span.dim { "None" } } @else { (sentence(&job.last_error)) } },
         html! {
-            @if retry { a href=(link("gc-retry")) { "Retry now" } }
+            @if retry { a href=(link("gc-retry")) { "Retry" } }
             @if retry && abandon { " · " }
-            @if abandon { a href=(link("gc-abandon")) { "Give up" } }
+            @if abandon { a href=(link("gc-abandon")) { "Abandon" } }
         },
     ]
 }
@@ -142,8 +142,8 @@ async fn location(cx: &Cx) -> Result<String, PageError> {
         .map(|topology| topology.placements)
         .unwrap_or_default();
     Ok(match placements.as_slice() {
-        [only] => format!("the storage location {}", only.name),
-        _ => "one storage location".to_string(),
+        [only] => format!("storage {}", only.name),
+        _ => "storage".to_string(),
     })
 }
 
@@ -170,10 +170,10 @@ impl Action for RetryDeletion {
     async fn plan(&self, cx: &Cx, values: &Values, key: &str) -> Result<Review, ActionError> {
         let job = existing(cx, values).await?;
         let (policy, _) = state(cx).await?;
-        let summary = format!("try deleting {} again.", job.store_hash);
+        let summary = format!("retry deleting {}.", job.store_hash);
         if !can_retry(&job, policy.retry_max_attempts) {
             return Ok(Review::direct(summary).blocker(
-                "This deletion isn't waiting for a retry. Either it's already running or done, or it has used all its tries. Allow more tries in the cleanup settings to retry it.",
+                "Deletion is not retryable. Increase max retries in cleanup settings if exhausted.",
             ));
         }
         let request = pb::PlanRetryCacheGcDeletionJobRequest {
@@ -191,14 +191,11 @@ impl Action for RetryDeletion {
         let review = if job.last_error.is_empty() {
             review
         } else {
-            review.warning(format!(
-                "Last time it failed with: {}",
-                sentence(&job.last_error)
-            ))
+            review.warning(format!("Last error: {}", sentence(&job.last_error)))
         };
         Ok(review
-            .consequence("The file is deleted only if it's still the version that was checked.")
-            .confirm("Retry now"))
+            .consequence("Deletes only if the storage object version still matches.")
+            .confirm("Retry deletion"))
     }
 
     async fn apply(
@@ -212,14 +209,11 @@ impl Action for RetryDeletion {
             .retry_cache_gc_deletion_job(cx.auth(), confirm!(confirmed, ApplyTopologyPlanRequest))
             .await?;
         let operation = response.operation.unwrap_or_default().operation_id;
-        Ok(Receipt::done(
-            "Deletion will be retried",
-            run_href(cx, &operation),
-        ))
+        Ok(Receipt::done("Deletion queued", run_href(cx, &operation)))
     }
 }
 
-/// Stops trying to delete a file and leaves it in storage.
+/// Abandons a stuck deletion and leaves the object in storage.
 pub(super) struct AbandonDeletion;
 
 #[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
@@ -236,18 +230,16 @@ impl Action for AbandonDeletion {
     async fn form(&self, cx: &Cx, values: &Values) -> Result<Form, PageError> {
         let job = existing(cx, values).await?;
         Ok(
-            Form::new("Give up on a deletion", run_href(cx, &job.operation_id))
+            Form::new("Abandon deletion", run_href(cx, &job.operation_id))
                 .field(Field::hidden("job", job.job_id)),
         )
     }
 
     async fn plan(&self, cx: &Cx, values: &Values, key: &str) -> Result<Review, ActionError> {
         let job = existing(cx, values).await?;
-        let summary = format!("stop trying to delete {}.", job.store_hash);
+        let summary = format!("abandon deleting {}.", job.store_hash);
         if !can_abandon(&job) {
-            return Ok(Review::direct(summary).blocker(
-                "This deletion is running or already finished, so there's nothing to stop.",
-            ));
+            return Ok(Review::direct(summary).blocker("Deletion is running or already finished."));
         }
         let location = location(cx).await?;
         let request = pb::PlanAbandonCacheGcDeletionJobRequest {
@@ -263,14 +255,18 @@ impl Action for AbandonDeletion {
         let mut review = Review::planned(response, summary)?;
         review.warnings.clear();
         Ok(review
-            .changes([Change::update("Deletion", ui::humanize(&job.state), "Given up")])
+            .changes([Change::update(
+                "Status",
+                ui::humanize(&job.state),
+                "Abandoned",
+            )])
             .warning(format!(
-                "The file may stay in {location} for good, and you keep paying for it. Delete it there by hand."
+                "Object may remain in {location} until deleted manually at provider."
             ))
-            .consequence("Clients no longer see the object either way.")
-            .consequence("Deletions that depend on this one are given up too. The space isn't counted as freed.")
-            .consequence("This can't be undone.")
-            .confirm("Give up"))
+            .consequence("Clients no longer see the object.")
+            .consequence("Dependent deletions are abandoned; space is not counted as reclaimed.")
+            .consequence("Irreversible.")
+            .confirm("Abandon deletion"))
     }
 
     async fn apply(
@@ -285,7 +281,7 @@ impl Action for AbandonDeletion {
             .await?;
         let operation = response.job.unwrap_or_default().operation_id;
         Ok(Receipt::done(
-            "The Hub stopped trying",
+            "Deletion abandoned",
             run_href(cx, &operation),
         ))
     }

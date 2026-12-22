@@ -1,7 +1,4 @@
-//! Shares infrastructure with other organizations and projects.
-//!
-//! Storage, network policies, endpoints, and gateways are all shared the same
-//! way, so one pair of actions serves the four kinds.
+//! Shares and revokes infrastructure access across organizations and projects.
 
 use aos_hub_api as pb;
 use maud::{Html, html};
@@ -20,11 +17,9 @@ use crate::web::console::manage::problem::{ActionError, PageError};
 use crate::web::console::manage::ui;
 use crate::web::console::manage::values::Values;
 
-/// The parts of a resource that sharing needs.
 struct Shared {
     name: String,
     owner: String,
-    /// The version a grant covers; zero for kinds shared as a whole.
     generation: i64,
     grants: Vec<pb::ConsumerScopeGrant>,
 }
@@ -62,7 +57,6 @@ fn shared(estate: &Estate, kind: Kind, id: &str) -> Option<Shared> {
     })
 }
 
-/// Returns the wire name of a kind.
 fn resource_kind(kind: Kind) -> &'static str {
     match kind {
         Kind::Storage => "binding",
@@ -103,19 +97,16 @@ fn unshare_key(kind: Kind) -> &'static str {
     }
 }
 
-/// What someone else can do once a resource is shared with them.
 fn outcome(kind: Kind) -> &'static str {
     match kind {
-        Kind::Storage => {
-            "They can store registries and caches in it. They never see its credentials."
-        }
-        Kind::Domain | Kind::Endpoint => "They can serve their registries and caches from it.",
-        Kind::Policy => "They can use it to limit who reaches their own endpoints and URLs.",
-        Kind::Gateway => "They can publish downloads through it.",
+        Kind::Storage => "Consumer can store replicas here; credentials remain hidden.",
+        Kind::Domain | Kind::Endpoint => "Consumer can serve routes from this endpoint.",
+        Kind::Policy => "Consumer can attach this network policy to endpoints and routes.",
+        Kind::Gateway => "Consumer can serve routes through this gateway.",
     }
 }
 
-/// Returns the grants someone chose to make, leaving out the owner's own.
+/// Returns active explicit grants, excluding the owner's implicit grant.
 pub(super) fn explicit(
     grants: &[pb::ConsumerScopeGrant],
 ) -> impl Iterator<Item = &pb::ConsumerScopeGrant> {
@@ -124,11 +115,11 @@ pub(super) fn explicit(
         .filter(|grant| grant.grant_kind == "explicit" && grant.state == "active")
 }
 
-/// Renders who a resource is shared with.
+/// Renders the shared consumers table on a resource detail page.
 ///
 /// # Errors
 ///
-/// Returns a failure to name the organizations and projects.
+/// Returns failures resolving consumer names.
 pub(super) async fn section(
     cx: &Cx,
     estate: &Estate,
@@ -150,12 +141,12 @@ pub(super) async fn section(
         .map(|grant| {
             vec![
                 html! { (directory.name(&grant.consumer_scope_key)) },
-                html! { (ui::time(grant.granted_at)) @if grant.granted_by.contains('@') { small { "by " (grant.granted_by) } } },
+                html! { (ui::time(grant.granted_at)) @if grant.granted_by.contains('@') { small { (grant.granted_by) } } },
                 html! { (pins::summary(&grant.live_pin_impacts)) },
                 html! {
                     @if manageable {
                         a href=(cx.action_href_with(unshare_key(kind), &[("id", id), ("consumer", &grant.consumer_scope_key)])) {
-                            "Stop sharing" span.sr-only { " with " (directory.name(&grant.consumer_scope_key)) }
+                            "Stop sharing"
                         }
                     }
                 },
@@ -170,9 +161,9 @@ pub(super) async fn section(
     });
     let table = ui::table(
         "Shared with",
-        &["Who", "Since", "Using it now", "Actions"],
+        &["Consumer", "Granted", "Active usage", ""],
         &rows,
-        html! { p.dim { "Only the owner can use this " (kind.noun()) "." } },
+        html! { p.dim { "Not shared." } },
     );
     Ok(ui::section_with(
         "Shared with",
@@ -181,7 +172,7 @@ pub(super) async fn section(
     ))
 }
 
-/// Shares one kind of resource.
+/// Grants a consumer scope access to a resource.
 pub(super) struct Share(pub(super) Kind);
 
 #[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
@@ -204,24 +195,15 @@ impl Action for Share {
         let mut kinds = Vec::new();
         if !organizations.is_empty() {
             kinds.push(
-                Choice::new("organization", "An organization")
-                    .about("Everything the organization owns directly can use it."),
+                Choice::new("organization", "Organization")
+                    .about("Resources directly owned by that organization."),
             );
-            kinds.push(
-                Choice::new("project", "One project")
-                    .about("Only what belongs to that project can use it."),
-            );
+            kinds.push(Choice::new("project", "Project").about("Resources inside one project."));
         }
         if estate.scope != "instance" {
-            kinds.push(
-                Choice::new("instance", "The Hub itself")
-                    .about("For registries and caches run by the Hub's operators."),
-            );
+            kinds.push(Choice::new("instance", "Instance").about("Instance-level resources."));
         }
-        kinds.push(
-            Choice::new("key", "Someone I can't see here")
-                .about("Use the scope ID their administrator gives you."),
-        );
+        kinds.push(Choice::new("key", "Scope ID").about("Grant by explicit scope key."));
         let organizations: Vec<Choice> = organizations
             .iter()
             .filter(|organization| organization.authorization_scope_key != estate.scope)
@@ -236,14 +218,14 @@ impl Action for Share {
             detail_href(cx, self.0, id),
         )
         .field(Field::hidden("id", id))
-        .field(Field::cards("with", "Who should be able to use it?", kinds).required())
+        .field(Field::cards("with", "Consumer type", kinds).required())
         .field(
             Field::select("organization", "Organization", organizations.clone())
                 .required()
                 .when("with", &["organization"]),
         )
         .field(
-            Field::select("project_organization", "The project's organization", {
+            Field::select("project_organization", "Organization", {
                 let mut choices = organizations;
                 if let Ok(own) = cx.org_slug() {
                     choices.insert(0, Choice::new(own, "This organization"));
@@ -255,13 +237,12 @@ impl Action for Share {
         )
         .field(
             Field::combobox("project", "Project")
-                .hint("Start typing to see the organization's projects.")
                 .required()
                 .when("with", &["project"]),
         )
         .field(
             Field::text("scope", "Scope ID")
-                .hint("It starts with org: or project: followed by 32 letters and numbers.")
+                .hint("Format: org:<32-hex> or project:<32-hex>.")
                 .placeholder("org:0123456789abcdef0123456789abcdef")
                 .required()
                 .when("with", &["key"]),
@@ -278,12 +259,12 @@ impl Action for Share {
                 if resource.owner == key {
                     errors.insert(
                         who_field(values).to_string(),
-                        "The owner can already use it. Choose someone else.".to_string(),
+                        "Owner already has access. Choose another scope.".to_string(),
                     );
                 } else if explicit(&resource.grants).any(|grant| grant.consumer_scope_key == key) {
                     errors.insert(
                         who_field(values).to_string(),
-                        "It's already shared with them.".to_string(),
+                        "Already shared with this scope.".to_string(),
                     );
                 }
             }
@@ -352,14 +333,13 @@ impl Action for Share {
 
         let who = directory.name(&consumer);
         let review = Review::planned(response, format!("share {} with {who}.", resource.name))?
-            .change(Change::add("Can use it", format!("{who}\n{consumer}")))
+            .change(Change::add("Consumer", format!("{who} ({consumer})")))
             .consequence(outcome(self.0))
             .confirm("Share");
         Ok(if resource.generation > 0 {
             review.consequence(format!(
-                "This covers version {} of the {}. When you change it, you choose who the new version is shared with.",
-                resource.generation,
-                self.0.noun()
+                "Pinned to v{}; future versions require carrying forward the grant.",
+                resource.generation
             ))
         } else {
             review
@@ -385,23 +365,22 @@ impl Action for Share {
             Kind::Domain => return Err(RpcError::not_found("shared resource")),
         }?;
         Ok(Receipt::done(
-            "Shared",
+            "Shared.",
             detail_href(cx, self.0, values.get("id")),
         ))
     }
 }
 
-/// Reports a change that finishes in the background once traffic has moved.
+/// Receipt page for coordinated traffic migration operations.
 pub(super) fn moving_traffic(cx: &Cx, message: &str, next: String) -> Receipt {
     Receipt::done(message, next).page(html! {
-        p { "Live traffic is moving to what you chose. The change takes effect when all of it has moved." }
+        p { "Traffic migration started in Operations." }
         @if cx.allows("audit.read") {
-            p { (ui::button_secondary("Follow progress", &cx.page_href("operations"))) }
+            p { (ui::button_secondary("Open Operations", &cx.page_href("operations"))) }
         }
     })
 }
 
-/// Returns the visible field that answers "who".
 fn who_field(values: &Values) -> &'static str {
     match values.get("with") {
         "organization" => "organization",
@@ -419,13 +398,13 @@ async fn consumer(cx: &Cx, values: &Values) -> Result<String, ActionError> {
             .into_iter()
             .find(|organization| organization.slug == values.get("organization"))
             .map(|organization| organization.authorization_scope_key)
-            .ok_or_else(|| ActionError::field("organization", "Choose an organization.")),
+            .ok_or_else(|| ActionError::field("organization", "Select an organization.")),
         "project" => {
             let organization = values.get("project_organization");
             if organization.is_empty() {
                 return Err(ActionError::field(
                     "project_organization",
-                    "Choose an organization.",
+                    "Select an organization.",
                 ));
             }
             projects(cx, organization)
@@ -434,10 +413,7 @@ async fn consumer(cx: &Cx, values: &Values) -> Result<String, ActionError> {
                 .find(|project| project.path == values.get("project"))
                 .map(|project| project.authorization_scope_key)
                 .ok_or_else(|| {
-                    ActionError::field(
-                        "project",
-                        "No project has this path in that organization. Pick one from the list.",
-                    )
+                    ActionError::field("project", "Project not found in that organization.")
                 })
         }
         "key" => {
@@ -448,15 +424,15 @@ async fn consumer(cx: &Cx, values: &Values) -> Result<String, ActionError> {
             } else {
                 Err(ActionError::field(
                     "scope",
-                    "This isn't a complete scope ID. Copy it again, including org: or project:.",
+                    "Invalid scope ID. Expected org:<32-hex> or project:<32-hex>.",
                 ))
             }
         }
-        _ => Err(ActionError::field("with", "Choose an option.")),
+        _ => Err(ActionError::field("with", "Select a consumer type.")),
     }
 }
 
-/// Stops sharing one kind of resource.
+/// Revokes a consumer scope's grant.
 pub(super) struct Unshare(pub(super) Kind);
 
 impl Unshare {
@@ -488,17 +464,25 @@ impl Action for Unshare {
 
     async fn form(&self, cx: &Cx, values: &Values) -> Result<Form, PageError> {
         let (estate, resource, grant) = self.load(cx, values).await?;
-        let form = Form::new(
-            format!("Stop sharing {}", resource.name),
-            detail_href(cx, self.0, values.get("id")),
-        );
+        let directory = Directory::load(
+            cx,
+            &estate.scope,
+            std::slice::from_ref(&grant.consumer_scope_key),
+        )
+        .await?;
+        let who = directory.name(&grant.consumer_scope_key);
+        let form = Form::new("Stop sharing", detail_href(cx, self.0, values.get("id")));
         let hidden = |step: Step| {
             step.field(Field::hidden("id", values.get("id")))
                 .field(Field::hidden("consumer", values.get("consumer")))
         };
         let impacts = &grant.live_pin_impacts;
         if impacts.is_empty() || impacts.len() > pins::LIMIT {
-            return Ok(form.step(hidden(Step::default())));
+            let kind_label = ui::humanize(self.0.noun());
+            return Ok(form.step(hidden(Step::default().aside(ui::facts(&[
+                (kind_label.as_str(), html! { code { (resource.name) } }),
+                ("Consumer", html! { (who) }),
+            ])))));
         }
 
         let dependencies = pins::load(cx, &estate, impacts, None).await?;
@@ -514,10 +498,10 @@ impl Action for Unshare {
         )
         .await?;
         let who = directory.name(&grant.consumer_scope_key);
-        let summary = format!("stop sharing {} with {who}.", resource.name);
+        let summary = format!("revoke {} grant from {who}.", resource.name);
         if let Some(notice) = pins::too_many(grant.live_pin_impacts.len()) {
             return Ok(Review::direct(summary)
-                .blocker("Too much still depends on it to change at once.")
+                .blocker("Too many live dependencies to revoke in one action.")
                 .illustration(notice));
         }
 
@@ -545,19 +529,16 @@ impl Action for Unshare {
         .map_err(pins::explain)?;
 
         let mut review = Review::planned(response, summary)?
-            .change(Change::remove("Can use it", &who))
-            .consequence(format!(
-                "{who} can no longer choose this {} for anything new.",
-                self.0.noun()
-            ))
+            .change(Change::remove("Consumer", &who))
+            .consequence(format!("{who} loses access to this {}.", self.0.noun()))
             .confirm("Stop sharing");
         for (label, outcome) in pins::describe(&dependencies, values) {
-            review = review.changes([Change::update(label, "In use", outcome)]);
+            review = review.changes([Change::update(label, "Active", outcome)]);
         }
         Ok(if dependencies.is_empty() {
-            review.consequence("They aren't using it for anything right now.")
+            review.consequence("No active dependencies.")
         } else {
-            review.warning("Live traffic changes as soon as you confirm.")
+            review.warning("Affected traffic changes immediately upon confirmation.")
         })
     }
 
@@ -581,12 +562,10 @@ impl Action for Unshare {
         }?;
 
         let next = detail_href(cx, self.0, values.get("id"));
-        // Moving live traffic runs as a background operation, so access isn't
-        // necessarily gone when the request returns.
         Ok(if response.coordination_operation.is_some() {
-            moving_traffic(cx, "Moving traffic, then sharing stops", next)
+            moving_traffic(cx, "Migrating traffic before revoking grant", next)
         } else {
-            Receipt::done("No longer shared", next)
+            Receipt::done("Grant revoked.", next)
         })
     }
 }

@@ -1,6 +1,7 @@
 //! Access tokens for command-line tools, CI, and other automation.
 
 use aos_hub_api as pb;
+use aos_hub_ui::ConsoleScope;
 use maud::html;
 
 use super::super::Page;
@@ -19,6 +20,16 @@ use crate::web::console::manage::values::Values;
 const LONGEST_LIFETIME_DAYS: i64 = 90;
 const DAY: i64 = 86_400;
 
+/// Names the current scope for tables, confirmations, and reviews.
+fn scope_label(cx: &Cx) -> String {
+    match &cx.route.scope {
+        ConsoleScope::Organization { slug } => format!("Organization {slug}"),
+        ConsoleScope::Registry { path } => format!("Registry {path}"),
+        ConsoleScope::Cache { path } => format!("Cache {path}"),
+        _ => "Instance".to_string(),
+    }
+}
+
 /// Lists the scope's tokens.
 pub(super) async fn page(cx: &Cx) -> Result<Page, PageError> {
     let create = ui::button("Create token", &cx.action_href("token-create"));
@@ -29,10 +40,8 @@ pub(super) async fn page(cx: &Cx) -> Result<Page, PageError> {
     if !cx.allows("tokens.manage") {
         return Ok(Page {
             body: ui::empty(
-                "Your tokens are listed in your account",
-                Some(
-                    html! { (create) " " (ui::button_secondary("Open your account", "/-/account")) },
-                ),
+                "Personal tokens are listed in Account",
+                Some(html! { (create) " " (ui::button_secondary("Account", "/-/account#tokens")) }),
             ),
             ..page
         });
@@ -55,9 +64,14 @@ pub(super) async fn page(cx: &Cx) -> Result<Page, PageError> {
         .iter()
         .map(|token| {
             let (tone, state) = lifecycle(token, now);
+            let display = if token.comment.is_empty() {
+                "Unnamed token"
+            } else {
+                token.comment.as_str()
+            };
             vec![
                 html! {
-                    @if token.comment.is_empty() { "Unnamed token" } @else { (token.comment) }
+                    (display)
                     small { code { (token.token_id) } }
                 },
                 html! { (owner_name(&token.owner)) },
@@ -66,9 +80,8 @@ pub(super) async fn page(cx: &Cx) -> Result<Page, PageError> {
                 html! { (ui::time(token.last_used_at)) },
                 html! {
                     @if token.resource_version == "active" {
-                        a href=(cx.action_href_with("token-revoke", &[("id", &token.token_id), ("name", &token.comment)])) {
-                            "Revoke" span.sr-only { " " (token.comment) }
-                        }
+                        a href=(cx.action_href_with("token-revoke", &[("id", &token.token_id), ("name", &token.comment)]))
+                            aria-label=(format!("Revoke {display}")) { "Revoke" }
                     }
                 },
             ]
@@ -76,9 +89,16 @@ pub(super) async fn page(cx: &Cx) -> Result<Page, PageError> {
         .collect();
     let table = ui::table(
         "Access tokens",
-        &["Name", "Owner", "Can", "Status", "Last used", "Actions"],
+        &[
+            "Name",
+            "Owner",
+            "Permissions",
+            "Status",
+            "Last used",
+            "Actions",
+        ],
         &rows,
-        ui::empty("No access tokens yet", Some(create.clone())),
+        ui::empty("No tokens", Some(create.clone())),
     );
     let next = (!response.next_page_token.is_empty())
         .then(|| cx.here_with(&[("page", &response.next_page_token)]));
@@ -119,7 +139,7 @@ fn summarize(verbs: &[String]) -> String {
     if hidden == 0 {
         shown
     } else {
-        format!("{shown}, and {hidden} more")
+        format!("{shown} +{hidden}")
     }
 }
 
@@ -127,14 +147,14 @@ fn summarize(verbs: &[String]) -> String {
 const PRESETS: &[(&str, &str, &str, &[&str])] = &[
     (
         "download",
-        "Download only",
-        "Read packages, releases, and cache objects. Right for machines and most CI jobs.",
+        "Read only",
+        "Read packages, releases, and cache objects.",
         &["read"],
     ),
     (
         "publish",
         "Publish",
-        "Also publish releases, push cache objects, and move releases through channels.",
+        "Read, publish releases/objects, and advance channels.",
         &["read", "publish", "channel.advance"],
     ),
 ];
@@ -169,49 +189,46 @@ impl Action for CreateToken {
             .map(|(key, label, about, _)| Choice::new(*key, *label).about(*about))
             .collect();
         access.push(
-            Choice::new("custom", "Choose permissions")
-                .about("Pick exactly what the token can do."),
+            Choice::new("custom", "Choose permissions").about("Select individual permissions."),
         );
         let available = PERMISSIONS
             .iter()
             .filter(|permission| cx.allows(permission.verb))
             .map(|permission| {
-                Choice::new(permission.verb, permission.label)
-                    .about(permission.verb)
-                    .group(permission.group)
+                Choice::new(
+                    permission.verb,
+                    format!("{} — {}", permission.verb, permission.label),
+                )
+                .group(permission.group)
             })
             .collect();
 
-        Ok(Form::new("Create an access token", cx.page_href("tokens"))
-            .step(
-                Step::new("Name")
-                    .field(
-                        Field::text("comment", "What is this token for?")
-                            .hint("You'll recognize it by this name later, when deciding whether it's still needed.")
-                            .placeholder("Release pipeline")
-                            .required()
-                            .rule(Rule::MaxLength(200)),
-                    )
-                    .field(owner_field(cx).await?),
+        Ok(Form::new("Create token", cx.page_href("tokens"))
+            .field(
+                Field::text("comment", "Name")
+                    .hint("Shown once upon creation.")
+                    .placeholder("Release pipeline")
+                    .required()
+                    .rule(Rule::MaxLength(200)),
             )
-            .step(
-                Step::new("Access")
-                    .field(Field::cards("access", "What can it do?", access).value("download").required())
-                    .field(
-                        Field::checks("permissions", "Permissions", available)
-                            .hint("Only permissions you hold yourself are listed.")
-                            .required()
-                            .when("access", &["custom"]),
-                    ),
+            .field(owner_field(cx).await?)
+            .field(
+                Field::cards("access", "Permissions", access)
+                    .value("download")
+                    .required(),
             )
-            .step(
-                Step::new("Expiration").field(
-                    Field::duration("lifetime", "Expires after")
-                        .hint(format!("Up to {LONGEST_LIFETIME_DAYS} days."))
-                        .help("Tokens always expire, so a forgotten one can't be used forever. Create a replacement before the old one runs out to avoid interrupting your automation.")
-                        .base_units(30 * DAY)
-                        .required(),
-                ),
+            .field(
+                Field::checks("permissions", "Custom permissions", available)
+                    .hint("Limited to permissions you hold.")
+                    .required()
+                    .when("access", &["custom"]),
+            )
+            .field(
+                Field::duration("lifetime", "Expiration")
+                    .hint(format!("Max {LONGEST_LIFETIME_DAYS} days."))
+                    .help("Rotate before expiry to avoid CI failures.")
+                    .base_units(30 * DAY)
+                    .required(),
             ))
     }
 
@@ -230,9 +247,9 @@ impl Action for CreateToken {
 
     async fn plan(&self, cx: &Cx, values: &Values, key: &str) -> Result<Review, ActionError> {
         let permissions = selected_permissions(values);
-        let lifetime = values.quantity("lifetime").ok_or_else(|| {
-            ActionError::field("lifetime", "Enter how long the token should last.")
-        })?;
+        let lifetime = values
+            .quantity("lifetime")
+            .ok_or_else(|| ActionError::field("lifetime", "Enter a token lifetime."))?;
         let owner = values
             .optional("owner")
             .unwrap_or_else(|| format!("user:{}", cx.email));
@@ -258,18 +275,18 @@ impl Action for CreateToken {
             .await?;
         let labels = permissions
             .iter()
-            .map(|verb| permissions::label(verb))
+            .map(|verb| format!("{verb} — {}", permissions::label(verb)))
             .collect::<Vec<_>>()
             .join("\n");
-        let mut review = Review::planned(response, format!("create the token “{name}”."))?
-            .change(Change::add("Acts as", owner_name(&owner)))
-            .change(Change::add("Can", labels))
-            .change(Change::add("Expires after", ui::duration(lifetime)))
-            .consequence("Anyone who has the token can do everything listed above until it expires or you revoke it.")
+        let mut review = Review::planned(response, format!("create token “{name}”."))?
+            .change(Change::add("Owner", owner_name(&owner)))
+            .change(Change::add("Scope", scope_label(cx)))
+            .change(Change::add("Permissions", labels))
+            .change(Change::add("Expiration", ui::duration(lifetime)))
+            .consequence("Shown once upon creation.")
             .confirm("Create token");
         if changes_things {
-            review = review
-                .consequence("Store it in your CI system's secret storage, never in a repository.");
+            review = review.consequence("Store in CI secrets, never in a repository.");
         }
         Ok(review)
     }
@@ -284,19 +301,21 @@ impl Action for CreateToken {
             .svc
             .apply_issue_access_token(cx.auth(), confirm!(confirmed, ApplyTopologyPlanRequest))
             .await?;
-        Ok(Receipt::done("Token created", cx.page_href("tokens")).page(html! {
-            (ui::note(Tone::Warn, "Copy this token now", html! {
-                p { "For your security it's shown only once. If you lose it, revoke it and create another." }
-            }))
-            div.secret-once { (ui::copyable(&issued.secret)) }
-            (ui::section("Use it", html! {
-                (ui::copyable("export AOS_HUB_TOKEN=\"paste-the-token-here\""))
-            }))
-            (ui::facts(&[
-                ("Name", html! { (values.get("comment")) }),
-                ("Token ID", html! { code { (issued.token_id) } }),
-            ]))
-        }))
+        Ok(
+            Receipt::done("Token created", cx.page_href("tokens")).page(html! {
+                (ui::note(Tone::Warn, "Copy token now", html! {
+                    p { "Shown once upon creation. If lost, revoke and create a new token." }
+                }))
+                div.secret-once { (ui::copyable(&issued.secret)) }
+                (ui::section("CLI environment", html! {
+                    (ui::copyable("export AOS_HUB_TOKEN=\"paste-the-token-here\""))
+                }))
+                (ui::facts(&[
+                    ("Name", html! { (values.get("comment")) }),
+                    ("Token ID", html! { code { (issued.token_id) } }),
+                ]))
+            }),
+        )
     }
 }
 
@@ -331,10 +350,8 @@ async fn owner_field(cx: &Cx) -> Result<Field, PageError> {
             format!("{} (service account)", account.name),
         )
     }));
-    Ok(Field::select("owner", "Who does it act as?", choices)
-        .hint(
-            "Use a service account for shared automation, so it keeps working when someone leaves.",
-        )
+    Ok(Field::select("owner", "Owner", choices)
+        .hint("Use a service account for CI so offboarding does not break pipelines.")
         .value(yourself)
         .required())
 }
@@ -354,18 +371,31 @@ impl Action for RevokeToken {
     }
 
     async fn form(&self, cx: &Cx, values: &Values) -> Result<Form, PageError> {
-        if values.get("id").is_empty() {
+        let id = values.get("id");
+        if id.is_empty() {
             return Err(PageError::NotFound);
         }
-        Ok(Form::new("Revoke a token", cx.page_href("tokens"))
-            .field(Field::hidden("id", values.get("id")))
-            .field(Field::hidden("name", values.get("name")))
+        let name = values
+            .optional("name")
+            .unwrap_or_else(|| "Unnamed token".to_string());
+        let scope = scope_label(cx);
+        Ok(Form::new("Revoke token", cx.page_href("tokens"))
+            .step(
+                Step::new("")
+                    .aside(ui::facts(&[
+                        ("Token", html! { (name) " " code { (id) } }),
+                        ("Scope", html! { (scope) }),
+                    ]))
+                    .field(Field::hidden("id", id))
+                    .field(Field::hidden("name", values.get("name"))),
+            )
             .submit("Continue"))
     }
 
     async fn plan(&self, cx: &Cx, values: &Values, key: &str) -> Result<Review, ActionError> {
         let id = values.get("id");
         let name = values.optional("name").unwrap_or_else(|| id.to_string());
+        let scope = scope_label(cx);
         let response = cx
             .svc
             .plan_retire_access_token(
@@ -378,10 +408,10 @@ impl Action for RevokeToken {
             )
             .await?;
         Ok(
-            Review::planned(response, format!("revoke the token “{name}”."))?
-                .change(Change::remove("Token", id))
-                .consequence("Anything still using this token will fail to sign in from now on.")
-                .consequence("Create a new token first if something depends on it.")
+            Review::planned(response, format!("revoke token “{name}” in {scope}."))?
+                .change(Change::remove("Token", format!("{name} ({id})")))
+                .change(Change::remove("Scope", scope))
+                .consequence("Authentication fails immediately for clients using this token.")
                 .confirm("Revoke token"),
         )
     }

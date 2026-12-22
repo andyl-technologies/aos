@@ -32,10 +32,10 @@ pub(super) async fn section(cx: &Cx) -> Result<Html, PageError> {
         // must not hide the rest of the page.
         Err(RpcError::FailedPrecondition(message)) => ui::note(
             Tone::Quiet,
-            "The list isn't available yet",
+            "Inventory required",
             html! {
-                p { "The Hub needs a recent, complete inventory of every storage location first. Run one on the storage page." }
-                details.technical { summary { "Exact report" } p { (sentence(&message)) } }
+                p { "Run a complete storage inventory before listing stray files." }
+                details.technical { summary { "Details" } p { (sentence(&message)) } }
             },
         ),
         Err(error) => return Err(error.into()),
@@ -70,12 +70,12 @@ fn table(cx: &Cx, response: &pb::ListContainerUntrackedInventoryResponse, page: 
                 html! {
                     code { (object.object_key) }
                     details.technical {
-                        summary { "Exact file" }
+                        summary { "Details" }
                         (ui::facts(&[
                             ("Digest", ui::hash(&object.object_digest)),
-                            ("Hash seen in storage", ui::hash(&object.observed_hash)),
+                            ("Observed hash", ui::hash(&object.observed_hash)),
                             ("ETag", html! { code { (object.strong_etag) } }),
-                            ("Storage settings revision", html! { (object.binding_write_revision) }),
+                            ("Binding revision", html! { (object.binding_write_revision) }),
                             ("Credential generation", html! { (object.delete_credential_generation) }),
                         ]))
                     }
@@ -83,7 +83,7 @@ fn table(cx: &Cx, response: &pb::ListContainerUntrackedInventoryResponse, page: 
                 html! { (object.placement_name) },
                 html! { (size(object.byte_size)) },
                 html! { (ui::time(object.inventory_observed_at)) },
-                html! { a href=(delete) { "Delete" span.sr-only { " " (object.object_key) } } },
+                html! { a href=(delete) { "Delete" } },
             ]
         })
         .collect();
@@ -91,8 +91,8 @@ fn table(cx: &Cx, response: &pb::ListContainerUntrackedInventoryResponse, page: 
     let next = (!response.next_page_token.is_empty())
         .then(|| cx.here_with(&[("view", "cleanup"), ("strays", &response.next_page_token)]));
     html! {
-        (ui::table("Stray files", &["File", "Storage location", "Size", "Last seen", "Actions"], &rows,
-            html! { p.dim { "The latest inventory found none." } }))
+        (ui::table("Stray files", &["Key", "Replica", "Size", "Observed", "Actions"], &rows,
+            html! { p.dim { "None" } }))
         (ui::pager(first.as_deref(), next.as_deref()))
     }
 }
@@ -123,16 +123,16 @@ async fn outcome(cx: &Cx, plan_id: &str) -> Result<Html, PageError> {
         @if !repair.last_error.is_empty() { p { (sentence(&repair.last_error)) } }
         @if let Some(evidence) = &repair.evidence {
             details.technical {
-                summary { "Proof of deletion" }
+                summary { "Deletion evidence" }
                 (ui::facts(&[
                     ("Outcome", html! { (ui::humanize(&evidence.outcome)) }),
-                    ("Storage request", html! { code { (evidence.provider_request_id) } }),
-                    ("Checked ETag", html! { code { (evidence.conditional_etag) } }),
+                    ("Request ID", html! { code { (evidence.provider_request_id) } }),
+                    ("ETag", html! { code { (evidence.conditional_etag) } }),
                     ("Confirmed", ui::time(evidence.confirmed_at)),
                 ]))
             }
         }
-        @if finished { p.dim { "The file stays in the list below until the next inventory." } }
+        @if finished { p.dim { "Removed from list after next inventory." } }
     };
     Ok(ui::live("stray-deletion", !finished, body))
 }
@@ -155,7 +155,7 @@ impl Action for DeleteStray {
         if values.get("file").is_empty() {
             return Err(PageError::NotFound);
         }
-        Ok(Form::new("Delete a stray file", view_href(cx, "cleanup"))
+        Ok(Form::new("Delete stray file", view_href(cx, "cleanup"))
             .field(Field::hidden("location", values.get("location")))
             .field(Field::hidden("name", values.get("name")))
             .field(Field::hidden("inventory", values.get("inventory")))
@@ -186,13 +186,13 @@ impl Action for DeleteStray {
             .integer("size")
             .and_then(|bytes| u64::try_from(bytes).ok())
             .unwrap_or_default();
-        let mut review = Review::planned(response, "delete a file that the Hub has no record of.")?
-            .change(Change::remove("File", values.raw("file")))
+        let mut review = Review::planned(response, "delete untracked storage object.")?
+            .change(Change::remove("Key", values.raw("file")))
             .change(Change::remove("Size", size(bytes)))
-            .change(Change::remove("Stored in", values.get("name")))
-            .consequence("This can't be undone.")
-            .consequence("No image in the Hub uses this file. If another program put it there, that program loses it.")
-            .consequence("If the file changed since the last inventory, the Hub leaves it alone.")
+            .change(Change::remove("Replica", values.get("name")))
+            .consequence("Irreversible.")
+            .consequence("Not referenced by any Hub image; external writers lose this object.")
+            .consequence("Skipped if modified since last inventory.")
             .confirm("Delete file");
         review.warnings.clear();
         Ok(review)

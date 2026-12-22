@@ -19,12 +19,10 @@ use crate::web::console::manage::values::Values;
 
 /// Shows what deletion needs, or the progress of a running deletion.
 pub(super) async fn page(cx: &Cx) -> Result<Page, PageError> {
-    let lead =
-        "Deleting a registry removes its address, settings, and publishing history for everyone.";
     let operation = cx.query.get("operation");
     if !operation.is_empty() {
         return Ok(Page::new(
-            "Deleting this registry",
+            "Deleting registry",
             progress(cx, operation).await?,
         ));
     }
@@ -33,21 +31,27 @@ pub(super) async fn page(cx: &Cx) -> Result<Page, PageError> {
     let blocked = readiness.verdict == "blocked";
     let body = html! {
         @if readiness.purge_fence_held {
-            (ui::note(Tone::Busy, "Publishing is paused", html! {
-                p { "This registry is being prepared for deletion, so nothing new can be published to it. " a href=(cx.page_href("operations")) { "See running operations" } }
+            (ui::note(Tone::Busy, "Publishing paused", html! {
+                p { "Registry is preparing for deletion. " a href=(cx.page_href("operations")) { "Operations" } }
             }))
         }
-        @if blocked {
-            (ui::section("Before you can delete it", readiness::tasks(cx, &readiness)))
-        }
-        (ui::section("Storage", readiness::storage(&readiness)))
         (ui::section_with(
-            "Delete this registry",
+            "Blockers",
+            html! { @if blocked { (ui::button_secondary("Re-check", &cx.here_with(&[]))) } },
+            html! {
+                (readiness::blockers_table(cx, &readiness))
+                p.dim { "Requires empty storage; re-verified during deletion." }
+            },
+        ))
+        (ui::section_with(
+            "Delete registry",
             html! { @if !blocked { (ui::button_danger("Delete registry", &cx.action_href("registry-delete"))) } },
-            html! { @if blocked { (ui::button_secondary("Check again", &cx.here_with(&[]))) } },
+            html! {
+                p.dim { "Permanently removes slug, settings, grants, and publish history." }
+            },
         ))
     };
-    Ok(Page::new("Delete registry", body).lead(lead))
+    Ok(Page::new("Delete registry", body))
 }
 
 /// Reads readiness without recording a deletion plan.
@@ -101,23 +105,23 @@ async fn progress(cx: &Cx, operation: &str) -> Result<Html, PageError> {
     let content = html! {
         (ui::facts(&[
             ("Status", ui::status(&state)),
-            ("Now", html! { @if progress.message.is_empty() { "Waiting to start" } @else { (sentence(&progress.message)) } }),
+            ("Stage", html! { @if progress.message.is_empty() { "Queued" } @else { (sentence(&progress.message)) } }),
             ("Updated", ui::time(detail.updated_at)),
         ]))
         @if !detail.error.is_empty() {
-            (ui::note(Tone::Bad, "The registry wasn't deleted", html! {
+            (ui::note(Tone::Bad, "Deletion failed", html! {
                 p { (sentence(&detail.error)) }
-                p { a href=(cx.here_with(&[])) { "See what's left to do" } }
+                p { a href=(cx.here_with(&[])) { "View blockers" } }
             }))
         }
         @if let Some(readiness) = &progress.readiness {
-            (ui::section("Storage", readiness::storage(readiness)))
+            (ui::section("Blockers", readiness::blockers_table(cx, readiness)))
         }
     };
     Ok(html! {
         (ui::live("deletion", active, content))
-        @if active { p.dim { "Once it's finished, this page no longer exists. Your organization's list of registries shows the result." } }
-        (ui::button_secondary("Organization registries", &format!("/-/org/{}/registries", cx.org_slug()?)))
+        @if active { p.dim { "Page disappears on completion; check organization registries." } }
+        (ui::button_secondary("Registries", &format!("/-/org/{}/registries", cx.org_slug()?)))
     })
 }
 
@@ -137,7 +141,7 @@ impl Action for DeleteRegistry {
 
     async fn form(&self, cx: &Cx, _values: &Values) -> Result<Form, PageError> {
         let registry = cx.registry().await?;
-        Ok(Form::new("Delete this registry", cx.page_href("danger"))
+        Ok(Form::new("Delete registry", cx.page_href("danger"))
             .field(Field::hidden("version", registry.resource_version)))
     }
 
@@ -164,10 +168,9 @@ impl Action for DeleteRegistry {
             format!("permanently delete {}.", registry.slug),
         )?
         .change(Change::remove("Registry", format!("/{}", registry.slug)))
-        .consequence("Machines that use this registry stop receiving packages and updates.")
-        .consequence("Its address, settings, tokens' access, and publishing history are gone for good.")
-        .consequence("Nothing can be published here while the Hub works through the deletion.")
-        .consequence("The Hub checks again that storage is empty. If it finds files, it stops and keeps the registry.")
+        .consequence("Disables client downloads and updates immediately.")
+        .consequence("Permanently removes slug, settings, grants, and publish history.")
+        .consequence("Requires empty storage; re-verified during deletion.")
         .confirm("Delete registry")
         .type_to_confirm(registry.slug.clone());
         // The service's warnings restate the blockers and consequences.
@@ -175,12 +178,14 @@ impl Action for DeleteRegistry {
         for reason in &blocking {
             review = review.blocker(reason.clone());
         }
-        Ok(review.illustration(html! {
-            @if !blocking.is_empty() {
-                (ui::section("Where to resolve them", readiness::tasks(cx, &readiness)))
-            }
-            (ui::section("Storage", readiness::storage(&readiness)))
-        }))
+        Ok(if blocking.is_empty() {
+            review
+        } else {
+            review.illustration(ui::section(
+                "Blockers",
+                readiness::blockers_table(cx, &readiness),
+            ))
+        })
     }
 
     async fn apply(

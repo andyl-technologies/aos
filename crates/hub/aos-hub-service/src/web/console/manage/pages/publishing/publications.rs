@@ -18,7 +18,7 @@ use crate::web::console::manage::viz::{self, Stop};
 const STATES: &[(&str, &str)] = &[
     ("", "All"),
     ("preparing", "Uploading"),
-    ("writing_pointers", "Going live"),
+    ("writing_pointers", "Publishing"),
     ("ready", "Live"),
     ("retired", "Replaced"),
     ("failed", "Failed"),
@@ -74,7 +74,7 @@ async fn history(cx: &Cx) -> Result<Page, PageError> {
         })
         .collect();
     let empty = if state.is_empty() {
-        ui::empty("Nothing has been published yet", None)
+        ui::empty("No publications", None)
     } else {
         ui::empty(
             "No matching publications",
@@ -83,27 +83,37 @@ async fn history(cx: &Cx) -> Result<Page, PageError> {
     };
     let table = ui::table(
         "Publications",
-        &["Publication", "Status", "Version", "Started", "Finished"],
+        &["Publication", "Status", "Commit", "Started", "Finished"],
         &rows,
         empty,
     );
 
     let uploader = uploads::registry_publication(cx).await?;
+    let can_publish = cx.allows("publish");
     let page = Page::new(
-        "Publish history",
+        "Publications",
         html! {
-            (uploader.panel)
-            (ui::section("History", html! {
+            (ui::section("Publications", html! {
                 (tabs(cx, "state", STATES))
                 (ui::live("publications", active, table))
                 (ui::pager(first.as_deref(), next.as_deref()))
             }))
-            details.technical {
-                summary { "Start from a prepared manifest" }
-                p { "Release tools do this for you. Use it only to recover an upload whose manifest you already have." }
-                (ui::button_secondary("Start from a manifest", &cx.action_href("publication-start")))
+            @if can_publish {
+                details.technical #upload-release {
+                    summary { "Upload release" }
+                    (uploader.panel)
+                    details.technical {
+                        summary { "Start from manifest" }
+                        p.dim { "Recovery only. Paste a prepared publication manifest JSON." }
+                        (ui::button_secondary("Start from manifest", &cx.action_href("publication-start")))
+                    }
+                }
             }
         },
+    )
+    .action_if(
+        can_publish,
+        ui::button("Upload release", "#upload-release"),
     );
     Ok(uploader.allow_on(page))
 }
@@ -114,10 +124,10 @@ async fn detail(cx: &Cx, id: &str) -> Result<Page, PageError> {
     let verified = verified_count(&publication);
     let target = [("publication", publication.publication_id.as_str())];
     let status = html! {
-        (viz::path("How this publication goes live", &stages(&publication)))
+        (viz::path("Publication progress", &stages(&publication)))
         (ui::facts(&[
             ("Status", ui::badge(tone, label)),
-            ("Files checked", html! { (verified) " of " (publication.objects.len()) }),
+            ("Verified", html! { (verified) " / " (publication.objects.len()) }),
             ("Started", ui::time(publication.created_at)),
             ("Finished", ui::time(publication.completed_at)),
         ]))
@@ -129,34 +139,34 @@ async fn detail(cx: &Cx, id: &str) -> Result<Page, PageError> {
             vec![
                 html! { (placement.name) },
                 html! { (ui::status(&placement.state)) },
-                html! { @if placement.required { "Must finish first" } @else { "Catches up later" } },
+                html! { @if placement.required { "Required" } @else { "Async" } },
             ]
         })
         .collect();
 
     let body = html! {
         (ui::section("Progress", ui::live("publication-status", is_open(&publication), status)))
-        (ui::section("Storage locations", ui::table(
-            "Storage locations", &["Storage location", "Status", "Before going live"], &placements,
-            html! { p.dim { "No storage locations were recorded." } },
+        (ui::section("Storage", ui::table(
+            "Storage replicas", &["Replica", "Status", "Requirement"], &placements,
+            html! { p.dim { "None" } },
         )))
         (ui::section("Files", files(cx, &publication)))
         details.technical {
             summary { "Technical details" }
             (ui::facts(&[
-                ("Publication ID", html! { code { (publication.publication_id) } }),
+                ("ID", html! { code { (publication.publication_id) } }),
                 ("Generation", html! { code { (publication.generation) } }),
-                ("Version", ui::hash(&publication.default_commit)),
+                ("Commit", ui::hash(&publication.default_commit)),
                 ("Manifest", ui::hash(&publication.manifest_digest)),
-                ("Branches and tags", ui::hash(&publication.refs_digest)),
-                ("Follows", html! {
-                    @if publication.parent_publication_id.is_empty() { "Nothing, it was the first" }
-                    @else { a href=(cx.here_with(&[("publication", &publication.parent_publication_id)])) { "The previous publication" } }
+                ("Refs", ui::hash(&publication.refs_digest)),
+                ("Parent", html! {
+                    @if publication.parent_publication_id.is_empty() { span.dim { "None" } }
+                    @else { a href=(cx.here_with(&[("publication", &publication.parent_publication_id)])) { "Previous" } }
                 }),
             ]))
             @if publication.state == "ready" {
-                p { "If visitors still see an older version, repeating the last step is safe and changes nothing else." }
-                (ui::button_secondary("Repeat the last step", &cx.action_href_with("publication-finish", &target)))
+                p.dim { "Idempotent; repairs stale index." }
+                (ui::button_secondary("Re-commit", &cx.action_href_with("publication-finish", &target)))
             }
         }
     };
@@ -172,7 +182,7 @@ async fn detail(cx: &Cx, id: &str) -> Result<Page, PageError> {
             .action_if(
                 can_finish(&publication) && publication.state != "ready",
                 ui::button(
-                    "Finish publishing",
+                    "Commit",
                     &cx.action_href_with("publication-finish", &target),
                 ),
             ),
@@ -189,9 +199,9 @@ fn files(cx: &Cx, publication: &pb::RegistryPublication) -> Html {
         .map(|object| {
             vec![
                 html! { code { (object.path) } @if !object.media_type.is_empty() { small { (object.media_type) } } },
-                html! { @if object.kind == "mutable_pointer" { "Switched last" } @else { "Permanent" } },
+                html! { @if object.kind == "mutable_pointer" { "Pointer" } @else { "Immutable" } },
                 html! { (size(u64::try_from(object.byte_size).unwrap_or_default())) },
-                html! { @if object.verified { (ui::badge(Tone::Good, "Checked")) } @else { (ui::badge(Tone::Busy, "Not received")) } },
+                html! { @if object.verified { (ui::badge(Tone::Good, "Verified")) } @else { (ui::badge(Tone::Busy, "Pending")) } },
                 ui::hash(&object.sha256),
             ]
         })
@@ -203,10 +213,10 @@ fn files(cx: &Cx, publication: &pb::RegistryPublication) -> Html {
     let first = (start > 0).then(|| cx.here_with(&[("publication", id)]));
     html! {
         @if publication.objects.len() > FILES_PER_PAGE {
-            p.dim { "Files " (start + 1) " to " (end.min(publication.objects.len())) " of " (publication.objects.len()) }
+            p.dim { (start + 1) "–" (end.min(publication.objects.len())) " of " (publication.objects.len()) }
         }
-        (ui::table("Files in this publication", &["File", "Type", "Size", "Status", "SHA-256"], &rows,
-            html! { p.dim { "No files are listed." } }))
+        (ui::table("Publication files", &["Path", "Kind", "Size", "Status", "SHA-256"], &rows,
+            html! { p.dim { "None" } }))
         (ui::pager(first.as_deref(), next.as_deref()))
     }
 }
@@ -218,8 +228,8 @@ fn stages(publication: &pb::RegistryPublication) -> Vec<Stop> {
     let live = matches!(publication.state.as_str(), "ready" | "retired");
     vec![
         Stop::new(
-            "Files uploaded",
-            format!("{received} of {total}"),
+            "Upload",
+            format!("{received} / {total}"),
             if received == total {
                 Tone::Good
             } else if stopped {
@@ -229,15 +239,15 @@ fn stages(publication: &pb::RegistryPublication) -> Vec<Stop> {
             },
         ),
         Stop::new(
-            "Visitors switched",
+            "Commit",
             if live {
-                "Done"
+                "Live"
             } else if stopped {
-                "Stopped"
+                "Failed"
             } else if publication.state == "writing_pointers" {
-                "In progress"
+                "Publishing"
             } else {
-                "Not yet"
+                "Pending"
             },
             if live {
                 Tone::Good
@@ -253,10 +263,10 @@ fn stages(publication: &pb::RegistryPublication) -> Vec<Stop> {
 fn state_label(state: &str) -> (Tone, &str) {
     match state {
         "preparing" => (Tone::Busy, "Uploading"),
-        "writing_pointers" => (Tone::Busy, "Going live"),
+        "writing_pointers" => (Tone::Busy, "Publishing"),
         "ready" => (Tone::Good, "Live"),
-        "retired" => (Tone::Quiet, "Replaced by a newer one"),
-        "failed" => (Tone::Bad, "Failed or cancelled"),
+        "retired" => (Tone::Quiet, "Replaced"),
+        "failed" => (Tone::Bad, "Failed"),
         other => (Tone::Quiet, other),
     }
 }
@@ -342,23 +352,19 @@ impl BeginPublication {
         registry: &str,
     ) -> Result<pb::BeginRegistryPublicationRequest, String> {
         let mut request: pb::BeginRegistryPublicationRequest =
-            serde_json::from_str(values.raw("manifest")).map_err(|error| {
-                format!(
-                    "This isn't a publication manifest. Line {} has a problem.",
-                    error.line()
-                )
-            })?;
+            serde_json::from_str(values.raw("manifest"))
+                .map_err(|error| format!("Invalid manifest JSON at line {}.", error.line()))?;
         if request.registry.is_empty() {
             request.registry = registry.to_string();
         }
         if request.registry != registry {
             return Err(format!(
-                "This manifest is for {}, not {registry}.",
+                "Manifest targets {}, expected {registry}.",
                 request.registry
             ));
         }
         if request.objects.is_empty() {
-            return Err("The manifest lists no files, so there's nothing to publish.".into());
+            return Err("Manifest contains no objects.".into());
         }
         // Visitors switch over when these files are replaced.
         if !request
@@ -366,7 +372,7 @@ impl BeginPublication {
             .iter()
             .any(|object| object.kind == "mutable_pointer")
         {
-            return Err("The manifest lists only content files. It also needs the files that point visitors to the new version, such as info/refs.".into());
+            return Err("Manifest must include mutable_pointer entries (e.g. info/refs).".into());
         }
         Ok(request)
     }
@@ -384,13 +390,13 @@ impl Action for BeginPublication {
     }
 
     async fn form(&self, cx: &Cx, _values: &Values) -> Result<Form, PageError> {
-        Ok(Form::new("Start from a manifest", cx.page_href("publish-history"))
-            .field(
-                Field::code("manifest", "Publication manifest", 16)
-                    .hint("JSON that lists every file with its path, size, and SHA-256.")
-                    .help("apr creates this list when it publishes a release. Writing one by hand is only useful for recovery.")
+        Ok(
+            Form::new("Start from manifest", cx.page_href("publish-history")).field(
+                Field::code("manifest", "Manifest", 16)
+                    .hint("JSON listing paths, sizes, and SHA-256 digests.")
                     .required(),
-            ))
+            ),
+        )
     }
 
     async fn check(&self, cx: &Cx, values: &Values) -> Result<Errors, PageError> {
@@ -411,18 +417,16 @@ impl Action for BeginPublication {
         });
         let files = u64::try_from(request.objects.len()).unwrap_or(u64::MAX);
         let outdated = request.parent_publication_id != live_publication(cx).await?;
-        let review = Review::direct("open an upload session.")
+        let review = Review::direct("start publication upload session.")
             .change(Change::add(
-                "Files to upload",
+                "Objects",
                 format!("{}, {}", count(files, "file", "files"), size(bytes)),
             ))
-            .change(Change::add("New version", request.default_commit))
-            .consequence(
-                "Visitors keep seeing the current version until you finish the publication.",
-            )
-            .confirm("Start");
+            .change(Change::add("Commit", request.default_commit))
+            .consequence("Live catalog does not change until commit.")
+            .confirm("Start upload");
         Ok(if outdated {
-            review.blocker("This manifest wasn't prepared from the version that's live now, so publishing it could undo newer changes. Prepare it again with apr.")
+            review.blocker("Parent publication is stale. Regenerate manifest with apr.")
         } else {
             review
         })
@@ -466,7 +470,7 @@ impl Action for FinishPublication {
     async fn form(&self, cx: &Cx, values: &Values) -> Result<Form, PageError> {
         let publication = load(cx, values.get("publication")).await?;
         Ok(Form::new(
-            format!("Finish publication {}", publication.ordinal),
+            format!("Commit publication {}", publication.ordinal),
             detail_href(cx, &publication.publication_id),
         )
         .field(Field::hidden("publication", publication.publication_id)))
@@ -475,23 +479,18 @@ impl Action for FinishPublication {
     async fn plan(&self, cx: &Cx, values: &Values, _key: &str) -> Result<Review, ActionError> {
         let publication = load(cx, values.get("publication")).await?;
         let current = cx.registry().await?.last_indexed_commit;
-        let review = Review::direct(format!(
-            "switch visitors to publication {}.",
-            publication.ordinal
-        ))
-        .changes([Change::update(
-            "Version visitors see",
-            current,
-            publication.default_commit.clone(),
-        )])
-        .consequence("Machines pick up the new version the next time they check for updates.")
-        .confirm("Finish publishing");
+        let review = Review::direct(format!("commit publication {}.", publication.ordinal))
+            .changes([Change::update(
+                "Live commit",
+                current,
+                publication.default_commit.clone(),
+            )])
+            .consequence("Clients receive the new release on next update check.")
+            .confirm("Commit");
         Ok(if can_finish(&publication) {
             review
         } else {
-            review.blocker(
-                "Some files haven't arrived yet, or this publication was cancelled or replaced.",
-            )
+            review.blocker("Publication is incomplete, cancelled, or replaced.")
         })
     }
 
@@ -546,23 +545,23 @@ impl Action for CancelPublication {
             .change(Change::remove(
                 "Upload session",
                 format!(
-                    "{} of {} files received",
+                    "{} / {} verified",
                     verified_count(&publication),
                     publication.objects.len()
                 ),
             ))
-            .consequence("Whoever is uploading has to start again.")
-            .consequence("Visitors keep seeing the version that's live now.")
+            .consequence("Active uploads fail; uploader must restart.")
+            .consequence("Live catalog is unchanged.")
             .confirm("Cancel publication");
         if publication.state == "writing_pointers" {
             review = review.warning(
-                "visitors are already being switched over. Cancelling now can leave storage locations with different versions until the next publication",
+                "Pointer switch in progress; cancelling may leave storage replicas inconsistent until next publish.",
             );
         }
         Ok(if can_cancel(&publication) {
             review
         } else {
-            review.blocker("This publication is already finished, so there's nothing to cancel.")
+            review.blocker("Publication already finished.")
         })
     }
 

@@ -1,6 +1,7 @@
-//! Prepares and selects new versions of an endpoint.
+//! Stages and activates endpoint generations.
 
 use aos_hub_api as pb;
+use maud::html;
 
 use super::super::boundaries::{Stage, revisions};
 use super::super::common::{carry_field, plain_warnings};
@@ -15,6 +16,7 @@ use crate::web::console::manage::action::{
 use crate::web::console::manage::cx::Cx;
 use crate::web::console::manage::form::{Choice, Errors, Field, Form, Step};
 use crate::web::console::manage::problem::{ActionError, PageError};
+use crate::web::console::manage::ui;
 use crate::web::console::manage::values::Values;
 
 async fn owned(cx: &Cx, id: &str) -> Result<(Estate, pb::Endpoint), PageError> {
@@ -34,7 +36,7 @@ fn domain_of<'a>(estate: &'a Estate, endpoint: &pb::Endpoint) -> Option<&'a pb::
     }
 }
 
-/// Prepares a new version without putting it into use.
+/// Stages a new endpoint generation without activating it.
 pub(in super::super) struct StageEndpoint;
 
 #[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
@@ -63,18 +65,16 @@ impl Action for StageEndpoint {
                 })
                 .map(|revision| {
                     let state = if Stage::of(revision) == Stage::Active {
-                        "in effect"
+                        "active"
                     } else {
-                        "not in effect yet"
+                        "ready"
                     };
                     Choice::new(
                         revision.revision.to_string(),
-                        format!("Version {}, {state}", revision.revision),
+                        format!("v{} ({state})", revision.revision),
                     )
                 })
                 .collect(),
-            // The policy belongs to someone else, so its history is hidden. The
-            // version in use here and the one in effect are always known.
             Err(RpcError::NotFound(_) | RpcError::PermissionDenied(_)) => {
                 let in_effect = estate
                     .policy(&endpoint.network_policy_id)
@@ -84,37 +84,30 @@ impl Action for StageEndpoint {
             Err(error) => return Err(error.into()),
         };
 
-        let mut serving = Step::new("How it's served")
+        let mut serving = Step::new("Serving")
             .field(Field::hidden("id", id))
             .field(ingress_field(desired.ingress_kind))
             .field(
-                Field::select("rules", "Network policy rules", rules)
-                    .hint(format!(
-                        "Which version of {} applies here.",
-                        estate.policy_name(&endpoint.network_policy_id)
-                    ))
+                Field::select("rules", "Network policy revision", rules)
+                    .hint(estate.policy_name(&endpoint.network_policy_id))
                     .value(desired.boundary_revision.to_string())
                     .required(),
             );
         if let Some(carry) = carry_field(cx, &estate, &endpoint.grants).await? {
             serving = serving.field(carry);
         }
-        Ok(Form::new(
-            format!(
-                "Change how {} is served",
-                estate.endpoint_address(&endpoint)
-            ),
-            detail_href(cx, Kind::Endpoint, id),
+        Ok(
+            Form::new("Edit serving", detail_href(cx, Kind::Endpoint, id))
+                .step(serving)
+                .step(probe::step(
+                    probe::parse(&desired.probe_configuration_ref).as_ref(),
+                ))
+                .step(
+                    advanced_fields(Some(&desired))
+                        .into_iter()
+                        .fold(Step::new("Advanced"), Step::field),
+                ),
         )
-        .step(serving)
-        .step(probe::step(
-            probe::parse(&desired.probe_configuration_ref).as_ref(),
-        ))
-        .step(
-            advanced_fields(Some(&desired))
-                .into_iter()
-                .fold(Step::new("Advanced"), Step::field),
-        ))
     }
 
     async fn check(&self, cx: &Cx, values: &Values) -> Result<Errors, PageError> {
@@ -136,7 +129,7 @@ impl Action for StageEndpoint {
         let before = endpoint.desired.clone().unwrap_or_default();
         let rules = values
             .integer("rules")
-            .ok_or_else(|| ActionError::field("rules", "Choose an option."))?;
+            .ok_or_else(|| ActionError::field("rules", "Select a revision."))?;
         let after = revision(
             values,
             &endpoint.scheme,
@@ -144,11 +137,10 @@ impl Action for StageEndpoint {
             domain_of(&estate, &endpoint),
             &endpoint.stable_id,
         )?;
-        let summary = format!("prepare a new version of {address}.");
+        let summary = format!("stage a new generation for {address}.");
         let carried = values.list("carry");
         if before == after {
-            return Ok(Review::direct(summary)
-                .blocker("These are the same settings as now. Change something first."));
+            return Ok(Review::direct(summary).blocker("No changes made."));
         }
 
         let mut update_mask = vec![
@@ -190,14 +182,14 @@ impl Action for StageEndpoint {
         let mut review = Review::planned(response, summary)?
             .changes([
                 Change::update(
-                    "Answered by",
+                    "Ingress",
                     ingress_label(before.ingress_kind),
                     ingress_label(after.ingress_kind),
                 ),
                 Change::update(
-                    "Network policy rules",
-                    format!("Version {}", before.boundary_revision),
-                    format!("Version {}", after.boundary_revision),
+                    "Network policy",
+                    format!("v{}", before.boundary_revision),
+                    format!("v{}", after.boundary_revision),
                 ),
                 Change::update("Certificate", tls(&before), tls(&after)),
                 Change::update(
@@ -205,14 +197,14 @@ impl Action for StageEndpoint {
                     &before.listener_configuration_ref,
                     &after.listener_configuration_ref,
                 ),
-                Change::update("Key", proof(&before), proof(&after)),
+                Change::update("Probe key", proof(&before), proof(&after)),
             ])
-            .consequence("Nothing changes for clients yet. The version in use now stays live.")
-            .consequence("After this, move gateways and registry or cache URLs to the new version, then switch the endpoint to it.")
-            .confirm("Prepare version");
+            .consequence("Live generation stays active until migrated and activated.")
+            .consequence("Move dependent gateways and routes before activating this generation.")
+            .confirm("Stage generation");
         if !carried.is_empty() {
             let names: Vec<String> = carried.iter().map(|key| directory.name(key)).collect();
-            review = review.consequence(format!("It's shared with {}.", names.join(", ")));
+            review = review.consequence(format!("Shared with {}.", names.join(", ")));
         }
         plain_warnings(&mut review.warnings);
         Ok(review)
@@ -231,13 +223,13 @@ impl Action for StageEndpoint {
             )
             .await?;
         Ok(Receipt::done(
-            "New version prepared",
+            "Generation staged.",
             detail_href(cx, Kind::Endpoint, values.get("id")),
         ))
     }
 }
 
-/// Switches an endpoint to a version that was prepared earlier.
+/// Activates a staged endpoint generation.
 pub(in super::super) struct ActivateEndpoint;
 
 #[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
@@ -255,15 +247,20 @@ impl Action for ActivateEndpoint {
         let id = values.get("id");
         let (estate, endpoint) = owned(cx, id).await?;
         let version = values.integer("version").ok_or(PageError::NotFound)?;
-        Ok(Form::new(
-            format!(
-                "Switch {} to version {version}",
-                estate.endpoint_address(&endpoint)
+        Ok(
+            Form::new("Activate generation", detail_href(cx, Kind::Endpoint, id)).step(
+                Step::default()
+                    .aside(ui::facts(&[
+                        (
+                            "Endpoint",
+                            html! { code { (estate.endpoint_address(&endpoint)) } },
+                        ),
+                        ("Generation", html! { "v" (version) }),
+                    ]))
+                    .field(Field::hidden("id", id))
+                    .field(Field::hidden("version", values.get("version"))),
             ),
-            detail_href(cx, Kind::Endpoint, id),
         )
-        .field(Field::hidden("id", id))
-        .field(Field::hidden("version", values.get("version"))))
     }
 
     async fn plan(&self, cx: &Cx, values: &Values, key: &str) -> Result<Review, ActionError> {
@@ -276,7 +273,7 @@ impl Action for ActivateEndpoint {
             .find(|generation| generation.generation == version)
             .ok_or(PageError::NotFound)?;
         let summary = format!(
-            "switch {} to version {version}.",
+            "activate v{version} on endpoint {}.",
             estate.endpoint_address(&endpoint)
         );
         let holding: Vec<String> = estate
@@ -290,7 +287,7 @@ impl Action for ActivateEndpoint {
             })
             .map(|gateway| {
                 format!(
-                    "The gateway {} still uses version {}. Change the gateway to version {version} first.",
+                    "Gateway {} pins v{}. Update it to v{version} first.",
                     estate.gateway_address(gateway),
                     endpoint.desired_generation
                 )
@@ -326,24 +323,23 @@ impl Action for ActivateEndpoint {
         Ok(Review::planned(response, summary)?
             .changes([
                 Change::update(
-                    "Version in use",
-                    endpoint.desired_generation.to_string(),
-                    version.to_string(),
+                    "Active generation",
+                    format!("v{}", endpoint.desired_generation),
+                    format!("v{version}"),
                 ),
                 Change::update(
-                    "Answered by",
+                    "Ingress",
                     ingress_label(before.ingress_kind),
                     ingress_label(after.ingress_kind),
                 ),
                 Change::update(
-                    "Network policy rules",
-                    format!("Version {}", before.boundary_revision),
-                    format!("Version {}", after.boundary_revision),
+                    "Network policy",
+                    format!("v{}", before.boundary_revision),
+                    format!("v{}", after.boundary_revision),
                 ),
             ])
-            .consequence("New gateways and URLs use this version from now on.")
-            .consequence("The other versions are kept, so you can switch back.")
-            .confirm("Switch version"))
+            .consequence("New gateways and routes default to this generation.")
+            .confirm("Activate generation"))
     }
 
     async fn apply(
@@ -359,33 +355,30 @@ impl Action for ActivateEndpoint {
             )
             .await?;
         Ok(Receipt::done(
-            "Endpoint switched",
+            "Generation activated.",
             detail_href(cx, Kind::Endpoint, values.get("id")),
         ))
     }
 }
 
-/// Offers the versions of a shared network policy that its user can know about.
 fn shared_rule_choices(used: i64, in_effect: i64) -> Vec<Choice> {
-    let mut choices = vec![Choice::new(
-        used.to_string(),
-        format!("Version {used}, used now"),
-    )];
+    let mut choices = vec![Choice::new(used.to_string(), format!("v{used} (current)"))];
     if in_effect > 0 && in_effect != used {
         choices.push(Choice::new(
             in_effect.to_string(),
-            format!("Version {in_effect}, in effect"),
+            format!("v{in_effect} (active)"),
         ));
     }
     choices
 }
 
-/// Explains why a version can't be selected yet.
 fn activation_advice(message: &str) -> String {
     if message.contains("move dependent") {
-        "Registries, caches, gateways, or default settings still use the current version. Move them to the new version first.".to_string()
+        "Dependent routes, gateways, or defaults still pin the old generation. Migrate them first."
+            .to_string()
     } else if message.contains("active verified boundary") {
-        "Its network policy rules aren't in effect yet. Put that version of the network policy into effect first.".to_string()
+        "Referenced network policy revision is not active. Activate that revision first."
+            .to_string()
     } else {
         message.to_string()
     }
@@ -412,13 +405,13 @@ mod tests {
     fn service_preconditions_become_next_steps() {
         assert!(
             activation_advice("move dependent routes, gateways, and defaults before selecting")
-                .contains("Move them")
+                .contains("Migrate them")
         );
         assert!(
             activation_advice(
                 "public endpoint activation requires an active verified boundary revision"
             )
-            .contains("into effect")
+            .contains("Activate that revision")
         );
         assert_eq!(activation_advice("stale"), "stale");
     }

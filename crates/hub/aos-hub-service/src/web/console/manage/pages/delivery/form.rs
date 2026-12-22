@@ -1,7 +1,4 @@
-//! Every setting of an address, for people who know what they want.
-//!
-//! The same questions add an address, change one, or prepare its successor.
-//! [`super::wizard`] asks fewer questions and is what most people should use.
+//! Full route configuration form for manual add, edit, and replace flows.
 
 use aos_hub_api as pb;
 use aos_hub_ui::delivery_public_path;
@@ -26,25 +23,21 @@ use crate::web::console::manage::values::Values;
 use pb::HubDeliveryKind;
 use pb::route_target::Target;
 
-/// Adds an address.
+/// Adds a route manually.
 pub(super) const ADD: SaveAddress = SaveAddress { goal: Goal::Add };
 
-/// Changes an address without changing its URL.
+/// Edits an existing route without changing its URL.
 pub(super) const EDIT: SaveAddress = SaveAddress { goal: Goal::Edit };
 
-/// Prepares an address with a different URL to take over from another.
+/// Creates a disabled successor route on a different URL.
 pub(super) const REPLACE: SaveAddress = SaveAddress {
     goal: Goal::Replace,
 };
 
-/// The Hub passes files through.
 const SERVE: &str = "serve";
-/// The Hub answers with a link to the storage.
 const REDIRECT: &str = "redirect";
-/// A provider answers without the Hub.
 const PROVIDER: &str = "provider";
 
-/// Answers for which the Hub handles the request.
 const THROUGH_HUB: &[&str] = &[SERVE, REDIRECT];
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -54,7 +47,7 @@ enum Goal {
     Replace,
 }
 
-/// Saves all settings of an address.
+/// Saves full route settings.
 pub(super) struct SaveAddress {
     goal: Goal,
 }
@@ -76,25 +69,13 @@ impl Action for SaveAddress {
 
     async fn form(&self, cx: &Cx, values: &Values) -> Result<Form, PageError> {
         let draft = Draft::load(cx, self.goal, values).await?;
-        let (title, cancel, intro) = match (self.goal, &draft.existing) {
-            (Goal::Edit, Some(route)) => (
-                "Change address settings",
-                address_href(cx, route),
-                "The address itself stays the same. To use a different hostname or folder, move to a new address instead.",
-            ),
-            (Goal::Replace, Some(route)) => (
-                "Move to a new address",
-                address_href(cx, route),
-                "This prepares a second address that starts turned off. The current one keeps working until you decide otherwise.",
-            ),
-            _ => (
-                "Add an address by hand",
-                cx.page_href("delivery"),
-                "For full control over every setting. The guided setup asks less and suits most cases.",
-            ),
+        let (title, cancel) = match (self.goal, &draft.existing) {
+            (Goal::Edit, Some(route)) => ("Edit route", address_href(cx, route)),
+            (Goal::Replace, Some(route)) => ("Replace route", address_href(cx, route)),
+            _ => ("Manual route", cx.page_href("delivery")),
         };
 
-        let mut first = Step::new("How it's served");
+        let mut first = Step::new("Origin");
         if let Some(route) = &draft.existing {
             first = first.field(Field::hidden("address", &route.stable_id));
         }
@@ -129,18 +110,18 @@ impl Action for SaveAddress {
         let (response, message) = match self.goal {
             Goal::Add => (
                 cx.svc.create_route(cx.auth(), request).await?,
-                "The address is set up. The Hub is checking it now.",
+                "Route created. Probing started.",
             ),
             Goal::Edit => (
                 cx.svc
                     .update_route(cx.auth(), request)
                     .await
                     .map_err(refused_settings)?,
-                "Saved. The Hub is checking the address again.",
+                "Route updated. Probing started.",
             ),
             Goal::Replace => (
                 cx.svc.replace_route(cx.auth(), request).await?,
-                "The new address is ready to be turned on.",
+                "Replacement route created (disabled).",
             ),
         };
         let id = response.route.map_or_else(
@@ -154,18 +135,17 @@ impl Action for SaveAddress {
     }
 }
 
-/// A form in progress, together with what it can refer to.
+/// Draft route state and supporting infrastructure inventory.
 pub(super) struct Draft {
     goal: Goal,
-    /// Storage and existing addresses.
+    /// Storage and existing routes.
     pub(super) topology: Topology,
-    /// Endpoints, gateways, and networks.
+    /// Endpoints, gateways, and network policies.
     pub(super) infrastructure: Infrastructure,
-    /// The address being changed or replaced.
+    /// Route being edited or replaced.
     pub(super) existing: Option<pb::Route>,
 }
 
-/// A field name and the correction for it.
 type Correction = (&'static str, String);
 
 impl Draft {
@@ -197,7 +177,7 @@ impl Draft {
         self.goal == Goal::Edit
     }
 
-    /// Asks who answers requests and which copy they come from.
+    /// Configures delivery mode and origin replica, policy, or gateway.
     fn source_step(&self, step: Step) -> Step {
         let current = self.existing.as_ref().and_then(target);
         let mode = current.map_or(SERVE, mode_of);
@@ -210,47 +190,48 @@ impl Draft {
         step.field(
             Field::cards(
                 "mode",
-                "Who answers download requests?",
+                "Delivery mode",
                 vec![
-                    Choice::new(SERVE, "The Hub sends the files")
-                        .about("Works with any storage and any way to limit access."),
-                    Choice::new(REDIRECT, "The Hub sends people on to the storage")
-                        .about("Less load on the Hub. Clients have to follow redirects and reach the storage themselves."),
-                    Choice::new(PROVIDER, "A CDN or storage provider sends the files")
-                        .about("Downloads keep working when the Hub is down. Needs a gateway to the storage."),
+                    Choice::new(SERVE, "Hub proxy")
+                        .about("Hub serves files and enforces access policy."),
+                    Choice::new(REDIRECT, "Hub redirect").about(
+                        "Hub redirects clients to storage; requires HTTPS and reachable storage.",
+                    ),
+                    Choice::new(PROVIDER, "Gateway")
+                        .about("CDN or storage provider serves directly; bypasses Hub."),
                 ],
             )
             .value(mode)
             .required(),
         )
         .field(
-            Field::select("source", "Copy or download rules", self.source_choices())
-                .hint("One copy is simplest. Rules can choose between several copies.")
-                .value(current.and_then(source_value).unwrap_or_else(|| self.usual_source()))
+            Field::select("source", "Origin", self.source_choices())
+                .hint("Single replica or routing policy.")
+                .value(
+                    current
+                        .and_then(source_value)
+                        .unwrap_or_else(|| self.usual_source()),
+                )
                 .required()
                 .when("mode", THROUGH_HUB),
         )
         .field(
-            Field::select(
-                "gateway",
-                "Provider connection",
-                self.gateway_choices(),
-            )
-            .hint("Also called a gateway. It decides the hostname and who can download.")
-            .value(gateway)
-            .required()
-            .when("mode", &[PROVIDER]),
+            Field::select("gateway", "Gateway", self.gateway_choices())
+                .hint("Sets hostname and access policy.")
+                .value(gateway)
+                .required()
+                .when("mode", &[PROVIDER]),
         )
         .field(
-            Field::select("copy", "Copy", self.copies())
-                .hint("It has to be in the storage that the provider is connected to.")
+            Field::select("copy", "Replica", self.copies())
+                .hint("Must reside on the gateway's storage binding.")
                 .value(provider_copy)
                 .required()
                 .when("mode", &[PROVIDER]),
         )
     }
 
-    /// Asks for the URL, unless it's fixed, and for what it serves.
+    /// Configures endpoint, path prefix, audiences, and activation.
     fn address_step(&self, values: &Values) -> Step {
         let is_cache = self.topology.surface.is_cache;
         let spec = self.existing_spec();
@@ -262,13 +243,13 @@ impl Draft {
             None if is_cache => vec!["nix_cache".into()],
             None => vec!["git".into(), "web".into()],
         };
-        let mut step = Step::new("Address").aside(self.preview(values));
+        let mut step = Step::new("Route").aside(self.preview(values));
         if !self.is_edit() {
             step = step
                 .field(
                     Field::select(
                         "endpoint",
-                        "Hostname",
+                        "Endpoint",
                         self.infrastructure
                             .endpoint_choices(&self.topology, Some(Delivery::Hub)),
                     )
@@ -280,8 +261,8 @@ impl Draft {
                     .when("mode", THROUGH_HUB),
                 )
                 .field(
-                    Field::text("folder", "Folder in the address")
-                        .hint("Leave this empty to use the whole hostname. Container images need that.")
+                    Field::text("folder", "Path prefix")
+                        .hint("Blank uses root path. Must be blank for containers.")
                         .value(spec.map_or_else(
                             || {
                                 let endpoint =
@@ -294,25 +275,21 @@ impl Draft {
                 );
         }
         step = step.field(
-            Field::checks(
-                "serves",
-                "What can people get here?",
-                audience_choices(is_cache, true),
-            )
-            .selected(usual)
-            .required(),
+            Field::checks("serves", "Serves", audience_choices(is_cache, true))
+                .selected(usual)
+                .required(),
         );
         if self.goal == Goal::Add {
             step = step.field(
-                Field::switch("on", "Turn it on right away")
-                    .hint("Leave this off to prepare the address first. Clients aren't told about it either way until you publish it.")
+                Field::switch("on", "Enable immediately")
+                    .hint("Disabled routes stay inactive until enabled.")
                     .on(true),
             );
         }
         if self.is_edit() && self.is_behind() {
             step = step.field(
-                Field::switch("newest", "Use the newest hostname and provider settings")
-                    .hint("They have changed since this address was last saved.")
+                Field::switch("newest", "Update pinned versions")
+                    .hint("Endpoint or gateway has a newer generation.")
                     .on(true),
             );
         }
@@ -324,7 +301,7 @@ impl Draft {
             .existing_spec()
             .and_then(|spec| spec.access_policy.as_ref());
         self.access_form()
-            .add(Step::new("Who can download"), &self.infrastructure, current)
+            .add(Step::new("Access"), &self.infrastructure, current)
     }
 
     fn access_form(&self) -> AccessForm {
@@ -344,7 +321,7 @@ impl Draft {
         )
     }
 
-    /// Offers copies, current rules, and the rules version already in use.
+    /// Offers complete active replicas, routing policies, and any current pin.
     fn source_choices(&self) -> Vec<Choice> {
         let mut choices: Vec<_> = self
             .copies()
@@ -352,7 +329,7 @@ impl Draft {
             .map(|copy| {
                 Choice::new(
                     format!("copy:{}", copy.value),
-                    format!("Copy {}", copy.label),
+                    format!("Replica {}", copy.label),
                 )
                 .about(copy.about)
             })
@@ -362,31 +339,30 @@ impl Draft {
                 choices.push(
                     Choice::new(
                         format!("rules:{}:{}", policy.name, policy.current_revision),
-                        format!("Rules {}", policy.name),
+                        format!("Policy {}", policy.name),
                     )
-                    .about(format!("version {}, the newest", policy.current_revision)),
+                    .about(format!("v{} (latest)", policy.current_revision)),
                 );
             }
         }
-        // An older version stays valid, so editing something else must not
-        // force a switch to the newest one.
+        // Keep older pinned revisions selectable when editing unrelated fields.
         let current = self.existing.as_ref().and_then(target);
         if let Some(value) = current.and_then(source_value)
             && !choices.iter().any(|choice| choice.value == value)
         {
             let label = match current {
                 Some(Target::HubPolicyRevision(target)) => {
-                    format!("Rules {}, version {}", target.policy_name, target.revision)
+                    format!("Policy {} (v{})", target.policy_name, target.revision)
                 }
-                Some(Target::HubPlacement(target)) => format!("Copy {}", target.placement_name),
-                _ => "Current choice".to_string(),
+                Some(Target::HubPlacement(target)) => format!("Replica {}", target.placement_name),
+                _ => "Current origin".to_string(),
             };
-            choices.push(Choice::new(value, label).about("in use now"));
+            choices.push(Choice::new(value, label).about("pinned"));
         }
         choices
     }
 
-    /// Picks the main copy, or else one that is known to be complete.
+    /// Selects primary replica, or first complete ready replica.
     fn usual_source(&self) -> String {
         let source = self.topology.writer().or_else(|| {
             self.topology
@@ -399,7 +375,7 @@ impl Draft {
             .unwrap_or_default()
     }
 
-    /// Offers gateways, limited to the fixed hostname when changing settings.
+    /// Offers gateways, restricted to the pinned endpoint during edits.
     fn gateway_choices(&self) -> Vec<Choice> {
         let mut choices = self.infrastructure.gateway_choices(&self.topology);
         if self.is_edit()
@@ -415,7 +391,6 @@ impl Draft {
         choices
     }
 
-    /// Returns whether newer endpoint or gateway settings exist.
     fn is_behind(&self) -> bool {
         let Some(spec) = self.existing_spec() else {
             return false;
@@ -434,16 +409,15 @@ impl Draft {
         endpoint || gateway
     }
 
-    /// Returns whether to move to the newest versions of shared settings.
     fn wants_newest(&self, values: &Values) -> bool {
         !self.is_edit() || values.flag("newest")
     }
 
-    /// Builds the desired settings.
+    /// Builds the desired route specification.
     ///
     /// # Errors
     ///
-    /// Returns the field to correct when something it names doesn't exist.
+    /// Returns the field to fix when a referenced resource does not exist.
     fn spec(&self, values: &Values) -> Result<pb::RouteSpec, Correction> {
         let common = pb::RouteSpec {
             surface: Some(self.topology.surface.reference()),
@@ -451,7 +425,7 @@ impl Draft {
             enabled: match self.goal {
                 Goal::Add => values.flag("on"),
                 Goal::Edit => self.existing.as_ref().is_some_and(is_enabled),
-                // The service insists that a successor starts turned off.
+                // Replacement routes must start disabled.
                 Goal::Replace => false,
             },
             ..Default::default()
@@ -476,7 +450,7 @@ impl Draft {
         spec.target = Some(pb::RouteTarget {
             target: Some(
                 parse_source(values.get("source"), delivery)
-                    .ok_or(("source", "Choose what this address serves.".to_string()))?,
+                    .ok_or(("source", "Select an origin.".to_string()))?,
             ),
         });
         spec.access_policy = Some(access::read(values, &self.infrastructure));
@@ -490,7 +464,7 @@ impl Draft {
         let endpoint = self
             .infrastructure
             .endpoint(values.get("endpoint"))
-            .ok_or(("endpoint", "Choose a hostname from the list.".to_string()))?;
+            .ok_or(("endpoint", "Select an endpoint.".to_string()))?;
         spec.endpoint_id.clone_from(&endpoint.stable_id);
         spec.endpoint_generation = endpoint.desired_generation;
         spec.base_path =
@@ -503,14 +477,14 @@ impl Draft {
         values: &Values,
         mut spec: pb::RouteSpec,
     ) -> Result<pb::RouteSpec, Correction> {
-        let gateway = self.infrastructure.gateway(values.get("gateway")).ok_or((
-            "gateway",
-            "Choose a provider connection from the list.".to_string(),
-        ))?;
+        let gateway = self
+            .infrastructure
+            .gateway(values.get("gateway"))
+            .ok_or(("gateway", "Select a gateway.".to_string()))?;
         let copy = self
             .topology
             .placement(values.get("copy"))
-            .ok_or(("copy", "Choose a copy from the list.".to_string()))?;
+            .ok_or(("copy", "Select a replica.".to_string()))?;
         let desired = gateway.desired.clone().unwrap_or_default();
         let kept = match self.existing.as_ref().and_then(target) {
             Some(Target::DirectGatewayPlacement(target))
@@ -532,8 +506,6 @@ impl Draft {
         spec.endpoint_id = desired.endpoint_id;
         spec.endpoint_generation = desired.endpoint_generation;
         spec.access_policy = desired.access_policy;
-        // Spelled out rather than left to the service, so that the preview,
-        // the duplicate check, and the request can't disagree.
         spec.base_path = delivery_public_path(&desired.client_base_path, &copy.prefix)
             .trim_end_matches('/')
             .to_string();
@@ -546,7 +518,7 @@ impl Draft {
             if spec.endpoint_id != current.endpoint_id || spec.base_path != current.base_path {
                 return Err((
                     "copy",
-                    "This combination has a different address. Choose another copy, or go back and move to a new address instead.".into(),
+                    "Combination changes the route URL. Choose another replica or use Replace route.".into(),
                 ));
             }
         }
@@ -562,7 +534,7 @@ impl Draft {
             })
     }
 
-    /// Returns the resulting URL when the hostname is known.
+    /// Computes the resulting route URL when the endpoint is known.
     pub(super) fn address(&self, spec: &pb::RouteSpec) -> Option<String> {
         if let (Goal::Edit, Some(route)) = (self.goal, &self.existing) {
             return Some(route.canonical_rendered_url.clone());
@@ -572,7 +544,7 @@ impl Draft {
         Some(format!("{origin}{}", spec.base_path))
     }
 
-    /// Shows the address and the path of a request while the draft changes.
+    /// Renders live preview of the route URL and path diagram.
     fn preview(&self, values: &Values) -> Html {
         let route = if values.submitted() {
             self.spec(values).ok().map(|spec| pb::Route {
@@ -588,12 +560,12 @@ impl Draft {
                 @match &route {
                     Some(route) => {
                         div.notice.notice-info {
-                            strong.notice-title { "People will use" }
+                            strong.notice-title { "Route URL" }
                             p { code { (route.canonical_rendered_url) } }
                         }
                         (route_path(&self.topology, &self.infrastructure, route))
                     }
-                    None => p.dim { "The address appears here once you've chosen a hostname." },
+                    None => p.dim { "Select an endpoint to preview the route URL." },
                 }
             }
         }
@@ -634,14 +606,13 @@ impl Draft {
         errors
     }
 
-    /// Checks what an address serves against how and where it does.
     fn serving_errors(&self, values: &Values, spec: &pb::RouteSpec, errors: &mut Errors) {
         let serves = values.list("serves");
         let container = serves.iter().any(|key| key == "oci");
         if container && (values.get("mode") != SERVE || !spec.base_path.is_empty()) {
             errors.insert(
                 "serves".into(),
-                "Container images only work when the Hub sends the files and the address has no folder.".into(),
+                "Containers require Hub proxy mode with an empty path prefix.".into(),
             );
         }
         let Some(route) = self.existing.as_ref().filter(|_| self.is_edit()) else {
@@ -656,8 +627,8 @@ impl Draft {
             errors.insert(
                 "serves".into(),
                 format!(
-                    "Clients are told to use this address for {}. Publish a different address for that first, under Delivery.",
-                    audience_label(audience).to_lowercase()
+                    "Published route for {}. Publish another route first.",
+                    audience_label(audience)
                 ),
             );
         }
@@ -670,7 +641,7 @@ impl Draft {
         if matches!(values.get("access"), "provider" | "network") {
             errors.insert(
                 "access".into(),
-                "People are sent on to the storage, so these checks would be skipped. Let the Hub send the files, or choose another option.".into(),
+                "Hub redirect bypasses provider and network policies. Use Hub proxy or another access policy.".into(),
             );
         }
         let insecure = spec
@@ -679,7 +650,7 @@ impl Draft {
         if insecure {
             errors.insert(
                 if self.is_edit() { "mode" } else { "endpoint" }.into(),
-                "Sending people on to the storage only works from an https address.".into(),
+                "Hub redirect requires an HTTPS endpoint.".into(),
             );
         }
     }
@@ -700,7 +671,7 @@ impl Draft {
         if elsewhere {
             errors.insert(
                 "copy".into(),
-                format!("The provider is connected to {storage}, but this copy is somewhere else. Choose a copy in {storage}."),
+                format!("Gateway uses storage {storage}. Select a replica in {storage}."),
             );
         }
         let open = matches!(
@@ -713,29 +684,21 @@ impl Draft {
         if open && !self.topology.surface.public {
             errors.insert(
                 "gateway".into(),
-                "This connection lets anyone download, but the content is private. Choose one that limits access.".into(),
+                "Gateway allows public access, but visibility is private. Select a restricted gateway.".into(),
             );
         }
     }
 }
 
-/// Replaces a database statement in an error with advice.
-///
-/// The service reports a refused update as the statement that failed, which
-/// happens when the address or its content changed after the review.
 fn refused_settings(error: RpcError) -> RpcError {
     match error {
         RpcError::FailedPrecondition(message) if message.contains("UPDATE routes SET") => {
-            RpcError::FailedPrecondition(
-                "The address or its content changed after this review. Review the change again"
-                    .into(),
-            )
+            RpcError::FailedPrecondition("Route changed since review. Review again.".into())
         }
         error => error,
     }
 }
 
-/// Returns the form value for how a target is served.
 fn mode_of(target: &Target) -> &'static str {
     let hub = |delivery: i32| {
         if delivery == HubDeliveryKind::Redirect as i32 {
@@ -751,7 +714,6 @@ fn mode_of(target: &Target) -> &'static str {
     }
 }
 
-/// Returns the form value for what the Hub serves from.
 fn source_value(target: &Target) -> Option<String> {
     match target {
         Target::HubPlacement(target) => Some(format!("copy:{}", target.placement_name)),
@@ -762,7 +724,6 @@ fn source_value(target: &Target) -> Option<String> {
     }
 }
 
-/// Reads back a value written by [`source_value`].
 fn parse_source(value: &str, delivery: HubDeliveryKind) -> Option<Target> {
     if let Some(name) = value.strip_prefix("copy:") {
         return (!name.is_empty()).then(|| {
@@ -841,7 +802,7 @@ mod tests {
         let errors = draft.errors(&Values::from_body(
             b"mode=serve&source=copy:main&serves=web&access=public",
         ));
-        assert!(errors["serves"].contains("Publish a different address"));
+        assert!(errors["serves"].contains("Publish another route"));
     }
 
     #[test]

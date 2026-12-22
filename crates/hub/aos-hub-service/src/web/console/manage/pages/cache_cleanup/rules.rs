@@ -21,7 +21,7 @@ use maud::{Html, html};
 use super::super::cache::shared::{FULL_PAGE, count};
 use crate::service::RpcError;
 use crate::web::console::manage::cx::{Cx, collect};
-use crate::web::console::manage::form::{Choice, Field, Rule, Step};
+use crate::web::console::manage::form::{Choice, Field, Rule};
 use crate::web::console::manage::ui;
 use crate::web::console::manage::values::Values;
 use crate::web::console::manage::viz::{self, Share};
@@ -166,21 +166,21 @@ impl Inventory {
 
         html! {
             section.review-section {
-                h2 { "Effect on today's releases" }
+                h2 { "Matching releases" }
                 @if self.releases.is_empty() {
-                    p { "This registry has no releases yet. The rule applies as soon as it publishes one." }
+                    p { "No releases yet; rule applies on next publication." }
                 } @else {
                     (viz::proportion("Releases", &[
-                        (Share::Keep, "Kept", keeps, count(keeps, "release")),
-                        (Share::Delete, "Not kept by this rule", lets_go, count(lets_go, "release")),
+                        (Share::Keep, "Retained", keeps, count(keeps, "release")),
+                        (Share::Delete, "Not retained", lets_go, count(lets_go, "release")),
                     ]))
-                    (list("Keeps", &kept))
-                    (list("Doesn't keep", &released))
+                    (list("Retains:", &kept))
+                    (list("Excludes:", &released))
                 }
                 @if selector.current_catalog {
-                    p { "Packages in the current catalog also stay, whichever release they came from." }
+                    p { "Also retains current catalog packages." }
                 }
-                p.dim { "Objects shared between releases stay as long as any kept release needs them, and other rules and pins still apply." }
+                p.dim { "Shared references stay while needed by any retained release or pin." }
             }
         }
     }
@@ -189,29 +189,26 @@ impl Inventory {
 /// Describes each part of a rule as a phrase.
 pub(in super::super) fn describe(selector: &pb::RetentionSelector) -> Vec<String> {
     let prereleases = |included: bool| {
-        if included { ", counting previews" } else { "" }
+        if included { " (with prereleases)" } else { "" }
     };
     let mut parts = Vec::new();
     if selector.all_releases {
-        parts.push("Every release".to_string());
+        parts.push("All releases".to_string());
     }
     if selector.current_catalog {
-        parts.push("Everything in the current catalog".to_string());
+        parts.push("Current catalog".to_string());
     }
     if let Some(channels) = &selector.channel_targets {
         parts.push(if channels.all {
-            "Releases that any channel points to".to_string()
+            "All channels".to_string()
         } else {
-            format!(
-                "Releases that these channels point to: {}",
-                channels.names.join(", ")
-            )
+            format!("Channels: {}", channels.names.join(", "))
         });
     }
     if let Some(recent) = &selector.recent_releases {
         let newest = match recent.count {
-            1 => "The newest release".to_string(),
-            amount => format!("The newest {amount} releases"),
+            1 => "Latest release".to_string(),
+            amount => format!("Latest {amount} releases"),
         };
         parts.push(format!(
             "{newest}{}",
@@ -220,16 +217,13 @@ pub(in super::super) fn describe(selector: &pb::RetentionSelector) -> Vec<String
     }
     if let Some(semver) = &selector.semver {
         parts.push(format!(
-            "Versions matching {}{}",
+            "Semver {}{}",
             semver.requirement,
             prereleases(semver.include_prereleases)
         ));
     }
     if !selector.release_tags.is_empty() {
-        parts.push(format!(
-            "These releases: {}",
-            selector.release_tags.join(", ")
-        ));
+        parts.push(format!("Tags: {}", selector.release_tags.join(", ")));
     }
     parts
 }
@@ -243,8 +237,8 @@ pub(in super::super) fn describe_grace(seconds: i64) -> String {
     }
 }
 
-/// Builds the steps that edit a rule, starting from `current`.
-pub(super) fn steps(current: &pb::RetentionSubscriptionSpec, inventory: &Inventory) -> Vec<Step> {
+/// Builds the single-page fields that edit a retention rule.
+pub(super) fn fields(current: &pb::RetentionSubscriptionSpec, inventory: &Inventory) -> Vec<Field> {
     let selector = current.selector.clone().unwrap_or_default();
     let channels = selector.channel_targets.clone().unwrap_or_default();
     let scope = match &selector.channel_targets {
@@ -252,23 +246,17 @@ pub(super) fn steps(current: &pb::RetentionSubscriptionSpec, inventory: &Invento
         Some(chosen) if chosen.all => "all",
         Some(_) => "some",
     };
-    let mut scopes = vec![
-        Choice::new("all", "All channels")
-            .about("Recommended. Machines that follow a channel can always download."),
-    ];
+    let mut scopes = vec![Choice::new("all", "All channels")];
     if !inventory.channels.is_empty() || scope == "some" {
-        scopes.push(Choice::new("some", "Only some channels"));
+        scopes.push(Choice::new("some", "Selected channels"));
     }
-    scopes.push(Choice::new(
-        "none",
-        "Don't keep releases because of a channel",
-    ));
+    scopes.push(Choice::new("none", "No channels"));
 
     let recent = selector.recent_releases;
     let semver = selector.semver.clone();
-    let grace = Field::duration("grace", "Extra time before letting go")
-        .hint("How long objects stay after this rule stops covering them.")
-        .help("When a new release pushes an old one out of the rule, machines may still be downloading the old one. Extra time also gives you a chance to undo a mistake. Enter 0 for none.")
+    let grace = Field::duration("grace", "Grace period")
+        .hint("Wait time before unmatched objects become eligible for deletion. 0 = none.")
+        .help("Protects in-flight downloads when a new release displaces an older one.")
         .required();
     let grace = if current.removal_grace_seconds > 0 {
         grace.base_units(current.removal_grace_seconds)
@@ -276,74 +264,62 @@ pub(super) fn steps(current: &pb::RetentionSubscriptionSpec, inventory: &Invento
         grace.value("0")
     };
 
-    vec![
-        Step::new("What people use now")
-            .field(
-                Field::switch("catalog", "Keep the current catalog")
-                    .hint("Every package the registry offers right now.")
-                    .on(selector.current_catalog),
+    let mut form_fields = vec![
+        Field::switch("catalog", "Current catalog").on(selector.current_catalog),
+        Field::cards("channels", "Channels", scopes)
+            .value(scope)
+            .required(),
+        Field::checks(
+            "channel_names",
+            "Selected channels",
+            channel_choices(inventory, &channels.names),
+        )
+        .selected(channels.names)
+        .required()
+        .when("channels", &["some"]),
+        Field::switch("recent", "Recent releases").on(recent.is_some()),
+        Field::text("recent_count", "Release count")
+            .value(recent.as_ref().map_or(5, |recent| recent.count).to_string())
+            .rule(Rule::Range(1, 100))
+            .required()
+            .when("recent", &["on"]),
+        Field::switch("recent_previews", "Include prereleases")
+            .on(recent
+                .as_ref()
+                .is_some_and(|recent| recent.include_prereleases))
+            .when("recent", &["on"]),
+        Field::switch("versions", "Version range").on(semver.is_some()),
+        Field::text("range", "Semver requirement")
+            .hint("Operators: >=, >, <, <=, =; comma for AND, || for OR.")
+            .placeholder(">=2.0.0, <3.0.0")
+            .value(
+                semver
+                    .as_ref()
+                    .map(|semver| semver.requirement.clone())
+                    .unwrap_or_default(),
             )
-            .field(
-                Field::cards("channels", "Keep what channels point to", scopes)
-                    .help("A channel is a named stream, such as stable, that machines follow for updates.")
-                    .value(scope)
-                    .required(),
-            )
-            .field(
-                Field::checks("channel_names", "Which channels?", channel_choices(inventory, &channels.names))
-                    .selected(channels.names)
-                    .required()
-                    .when("channels", &["some"]),
-            ),
-        Step::new("Older releases")
-            .field(
-                Field::switch("recent", "Keep the newest releases")
-                    .hint("Useful for rolling back.")
-                    .on(recent.is_some()),
-            )
-            .field(
-                Field::text("recent_count", "How many?")
-                    .value(recent.as_ref().map_or(5, |recent| recent.count).to_string())
-                    .rule(Rule::Range(1, 100))
-                    .required()
-                    .when("recent", &["on"]),
-            )
-            .field(
-                Field::switch("recent_previews", "Count previews")
-                    .hint("Includes versions such as 2.0.0-beta.1.")
-                    .on(recent.as_ref().is_some_and(|recent| recent.include_prereleases))
-                    .when("recent", &["on"]),
-            )
-            .field(
-                Field::switch("versions", "Keep a range of versions")
-                    .hint("Useful for a version you support for a long time.")
-                    .on(semver.is_some()),
-            )
-            .field(
-                Field::text("range", "Version range")
-                    .hint("For example, >=2.4.0, <3.0.0 keeps every 2.x release from 2.4 on.")
-                    .help("Compare against full versions with >=, >, <, <=, or =. Separate conditions that must all hold with commas, and alternatives with ||.")
-                    .placeholder(">=2.0.0, <3.0.0")
-                    .value(semver.as_ref().map(|semver| semver.requirement.clone()).unwrap_or_default())
-                    .required()
-                    .when("versions", &["on"]),
-            )
-            .field(
-                Field::switch("range_previews", "Include previews in the range")
-                    .on(semver.is_some_and(|semver| semver.include_prereleases))
-                    .when("versions", &["on"]),
-            )
-            .field(
-                Field::checks("tags", "Always keep these releases", tag_choices(inventory, &selector.release_tags))
-                    .selected(selector.release_tags),
-            )
-            .field(
-                Field::switch("all", "Keep every release forever")
-                    .hint("Nothing published is ever cleaned up. Storage grows with each release.")
-                    .on(selector.all_releases),
-            ),
-        Step::new("Letting go").field(grace),
-    ]
+            .required()
+            .when("versions", &["on"]),
+        Field::switch("range_previews", "Include prereleases")
+            .on(semver
+                .as_ref()
+                .is_some_and(|semver| semver.include_prereleases))
+            .when("versions", &["on"]),
+    ];
+
+    let tags = tag_choices(inventory, &selector.release_tags);
+    if !tags.is_empty() {
+        form_fields
+            .push(Field::checks("tags", "Specific releases", tags).selected(selector.release_tags));
+    }
+
+    form_fields.push(
+        Field::switch("all", "All releases")
+            .hint("Never expires published releases; storage grows indefinitely.")
+            .on(selector.all_releases),
+    );
+    form_fields.push(grace);
+    form_fields
 }
 
 fn channel_choices(inventory: &Inventory, selected: &[String]) -> Vec<Choice> {
@@ -352,7 +328,7 @@ fn channel_choices(inventory: &Inventory, selected: &[String]) -> Vec<Choice> {
         if channel.frontier.is_empty() {
             choice
         } else {
-            choice.about(format!("Newest release: {}", channel.frontier))
+            choice.about(format!("Latest: {}", channel.frontier))
         }
     });
     let is_known = |name: &String| {
@@ -365,7 +341,7 @@ fn channel_choices(inventory: &Inventory, selected: &[String]) -> Vec<Choice> {
     let removed = selected
         .iter()
         .filter(|name| !is_known(name))
-        .map(|name| Choice::new(name.clone(), name.clone()).about("No longer exists"));
+        .map(|name| Choice::new(name.clone(), name.clone()).about("Removed"));
     known.chain(removed).collect()
 }
 
@@ -407,7 +383,7 @@ pub(super) fn from_values(
         .as_ref()
         .is_some_and(|channels| !channels.all && channels.names.is_empty())
     {
-        return Err(("channel_names", "Choose at least one channel.".into()));
+        return Err(("channel_names", "Select at least one channel.".into()));
     }
 
     let recent_releases = if values.flag("recent") {
@@ -418,7 +394,7 @@ pub(super) fn from_values(
             .ok_or_else(|| {
                 (
                     "recent_count",
-                    "Enter a whole number from 1 to 100.".to_string(),
+                    "Enter an integer from 1 to 100.".to_string(),
                 )
             })?;
         Some(pb::RecentReleaseSelector {
@@ -433,7 +409,7 @@ pub(super) fn from_values(
         let requirement = RetentionSemverRequirement::parse(values.get("range")).map_err(|_| {
             (
                 "range",
-                "This isn't a version range. Use full versions, like >=2.0.0, <3.0.0.".to_string(),
+                "Invalid semver range. Use full versions like >=2.0.0, <3.0.0.".to_string(),
             )
         })?;
         Some(pb::SemverRetentionSelector {
@@ -455,17 +431,13 @@ pub(super) fn from_values(
     if describe(&selector).is_empty() {
         return Err((
             "catalog",
-            "Keep at least one thing. To stop keeping anything for this registry, remove the rule instead."
-                .into(),
+            "Select at least one selector, or remove the rule.".into(),
         ));
     }
 
-    let removal_grace_seconds = values.quantity("grace").ok_or_else(|| {
-        (
-            "grace",
-            "Enter how long, or 0 for no extra time.".to_string(),
-        )
-    })?;
+    let removal_grace_seconds = values
+        .quantity("grace")
+        .ok_or_else(|| ("grace", "Enter a duration, or 0 for none.".to_string()))?;
     Ok(pb::RetentionSubscriptionSpec {
         selector: Some(selector),
         removal_grace_seconds,

@@ -56,15 +56,15 @@ pub(super) async fn page(cx: &Cx) -> Result<Page, PageError> {
 
     let body = html! {
         @if !validation.valid {
-            (ui::note(Tone::Bad, "Some entries can't be used", html! {
-                p { "Machines may fail to download until these are fixed." }
+            (ui::note(Tone::Bad, "Invalid cache stack", html! {
+                p { "Client downloads may fail until resolved." }
                 ul { @for error in &validation.errors { li { (sentence(error)) } } }
             }))
         }
         (ui::section("Lookup order", html! {
             @if stack.entries.is_empty() {
                 (ui::empty(
-                    "No caches yet",
+                    "No caches",
                     (can_configure && published).then(|| add.clone()),
                 ))
             } @else {
@@ -72,7 +72,7 @@ pub(super) async fn page(cx: &Cx) -> Result<Page, PageError> {
                 (entry_table(cx, &stack.entries, can_configure))
             }
         }))
-        (ui::section("How caches are supplied", html! {
+        (ui::section("Connected caches", html! {
             (integration_table(&integrations.integrations))
             (ui::pager(first.as_deref(), next.as_deref()))
         }))
@@ -82,26 +82,22 @@ pub(super) async fn page(cx: &Cx) -> Result<Page, PageError> {
 }
 
 fn diagram(entries: &[pb::ConsumerCacheStackEntry]) -> Html {
-    let mut stops = vec![Stop::new("Start", "A machine", Tone::Quiet)];
+    let mut stops = vec![Stop::new("Client", "Request", Tone::Quiet)];
     stops.extend(
         entries
             .iter()
             .take(DRAWN_CACHES)
             .enumerate()
             .map(|(index, entry)| {
-                Stop::new(
-                    format!("Asks {}", ordinal(index)),
-                    entry_name(entry),
-                    Tone::Good,
-                )
+                Stop::new(format!("#{}", index + 1), entry_name(entry), Tone::Good)
             }),
     );
     if entries.len() > DRAWN_CACHES {
         let hidden = entries.len() - DRAWN_CACHES;
-        stops.push(Stop::new("Then", format!("{hidden} more"), Tone::Quiet));
+        stops.push(Stop::new("More", format!("+{hidden}"), Tone::Quiet));
     }
-    stops.push(Stop::new("Otherwise", "Builds from source", Tone::Quiet));
-    viz::path("Where a machine looks for a package", &stops)
+    stops.push(Stop::new("Fallback", "Build from source", Tone::Quiet));
+    viz::path("Cache lookup order", &stops)
 }
 
 fn entry_table(cx: &Cx, entries: &[pb::ConsumerCacheStackEntry], can_configure: bool) -> Html {
@@ -112,14 +108,14 @@ fn entry_table(cx: &Cx, entries: &[pb::ConsumerCacheStackEntry], can_configure: 
             let id = [("entry", entry.entry_id.as_str())];
             let name = entry_name(entry);
             vec![
-                html! { (ordinal(index)) },
+                html! { (index + 1) },
                 html! {
                     @match &entry.source {
                         Some(Source::BinaryCacheId(slug)) => {
                             a href=(cache_href(slug)) { (name) }
-                            small { "Cache on this Hub" }
+                            small { "Hub" }
                         }
-                        _ => { (name) small { "External cache" } }
+                        _ => { (name) small { "External" } }
                     }
                 },
                 html! {
@@ -128,16 +124,16 @@ fn entry_table(cx: &Cx, entries: &[pb::ConsumerCacheStackEntry], can_configure: 
                 },
                 html! {
                     @if can_configure {
-                        @if entries.len() > 1 { a href=(cx.action_href_with("lookup-move", &id)) { "Move" span.sr-only { " " (name) } } " " }
-                        a href=(cx.action_href_with("lookup-remove", &id)) { "Remove" span.sr-only { " " (name) } }
+                        @if entries.len() > 1 { a href=(cx.action_href_with("lookup-move", &id)) { "Move" } " " }
+                        a href=(cx.action_href_with("lookup-remove", &id)) { "Remove" }
                     }
                 },
             ]
         })
         .collect();
     ui::table(
-        "Caches in lookup order",
-        &["Order", "Cache", "Copy of", "Actions"],
+        "Lookup order",
+        &["Order", "Cache", "Replica of", "Actions"],
         &rows,
         html! {},
     )
@@ -159,11 +155,11 @@ fn integration_table(integrations: &[pb::CacheIntegration]) -> Html {
         })
         .collect();
     ui::table(
-        "Caches supplied by this registry",
-        &["Cache", "Keeps", "Filled", "Settings"],
+        "Connected caches",
+        &["Cache", "Retention", "Population", "Settings"],
         &rows,
         ui::empty(
-            "No cache on this Hub is connected",
+            "No connected caches",
             Some(ui::button_secondary("Browse caches", "/-/caches")),
         ),
     )
@@ -171,7 +167,7 @@ fn integration_table(integrations: &[pb::CacheIntegration]) -> Html {
 
 fn retention_summary(subscription: Option<&pb::RetentionSubscription>) -> Html {
     let Some(subscription) = subscription else {
-        return html! { "Nothing in particular" small { "Objects can be cleaned up even if a release needs them." } };
+        return html! { span.dim { "None" } };
     };
     let rules = subscription
         .desired
@@ -180,9 +176,9 @@ fn retention_summary(subscription: Option<&pb::RetentionSubscription>) -> Html {
         .map(retention_rules)
         .unwrap_or_default();
     html! {
-        @if rules.is_empty() { "Set up" } @else { (rules.join(", ")) }
+        @if rules.is_empty() { "Configured" } @else { (rules.join(", ")) }
         small {
-            @if subscription.refresh_state.is_empty() { "Not refreshed yet" } @else { (ui::humanize(&subscription.refresh_state)) }
+            @if subscription.refresh_state.is_empty() { "Pending" } @else { (ui::humanize(&subscription.refresh_state)) }
         }
     }
 }
@@ -190,31 +186,31 @@ fn retention_summary(subscription: Option<&pb::RetentionSubscription>) -> Html {
 fn retention_rules(selector: &pb::RetentionSelector) -> Vec<String> {
     let mut rules = Vec::new();
     if selector.current_catalog {
-        rules.push("the current catalog".to_string());
+        rules.push("Current catalog".to_string());
     }
     if let Some(channels) = &selector.channel_targets {
         if channels.all {
-            rules.push("every channel".to_string());
+            rules.push("All channels".to_string());
         } else if !channels.names.is_empty() {
-            rules.push(format!("channels {}", channels.names.join(", ")));
+            rules.push(format!("Channels: {}", channels.names.join(", ")));
         }
     }
     if let Some(recent) = &selector.recent_releases {
         rules.push(if recent.count == 1 {
-            "the latest release".to_string()
+            "Latest release".to_string()
         } else {
-            format!("the latest {} releases", recent.count)
+            format!("Latest {} releases", recent.count)
         });
     }
     if !selector.release_tags.is_empty() {
-        rules.push(format!("releases {}", selector.release_tags.join(", ")));
+        rules.push(format!("Releases: {}", selector.release_tags.join(", ")));
     }
     rules
 }
 
 fn population_summary(target: Option<&pb::PopulationTarget>) -> Html {
     let Some(target) = target else {
-        return html! { "By hand" small { "Someone pushes builds to it." } };
+        return html! { span.dim { "Manual" } };
     };
     let required = target
         .desired
@@ -222,7 +218,7 @@ fn population_summary(target: Option<&pb::PopulationTarget>) -> Html {
         .is_some_and(|desired| desired.required);
     html! {
         (ui::status(&target.state))
-        small { @if required { "Releases wait until it's filled" } @else { "Releases don't wait for it" } }
+        small { @if required { "Required" } @else { "Optional" } }
     }
 }
 
@@ -231,15 +227,6 @@ fn cache_href(slug: &str) -> String {
         .map_or_else(String::new, |(organization, name)| {
             format!("/-/org/{organization}/caches/{name}")
         })
-}
-
-fn ordinal(index: usize) -> String {
-    match index {
-        0 => "first".to_string(),
-        1 => "second".to_string(),
-        2 => "third".to_string(),
-        _ => format!("number {}", index + 1),
-    }
 }
 
 fn entry_name(entry: &pb::ConsumerCacheStackEntry) -> String {
@@ -304,33 +291,28 @@ fn position_choices(stack: &pb::ConsumerCacheStack, moving: &str) -> Vec<Choice>
         .filter(|(_, entry)| entry.entry_id != moving)
         .map(|(index, entry)| {
             let label = if index == 0 {
-                format!("First, before {}", entry_name(entry))
+                format!("First (before {})", entry_name(entry))
             } else {
                 format!("Before {}", entry_name(entry))
             };
             Choice::new(entry.entry_id.clone(), label)
         })
         .collect();
-    choices.push(Choice::new(LAST, "Last, after every other cache"));
+    choices.push(Choice::new(LAST, "Last"));
     choices
 }
 
 fn copy_field(stack: &pb::ConsumerCacheStack, excluded: &str) -> Field {
-    let mut choices = vec![Choice::new("", "No, it has its own content")];
+    let mut choices = vec![Choice::new("", "None")];
     choices.extend(
         stack
             .entries
             .iter()
             .filter(|entry| entry.entry_id != excluded)
-            .map(|entry| {
-                Choice::new(
-                    entry.entry_id.clone(),
-                    format!("Yes, a copy of {}", entry_name(entry)),
-                )
-            }),
+            .map(|entry| Choice::new(entry.entry_id.clone(), entry_name(entry))),
     );
-    Field::select("copy", "Is it a copy of another cache in the list?", choices)
-        .help("Marking copies lets machines treat them as interchangeable: if one is unreachable, they try the other instead of giving up on that content.")
+    Field::select("copy", "Replica of", choices)
+        .help("Marks caches with identical content as failover mirrors.")
 }
 
 /// Orders the names as they'll be after inserting `moved` at the position.
@@ -426,52 +408,41 @@ impl Action for AddCache {
         let caches = available_caches(cx, &stack).await?;
         let has_caches = !caches.is_empty();
         let kinds = vec![
-            Choice::new("hub", "A cache on this Hub").about(
-                "Best when you publish your own builds. The Hub knows its address and signing key.",
-            ),
-            Choice::new("external", "A cache somewhere else")
-                .about("Any Nix-compatible cache with a public address, such as cache.nixos.org."),
+            Choice::new("hub", "Hub cache")
+                .about("Managed on this Hub; URL and signing key known."),
+            Choice::new("external", "External cache").about("Public Nix-compatible cache URL."),
         ];
         let organization = cx.org_slug()?;
 
-        let mut place = Step::new("Order").field(
-            Field::select(
-                "position",
-                "Where should machines ask it?",
-                position_choices(&stack, ""),
+        let mut step = Step::default()
+            .aside(html! {
+                p.dim { a href=(format!("/-/org/{organization}/caches/new")) { "Create cache" } }
+            })
+            .field(
+                Field::cards("kind", "Source", kinds)
+                    .value(if has_caches { "hub" } else { "external" })
+                    .required(),
             )
-            .value(LAST)
-            .required(),
-        );
+            .field(
+                Field::select("cache", "Cache", caches)
+                    .required()
+                    .when("kind", &["hub"]),
+            )
+            .field(
+                Field::text("url", "URL")
+                    .placeholder("https://cache.example.com")
+                    .required()
+                    .when("kind", &["external"]),
+            )
+            .field(
+                Field::select("position", "Position", position_choices(&stack, ""))
+                    .value(LAST)
+                    .required(),
+            );
         if !stack.entries.is_empty() {
-            place = place.field(copy_field(&stack, ""));
+            step = step.field(copy_field(&stack, ""));
         }
-        Ok(Form::new("Add a cache", cx.page_href("caches"))
-            .step(
-                Step::new("Cache")
-                    .field(
-                        Field::cards("kind", "Where is the cache?", kinds)
-                            .value(if has_caches { "hub" } else { "external" })
-                            .required(),
-                    )
-                    .field(
-                        Field::select("cache", "Cache", caches)
-                            .hint("Caches you can see that aren't in the list yet.")
-                            .required()
-                            .when("kind", &["hub"]),
-                    )
-                    .field(
-                        Field::text("url", "Address")
-                            .hint("The same address you'd put in the extra-substituters setting of Nix.")
-                            .placeholder("https://cache.example.com")
-                            .required()
-                            .when("kind", &["external"]),
-                    )
-                    .aside(html! {
-                        p.dim { "Need a new one? " a href=(format!("/-/org/{organization}/caches/new")) { "Create a cache" } " first, then come back." }
-                    }),
-            )
-            .step(place))
+        Ok(Form::new("Add cache", cx.page_href("caches")).step(step))
     }
 
     async fn check(&self, cx: &Cx, values: &Values) -> Result<Errors, PageError> {
@@ -517,16 +488,17 @@ impl Action for AddCache {
             &stack,
             change,
             key,
-            format!("add {name} to the lookup order."),
+            format!("add {name} to lookup order."),
         )
         .await
         .map_err(explain_unready_cache)?;
-        Ok(review.changes([Change::update(
-            "Lookup order",
-            numbered(&current),
-            numbered(&after),
-        )])
-        .consequence("Machines trust a cache only if they already have its public signing key. Share the key with the people who run them."))
+        Ok(review
+            .changes([Change::update(
+                "Lookup order",
+                numbered(&current),
+                numbered(&after),
+            )])
+            .consequence("Clients must trust this cache's public signing key."))
     }
 
     async fn apply(
@@ -547,7 +519,7 @@ fn explain_unready_cache(error: ActionError) -> ActionError {
         {
             ActionError::field(
                 "cache",
-                "This cache has no working download address yet. Open its Delivery page and finish the setup there first.",
+                "Cache has no active route. Configure Delivery first.",
             )
         }
         other => other,
@@ -600,21 +572,16 @@ fn external_address(
     let url = url::Url::parse(value.trim())
         .ok()
         .filter(|url| matches!(url.scheme(), "http" | "https") && url.host_str().is_some())
-        .ok_or("Enter a full address that starts with https://.")?;
+        .ok_or("Enter an https:// URL.")?;
     if !url.username().is_empty() || url.password().is_some() {
-        return Err(
-            "Remove the user name and password. The address is public, so everyone would see them."
-                .to_string(),
-        );
+        return Err("Remove credentials from URL.".to_string());
     }
     if url.query().is_some() || url.fragment().is_some() {
-        return Err("Leave off everything from the ? or # onward.".to_string());
+        return Err("Remove query string and fragment.".to_string());
     }
 
     if aos_hub_model::url_guard::is_safe_remote_url(url.as_str()).is_err() {
-        return Err(
-            "Use an address on the public internet, not one inside a private network.".into(),
-        );
+        return Err("Publicly reachable URL required.".into());
     }
 
     let address = url.as_str().trim_end_matches('/').to_string();
@@ -622,7 +589,7 @@ fn external_address(
         matches!(&entry.source, Some(Source::External(external)) if external.url.trim_end_matches('/') == address)
     });
     if listed {
-        return Err("This address is already in the list. Move the existing entry instead.".into());
+        return Err("URL already in lookup order.".into());
     }
     Ok(address)
 }
@@ -659,21 +626,18 @@ impl Action for MoveCache {
             .skip_while(|other| other.entry_id != entry.entry_id)
             .nth(1)
             .map_or(LAST, |other| other.entry_id.as_str());
-        Ok(Form::new(
-            format!("Move {}", entry_name(entry)),
-            cx.page_href("caches"),
-        )
-        .field(Field::hidden("entry", entry.entry_id.clone()))
-        .field(
-            Field::select(
-                "position",
-                "Where should machines ask it?",
-                position_choices(&stack, &entry.entry_id),
+        Ok(Form::new("Move cache", cx.page_href("caches"))
+            .field(Field::hidden("entry", entry.entry_id.clone()))
+            .field(
+                Field::select(
+                    "position",
+                    "Position",
+                    position_choices(&stack, &entry.entry_id),
+                )
+                .value(following)
+                .required(),
             )
-            .value(following)
-            .required(),
-        )
-        .field(copy_field(&stack, &entry.entry_id).value(partner)))
+            .field(copy_field(&stack, &entry.entry_id).value(partner)))
     }
 
     async fn plan(&self, cx: &Cx, values: &Values, key: &str) -> Result<Review, ActionError> {
@@ -688,13 +652,13 @@ impl Action for MoveCache {
             .entries
             .iter()
             .find(|other| other.entry_id == copy)
-            .map_or_else(|| "Nothing".to_string(), entry_name);
+            .map_or_else(|| "None".to_string(), entry_name);
         let partners = mirror_partners(&stack.entries, entry);
         if copy.is_empty() && !partners.is_empty() {
             return Err(ActionError::field(
                 "copy",
                 format!(
-                    "It's already marked as a copy of {}. To undo that, remove it from the list and add it again.",
+                    "Already replica of {}. Remove and re-add to clear.",
                     partners.join(", ")
                 ),
             ));
@@ -703,7 +667,7 @@ impl Action for MoveCache {
         if current == after && same_copy {
             return Err(ActionError::field(
                 "position",
-                "It's already there. Choose another position to make a change.",
+                "Position unchanged. Select another position.",
             ));
         }
 
@@ -714,22 +678,18 @@ impl Action for MoveCache {
             before_entry_id: before,
             mirror_with_entry_id: copy.to_string(),
         };
-        Ok(plan_change(
-            cx,
-            &stack,
-            change,
-            key,
-            format!("move {name} in the lookup order."),
+        Ok(
+            plan_change(cx, &stack, change, key, format!("reorder {name}."))
+                .await?
+                .changes([
+                    Change::update("Lookup order", numbered(&current), numbered(&after)),
+                    if same_copy {
+                        None
+                    } else {
+                        Change::update("Replica of", partners.join(", "), copied)
+                    },
+                ]),
         )
-        .await?
-        .changes([
-            Change::update("Lookup order", numbered(&current), numbered(&after)),
-            if same_copy {
-                None
-            } else {
-                Change::update("Copy of", partners.join(", "), copied)
-            },
-        ]))
     }
 
     async fn apply(
@@ -759,11 +719,8 @@ impl Action for RemoveCache {
     async fn form(&self, cx: &Cx, values: &Values) -> Result<Form, PageError> {
         let stack = load_stack(cx).await?;
         let entry = find_entry(&stack, values)?;
-        Ok(Form::new(
-            format!("Remove {} from the list", entry_name(entry)),
-            cx.page_href("caches"),
-        )
-        .field(Field::hidden("entry", entry.entry_id.clone())))
+        Ok(Form::new("Remove cache", cx.page_href("caches"))
+            .field(Field::hidden("entry", entry.entry_id.clone())))
     }
 
     async fn plan(&self, cx: &Cx, values: &Values, key: &str) -> Result<Review, ActionError> {
@@ -787,7 +744,7 @@ impl Action for RemoveCache {
             &stack,
             change,
             key,
-            format!("stop sending machines to {name}."),
+            format!("remove {name} from lookup order."),
         )
         .await?
         .changes([Change::update(
@@ -796,10 +753,9 @@ impl Action for RemoveCache {
             numbered(&after),
         )]);
         Ok(if after.is_empty() {
-            review
-                .warning("this is the last cache, so machines will build every package from source")
+            review.warning("Last cache in stack; clients will build from source.")
         } else {
-            review.consequence("Packages that only this cache holds will be built from source.")
+            review.consequence("Packages only in this cache will build from source.")
         })
     }
 

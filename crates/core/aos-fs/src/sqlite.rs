@@ -104,8 +104,9 @@ impl SqliteProfile {
 /// Returns [`SqliteError::Sql`] if opening the database or enabling defensive
 /// mode fails.
 pub fn open_unconfigured(path: &Path, create: bool) -> Result<Connection, SqliteError> {
-    let mut flags =
-        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX | OpenFlags::SQLITE_OPEN_NOFOLLOW;
+    let mut flags = OpenFlags::SQLITE_OPEN_READ_WRITE
+        | OpenFlags::SQLITE_OPEN_NO_MUTEX
+        | OpenFlags::SQLITE_OPEN_NOFOLLOW;
     if create {
         flags |= OpenFlags::SQLITE_OPEN_CREATE;
     }

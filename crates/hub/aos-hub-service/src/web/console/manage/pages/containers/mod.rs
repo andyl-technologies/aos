@@ -40,7 +40,7 @@ pub(crate) static ACTIONS: &[&dyn Action] = &[
 /// Views of the page, in the order shown.
 const VIEWS: &[(&str, &str)] = &[
     ("", "Repositories"),
-    ("uploads", "Published images"),
+    ("uploads", "Publications"),
     ("cleanup", "Cleanup"),
     ("settings", "Settings"),
 ];
@@ -87,7 +87,7 @@ pub(crate) async fn page(cx: &Cx) -> Result<Page, PageError> {
     })
     .action_if(
         cx.allows("registry.configure") && cx.svc.container_rollout.administration,
-        ui::button("New repository", &cx.action_href("container-repository-create")),
+        ui::button("Create repository", &cx.action_href("container-repository-create")),
     ))
 }
 
@@ -152,8 +152,8 @@ fn registry_slug(cx: &Cx) -> Result<String, RpcError> {
 fn unavailable(feature: &str) -> Html {
     ui::note(
         Tone::Quiet,
-        "Not available on this Hub",
-        html! { p { (feature) " is turned off for the whole Hub. An instance administrator can turn it on." } },
+        "Feature disabled",
+        html! { p { (feature) " is disabled by instance policy." } },
     )
 }
 
@@ -162,7 +162,7 @@ fn pull_commands(reference: &str, tag: Option<&str>, digest: Option<&str>) -> Ht
     let commands = aos_hub_ui::container_pull_commands_for(reference, tag, digest);
     if commands.is_empty() {
         return html! {
-            p.dim { "Images can't be pulled yet. Container access has to be on, and the Hub needs a working container address." }
+            p.dim { "Enable container access and configure a container route to pull images." }
         };
     }
     html! {

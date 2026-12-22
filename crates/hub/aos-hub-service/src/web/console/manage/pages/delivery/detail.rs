@@ -1,4 +1,4 @@
-//! One address: its state, how it answers, and what can be done with it.
+//! Detail page for one delivery route.
 
 use aos_hub_api as pb;
 use maud::{Html, html};
@@ -15,11 +15,11 @@ use crate::web::console::manage::ui::{self, Tone};
 
 use pb::route_target::Target;
 
-/// Renders one address.
+/// Renders one route.
 ///
 /// # Errors
 ///
-/// Returns not-found for an unknown address, or the service failure.
+/// Returns not-found for an unknown route, or the service failure.
 pub(super) async fn page(cx: &Cx, id: &str) -> Result<Page, PageError> {
     let topology = Topology::load(cx).await?;
     let infrastructure = Infrastructure::load(cx, &topology.surface).await?;
@@ -28,13 +28,12 @@ pub(super) async fn page(cx: &Cx, id: &str) -> Result<Page, PageError> {
     let manages = cx.allows("route.manage");
 
     let body = html! {
-        p { a href=(cx.here_with(&[])) { "All addresses" } }
+        p { a href=(cx.here_with(&[])) { "Routes" } }
         (ui::live("address-state", state.tone == Tone::Busy, html! {
             @if matches!(state.tone, Tone::Bad | Tone::Warn) {
                 (ui::note(state.tone, state.label, html! {
                     p {
-                        @if state.error.is_empty() { "The Hub's last check failed. " } @else { (sentence(&state.error)) " " }
-                        "This affects " (topology.surface.people()) " through this address."
+                        @if state.error.is_empty() { "Route probe failed." } @else { (sentence(&state.error)) }
                     }
                 }))
             }
@@ -49,24 +48,20 @@ pub(super) async fn page(cx: &Cx, id: &str) -> Result<Page, PageError> {
     };
     Ok(
         Page::new(short_address(&route.canonical_rendered_url), body)
-            .lead(format!(
-                "A download address for {}. {}.",
-                topology.surface.slug,
-                source(route)
-            ))
+            .lead(format!("{} · {}", topology.surface.slug, source(route)))
             .action_if(
                 manages,
                 ui::button_secondary(
-                    "Change settings",
+                    "Edit route",
                     &cx.action_href_with("address-edit", &[("address", id)]),
                 ),
             ),
     )
 }
 
-/// Leaves out the scheme, which says nothing that tells addresses apart.
-fn short_address(address: &str) -> &str {
-    address.split_once("://").map_or(address, |(_, rest)| rest)
+/// Strips the URL scheme for concise page headings.
+fn short_address(url: &str) -> &str {
+    url.split_once("://").map_or(url, |(_, rest)| rest)
 }
 
 fn facts(topology: &Topology, infrastructure: &Infrastructure, route: &pb::Route) -> Html {
@@ -87,23 +82,26 @@ fn facts(topology: &Topology, infrastructure: &Infrastructure, route: &pb::Route
         (
             "Published for",
             html! {
-                @if published.is_empty() { span.dim { "Nothing. Clients aren't told about this address." } }
+                @if published.is_empty() { span.dim { "None" } }
                 @else { (labels(&published)) }
             },
         ),
         (
-            "Who can download",
-            html! { (access::describe(spec.access_policy.as_ref(), Some(infrastructure))) },
+            "Access",
+            html! {
+                (access::describe(
+                    spec.access_policy.as_ref(),
+                    Some(infrastructure),
+                    topology.surface.public,
+                ))
+            },
         ),
-        ("How it's served", html! { (source(route)) }),
-        ("Added", ui::time(route.created_at)),
+        ("Origin", html! { (source(route)) }),
+        ("Created", ui::time(route.created_at)),
     ])
 }
 
-/// Points out newer settings that the address doesn't use yet.
-///
-/// Addresses pin exact versions so that nothing changes under them, which also
-/// means that nobody notices when they fall behind.
+/// Warns when pinned endpoint, policy, or gateway generations are behind.
 fn updates(
     cx: &Cx,
     topology: &Topology,
@@ -116,7 +114,7 @@ fn updates(
         .endpoint(&spec.endpoint_id)
         .is_some_and(|endpoint| endpoint.desired_generation > spec.endpoint_generation)
     {
-        behind.push("The hostname's settings have changed since this address was set up.");
+        behind.push("Endpoint has a newer generation.");
     }
     match target(route) {
         Some(Target::HubPolicyRevision(target))
@@ -124,23 +122,23 @@ fn updates(
                 policy.name == target.policy_name && policy.current_revision > target.revision
             }) =>
         {
-            behind.push("There's a newer version of its download rules.");
+            behind.push("Routing policy has a newer revision.");
         }
         Some(Target::DirectGatewayPlacement(target))
             if infrastructure
                 .gateway(&target.gateway_id)
                 .is_some_and(|gateway| gateway.desired_generation > target.gateway_generation) =>
         {
-            behind.push("The provider connection has changed since this address was set up.");
+            behind.push("Gateway has a newer generation.");
         }
         _ => {}
     }
     html! {
         @if !behind.is_empty() {
-            (ui::note(Tone::Warn, "Newer settings are available", html! {
+            (ui::note(Tone::Warn, "Newer versions available", html! {
                 ul { @for line in &behind { li { (line) } } }
                 @if cx.allows("route.manage") {
-                    p { a href=(cx.action_href_with("address-edit", &[("address", &route.stable_id)])) { "Review and use them" } }
+                    p { a href=(cx.action_href_with("address-edit", &[("address", &route.stable_id)])) { "Edit route" } }
                 }
             }))
         }
@@ -159,56 +157,51 @@ fn offers(cx: &Cx, topology: &Topology, route: &pb::Route) -> Html {
             },
             html! {
                 (about)
-                @if let Some(reason) = unavailable { small { "Not available yet. " (reason) } }
+                @if let Some(reason) = unavailable { small { (reason) } }
             },
         ]
     };
     let mut rows = Vec::new();
     if on {
         rows.push(row(
-            "Tell clients to use it",
+            "Publish route",
             "address-publish",
-            "Makes it the published address for one kind of download.",
+            "Set as the published route for an audience.",
             None,
         ));
         rows.push(row(
-            "Move to a new address",
+            "Replace route",
             "address-replace",
-            "Prepares a replacement with a different hostname or folder. This one keeps working until you turn it off.",
+            "Create a disabled successor on another hostname or prefix.",
             None,
         ));
         rows.push(row(
-            "Turn it off",
+            "Disable route",
             "address-off",
-            "Downloads from this address stop.",
-            published.then_some("Clients are told to use it. Publish a different address first."),
+            "Stop serving downloads on this route.",
+            published.then_some("Blocked: published route. Publish another route first."),
         ));
     } else {
         rows.push(row(
-            "Turn it on",
+            "Enable route",
             "address-on",
-            "The Hub checks the address and starts answering.",
+            "Probe and begin serving downloads.",
             None,
         ));
     }
     rows.push(row(
-        "Remove it",
+        "Delete route",
         "address-remove",
-        "Deletes the address for good.",
-        on.then_some("Turn it off first."),
+        "Permanently delete route configuration.",
+        on.then_some("Blocked: route is active. Disable it first."),
     ));
     ui::section(
-        "What you can do",
-        ui::table(
-            "Changes for this address",
-            &["Change", "What it does"],
-            &rows,
-            html! {},
-        ),
+        "Actions",
+        ui::table("Route actions", &["Action", "Effect"], &rows, html! {}),
     )
 }
 
-/// Explains how this one address would answer a path, without a request.
+/// Collapsed diagnostic test for one path against this route.
 async fn path_check(cx: &Cx, route: &pb::Route) -> Html {
     let path = cx.query.get("path");
     let kind = cx.query.get("for");
@@ -223,30 +216,29 @@ async fn path_check(cx: &Cx, route: &pb::Route) -> Html {
     } else {
         kind
     };
-    ui::section(
-        "Try a path",
-        html! {
+    html! {
+        details.panel open[!path.is_empty()] {
+            summary { "Test path" }
             form.action-form method="get" {
                 input type="hidden" name="address" value=(route.stable_id);
                 div.field {
-                    label.field-label for="try-path" { "Path after the hostname" }
+                    label.field-label for="try-path" { "Path" }
                     input.input id="try-path" name="path" value=(path) placeholder="/nix-cache-info" required autocomplete="off" spellcheck="false" autocapitalize="none";
                 }
                 div.field {
-                    label.field-label for="try-for" { "What is it for?" }
+                    label.field-label for="try-for" { "Audience" }
                     select.input id="try-for" name="for" {
                         @for key in &kinds { option value=(key) selected[*key == chosen] { (super::describe::audience_label(key)) } }
                     }
                 }
-                button.button.secondary type="submit" { "Try it" }
+                button.button.secondary type="submit" { "Test path" }
             }
             @if !path.is_empty() { (path_result(cx, route, path, chosen).await) }
-        },
-    )
+        }
+    }
 }
 
 async fn path_result(cx: &Cx, route: &pb::Route, path: &str, kind: &str) -> Html {
-    // Browsers don't add the slash that the service insists on.
     let rooted = if path.starts_with('/') {
         path.to_string()
     } else {
@@ -266,11 +258,11 @@ async fn path_result(cx: &Cx, route: &pb::Route, path: &str, kind: &str) -> Html
     match result {
         Err(error) => explain_problem(&Problem::from_rpc(&error)),
         Ok(answer) if answer.rejection_reasons.is_empty() => html! {
-            (ui::note(Tone::Good, "This address answers", html! { p { code { (answer.normalized_url) } } }))
+            (ui::note(Tone::Good, "Matched", html! { p { code { (answer.normalized_url) } } }))
             (decisions(&answer.decisions, &[]))
         },
         Ok(answer) => html! {
-            (ui::note(Tone::Bad, "This address doesn't answer that", html! {
+            (ui::note(Tone::Bad, "Rejected", html! {
                 ul { @for reason in &answer.rejection_reasons { li { (sentence(reason)) } } }
             }))
             (decisions(&answer.decisions, &[]))
@@ -288,17 +280,18 @@ fn technical(infrastructure: &Infrastructure, route: &pb::Route) -> Html {
         details.technical {
             summary { "Technical details" }
             (ui::facts(&[
-                ("Address ID", html! { code { (route.stable_id) } }),
+                ("Route ID", html! { code { (route.stable_id) } }),
                 ("Endpoint", html! {
-                    code { (spec.endpoint_id) } ", version " (spec.endpoint_generation)
-                    @if let Some(latest) = latest { " of " (latest) }
+                    code { (spec.endpoint_id) } " (v" (spec.endpoint_generation)
+                    @if let Some(latest) = latest { "/" (latest) }
+                    ")"
                 }),
-                ("Folder", html! { @if spec.base_path.is_empty() { "None" } @else { code { (spec.base_path) } } }),
-                ("Settings version", html! { (route.configuration_generation) }),
-                ("Settings fingerprint", ui::hash(&route.configuration_digest)),
-                ("Last checked version", html! { (observation.configuration_generation) ", " (ui::humanize(&observation.state)) }),
+                ("Path prefix", html! { @if spec.base_path.is_empty() { "Root" } @else { code { (spec.base_path) } } }),
+                ("Generation", html! { (route.configuration_generation) }),
+                ("Config digest", ui::hash(&route.configuration_digest)),
+                ("Observed", html! { "v" (observation.configuration_generation) " · " (ui::humanize(&observation.state)) }),
                 ("Version", html! { (route.resource_version) }),
-                ("Last changed", ui::time(route.updated_at)),
+                ("Updated", ui::time(route.updated_at)),
             ]))
         }
     }

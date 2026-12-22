@@ -14,50 +14,51 @@ struct RoleInfo {
     about: &'static str,
 }
 
-/// Every role, from the most to the least powerful.
+/// Every role, ordered Viewer → Owner consistently across all scopes.
 const ROLES: &[RoleInfo] = &[
     RoleInfo {
-        role: Role::Owner,
-        label: "Owner",
-        about: "Can do everything, including sign-in rules and deleting the organization. Keep at least two.",
-    },
-    RoleInfo {
-        role: Role::Admin,
-        label: "Admin",
-        about: "Runs the Hub: people, settings, storage, and delivery. Can't publish or manage signing keys.",
-    },
-    RoleInfo {
-        role: Role::Maintainer,
-        label: "Maintainer",
-        about: "Runs releases: publishes, moves channels, and manages signing keys. Can't manage people or settings.",
+        role: Role::Viewer,
+        label: "Viewer",
+        about: "Read-only access.",
     },
     RoleInfo {
         role: Role::Developer,
         label: "Developer",
-        about: "Uses everything and sees how it's set up, but can't publish or change it.",
+        about: "Read, download, own tokens, and security scans.",
     },
     RoleInfo {
-        role: Role::Viewer,
-        label: "Viewer",
-        about: "Can look at and download things. Nothing else.",
+        role: Role::Maintainer,
+        label: "Maintainer",
+        about: "Publish releases, advance channels, and manage signing keys.",
+    },
+    RoleInfo {
+        role: Role::Admin,
+        label: "Admin",
+        about: "Settings, storage, and members. Cannot publish or manage signing keys.",
+    },
+    RoleInfo {
+        role: Role::Owner,
+        label: "Owner",
+        about: "Full control, including owners, SSO, and deletion.",
     },
 ];
 
-/// Abilities that tell the roles apart, with the permission behind each.
+/// Capabilities that distinguish roles, paired with the governing permission.
 const ABILITIES: &[(&str, &str)] = &[
-    ("See and download", "read"),
-    ("Create access tokens for themselves", "tokens.self"),
-    ("Publish releases", "publish"),
-    ("Move releases through channels", "channel.advance"),
+    ("View and download", "read"),
+    ("Create own tokens", "tokens.self"),
+    ("Run security scans", "assessment.scan"),
+    ("Publish releases and cache objects", "publish"),
+    ("Advance channels", "channel.advance"),
     ("Manage signing keys", "keys.manage"),
     (
-        "Create and configure registries and caches",
+        "Configure registries, caches, and storage",
         "registry.configure",
     ),
     ("Manage storage and delivery", "placement.manage"),
-    ("Manage people", "members.manage"),
-    ("Read the audit log", "audit.read"),
-    ("Manage sign-in and delete the organization", "iam.admin"),
+    ("Manage members and tokens", "members.manage"),
+    ("Read audit log", "audit.read"),
+    ("Administer owners, SSO, and deletion", "iam.admin"),
 ];
 
 /// Names a role.
@@ -90,11 +91,10 @@ fn may_grant(role: Role, allows: impl Fn(&str) -> bool) -> bool {
         .all(|permission| allows(permission.as_str()))
 }
 
-/// Offers the roles the viewer may give, the least powerful by default.
+/// Offers the roles the viewer may give, ordered Viewer → Owner.
 pub(super) fn field(cx: &Cx, current: &str) -> Field {
     let choices = ROLES
         .iter()
-        .rev()
         .filter(|info| may_grant(info.role, |verb| cx.allows(verb)))
         .map(|info| Choice::new(info.role.as_str(), info.label).about(info.about))
         .collect();
@@ -104,14 +104,13 @@ pub(super) fn field(cx: &Cx, current: &str) -> Field {
         current
     };
     Field::cards("role", "Role", choices)
-        .hint("Only roles you're allowed to give are listed.")
         .value(value)
         .required()
 }
 
-/// Renders which role can do what.
+/// Renders the shared collapsed role-permission reference.
 pub(super) fn reference() -> Html {
-    let headers: Vec<&str> = std::iter::once("Can")
+    let headers: Vec<&str> = std::iter::once("Capability")
         .chain(ROLES.iter().map(|info| info.label))
         .collect();
     let rows: Vec<Vec<Html>> = ABILITIES
@@ -119,12 +118,21 @@ pub(super) fn reference() -> Html {
         .map(|(ability, verb)| {
             std::iter::once(html! { (ability) })
                 .chain(ROLES.iter().map(|info| {
-                    html! { @if holds(info.role, verb) { "Yes" } @else { span.dim { "No" } } }
+                    if holds(info.role, verb) {
+                        html! { span aria-hidden="true" { "✓" } span.sr-only { "Yes" } }
+                    } else {
+                        html! { span.dim { span aria-hidden="true" { "–" } span.sr-only { "No" } } }
+                    }
                 }))
                 .collect()
         })
         .collect();
-    ui::table("What each role can do", &headers, &rows, html! {})
+    html! {
+        details.technical {
+            summary { "Role permissions" }
+            (ui::table("Role permissions", &headers, &rows, html! {}))
+        }
+    }
 }
 
 #[cfg(test)]

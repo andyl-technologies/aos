@@ -1,11 +1,13 @@
-//! A registry's overview: what it is, how to use it, and what is rolling out.
+//! A registry's overview: setup commands, active rollouts, and signing keys.
+
+use std::collections::BTreeSet;
 
 use aos_hub_db::db::{ChannelSummary, IndexStatus, RegistryRecord};
 use aos_hub_model::clock::Instant;
 use maud::{Html, html};
 
 use super::RegistrySetup;
-use super::chrome::{command, document, hash, registry_crumbs, state_line, trust_key};
+use super::chrome::{command, copy_inline, document, registry_crumbs, state_line};
 use super::setup::key_name_and_blob;
 use crate::web::console::manage::ui::{self, Tone};
 use crate::web::console_render::{SessionIndicator, urlencode};
@@ -44,18 +46,22 @@ pub fn registry_home(
 
     let body = html! {
         (context.nav(slug, "overview"))
-        header.public-head {
-            h1 { (display_name) }
-            @if let Some(description) = status.and_then(|status| status.description.as_deref()) {
-                p.lede { (description) }
-            }
-            @if let Some(release) = context.selected() {
-                p.registry-default-release {
-                    "Default release " a href=(release_href(slug, release)) { (release) }
+        header.page-head {
+            div {
+                h1 { (display_name) }
+                @if let Some(description) = status.and_then(|status| status.description.as_deref()) {
+                    p.lede { (description) }
+                }
+                @if let Some(release) = context.selected() {
+                    p.registry-default-release {
+                        "Default release " a href=(release_href(slug, release)) { (release) }
+                    }
                 }
             }
             @if manage_link {
-                p { a href=(format!("/{slug}/-/settings")) { "Manage registry →" } }
+                div.page-actions {
+                    (ui::button_secondary("Manage registry", &format!("/{slug}/-/settings")))
+                }
             }
         }
 
@@ -64,30 +70,29 @@ pub fn registry_home(
             (Html::from_already_escaped(notice.to_string()))
         }
         @if status.is_some_and(|status| status.state == "failed") {
-            (ui::note(Tone::Warn, "The last refresh failed", html! {
+            (ui::note(Tone::Warn, "Last refresh failed", html! {
                 p {
-                    "You are seeing the contents from the last successful refresh. "
-                    @if manage_link { a href=(format!("/{slug}/-/settings")) { "See what went wrong" } }
+                    "Showing last successful index. "
+                    @if manage_link { a href=(format!("/{slug}/-/settings")) { "View error" } }
                 }
             }))
         }
         @if !has_keys {
-            (ui::note(Tone::Warn, "Nothing here is verified", html! {
-                p { "This registry has no signing keys on record, so the Hub cannot tell who published its contents." }
+            (ui::note(Tone::Warn, "Unsigned registry", html! {
+                p { "No signing keys configured; releases cannot be verified." }
             }))
         }
 
-        (contents(slug, context.query_value()))
         (get_started(setup, channels))
         (rollouts(slug, channels))
+        (signing_keys(registry, roster, has_keys))
 
         @if let Some(readme) = readme {
             details.readme {
-                summary { "About this registry" }
+                summary { "About" }
                 @for paragraph in readme.split("\n\n") { p { (paragraph) } }
             }
         }
-        (signing_keys(registry, roster, has_keys))
     };
 
     document(
@@ -97,38 +102,6 @@ pub fn registry_home(
         &state_line(status, started),
         session,
     )
-}
-
-/// Links to each kind of content, saying what it is for.
-fn contents(slug: &str, release: Option<&str>) -> Html {
-    let query = release
-        .map(|release| format!("?release={}", urlencode(release)))
-        .unwrap_or_default();
-    let kinds = [
-        ("packages", "Packages", "Software to install on a machine"),
-        (
-            "images",
-            "System images",
-            "Disks that boot a complete AOS system",
-        ),
-        (
-            "containers",
-            "Containers",
-            "Images for Docker, Podman, or Kubernetes",
-        ),
-        (
-            "docs",
-            "Configuration docs",
-            "Options and operations packages offer",
-        ),
-    ];
-    html! {
-        ul.content-cards aria-label="Registry contents" {
-            @for (path, name, about) in kinds {
-                li { a href=(format!("/{slug}/-/{path}{query}")) { strong { (name) } span { (about) } } }
-            }
-        }
-    }
 }
 
 /// Renders client setup, from the shortest command to declarative config.
@@ -145,57 +118,35 @@ fn get_started(setup: &RegistrySetup, channels: &[ChannelSummary]) -> Html {
         section.registry-setup {
             h2 { "Get started" }
             @if let Some(add) = setup.add_command(false) {
-                ol.steps {
-                    li {
-                        h3 { "Add this registry" }
-                        p {
-                            "Run this once. It also records the registry's signing keys, and "
-                            code { "apm" } " refuses anything those keys did not sign. "
-                            a href="#signing-keys" { "Check the keys first" } "."
-                        }
-                        (command("command to add this registry", &add))
-                    }
-                    li {
-                        h3 { "Find a package" }
-                        p { "Replace " code { "NAME" } " with what you are looking for." }
-                        (command("search command", &setup.search_command()))
-                    }
+                p.dim {
+                    "Records signing keys; " code { "apm" } " rejects unsigned releases. "
+                    a href="#signing-keys" { "Verify fingerprints" } " out of band."
                 }
+                (command("command to add this registry", &add))
                 @if let Some((channel, follow)) = &follow {
                     details {
-                        summary { "Follow a channel" }
-                        p {
-                            "Use this instead of the first command to receive updates as " code { (channel) }
-                            " rolls them out."
-                        }
+                        summary { "Follow channel (" (channel) ")" }
                         (command("command to add this registry and follow a channel", follow))
                     }
                 }
                 @if let Some(add_system) = setup.add_command(true) {
                     details {
-                        summary { "Set up a whole machine" }
-                        p {
-                            "The command above configures only your account. This one makes the registry "
-                            "available to every user and to system updates."
-                        }
+                        summary { "System-wide" }
+                        p.dim { "Configures all users and system updates." }
                         (command("command to add this registry for the whole machine", &add_system))
                     }
                 }
                 details {
-                    summary { "AOS module and Nix configuration" }
+                    summary { "AOS module & Nix" }
                     @if let Some(stanza) = setup.module_stanza() {
                         h3 { "AOS module" }
-                        p { "Declares the registry in a machine's AOS configuration." }
                         (command("AOS module configuration", &stanza))
                     }
-                    h3 { "Nix cache configuration" }
-                    p { "Lets plain Nix download prebuilt packages from here. Add it to " code { "nix.conf" } "." }
+                    h3 { "nix.conf" }
                     (command("Nix cache configuration", &setup.plain_nix()))
                 }
             } @else {
-                p.dim {
-                    "Setup commands appear here once the registry has a public address to download from."
-                }
+                p.dim { "Configure a public delivery route to generate setup commands." }
             }
         }
     }
@@ -206,14 +157,8 @@ fn rollouts(slug: &str, channels: &[ChannelSummary]) -> Html {
         section.registry-rollouts {
             h2 { "Release rollouts" }
             @if channels.is_empty() {
-                p.dim {
-                    "No channels have been published yet. A channel lets machines follow a stream of releases, such as "
-                    code { "stable" } ", instead of one version."
-                }
+                p.dim { "No channels published." }
             } @else {
-                p.dim {
-                    "Machines that follow a channel receive its releases gradually. The bars show the share of machines each release goes to."
-                }
                 div.table-scroll role="region" aria-label="Release rollouts" tabindex="0" {
                     table {
                         thead { tr { th scope="col" { "Channel" } th scope="col" { "Releases" } } }
@@ -232,50 +177,94 @@ fn rollouts(slug: &str, channels: &[ChannelSummary]) -> Html {
     }
 }
 
-/// Lists the keys that vouch for this registry and how to check them.
+/// One deduplicated key row for the public signing-keys table.
+struct SigningKeyRow<'a> {
+    name: &'a str,
+    state: Option<&'a str>,
+    fingerprint: Option<String>,
+    key: Option<&'a str>,
+}
+
+/// Deduplicates Hub trust anchors and roster keys by SHA-256 fingerprint.
+fn collect_signing_keys<'a>(
+    registry: &'a RegistryRecord,
+    roster: &'a [(String, String, String)],
+) -> Vec<SigningKeyRow<'a>> {
+    let mut rows = Vec::new();
+    let mut seen = BTreeSet::new();
+
+    for key in &registry.trust_keys {
+        let (name, blob) = key_name_and_blob(key);
+        let fingerprint = key_fingerprint(blob);
+        if seen.insert(fingerprint.clone()) {
+            rows.push(SigningKeyRow {
+                name,
+                state: None,
+                fingerprint: Some(fingerprint),
+                key: Some(key.as_str()),
+            });
+        }
+    }
+
+    for (id, key, state) in roster {
+        if key.is_empty() {
+            rows.push(SigningKeyRow {
+                name: id.as_str(),
+                state: Some(state.as_str()),
+                fingerprint: None,
+                key: None,
+            });
+            continue;
+        }
+        let (_, blob) = key_name_and_blob(key);
+        let fingerprint = key_fingerprint(blob);
+        if seen.insert(fingerprint.clone()) {
+            rows.push(SigningKeyRow {
+                name: id.as_str(),
+                state: Some(state.as_str()),
+                fingerprint: Some(fingerprint),
+                key: Some(key.as_str()),
+            });
+        }
+    }
+
+    rows
+}
+
+/// Lists the deduplicated signing keys with full fingerprints and copy controls.
 fn signing_keys(
     registry: &RegistryRecord,
     roster: &[(String, String, String)],
     has_keys: bool,
 ) -> Html {
+    let rows = collect_signing_keys(registry, roster);
     html! {
         section #signing-keys {
             h2 { "Signing keys" }
             @if has_keys {
-                p {
-                    "Releases are signed with these keys. Before you add the registry, compare a fingerprint "
-                    "with one its maintainers gave you some other way, such as their own website or in person. "
-                    "This page alone cannot prove a key is genuine: whoever controls the Hub could change both."
-                }
                 div.table-scroll role="region" aria-label="Signing keys" tabindex="0" {
                     table {
                         thead { tr {
                             th scope="col" { "Key" }
-                            th scope="col" { "Role" }
                             th scope="col" { "Fingerprint" }
-                            th scope="col" { "Full key" }
+                            th scope="col" { "Public key" }
                         } }
                         tbody {
-                            @for key in &registry.trust_keys {
-                                @let (name, blob) = key_name_and_blob(key);
+                            @for row in &rows {
                                 tr {
-                                    td { (name) }
-                                    td { "Trusted by this Hub" }
-                                    td { (hash(&key_fingerprint(blob))) }
-                                    td { (trust_key(key)) }
-                                }
-                            }
-                            @for (id, key, state) in roster {
-                                tr {
-                                    td { (id) }
-                                    td { "Maintainer " (ui::status(state)) }
-                                    @if key.is_empty() {
-                                        td { span.dim { "Not published" } }
-                                        td { span.dim { "Not published" } }
-                                    } @else {
-                                        @let (_, blob) = key_name_and_blob(key);
-                                        td { (hash(&key_fingerprint(blob))) }
-                                        td { (trust_key(key)) }
+                                    td {
+                                        (row.name)
+                                        @if let Some(state) = row.state { " " (ui::status(state)) }
+                                    }
+                                    @match (&row.fingerprint, row.key) {
+                                        (Some(fingerprint), Some(key)) => {
+                                            td { (copy_inline(fingerprint, "Copy fingerprint")) }
+                                            td { (copy_inline(key, "Copy full trust key")) }
+                                        }
+                                        _ => {
+                                            td { span.dim { "Unpublished" } }
+                                            td { span.dim { "Unpublished" } }
+                                        }
                                     }
                                 }
                             }
@@ -283,7 +272,7 @@ fn signing_keys(
                     }
                 }
             } @else {
-                p.dim { "No trust anchors or roster keys are configured." }
+                p.dim { "No signing keys configured." }
             }
         }
     }
@@ -335,7 +324,40 @@ mod tests {
         assert!(!html.contains("not yet validated"));
         assert!(!html.contains("/demo/-/health"));
         assert!(html.contains("aria-label=\"Copy full trust key\""));
+        assert!(html.contains("aria-label=\"Copy fingerprint\""));
+        assert!(!html.contains("class=\"content-cards\""));
+        assert!(!html.contains("class=\"hash-tooltip\""));
         assert!(!html.contains("class=\"cache-url\""));
+    }
+
+    #[tokio::test]
+    async fn registry_home_deduplicates_signing_keys_by_fingerprint() {
+        let registry = registry();
+        let setup = setup(&registry, "https://cdn.example/demo", &[]);
+        let duplicate_key = registry.trust_keys[0].clone();
+        let (_, blob) = key_name_and_blob(&duplicate_key);
+        let expected_fp = key_fingerprint(blob);
+
+        let html = registry_home(
+            &registry,
+            None,
+            &[],
+            &[("demo-maintainer".into(), duplicate_key, "active".into())],
+            &setup,
+            &release_context("1.0.0"),
+            true,
+            Instant::now(),
+            &anon(),
+            None,
+        );
+
+        assert_eq!(
+            html.matches(&format!("<code>{expected_fp}</code>")).count(),
+            1,
+            "duplicate fingerprint must appear only once: {html}"
+        );
+        assert!(html.contains("Manage registry"));
+        assert!(!html.contains("Trusted by this Hub"));
     }
 
     #[tokio::test]

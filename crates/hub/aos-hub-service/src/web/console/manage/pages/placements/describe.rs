@@ -1,4 +1,4 @@
-//! Plain words and pictures for stored copies.
+//! Concise status labels, roles, diagrams, and error messages for replicas.
 
 use aos_hub_api as pb;
 use maud::{Html, html};
@@ -13,18 +13,18 @@ use crate::web::console::manage::form::Choice;
 use crate::web::console::manage::problem::ActionError;
 use crate::web::console::manage::ui::{self, Tone};
 
-/// How a copy is doing, in a few words and one sentence.
+/// Observed health summary for one replica.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) struct Health {
-    /// Color and icon.
+    /// Badge tone.
     pub(super) tone: Tone,
-    /// Short label.
+    /// Canonical status label.
     pub(super) label: &'static str,
-    /// What it means, or what to do about it.
+    /// Short operational detail or recovery action.
     pub(super) meaning: &'static str,
 }
 
-/// Summarizes what the Hub wants from a copy and what it last saw there.
+/// Summarizes desired and observed replica state.
 pub(super) fn health(placement: &pb::Placement) -> Health {
     let described = |tone, label, meaning| Health {
         tone,
@@ -35,90 +35,72 @@ pub(super) fn health(placement: &pb::Placement) -> Health {
         "draining" => {
             return described(
                 Tone::Busy,
-                "Being retired",
-                "It no longer receives downloads and can be removed.",
+                "Draining",
+                "Downloads stopped; safe to remove once unused.",
             );
         }
         "offline" => {
-            return described(
-                Tone::Quiet,
-                "Turned off",
-                "It's kept but not used until you turn it on.",
-            );
+            return described(Tone::Quiet, "Offline", "Disabled for reads and writes.");
         }
         _ => {}
     }
 
     let Some(observation) = &placement.observation else {
-        return described(
-            Tone::Quiet,
-            "Not checked yet",
-            "Check its contents to find out what it holds.",
-        );
+        return described(Tone::Quiet, "Unchecked", "Run a scan to verify contents.");
     };
     match (
         observation.state.as_str(),
         observation.completeness.as_str(),
     ) {
-        ("ready", "complete") => {
-            described(Tone::Good, "Up to date", "It holds everything it should.")
-        }
+        ("ready", "complete") => described(Tone::Good, "Ready", "Complete and healthy."),
         ("ready", "partial") => described(
             Tone::Warn,
-            "Missing content",
-            "It works, but some content isn't there. Copy or repair it to catch up.",
+            "Incomplete",
+            "Missing objects. Replicate or repair from a complete replica.",
         ),
         ("ready", _) => described(
             Tone::Quiet,
-            "Contents not checked",
-            "It works, but the Hub doesn't know yet whether everything is there.",
+            "Unverified",
+            "Reachable, but inventory has not been scanned.",
         ),
-        ("syncing", _) => described(Tone::Busy, "Copying", "Content is on its way."),
+        ("syncing", _) => described(Tone::Busy, "Syncing", "Replication in progress."),
         ("provisioning", _) => described(
             Tone::Busy,
-            "Getting ready",
-            "It isn't ready yet. Copy content to it, or check its contents.",
+            "Provisioning",
+            "Not ready yet. Replicate or scan contents.",
         ),
         ("degraded", _) => described(
             Tone::Warn,
-            "Having problems",
-            "Some requests to this storage fail. Check the storage, then repair the copy.",
+            "Degraded",
+            "Storage errors observed. Verify storage credentials, then repair.",
         ),
-        ("offline", _) => described(
-            Tone::Bad,
-            "Can't be reached",
-            "The Hub can't reach this storage.",
-        ),
-        _ => described(
-            Tone::Quiet,
-            "Unknown",
-            "Check its contents to find out more.",
-        ),
+        ("offline", _) => described(Tone::Bad, "Unreachable", "Hub cannot reach storage."),
+        _ => described(Tone::Quiet, "Unknown", "Run a scan to inspect contents."),
     }
 }
 
-/// Renders a copy's health as a badge.
+/// Renders a replica's health badge.
 pub(super) fn health_badge(placement: &pb::Placement) -> Html {
     let health = health(placement);
     ui::badge(health.tone, health.label)
 }
 
-/// Names the job a copy does.
+/// Returns the canonical role of a replica.
 pub(super) fn role(topology: &Topology, placement: &pb::Placement) -> &'static str {
     let derived = placement
         .status
         .as_ref()
         .map_or("", |status| status.derived_role.as_str());
     match (derived, kind(placement)) {
-        _ if topology.writer() == Some(placement.name.as_str()) => "Main copy",
-        _ if topology.owns_writes(&placement.name) => "Becoming the main copy",
-        ("shard", _) | (_, "shard") => "Partial copy",
+        _ if topology.writer() == Some(placement.name.as_str()) => "Primary",
+        _ if topology.owns_writes(&placement.name) => "Promoting",
+        ("shard", _) | (_, "shard") => "Shard",
         ("archive", _) | (_, "archive") => "Archive",
         _ => "Replica",
     }
 }
 
-/// Describes where a copy lives, such as `eu-bucket / acme/tools`.
+/// Formats a replica's storage location, such as `eu-bucket / acme/tools`.
 pub(super) fn location(placement: &pb::Placement) -> String {
     let prefix = placement.prefix.trim_matches('/');
     if prefix.is_empty() {
@@ -128,7 +110,7 @@ pub(super) fn location(placement: &pb::Placement) -> String {
     }
 }
 
-/// Offers copies in a picker, with enough context to tell them apart.
+/// Builds picker choices for replicas.
 pub(crate) fn copy_choices<'a>(
     topology: &Topology,
     placements: impl IntoIterator<Item = &'a pb::Placement>,
@@ -137,16 +119,16 @@ pub(crate) fn copy_choices<'a>(
         .into_iter()
         .map(|placement| {
             Choice::new(&placement.name, &placement.name).about(format!(
-                "{} in {}, {}",
+                "{} · {} · {}",
                 role(topology, placement),
                 placement.binding_name,
-                health(placement).label.to_lowercase()
+                health(placement).label
             ))
         })
         .collect()
 }
 
-/// Describes the storage service behind a connection.
+/// Describes the storage provider behind a binding.
 pub(super) fn provider(binding: &pb::Binding) -> String {
     use pb::binding_spec::Provider;
 
@@ -155,20 +137,17 @@ pub(super) fn provider(binding: &pb::Binding) -> String {
         .as_ref()
         .and_then(|spec| spec.provider.as_ref())
     {
-        Some(Provider::LocalFilesystem(_)) => "folder on the Hub's server".to_string(),
-        Some(Provider::S3(storage)) => format!("S3 bucket {}", storage.bucket),
-        Some(Provider::R2(storage)) => format!("R2 bucket {}", storage.bucket),
-        Some(Provider::DeploymentR2(_)) => "this Hub's built-in R2 bucket".to_string(),
-        None => "storage".to_string(),
+        Some(Provider::LocalFilesystem(_)) => "Local filesystem".to_string(),
+        Some(Provider::S3(storage)) => format!("S3: {}", storage.bucket),
+        Some(Provider::R2(storage)) => format!("R2: {}", storage.bucket),
+        Some(Provider::DeploymentR2(_)) => "Built-in R2".to_string(),
+        None => "Storage".to_string(),
     }
 }
 
-/// Most copies drawn before the diagram defers to the table.
 const DRAWN: usize = 8;
 
-/// Draws where uploads go and which copies serve downloads.
-///
-/// A caption states the same in words, for people who can't use the drawing.
+/// Draws the upload and download topology across replicas.
 pub(super) fn flow(topology: &Topology) -> Html {
     const NODE: usize = 150;
     const COPY: usize = 220;
@@ -188,7 +167,7 @@ pub(super) fn flow(topology: &Topology) -> Html {
 
     html! {
         svg.viz viewBox=(format!("-1 -1 {} {}", downloads + NODE + 2, height + 2)) role="img" aria-label=(caption(topology)) {
-            (node(0, side, NODE, "Uploads", if writer.is_some() { "Accepted" } else { "Not accepted" }, if writer.is_some() { "quiet" } else { "missing" }))
+            (node(0, side, NODE, "Uploads", if writer.is_some() { "Active" } else { "Disabled" }, if writer.is_some() { "quiet" } else { "missing" }))
             (node(downloads, side, NODE, "Downloads", "", "quiet"))
             @for (index, placement) in drawn.iter().enumerate() {
                 @let top = index * PITCH;
@@ -202,9 +181,8 @@ pub(super) fn flow(topology: &Topology) -> Html {
                 }
             }
         }
-        p.dim {
-            (caption(topology))
-            @if topology.placements.len() > DRAWN { " The diagram shows the first " (DRAWN) " copies." }
+        @if topology.placements.len() > DRAWN {
+            p.dim { "Showing first " (DRAWN) " replicas." }
         }
     }
 }
@@ -245,11 +223,11 @@ fn tone_class(tone: Tone) -> &'static str {
     }
 }
 
-/// Says in words what [`flow`] draws.
+/// Accessible text summary for [`flow`].
 fn caption(topology: &Topology) -> String {
     let uploads = topology.writer().map_or_else(
-        || "Uploads aren't accepted.".to_string(),
-        |writer| format!("Uploads go to {writer}."),
+        || "Uploads disabled.".to_string(),
+        |writer| format!("Primary: {writer}."),
     );
     let readers: Vec<_> = topology
         .placements
@@ -258,14 +236,14 @@ fn caption(topology: &Topology) -> String {
         .map(|placement| placement.name.as_str())
         .collect();
     let downloads = match readers.as_slice() {
-        [] => "No copy serves downloads right now.".to_string(),
-        [only] => format!("Downloads come from {only}."),
-        [first, rest @ ..] => format!("Downloads try {first} first, then {}.", rest.join(", ")),
+        [] => "No replica serves downloads.".to_string(),
+        [only] => format!("Downloads: {only}."),
+        [first, rest @ ..] => format!("Downloads: {first}, then {}.", rest.join(", ")),
     };
     format!("{uploads} {downloads}")
 }
 
-/// Returns whether downloads would have nowhere to go without one copy.
+/// Returns whether removing reads from `name` leaves no serving replica.
 pub(super) fn is_last_reader(topology: &Topology, name: &str) -> bool {
     let mut others = topology
         .placements
@@ -275,7 +253,7 @@ pub(super) fn is_last_reader(topology: &Topology, name: &str) -> bool {
     topology.placement(name).is_some_and(serves_downloads) && others.next().is_none()
 }
 
-/// Returns whether another copy could take over from this one.
+/// Returns whether another complete, ready replica exists.
 pub(super) fn has_other_complete_copy(topology: &Topology, name: &str) -> bool {
     topology
         .placements
@@ -283,15 +261,12 @@ pub(super) fn has_other_complete_copy(topology: &Topology, name: &str) -> bool {
         .any(|placement| placement.name != name && is_complete_and_ready(placement))
 }
 
-/// Turns a service plan into a review, or an unmet requirement into a review
-/// that explains what has to happen first.
-///
-/// Showing the requirement on the review page keeps the draft and offers
-/// "Check again", which a plain error page can't.
+/// Converts a topology plan response into a [`Review`], mapping failed
+/// preconditions to review blockers.
 ///
 /// # Errors
 ///
-/// Returns every failure other than an unmet requirement.
+/// Returns service failures other than `FailedPrecondition`.
 pub(crate) fn planned_or_blocked(
     result: Result<pb::TopologyPlanResponse, RpcError>,
     summary: impl Into<String>,
@@ -305,82 +280,74 @@ pub(crate) fn planned_or_blocked(
     }
 }
 
-/// Rewrites the service's most common requirements in everyday words.
-///
-/// Unknown messages pass through: an unfamiliar reason is better than none.
+/// Translates common topology precondition errors into directive instructions.
 pub(crate) fn plain(message: &str) -> String {
     const PLAIN: &[(&str, &str)] = &[
         (
             "placement target version is stale",
-            "The copy changed while you reviewed this. Review the change again",
+            "Replica changed since review. Review again",
         ),
-        (
-            "Only a draining placement",
-            "This copy isn't being retired, so there's nothing to undo",
-        ),
-        (
-            "only a draining placement",
-            "This copy isn't being retired, so there's nothing to undo",
-        ),
+        ("Only a draining placement", "Replica is not draining"),
+        ("only a draining placement", "Replica is not draining"),
         (
             "write authority is not fully reconciled",
-            "The Hub is still switching where uploads go. Wait for that to finish, then try again",
+            "Primary switch in progress. Wait for completion and retry",
         ),
         (
             "an authority-owned placement",
-            "This is the main copy. Make another copy the main one first",
+            "Active primary replica. Promote another replica first",
         ),
         (
             "referenced by a direct route",
-            "A download address still points straight at this copy. Change or remove that address first",
+            "Referenced by a route. Reassign or delete that route first",
         ),
         (
             "pinned by a direct route",
-            "A download address still points straight at this copy. Change or remove that address first",
+            "Pinned by a route. Reassign or delete that route first",
         ),
         (
             "pinned by a delivery-route placement policy",
-            "A download address uses rules that include this copy. Point that address at other rules first",
+            "Pinned by a route's routing policy. Switch the route to another revision first",
         ),
         (
             "referenced by a placement policy",
-            "Download rules still include this copy. Save a new version of the rules without it first",
+            "Referenced by a routing policy. Publish a new policy revision without it first",
         ),
         (
             "object-presence inventory",
-            "The Hub still lists files in this copy. Delete its files first, then remove it",
+            "Replica still has indexed objects. Delete its files before removing it",
         ),
         (
             "active registry-publication state",
-            "A release is being published to this copy. Wait for it to finish",
+            "Publication in progress on this replica. Wait for completion",
         ),
         (
             "active direct upload sessions",
-            "Someone is uploading to this copy right now. Wait for the upload to finish",
+            "Active upload session on this replica. Wait for completion",
         ),
         (
             "object-deletion jobs",
-            "Files are still being deleted from this copy. Wait for that to finish",
+            "File deletion in progress on this replica. Wait for completion",
         ),
         (
             "has topology operations",
-            "Work on this copy hasn't finished. Check Operations, then try again",
+            "Pending operation on this replica. Check Operations and retry",
         ),
         (
             "current write revision",
-            "The Hub hasn't confirmed that it can write to this storage. Check the storage's credentials first",
+            "Storage write capability unverified. Validate write credentials under Storage",
         ),
         (
             "write credential is not valid",
-            "The Hub's credentials for this storage no longer work. Update them under Storage first",
+            "Storage write credential invalid. Update credentials under Storage",
         ),
         (
             "enabled public route requires a public surface",
-            "This address is open to everyone, but the content is private. Make the content public, or limit who can use the address",
+            "Public routes require public visibility. Change visibility or route access policy",
         ),
         (
             "move canonical audiences",
-            "Clients are still told to use this address. Choose a different published address first",
+            "Route is published for an audience. Publish another route first",
         ),
     ];
 
@@ -390,14 +357,14 @@ pub(crate) fn plain(message: &str) -> String {
         .map_or_else(|| message.to_string(), |(_, plain)| (*plain).to_string())
 }
 
-/// Suggests setting up storage when there is none to choose from.
+/// Blocker notice when no storage bindings are available.
 pub(super) fn no_storage(cx: &Cx) -> Html {
     ui::note(
         Tone::Warn,
-        "There's no storage to choose from",
+        "No storage bindings",
         html! {
-            p { "Connect a bucket or folder first, or ask its owner to share it. "
-                a href=(infrastructure_href(cx, "bindings")) { "Open storage" } }
+            p { "Add or share a storage binding before creating a replica." }
+            p { (ui::button("Open storage", &infrastructure_href(cx, "bindings"))) }
         },
     )
 }
@@ -410,14 +377,14 @@ mod tests {
     #[test]
     fn health_puts_a_persons_decision_before_what_was_observed() {
         let mut retired = copy("old", 0, "ready", "complete");
-        assert_eq!(health(&retired).label, "Up to date");
+        assert_eq!(health(&retired).label, "Ready");
         if let Some(spec) = &mut retired.spec {
             spec.desired_state = "draining".into();
         }
-        assert_eq!(health(&retired).label, "Being retired");
+        assert_eq!(health(&retired).label, "Draining");
         assert_eq!(
             health(&copy("x", 0, "ready", "partial")).label,
-            "Missing content"
+            "Incomplete"
         );
     }
 
@@ -431,7 +398,7 @@ mod tests {
             "main",
         );
         let drawing = flow(&state).into_string();
-        assert!(drawing.contains("Uploads go to main. Downloads try main first, then eu."));
+        assert!(drawing.contains("Primary: main. Downloads: main, then eu."));
         assert!(!drawing.contains("style="));
         assert!(flow(&topology(Vec::new(), "")).into_string().is_empty());
     }
@@ -457,7 +424,7 @@ mod tests {
             )),
             "remove it",
         );
-        assert!(review.is_ok_and(|review| review.blockers[0].starts_with("A download address")));
+        assert!(review.is_ok_and(|review| review.blockers[0].starts_with("Referenced by a route")));
         assert_eq!(plain("something new"), "something new");
     }
 }

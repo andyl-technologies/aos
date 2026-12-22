@@ -271,10 +271,7 @@ fn native_index_page(
 
     let body = html! {
         (context.bar(slug, "docs", &path, &kept))
-        h1 { "Configuration docs" }
-        p.lede {
-            "What you can configure in release " (release) ": the options each package accepts and the operations it provides."
-        }
+        h1 { "Docs" }
         form.catalog-filters method="get" role="search" aria-label="Search documentation" {
             input type="hidden" name="release" value=(release);
             div.catalog-search {
@@ -306,7 +303,7 @@ fn native_index_page(
             } } }
         }
         @if truncated {
-            p { "Showing the first " (ENTRY_LIMIT) " entries. Narrow the search for more specific results." }
+            p.dim { "Showing the first " (ENTRY_LIMIT) " entries. Narrow your search." }
         }
     };
     Rendered::Html(document(
@@ -320,12 +317,12 @@ fn native_index_page(
 
 fn no_entries(path: &str, release: &str, is_unfiltered: bool) -> Html {
     if is_unfiltered {
-        return ui::empty("This release has no documentation", None);
+        return ui::empty("No documentation in this release", None);
     }
     let href = format!("{path}?release={}", urlencode(release));
     ui::empty(
-        "No matching native reference entries.",
-        Some(html! { a href=(href) { "Show everything" } }),
+        "No matching entries",
+        Some(html! { a href=(href) { "Show all" } }),
     )
 }
 

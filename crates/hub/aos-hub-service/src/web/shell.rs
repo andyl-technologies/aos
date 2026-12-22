@@ -149,6 +149,9 @@ impl Document<'_> {
 /// Renders where the page sits. This is the only trail in the header, so the
 /// top-level destinations stay in the menu instead of repeating beside it.
 fn breadcrumb(crumbs: &[(String, String)]) -> Html {
+    if crumbs.is_empty() {
+        return html! {};
+    }
     html! {
         nav.crumbs aria-label="Breadcrumb" {
             ol {
@@ -292,9 +295,6 @@ pub(crate) fn management_sidebar(route: &ConsoleRoute, permissions: &[String]) -
             details open data-side-nav {
                 summary { span.hub-side-kind { (kind) } span.hub-side-name { (name) } }
                 nav aria-label=(format!("{kind} pages")) {
-                    @if let ConsoleScope::Registry { path } = &route.scope {
-                        a.hub-side-out href=(format!("/{path}")) { "View registry" }
-                    }
                     @for group in groups {
                         div.hub-side-group {
                             @if !group.is_empty() { span.hub-side-label { (group) } }

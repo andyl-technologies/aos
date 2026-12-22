@@ -11,7 +11,7 @@ use maud::{Html, html};
 
 use crate::service::RpcError;
 use crate::web::console::manage::cx::{Cx, PAGE_SIZE, collect};
-use crate::web::console::manage::form::{Choice, Field, Step};
+use crate::web::console::manage::form::{Choice, Field};
 use crate::web::console::manage::problem::{PageError, sentence};
 use crate::web::console::manage::ui::{self, Tone};
 use crate::web::console::manage::values::Values;
@@ -60,36 +60,24 @@ fn describe(binding: &pb::Binding) -> String {
         .as_ref()
         .and_then(|spec| spec.provider.as_ref())
     {
-        Some(Provider::LocalFilesystem(_)) => "Folder on the Hub's own disk",
-        Some(Provider::S3(_)) => "S3-compatible bucket",
-        Some(Provider::R2(_) | Provider::DeploymentR2(_)) => "Cloudflare R2 bucket",
+        Some(Provider::LocalFilesystem(_)) => "Local disk",
+        Some(Provider::S3(_)) => "S3",
+        Some(Provider::R2(_) | Provider::DeploymentR2(_)) => "Cloudflare R2",
         None => "Storage",
     };
     let health = match binding.health.as_ref().map(|health| health.state.as_str()) {
-        Some("valid" | "ready" | "healthy") => "working",
-        Some("invalid" | "failed" | "unhealthy" | "error") => "has a problem",
-        _ => "not checked yet",
+        Some("valid" | "ready" | "healthy") => "Ready",
+        Some("invalid" | "failed" | "unhealthy" | "error") => "Failed",
+        _ => "Unchecked",
     };
-    format!("{kind}, {health}")
+    format!("{kind} · {health}")
 }
 
-/// Builds the storage question for a new registry or cache.
-pub(super) async fn step(cx: &Cx, noun: &str) -> Result<Step, PageError> {
-    let step = Step::new("Storage");
+/// Builds the storage selector for a single-page resource creation form.
+pub(super) async fn field(cx: &Cx) -> Result<Field, PageError> {
     let bindings = available(cx, &cx.scope_key().await?).await?;
     if bindings.is_empty() || !cx.allows("placement.manage") {
-        return Ok(step
-            .field(Field::hidden("binding", ""))
-            .aside(ui::note(Tone::Quiet, "You'll add storage next", html! {
-                @if bindings.is_empty() {
-                    p { "This organization has no storage yet. You can create the " (noun) " now; it stays empty until you connect some." }
-                    @if cx.allows("binding.manage") {
-                        p { a href=(cx.page_href("storage-new")) { "Add storage first" } }
-                    }
-                } @else {
-                    p { "You don't have permission to connect storage. Ask an administrator to do that after you create the " (noun) "." }
-                }
-            })));
+        return Ok(Field::hidden("binding", ""));
     }
 
     let default = bindings
@@ -100,15 +88,10 @@ pub(super) async fn step(cx: &Cx, noun: &str) -> Result<Step, PageError> {
         .iter()
         .map(|binding| Choice::new(&binding.stable_id, name(binding)).about(describe(binding)))
         .collect();
-    choices.push(Choice::new("later", "Decide later").about(format!(
-        "The {noun} can't hold anything until you connect storage."
-    )));
-    Ok(step.field(
-        Field::cards("binding", "Where should files be stored?", choices)
-            .hint("You can add more copies in other locations at any time.")
-            .value(default)
-            .required(),
-    ))
+    choices.push(Choice::new("later", "Configure later"));
+    Ok(Field::select("binding", "Storage", choices)
+        .value(default)
+        .required())
 }
 
 /// Finds the binding the draft selects, or `None` for "decide later".
@@ -187,21 +170,21 @@ pub(super) async fn finish(
     if matches!(binding, "" | "later") {
         return ui::note(
             Tone::Warn,
-            "No storage is connected yet",
-            html! { p { "Connect storage before publishing or uploading anything." } },
+            "Storage not connected",
+            html! { p { "Connect storage before publishing or uploading." } },
         );
     }
     match attach(cx, target, prefix, binding, key).await {
         Ok(()) => ui::note(
             Tone::Good,
-            "Storage is connected",
-            html! { p { "The Hub is checking it now. When it's ready, choose it as the place that accepts new content." } },
+            "Storage connected",
+            html! { p { "Verification running. Promote it to primary once ready." } },
         ),
         Err(error) => ui::note(
             Tone::Bad,
-            "Storage couldn't be connected",
+            "Storage connection failed",
             html! {
-                p { "Everything else was created. Connect storage from its Placements page." }
+                p { "Resource created. Connect storage from Replicas." }
                 p.notice-detail { (sentence(error.message())) }
             },
         ),

@@ -1,4 +1,4 @@
-//! Plain words and pictures for addresses.
+//! Concise labels, health states, and path diagrams for delivery routes.
 
 use aos_hub_api as pb;
 use maud::Html;
@@ -12,37 +12,37 @@ use crate::web::console::manage::viz::{self, Stop};
 use pb::HubDeliveryKind;
 use pb::route_target::Target;
 
-/// Something people download: wire name, label, and explanation.
+/// One downloadable audience: wire key, label, and short tradeoff clause.
 pub(super) struct Audience {
-    /// Name used by the service.
+    /// Wire key used by the service.
     pub(super) key: &'static str,
     /// Short label.
     pub(super) label: &'static str,
-    /// What it's for.
+    /// Concise scope note.
     pub(super) about: &'static str,
 }
 
-/// Everything an address can serve.
+/// All audiences a route can serve.
 pub(super) const AUDIENCES: [Audience; 4] = [
     Audience {
         key: "nix_cache",
-        label: "Built packages",
-        about: "Nix and AOS clients download packages from here.",
+        label: "Packages",
+        about: "Nix and AOS binary cache.",
     },
     Audience {
         key: "git",
-        label: "Registry data",
-        about: "Clients fetch the package index with Git.",
+        label: "Git index",
+        about: "Registry catalog over Git.",
     },
     Audience {
         key: "web",
-        label: "Web pages",
-        about: "People browse packages and documentation.",
+        label: "Web",
+        about: "Browser package catalog and docs.",
     },
     Audience {
         key: "oci",
-        label: "Container images",
-        about: "Docker, Podman, and Kubernetes pull images.",
+        label: "Containers",
+        about: "OCI image pulls.",
     },
 ];
 
@@ -51,12 +51,12 @@ pub(super) fn audience_label(key: &str) -> &'static str {
     AUDIENCES
         .iter()
         .find(|audience| audience.key == key)
-        .map_or("Other downloads", |audience| audience.label)
+        .map_or("Other", |audience| audience.label)
 }
 
-/// Returns what a cache or registry can serve, in display order.
+/// Returns audiences a cache or registry can serve, in display order.
 ///
-/// Container images come only from registries, straight from the Hub.
+/// Container images are served only by registries directly from the Hub.
 pub(super) fn audiences(
     is_cache: bool,
     through_hub: bool,
@@ -68,14 +68,14 @@ pub(super) fn audiences(
     })
 }
 
-/// Offers what an address can serve.
+/// Builds checkbox choices for audiences a route can serve.
 pub(super) fn audience_choices(is_cache: bool, through_hub: bool) -> Vec<Choice> {
     audiences(is_cache, through_hub)
         .map(|audience| Choice::new(audience.key, audience.label).about(audience.about))
         .collect()
 }
 
-/// Returns the wire names of everything an address serves.
+/// Returns wire keys enabled on a route.
 pub(super) fn served(capabilities: Option<&pb::RouteCapabilities>) -> Vec<&'static str> {
     let Some(capabilities) = capabilities else {
         return Vec::new();
@@ -91,7 +91,7 @@ pub(super) fn served(capabilities: Option<&pb::RouteCapabilities>) -> Vec<&'stat
     .collect()
 }
 
-/// Builds capabilities from wire names.
+/// Builds route capabilities from wire keys.
 pub(super) fn capabilities(served: &[String]) -> pb::RouteCapabilities {
     let has = |key: &str| served.iter().any(|value| value == key);
     pb::RouteCapabilities {
@@ -102,8 +102,7 @@ pub(super) fn capabilities(served: &[String]) -> pb::RouteCapabilities {
     }
 }
 
-/// Joins the labels of wire names in display order, such as "Built packages,
-/// Web pages".
+/// Joins audience labels in display order.
 pub(super) fn labels<S: AsRef<str>>(served: &[S]) -> String {
     AUDIENCES
         .iter()
@@ -113,21 +112,21 @@ pub(super) fn labels<S: AsRef<str>>(served: &[S]) -> String {
         .join(", ")
 }
 
-/// How an address is doing.
+/// Observed health of a route.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) struct Health {
-    /// Color and icon.
+    /// Badge tone.
     pub(super) tone: Tone,
-    /// Short label.
+    /// Canonical status label.
     pub(super) label: &'static str,
-    /// The reported problem, if any.
+    /// Reported error detail, if any.
     pub(super) error: String,
 }
 
-/// Summarizes an address.
+/// Summarizes a route's health.
 ///
-/// A result for an older configuration says nothing about the current one, so
-/// it counts as still being checked.
+/// An observation from an older configuration generation or digest does not
+/// certify the current settings and counts as checking.
 pub(super) fn health(route: &pb::Route) -> Health {
     let said = |tone, label, error: &str| Health {
         tone,
@@ -135,54 +134,48 @@ pub(super) fn health(route: &pb::Route) -> Health {
         error: error.to_string(),
     };
     if !is_enabled(route) {
-        return said(Tone::Quiet, "Turned off", "");
+        return said(Tone::Quiet, "Disabled", "");
     }
     let Some(observation) = route.observation.as_ref().filter(|observation| {
         observation.configuration_generation == route.configuration_generation
             && observation.configuration_digest == route.configuration_digest
     }) else {
-        return said(Tone::Busy, "Being checked", "");
+        return said(Tone::Busy, "Checking", "");
     };
     match observation.state.as_str() {
-        "healthy" => said(Tone::Good, "Working", ""),
-        "" | "unknown" | "pending" | "probing" => {
-            said(Tone::Busy, "Being checked", &observation.error)
-        }
-        "degraded" => said(Tone::Warn, "Having problems", &observation.error),
-        _ => said(Tone::Bad, "Not working", &observation.error),
+        "healthy" => said(Tone::Good, "Ready", ""),
+        "" | "unknown" | "pending" | "probing" => said(Tone::Busy, "Checking", &observation.error),
+        "degraded" => said(Tone::Warn, "Degraded", &observation.error),
+        _ => said(Tone::Bad, "Failed", &observation.error),
     }
 }
 
-/// Says who sends the bytes for an address and from where.
+/// Summarizes how a route serves content.
 pub(super) fn source(route: &pb::Route) -> String {
     let hub = |delivery: i32, from: String| {
         if delivery == HubDeliveryKind::Redirect as i32 {
-            format!("The Hub sends people on to {from}")
+            format!("Hub redirect → {from}")
         } else {
-            format!("The Hub serves {from}")
+            format!("Hub proxy → {from}")
         }
     };
     match target(route) {
         Some(Target::HubPlacement(target)) => hub(
             target.delivery_kind,
-            format!("the copy {}", target.placement_name),
+            format!("replica {}", target.placement_name),
         ),
         Some(Target::HubPolicyRevision(target)) => hub(
             target.delivery_kind,
-            format!(
-                "copies chosen by {} (version {})",
-                target.policy_name, target.revision
-            ),
+            format!("policy {} (v{})", target.policy_name, target.revision),
         ),
-        Some(Target::DirectGatewayPlacement(target)) => format!(
-            "The provider serves the copy {} directly",
-            target.placement_name
-        ),
-        None => "Nothing yet".to_string(),
+        Some(Target::DirectGatewayPlacement(target)) => {
+            format!("Gateway → replica {}", target.placement_name)
+        }
+        None => "Unconfigured".to_string(),
     }
 }
 
-/// Draws how a request to an address reaches stored content.
+/// Draws the request path from endpoint to storage.
 pub(super) fn route_path(
     topology: &Topology,
     infrastructure: &Infrastructure,
@@ -190,7 +183,7 @@ pub(super) fn route_path(
 ) -> Html {
     let health = health(route);
     let mut stops = vec![Stop::new(
-        "Request to",
+        "Endpoint",
         host_of(&route.canonical_rendered_url),
         {
             route
@@ -208,52 +201,52 @@ pub(super) fn route_path(
         Some(Target::HubPolicyRevision(target)) => {
             stops.push(hub_stop(target.delivery_kind, health.tone));
             stops.push(Stop::new(
-                "Download rules",
+                "Routing policy",
                 target.policy_name.clone(),
                 Tone::Good,
             ));
         }
         Some(Target::DirectGatewayPlacement(target)) => {
-            let working = infrastructure
+            let ready = infrastructure
                 .gateway(&target.gateway_id)
                 .is_none_or(|gateway| gateway.reconciliation_state == "ready");
             stops.push(Stop::new(
-                "Served by",
-                "CDN or provider",
-                if working { health.tone } else { Tone::Warn },
+                "Gateway",
+                "CDN / provider",
+                if ready { health.tone } else { Tone::Warn },
             ));
             stops.extend(copy_stops(topology, &target.placement_name));
         }
-        None => stops.push(Stop::missing("Copy")),
+        None => stops.push(Stop::missing("Replica")),
     }
-    viz::path("How a download travels", &stops)
+    viz::path("Route path", &stops)
 }
 
-/// Draws the last two stops: a copy and the storage it's in.
+/// Draws the final two stops: replica and storage binding.
 pub(super) fn copy_stops(topology: &Topology, name: &str) -> Vec<Stop> {
-    let Some(copy) = topology.placement(name) else {
-        return vec![Stop::missing("Copy")];
+    let Some(replica) = topology.placement(name) else {
+        return vec![Stop::missing("Replica")];
     };
-    let state = copy
+    let state = replica
         .observation
         .as_ref()
         .map_or("", |observation| observation.state.as_str());
     vec![
-        Stop::new("Copy", copy.name.clone(), Tone::of(state)),
-        Stop::new("Storage", copy.binding_name.clone(), Tone::Quiet),
+        Stop::new("Replica", replica.name.clone(), Tone::of(state)),
+        Stop::new("Storage", replica.binding_name.clone(), Tone::Quiet),
     ]
 }
 
-/// Draws the Hub's part in answering a request.
+/// Draws the Hub stop in a route path.
 pub(super) fn hub_stop(delivery: i32, tone: Tone) -> Stop {
     if delivery == HubDeliveryKind::Redirect as i32 {
-        Stop::new("Redirected by", "the Hub", tone)
+        Stop::new("Redirect", "Hub", tone)
     } else {
-        Stop::new("Served by", "the Hub", tone)
+        Stop::new("Proxy", "Hub", tone)
     }
 }
 
-/// Returns an endpoint's health as a color.
+/// Returns an endpoint's health tone.
 pub(super) fn endpoint_tone(endpoint: &pb::Endpoint) -> Tone {
     if is_endpoint_ready(endpoint) {
         Tone::Good
@@ -262,32 +255,32 @@ pub(super) fn endpoint_tone(endpoint: &pb::Endpoint) -> Tone {
     }
 }
 
-/// Returns the host of an address, for places too small for all of it.
-pub(super) fn host_of(address: &str) -> String {
-    url::Url::parse(address)
+/// Extracts the hostname from a URL for compact display.
+pub(super) fn host_of(url: &str) -> String {
+    url::Url::parse(url)
         .ok()
         .and_then(|url| url.host_str().map(str::to_string))
-        .unwrap_or_else(|| address.to_string())
+        .unwrap_or_else(|| url.to_string())
 }
 
 #[cfg(test)]
 pub(super) mod fixtures {
-    //! Addresses for tests of the delivery pages.
+    //! Routes for tests of delivery pages.
 
     use super::*;
 
-    /// Builds an enabled, healthy address that the Hub serves from one copy.
-    pub(crate) fn route(id: &str, address: &str, copy: &str) -> pb::Route {
+    /// Builds an enabled, ready route proxied by the Hub to one replica.
+    pub(crate) fn route(id: &str, url: &str, replica: &str) -> pb::Route {
         pb::Route {
             stable_id: id.into(),
-            canonical_rendered_url: address.into(),
+            canonical_rendered_url: url.into(),
             configuration_generation: 1,
             spec: Some(pb::RouteSpec {
                 enabled: true,
                 capabilities: Some(capabilities(&["nix_cache".into()])),
                 target: Some(pb::RouteTarget {
                     target: Some(Target::HubPlacement(pb::HubPlacementTarget {
-                        placement_name: copy.into(),
+                        placement_name: replica.into(),
                         delivery_kind: HubDeliveryKind::Proxy as i32,
                     })),
                 }),
@@ -310,13 +303,13 @@ mod tests {
     #[test]
     fn results_for_an_older_configuration_do_not_count() {
         let mut route = fixtures::route("r", "https://a.example", "main");
-        assert_eq!(health(&route).label, "Working");
+        assert_eq!(health(&route).label, "Ready");
         route.configuration_generation = 2;
-        assert_eq!(health(&route).label, "Being checked");
+        assert_eq!(health(&route).label, "Checking");
         if let Some(spec) = &mut route.spec {
             spec.enabled = false;
         }
-        assert_eq!(health(&route).label, "Turned off");
+        assert_eq!(health(&route).label, "Disabled");
     }
 
     #[test]

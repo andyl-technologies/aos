@@ -9,7 +9,7 @@ use crate::web::console::manage::action::{
     Action, Change, Confirmed, Meta, Receipt, Review, Risk, confirm,
 };
 use crate::web::console::manage::cx::{Cx, PAGE_SIZE, collect, with_query};
-use crate::web::console::manage::form::{Errors, Field, Form, Rule};
+use crate::web::console::manage::form::{Errors, Field, Form, Rule, Step};
 use crate::web::console::manage::pages::organization::places::Places;
 use crate::web::console::manage::problem::{ActionError, PageError};
 use crate::web::console::manage::ui::{self, Tone};
@@ -55,9 +55,8 @@ pub(super) async fn section(cx: &Cx, places: &Places) -> Result<Html, PageError>
             let mut row = described(places, invitation);
             row.push(html! { (ui::time(invitation.expires_at)) });
             row.push(html! {
-                a href=(cx.action_href_with("invitation-cancel", &[("id", &invitation.invitation_id.to_string())])) {
-                    "Cancel" span.sr-only { " the invitation for " (invitation.email) }
-                }
+                a href=(cx.action_href_with("invitation-cancel", &[("id", &invitation.invitation_id.to_string())]))
+                    aria-label=(format!("Cancel invitation for {}", invitation.email)) { "Cancel" }
             });
             row
         })
@@ -74,7 +73,7 @@ pub(super) async fn section(cx: &Cx, places: &Places) -> Result<Html, PageError>
         .collect();
 
     Ok(ui::section(
-        "Open invitations",
+        "Invitations",
         html! {
             (ui::table(
                 "Open invitations",
@@ -86,7 +85,7 @@ pub(super) async fn section(cx: &Cx, places: &Places) -> Result<Html, PageError>
                 details.technical {
                     summary { "Past invitations (" (past.len()) ")" }
                     (ui::table("Past invitations", &["Email", "Role", "Outcome"], &past_rows, html! {}))
-                    @if past.len() > shown { p.dim { "Showing the latest " (shown) "." } }
+                    @if past.len() > shown { p.dim { "Showing latest " (shown) "." } }
                 }
             }
         },
@@ -96,7 +95,7 @@ pub(super) async fn section(cx: &Cx, places: &Places) -> Result<Html, PageError>
 fn described(places: &Places, invitation: &pb::Invitation) -> Vec<Html> {
     vec![
         html! { (invitation.email) },
-        html! { (roles::label(&invitation.role)) small { "On " (places.describe(&invitation.scope)) } },
+        html! { (roles::label(&invitation.role)) small { (places.describe(&invitation.scope)) } },
     ]
 }
 
@@ -124,22 +123,27 @@ impl Action for CreateInvitation {
 
     async fn form(&self, cx: &Cx, _values: &Values) -> Result<Form, PageError> {
         let places = Places::load(cx).await?;
-        Ok(Form::new("Invite someone", cx.page_href("members"))
-            .field(
-                Field::text("email", "Email address")
-                    .hint("They have to sign in with this address to accept.")
-                    .placeholder("name@example.com")
-                    .required()
-                    .rule(Rule::Email),
-            )
-            .field(places.field())
-            .field(roles::field(cx, ""))
-            .field(
-                Field::duration("lifetime", "Link works for")
-                    .hint("Up to 30 days. A short time limits the damage if the link ends up with someone else.")
-                    .base_units(DEFAULT_LIFETIME)
-                    .required(),
-            ))
+        Ok(Form::new("Invite member", cx.page_href("members")).step(
+            Step::new("")
+                .aside(
+                    html! { p.hint { "Generates an invite URL to share manually. Not emailed." } },
+                )
+                .field(
+                    Field::text("email", "Email")
+                        .hint("Recipient must sign in with this exact email.")
+                        .placeholder("name@example.com")
+                        .required()
+                        .rule(Rule::Email),
+                )
+                .field(places.field())
+                .field(roles::field(cx, ""))
+                .field(
+                    Field::duration("lifetime", "Expiration")
+                        .hint("Max 30 days.")
+                        .base_units(DEFAULT_LIFETIME)
+                        .required(),
+                ),
+        ))
     }
 
     async fn check(&self, cx: &Cx, values: &Values) -> Result<Errors, PageError> {
@@ -147,7 +151,7 @@ impl Action for CreateInvitation {
         if let Some(lifetime) = values.quantity("lifetime")
             && !(1..=LONGEST_LIFETIME).contains(&lifetime)
         {
-            errors.insert("lifetime".into(), "Choose up to 30 days.".into());
+            errors.insert("lifetime".into(), "Max 30 days.".into());
         }
 
         let places = Places::load(cx).await?;
@@ -155,7 +159,7 @@ impl Action for CreateInvitation {
         if values.get("role") == "owner" && place.key != places.organization_key() {
             errors.insert(
                 "role".into(),
-                "Someone can own only the whole organization. Choose another role, or the whole organization.".into(),
+                "Owner applies only to the full organization. Choose another role or scope.".into(),
             );
         }
 
@@ -171,8 +175,7 @@ impl Action for CreateInvitation {
         if waiting {
             errors.insert(
                 "email".into(),
-                "They already have an open invitation for this. Cancel it first to make a new link."
-                    .into(),
+                "Open invitation already exists for this scope. Cancel it first.".into(),
             );
             return Ok(errors);
         }
@@ -182,8 +185,8 @@ impl Action for CreateInvitation {
                 errors.insert(
                     "email".into(),
                     format!(
-                        "They already have the {} role here. Change it from the members list.",
-                        roles::label(&member.role).to_lowercase()
+                        "Already holds {}. Change it from Members.",
+                        roles::label(&member.role)
                     ),
                 );
             }
@@ -197,9 +200,9 @@ impl Action for CreateInvitation {
         let places = Places::load(cx).await?;
         let (email, role) = (values.get("email"), values.get("role"));
         let place = places.selected(values.get("scope"))?;
-        let lifetime = values.quantity("lifetime").ok_or_else(|| {
-            ActionError::field("lifetime", "Enter how long the link should work.")
-        })?;
+        let lifetime = values
+            .quantity("lifetime")
+            .ok_or_else(|| ActionError::field("lifetime", "Enter an expiration duration."))?;
         let response = cx
             .svc
             .plan_create_invitation(
@@ -216,18 +219,16 @@ impl Action for CreateInvitation {
             )
             .await?;
         let mut review = Review::planned(response, format!("invite {email}."))?
+            .change(Change::add("Email", email))
             .change(Change::add("Role", roles::label(role)))
-            .change(Change::add("Applies to", places.describe(&place.key)))
-            .change(Change::add("Link works for", ui::duration(lifetime)))
-            .consequence(roles::about(role))
-            .consequence(format!(
-                "Only someone who signs in as {email} can use the link, and only once."
-            ))
+            .change(Change::add("Scope", places.describe(&place.key)))
+            .change(Change::add("Expiration", ui::duration(lifetime)))
+            .consequence("Generates an invite URL to share manually. Not emailed.")
+            .consequence(format!("Single-use for {email}."))
             .confirm("Create invitation");
         if role == "owner" {
-            review = review.warning(
-                "Owners can remove you, change how everyone signs in, and delete the organization.",
-            );
+            review = review
+                .warning("Owners can remove other owners, edit SSO, and delete this organization.");
         }
         Ok(review)
     }
@@ -251,15 +252,14 @@ impl Action for CreateInvitation {
             .map_or(0, |invitation| invitation.expires_at);
         Ok(
             Receipt::done("Invitation created", cx.page_href("members")).page(html! {
-                (ui::note(Tone::Warn, "Send this link now", html! {
-                    p { "It's shown only once. If you lose it, cancel the invitation and create another." }
+                (ui::note(Tone::Warn, "Copy invite URL now", html! {
+                    p { "Shown once upon creation. If lost, cancel and create another invitation." }
                 }))
                 div.secret-once { (ui::copyable(&link)) }
                 (ui::facts(&[
-                    ("For", html! { (values.get("email")) }),
+                    ("Email", html! { (values.get("email")) }),
                     ("Expires", ui::time(expires)),
                 ]))
-                p { "Send it in a private message. They sign in, or create an account, and then accept." }
             }),
         )
     }
@@ -301,13 +301,25 @@ impl Action for CancelInvitation {
 
     async fn form(&self, cx: &Cx, values: &Values) -> Result<Form, PageError> {
         let invitation = load(cx, values).await?;
-        Ok(Form::new("Cancel an invitation", cx.page_href("members"))
-            .field(Field::hidden("id", invitation.invitation_id.to_string()))
-            .field(Field::hidden("version", invitation.resource_version)))
+        let places = Places::load(cx).await?;
+        Ok(
+            Form::new("Cancel invitation", cx.page_href("members")).step(
+                Step::new("")
+                    .aside(ui::facts(&[
+                        ("Email", html! { (invitation.email) }),
+                        ("Role", html! { (roles::label(&invitation.role)) }),
+                        ("Scope", html! { (places.describe(&invitation.scope)) }),
+                    ]))
+                    .field(Field::hidden("id", invitation.invitation_id.to_string()))
+                    .field(Field::hidden("version", invitation.resource_version)),
+            ),
+        )
     }
 
     async fn plan(&self, cx: &Cx, values: &Values, key: &str) -> Result<Review, ActionError> {
         let invitation = load(cx, values).await?;
+        let places = Places::load(cx).await?;
+        let scope = places.describe(&invitation.scope);
         let response = cx
             .svc
             .plan_cancel_invitation(
@@ -322,10 +334,12 @@ impl Action for CancelInvitation {
             .await?;
         Ok(Review::planned(
             response,
-            format!("cancel the invitation for {}.", invitation.email),
+            format!("cancel invitation for {} in {scope}.", invitation.email),
         )?
-        .consequence("The link stops working immediately.")
-        .consequence("You can invite them again at any time, with a new link.")
+        .change(Change::remove("Email", &invitation.email))
+        .change(Change::remove("Role", roles::label(&invitation.role)))
+        .change(Change::remove("Scope", scope))
+        .consequence("Invite URL stops working immediately.")
         .confirm("Cancel invitation"))
     }
 

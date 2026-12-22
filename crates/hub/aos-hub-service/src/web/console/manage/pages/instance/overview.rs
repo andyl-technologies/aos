@@ -29,99 +29,100 @@ struct Finding {
     action: (String, String),
 }
 
-/// What one area found, plus how many resources it has.
-type Checked = Result<(usize, Vec<Finding>), RpcError>;
+/// What one area found.
+type Checked = Result<Vec<Finding>, RpcError>;
 
-/// Renders attention items, settings at a glance, and shared infrastructure.
+/// Renders attention items, settings, and maintenance.
 pub(super) async fn page(cx: &Cx) -> Result<Page, PageError> {
-    let current = settings::load(cx).await?;
+    let (first_wave, second_wave) = futures_util::future::join(
+        futures_util::future::join4(
+            settings::load(cx),
+            bindings(cx),
+            routes::instance_domains(cx),
+            routes::instance_endpoints(cx),
+        ),
+        futures_util::future::join5(
+            gateways(cx),
+            container_routes(cx),
+            operations(cx),
+            registries(cx),
+            administrators(cx),
+        ),
+    )
+    .await;
+    let (current, bindings_res, domains_res, endpoints_res) = first_wave;
+    let (gateways_res, routes_res, operations_res, registries_res, admins_res) = second_wave;
+    let current = current?;
     let settings = &current.values;
 
-    let areas = [
-        ("bindings", "Storage", "storage", bindings(cx).await),
-        ("domains", "Domains", "domains", domains(cx).await),
-        (
-            "network policies",
-            "Network policies",
-            "boundaries",
-            policies(cx).await,
-        ),
-        ("endpoints", "Endpoints", "endpoints", endpoints(cx).await),
-        ("gateways", "Gateways", "gateways", gateways(cx).await),
-        (
-            "container routes",
-            "Container routes",
-            "container-routes",
-            container_routes(cx).await,
-        ),
-    ];
-    let other = [
-        ("background work", operations(cx).await),
-        ("registries", registries(cx).await),
-        ("administrators", administrators(cx).await),
+    let domain_hosts = domains_res.as_deref().ok().map(routes::hostnames);
+    let domains_checked = domains_res.map(|list| domain_findings(cx, list));
+    let endpoints_checked = match (endpoints_res, domain_hosts.as_ref()) {
+        (Ok(list), Some(hosts)) => Ok(endpoint_findings(cx, list, hosts)),
+        (Ok(list), None) => Ok(endpoint_findings(
+            cx,
+            list,
+            &std::collections::BTreeMap::new(),
+        )),
+        (Err(error), _) => Err(error),
+    };
+
+    let checks = [
+        ("storage", bindings_res),
+        ("domains", domains_checked),
+        ("endpoints", endpoints_checked),
+        ("gateways", gateways_res),
+        ("container routes", routes_res),
+        ("operations", operations_res),
+        ("registries", registries_res),
+        ("administrators", admins_res),
     ];
 
     let mut findings = Vec::new();
     let mut unchecked = Vec::new();
-    let mut inventory = Vec::new();
-    for (noun, label, page, checked) in areas {
+    for (noun, checked) in checks {
         match checked {
-            Ok((count, found)) => {
-                findings.extend(found);
-                inventory.push((label, page, Some(count)));
-            }
-            Err(_) => {
-                unchecked.push(noun);
-                inventory.push((label, page, None));
-            }
-        }
-    }
-    for (noun, checked) in other {
-        match checked {
-            Ok((_, found)) => findings.extend(found),
+            Ok(found) => findings.extend(found),
             Err(_) => unchecked.push(noun),
         }
     }
     if settings.signup_policy == "open" && settings.signup_domains.is_empty() {
         findings.push(Finding {
             tone: Tone::Warn,
-            title: "Anyone can sign up".into(),
-            about: "Any email address can create an organization. Limit it to domains you trust, unless this is a public Hub.".into(),
-            action: ("Review sign-up".into(), cx.action_href("signup-policy")),
+            title: "Open sign-up".into(),
+            about: "Open sign-up enabled. Restrict email domains or require invites.".into(),
+            action: ("Restrict sign-up".into(), cx.action_href("signup-policy")),
         });
     }
-    // Failures first; order within a severity follows the areas above.
+    // Failures first; order within a severity follows the checks above.
     findings.sort_by_key(|finding| finding.tone != Tone::Bad);
 
     let title = if settings.site_title.is_empty() {
-        "Instance settings"
+        "Instance"
     } else {
         &settings.site_title
     };
     let body = html! {
         (attention(&findings, &unchecked))
-        (ui::section("Settings at a glance", ui::facts(&[
-            ("Who can join", html! { a href=(cx.page_href("identity")) { (identity::policy_label(&settings.signup_policy)) } }),
-            ("Passwords", html! { a href=(cx.page_href("identity")) { @if settings.password_login { "Allowed" } @else { "Turned off" } } }),
-            ("Cache list for signed-out visitors", html! { a href=(cx.page_href("resource-defaults")) { @if settings.caches_public { "Shown" } @else { "Hidden" } } }),
-            ("Crawling, for new registries", html! { a href=(cx.page_href("resource-defaults")) { (defaults::policy_label(&settings.default_crawl_policy)) } }),
-            ("Announcement", html! { a href=(cx.page_href("branding")) { @if settings.announcement.is_empty() { "None" } @else { "Showing" } } }),
+        (ui::section("Settings", ui::facts(&[
+            ("Sign-up", html! { a href=(cx.page_href("identity")) { (identity::policy_label(&settings.signup_policy)) } }),
+            ("Password sign-in", html! { a href=(cx.page_href("identity")) { @if settings.password_login { "Enabled" } @else { "Disabled" } } }),
+            ("Default crawl policy", html! { a href=(cx.page_href("resource-defaults")) { (defaults::policy_label(&settings.default_crawl_policy)) } }),
+            ("Announcement", html! { a href=(cx.page_href("branding")) { @if settings.announcement.is_empty() { "None" } @else { "Active" } } }),
         ])))
-        (infrastructure(cx, &inventory))
         (ui::section_with("Maintenance",
-            ui::button_secondary("Run maintenance now", &cx.action_href("maintenance-run")),
-            html! { p { a href=(cx.page_href("operations")) { "See background work" } } }))
+            ui::button("Run maintenance", &cx.action_href("maintenance-run")),
+            html! { p { a href=(cx.page_href("operations")) { "View operations" } } }))
         details.technical {
             summary { "Technical details" }
             p { "Settings version " code { (current.version) } }
         }
     };
-    let lead = if settings.tagline.is_empty() {
-        "Settings and shared infrastructure for everyone who uses this Hub."
-    } else {
-        &settings.tagline
-    };
-    Ok(Page::new(title, body).lead(lead))
+    let mut page = Page::new(title, body);
+    if !settings.tagline.is_empty() {
+        page = page.lead(&settings.tagline);
+    }
+    Ok(page)
 }
 
 fn attention(findings: &[Finding], unchecked: &[&str]) -> Html {
@@ -129,13 +130,13 @@ fn attention(findings: &[Finding], unchecked: &[&str]) -> Html {
         "Needs attention",
         html! {
             @if findings.is_empty() && unchecked.is_empty() {
-                p { (ui::badge(Tone::Good, "All clear")) " Nothing needs your attention." }
+                p { (ui::badge(Tone::Good, "All clear")) }
             }
             @if !findings.is_empty() {
                 ul {
                     @for finding in findings {
                         li {
-                            (ui::badge(finding.tone, if finding.tone == Tone::Bad { "Problem" } else { "Worth a look" }))
+                            (ui::badge(finding.tone, if finding.tone == Tone::Bad { "Problem" } else { "Warning" }))
                             " " strong { (finding.title) }
                             p { (finding.about) " " a href=(finding.action.1) { (finding.action.0) } }
                         }
@@ -143,41 +144,10 @@ fn attention(findings: &[Finding], unchecked: &[&str]) -> Html {
                 }
             }
             @if !unchecked.is_empty() {
-                p { (ui::badge(Tone::Warn, "Not checked")) " Couldn't check " (unchecked.join(", ")) ". Reload the page to try again." }
+                p { (ui::badge(Tone::Warn, "Unchecked")) " Couldn't check " (unchecked.join(", ")) ". Reload to retry." }
             }
         },
     )
-}
-
-fn infrastructure(cx: &Cx, inventory: &[(&str, &str, Option<usize>)]) -> Html {
-    let rows: Vec<Vec<Html>> = inventory
-        .iter()
-        .map(|(label, page, count)| {
-            vec![
-                html! { a href=(cx.page_href(page)) { (label) } },
-                html! { (infrastructure_about(page)) },
-                html! { @match count { Some(count) => (count), None => span.dim { "Unknown" } } },
-            ]
-        })
-        .collect();
-    ui::section(
-        "Shared infrastructure",
-        html! {
-            (ui::table("Shared infrastructure", &["Part", "What it is", "Set up"], &rows, html! {}))
-            p { a href=(cx.page_href("defaults")) { "Choose which of these new registries and caches use" } }
-        },
-    )
-}
-
-fn infrastructure_about(page: &str) -> &'static str {
-    match page {
-        "storage" => "Where files are kept.",
-        "domains" => "Web addresses you own.",
-        "boundaries" => "Which networks may connect.",
-        "endpoints" => "Where the Hub answers requests.",
-        "gateways" => "Direct paths from storage to an endpoint.",
-        _ => "One address for container images from every registry.",
-    }
 }
 
 /// Builds findings for resources whose recorded state is a failure.
@@ -219,20 +189,14 @@ async fn bindings(cx: &Cx) -> Checked {
             .map(|page| (page.bindings, page.next_page_token))
     })
     .await?;
-    let count = bindings.len();
     let href = cx.page_href("storage");
-    if count == 0 {
-        return Ok((
-            0,
-            vec![Finding {
-                tone: Tone::Warn,
-                title: "No shared storage yet".into(),
-                about:
-                    "Organizations need their own storage until you connect some for them to share."
-                        .into(),
-                action: ("Connect storage".into(), cx.page_href("storage-new")),
-            }],
-        ));
+    if bindings.is_empty() {
+        return Ok(vec![Finding {
+            tone: Tone::Warn,
+            title: "No shared storage".into(),
+            about: "Organizations require their own storage until shared storage is added.".into(),
+            action: ("Add storage".into(), cx.page_href("storage-new")),
+        }]);
     }
     let items = bindings
         .into_iter()
@@ -242,13 +206,11 @@ async fn bindings(cx: &Cx) -> Checked {
             (name, health.state, health.error)
         })
         .collect();
-    let advice = "The Hub couldn't use this storage when it last checked.";
-    Ok((count, failing(items, "storage", advice, &href)))
+    let advice = "Last storage check failed.";
+    Ok(failing(items, "storage", advice, &href))
 }
 
-async fn domains(cx: &Cx) -> Checked {
-    let domains = routes::instance_domains(cx).await?;
-    let count = domains.len();
+fn domain_findings(cx: &Cx, domains: Vec<pb::Domain>) -> Vec<Finding> {
     let href = cx.page_href("domains");
     let mut findings = Vec::new();
     for domain in domains {
@@ -265,49 +227,30 @@ async fn domains(cx: &Cx) -> Checked {
             observed.error,
         )];
         let advice = if dns {
-            "Its DNS records don't point here yet."
+            "DNS records do not point to this Hub."
         } else {
-            "Its certificate isn't working, so browsers and tools will refuse to connect."
+            "TLS certificate check failed."
         };
         findings.extend(failing(items, "domains", advice, &href));
     }
-    Ok((count, findings))
+    findings
 }
 
-async fn policies(cx: &Cx) -> Checked {
-    let policies = collect(|page_token| async move {
-        cx.svc
-            .list_network_policies(
-                cx.auth(),
-                pb::ListTopologyResourcesRequest {
-                    owner_scope_key: INSTANCE.into(),
-                    page_size: PAGE_SIZE,
-                    page_token,
-                    include_granted: false,
-                },
-            )
-            .await
-            .map(|page| (page.network_policies, page.next_page_token))
-    })
-    .await?;
-    Ok((policies.len(), Vec::new()))
-}
-
-async fn endpoints(cx: &Cx) -> Checked {
-    let endpoints = routes::instance_endpoints(cx).await?;
-    let count = endpoints.len();
-    let hosts = routes::hostnames(&routes::instance_domains(cx).await?);
+fn endpoint_findings(
+    cx: &Cx,
+    endpoints: Vec<pb::Endpoint>,
+    hosts: &std::collections::BTreeMap<String, String>,
+) -> Vec<Finding> {
     let items = endpoints
         .into_iter()
         .map(|endpoint| {
-            let name = routes::endpoint_address(&endpoint, &hosts);
+            let name = routes::endpoint_address(&endpoint, hosts);
             let observed = endpoint.observed.unwrap_or_default();
             (name, observed.state, observed.error)
         })
         .collect();
-    let advice = "The Hub couldn't reach this address when it last checked.";
-    let findings = failing(items, "endpoints", advice, &cx.page_href("endpoints"));
-    Ok((count, findings))
+    let advice = "Last endpoint health check failed.";
+    failing(items, "endpoints", advice, &cx.page_href("endpoints"))
 }
 
 async fn gateways(cx: &Cx) -> Checked {
@@ -326,21 +269,24 @@ async fn gateways(cx: &Cx) -> Checked {
             .map(|page| (page.gateways, page.next_page_token))
     })
     .await?;
-    let count = gateways.len();
     let items = gateways
         .into_iter()
         .filter(|gateway| gateway.enabled)
         .map(|gateway| {
             (
-                "A gateway".to_string(),
+                "Gateway".to_string(),
                 gateway.reconciliation_state,
                 gateway.reconciliation_error,
             )
         })
         .collect();
-    let advice = "Its latest configuration isn't in effect.";
-    let findings = failing(items, "gateways", advice, &cx.page_href("gateways"));
-    Ok((count, findings))
+    let advice = "Gateway configuration failed to reconcile.";
+    Ok(failing(
+        items,
+        "gateways",
+        advice,
+        &cx.page_href("gateways"),
+    ))
 }
 
 async fn container_routes(cx: &Cx) -> Checked {
@@ -350,18 +296,15 @@ async fn container_routes(cx: &Cx) -> Checked {
         .filter(|route| routes::is_enabled(route) && !route.ready)
         .map(|route| Finding {
             tone: Tone::Warn,
-            title: format!("{} isn't ready for containers", routes::host(route)),
-            about: "Its endpoint hasn't passed its latest check, so image pulls may fail.".into(),
-            action: (
-                "Open container routes".into(),
-                cx.page_href("container-routes"),
-            ),
+            title: format!("{} not ready", routes::host(route)),
+            about: "Endpoint check failed; container pulls may fail.".into(),
+            action: ("View routes".into(), cx.page_href("container-routes")),
         })
         .collect();
-    Ok((routes.len(), findings))
+    Ok(findings)
 }
 
-/// Reports failed background work, without counting past the first page.
+/// Reports failed operations, without counting past the first page.
 async fn operations(cx: &Cx) -> Checked {
     let response = cx
         .svc
@@ -378,23 +321,20 @@ async fn operations(cx: &Cx) -> Checked {
         .await?;
     let count = response.operations.len();
     if count == 0 {
-        return Ok((0, Vec::new()));
+        return Ok(Vec::new());
     }
     let amount = match (count, response.next_page_token.is_empty()) {
-        (1, true) => "One background task failed".to_string(),
-        (count, true) => format!("{count} background tasks failed"),
-        (count, false) => format!("More than {count} background tasks failed"),
+        (1, true) => "1 failed operation".to_string(),
+        (count, true) => format!("{count} failed operations"),
+        (count, false) => format!("{count}+ failed operations"),
     };
     let href = format!("{}?state=failed", cx.page_href("operations"));
-    Ok((
-        count,
-        vec![Finding {
-            tone: Tone::Bad,
-            title: amount,
-            about: "See what went wrong, and try again once it's fixed.".into(),
-            action: ("See failed work".into(), href),
-        }],
-    ))
+    Ok(vec![Finding {
+        tone: Tone::Bad,
+        title: amount,
+        about: "Inspect failures and retry after resolving.".into(),
+        action: ("View operations".into(), href),
+    }])
 }
 
 async fn registries(cx: &Cx) -> Checked {
@@ -404,15 +344,15 @@ async fn registries(cx: &Cx) -> Checked {
         .filter(|registry| registry.index_state == "failed")
         .map(|registry| Finding {
             tone: Tone::Bad,
-            title: format!("{} couldn't read its latest publication", registry.slug),
-            about: "Visitors still see the last version that worked.".into(),
+            title: format!("{} index failed", registry.slug),
+            about: "Visitors see the last valid catalog.".into(),
             action: (
                 "Open registry".into(),
                 format!("/{}/-/settings", registry.slug),
             ),
         })
         .collect();
-    Ok((registries.len(), findings))
+    Ok(findings)
 }
 
 async fn administrators(cx: &Cx) -> Checked {
@@ -420,17 +360,17 @@ async fn administrators(cx: &Cx) -> Checked {
     let findings = if owners == 1 {
         vec![Finding {
             tone: Tone::Warn,
-            title: "Only one person can administer this Hub".into(),
-            about: "If they lose access to their account, nobody can manage it.".into(),
+            title: "Single owner".into(),
+            about: "Single owner. Add a second to prevent lockout.".into(),
             action: (
-                "Add a second owner".into(),
+                "Add owner".into(),
                 cx.action_href_with("access-grant", &[("role", "owner")]),
             ),
         }]
     } else {
         Vec::new()
     };
-    Ok((owners, findings))
+    Ok(findings)
 }
 
 #[cfg(test)]

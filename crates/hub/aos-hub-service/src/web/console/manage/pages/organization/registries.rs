@@ -11,7 +11,7 @@ use crate::web::console::manage::action::{
     Action, Change, Confirmed, Meta, Receipt, Review, Risk, confirm,
 };
 use crate::web::console::manage::cx::{Cx, with_query};
-use crate::web::console::manage::form::{Choice, Errors, Field, Form, Step};
+use crate::web::console::manage::form::{Errors, Field, Form};
 use crate::web::console::manage::problem::{ActionError, PageError};
 use crate::web::console::manage::ui::{self, Tone};
 use crate::web::console::manage::values::Values;
@@ -25,7 +25,6 @@ pub(super) async fn page(cx: &Cx) -> Result<Page, PageError> {
         .iter()
         .map(|registry| {
             vec![
-                // Addresses are unique, while published names often repeat.
                 html! {
                     a href=(shared::registry_href(&registry.slug, "overview")) { (registry.slug) }
                     @if !registry.description.is_empty() { small { (registry.description) } }
@@ -33,29 +32,14 @@ pub(super) async fn page(cx: &Cx) -> Result<Page, PageError> {
                 html! { (visibility_label(&registry.visibility)) },
                 catalog_status(registry),
                 html! { (ui::time(registry.indexed_at)) },
-                html! {
-                    @if can_create && registry.last_indexed_commit.is_empty() {
-                        a href=(with_query(&cx.page_href("setup"), &[("registry", &registry.slug)])) {
-                            "Continue setup" span.sr-only { " of " (registry.slug) }
-                        }
-                    } @else {
-                        a href=(format!("/{}", registry.slug)) { "Browse" span.sr-only { " " (registry.slug) } }
-                    }
-                },
             ]
         })
         .collect();
     let table = ui::table(
         "Registries",
-        &[
-            "Registry",
-            "Visible to",
-            "Status",
-            "Last updated",
-            "Actions",
-        ],
+        &["Registry", "Visibility", "Status", "Updated"],
         &rows,
-        ui::empty("No registries yet", can_create.then(|| create.clone())),
+        ui::empty("No registries", can_create.then(|| create.clone())),
     );
     Ok(Page::new(
         "Registries",
@@ -66,28 +50,22 @@ pub(super) async fn page(cx: &Cx) -> Result<Page, PageError> {
 
 fn catalog_status(registry: &pb::Registry) -> maud::Html {
     if registry.last_indexed_commit.is_empty() && registry.index_state != "failed" {
-        ui::badge(Tone::Quiet, "Nothing published")
+        ui::badge(Tone::Quiet, "Empty")
     } else {
         match registry.index_state.as_str() {
-            "fresh" => ui::badge(Tone::Good, "Up to date"),
+            "fresh" => ui::badge(Tone::Good, "Ready"),
             "indexing" => ui::badge(Tone::Busy, "Updating"),
-            "stale" => ui::badge(Tone::Warn, "Out of date"),
-            "failed" => ui::badge(Tone::Bad, "Couldn't be read"),
+            "stale" => ui::badge(Tone::Warn, "Stale"),
+            "failed" => ui::badge(Tone::Bad, "Failed"),
             other => ui::status(other),
         }
     }
 }
 
-/// Explains registry creation at its bookmarkable address.
+/// Bookmarkable entry page for registry creation.
 pub(super) fn start(cx: &Cx) -> Page {
     shared::start_page(
-        "Create a registry",
-        "A registry is where you publish packages and releases, and where machines get their updates.",
-        &[
-            "Decide on a short name. It becomes a permanent part of the registry's address.",
-            "Have the public signing key you publish with at hand, or add it afterwards.",
-            "Know where files should be stored, or decide that later too.",
-        ],
+        "Create registry",
         "Create registry",
         &cx.action_href("registry-create"),
     )
@@ -111,7 +89,7 @@ pub(super) async fn name_conflict(cx: &Cx, slug: &str) -> Result<Option<String>,
         .any(|registry| registry.slug == slug)
     {
         return Ok(Some(format!(
-            "There's already a registry at {slug}. Choose another name."
+            "Registry {slug} already exists. Choose another slug."
         )));
     }
     if shared::caches(cx, &cx.scope_key().await?)
@@ -120,7 +98,7 @@ pub(super) async fn name_conflict(cx: &Cx, slug: &str) -> Result<Option<String>,
         .any(|cache| cache.slug == slug)
     {
         return Ok(Some(format!(
-            "A cache already uses {slug}. Registries and caches can't share a name."
+            "Cache {slug} already exists. Registries and caches share a namespace."
         )));
     }
     if shared::projects(cx, cx.org_slug()?)
@@ -132,7 +110,7 @@ pub(super) async fn name_conflict(cx: &Cx, slug: &str) -> Result<Option<String>,
         })
     {
         return Ok(Some(format!(
-            "A project already uses {slug}. Choose another name."
+            "Project {slug} already exists. Choose another slug."
         )));
     }
     Ok(None)
@@ -144,19 +122,17 @@ fn key_problem(lines: &[String]) -> Option<String> {
     for (index, line) in lines.iter().enumerate() {
         let line_number = index + 1;
         if line.contains("PRIVATE KEY") {
-            return Some(
-                "That's a private key. Never share it. Paste the public key instead.".to_string(),
-            );
+            return Some("Public key only. Never paste a private key or .secret file.".to_string());
         }
         if !line.contains(":Ed25519:")
             || aos_registry_format::sshsig::trusted_key_ed25519(line).is_err()
         {
             return Some(format!(
-                "Line {line_number} isn't a public signing key. It should look like tools:Ed25519:AAAA…"
+                "Line {line_number}: invalid key. Expected <name>:Ed25519:<base64>."
             ));
         }
         if !seen.insert(line) {
-            return Some(format!("Line {line_number} repeats a key. Remove it."));
+            return Some(format!("Line {line_number}: duplicate key. Remove it."));
         }
     }
     None
@@ -178,51 +154,22 @@ impl Action for CreateRegistry {
 
     async fn form(&self, cx: &Cx, _values: &Values) -> Result<Form, PageError> {
         let organization = cx.org_slug()?;
-        Ok(Form::new("Create a registry", cx.page_href("registries"))
-            .step(
-                Step::new("Name")
-                    .field(
-                        Field::text("name", "Name")
-                            .hint(format!("Becomes the address, like {organization}/tools. Lowercase, and permanent."))
-                            .placeholder("tools")
-                            .required(),
-                    )
-                    .field(
-                        projects::location_field(cx, "project", "Project")
-                            .await?
-                            .hint("Optional. A project groups registries so you can manage access to them together."),
-                    ),
+        Ok(Form::new("Create registry", cx.page_href("registries"))
+            .field(
+                Field::text("name", "Slug")
+                    .hint(format!("Lowercase slug under {organization}/. Permanent."))
+                    .placeholder("tools")
+                    .required(),
             )
-            .step(
-                Step::new("Visibility")
-                    .field(visibility_field("registry")),
-            )
-            .step(
-                Step::new("Signing key")
-                    .field(
-                        Field::cards(
-                            "signing",
-                            "Do you have a public signing key?",
-                            vec![
-                                Choice::new("later", "Add one later")
-                                    .about("You can create the registry now. Publishing won't work until a key is trusted."),
-                                Choice::new("now", "Yes, I'll paste it")
-                                    .about("Use the public half only. The private key never leaves your machine."),
-                            ],
-                        )
-                        .value("later")
-                        .required(),
-                    )
-                    .field(
-                        Field::code("trust_keys", "Public keys", 4)
-                            .hint("One per line, in the form tools:Ed25519:AAAA…")
-                            .help("Create a key pair with “apr keys generate initial --registry tools”, using your registry's name. It prints the public key in this form. Add a second key now if you want a spare for recovery.")
-                            .placeholder("tools:Ed25519:AAAA…")
-                            .required()
-                            .when("signing", &["now"]),
-                    ),
-            )
-            .step(storage::step(cx, "registry").await?))
+            .field(projects::location_field(cx, "project", "Project").await?)
+            .field(visibility_field("registry"))
+            .field(storage::field(cx).await?)
+            .field(
+                Field::code("trust_keys", "Signing keys", 3)
+                    .hint("One per line: <name>:Ed25519:<base64>. Public keys only.")
+                    .help("Generate with `apr keys generate initial --registry <slug>`. Leave blank to add later.")
+                    .placeholder("tools:Ed25519:AAAA…"),
+            ))
     }
 
     async fn check(&self, cx: &Cx, values: &Values) -> Result<Errors, PageError> {
@@ -237,8 +184,9 @@ impl Action for CreateRegistry {
                 errors.insert("name".to_string(), message);
             }
         }
-        if values.get("signing") == "now"
-            && let Some(problem) = key_problem(&values.lines("trust_keys"))
+        let keys = pinned_keys(values);
+        if !keys.is_empty()
+            && let Some(problem) = key_problem(&keys)
         {
             errors.insert("trust_keys".to_string(), problem);
         }
@@ -269,20 +217,20 @@ impl Action for CreateRegistry {
                 shared::taken(
                     error,
                     "name",
-                    format!("{slug} is already in use. Choose another name."),
+                    format!("{slug} is already in use. Choose another slug."),
                 )
             })?;
 
-        let mut review = Review::planned(response, format!("create the registry {slug}."))?
-            .change(Change::add("Address", &slug))
+        let mut review = Review::planned(response, format!("create registry {slug}."))?
+            .change(Change::add("Slug", &slug))
             .change(Change::add(
-                "Visible to",
+                "Visibility",
                 visibility_label(values.get("visibility")),
             ))
             .change(Change::add(
-                "Trusted signing keys",
+                "Signing keys",
                 if keys.is_empty() {
-                    "None yet".to_string()
+                    "None".to_string()
                 } else {
                     keys.join("\n")
                 },
@@ -291,22 +239,16 @@ impl Action for CreateRegistry {
                 "Storage",
                 binding
                     .as_ref()
-                    .map_or("Decide later", |binding| storage::name(binding)),
+                    .map_or("Configure later", |binding| storage::name(binding)),
             ))
-            .consequence("The address is permanent.")
+            .consequence("Slug is permanent.")
             .confirm("Create registry");
-        // The service's own warning speaks of placements and authorities; the
-        // consequence below says the same thing in terms of what to do next.
         review.warnings.clear();
-        review = review.consequence(
-            "You can publish after its storage has been checked. The setup checklist takes you through what's left.",
-        );
         if keys.is_empty() {
-            review = review
-                .consequence("Releases are refused until you trust at least one signing key.");
+            review = review.consequence("Publishing is blocked until a signing key is trusted.");
         }
         if values.get("visibility") == "public" {
-            review = review.consequence("Everyone can see that this registry exists right away.");
+            review = review.consequence("Public releases cannot be recalled once downloaded.");
         }
         Ok(review)
     }
@@ -334,25 +276,22 @@ impl Action for CreateRegistry {
         let setup = with_query(&cx.page_href("setup"), &[("registry", &registry.slug)]);
         Ok(
             Receipt::done("Registry created", cx.page_href("registries"))
-                .page(html! {
-                    (storage)
-                    p { "The setup checklist shows what's left before you can publish to " code { (registry.slug) } "." }
-                })
+                .page(html! { (storage) })
                 .link("Continue setup", setup)
                 .link(
-                    "Open registry settings",
+                    "Open settings",
                     shared::registry_href(&registry.slug, "overview"),
                 ),
         )
     }
 }
 
-/// Returns the keys to trust, ignoring text left in a hidden field.
+/// Returns the keys to trust, ignoring text left behind a legacy opt-out value.
 fn pinned_keys(values: &Values) -> Vec<String> {
-    if values.get("signing") == "now" {
-        values.lines("trust_keys")
-    } else {
+    if values.get("signing") == "later" {
         Vec::new()
+    } else {
+        values.lines("trust_keys")
     }
 }
 

@@ -31,12 +31,19 @@ impl Places {
     /// Loads the organization's projects, registries, and caches.
     pub(in super::super) async fn load(cx: &Cx) -> Result<Self, PageError> {
         let organization = cx.organization().await?;
+        let (projects, registries, caches) = futures_util::future::join3(
+            shared::projects(cx, &organization.slug),
+            shared::registries(cx, &organization.slug),
+            shared::caches(cx, &organization.authorization_scope_key),
+        )
+        .await;
+        let (projects, registries, caches) = (projects?, registries?, caches?);
         let mut places = vec![Place {
             key: organization.authorization_scope_key.clone(),
             name: organization.slug.clone(),
             kind: "Whole organization",
         }];
-        for project in shared::projects(cx, &organization.slug).await? {
+        for project in projects {
             places.push(if project.path.is_empty() {
                 Place {
                     key: project.authorization_scope_key,
@@ -51,14 +58,14 @@ impl Places {
                 }
             });
         }
-        for registry in shared::registries(cx, &organization.slug).await? {
+        for registry in registries {
             places.push(Place {
                 key: registry.authorization_scope_key,
                 name: registry.slug,
                 kind: "Registry",
             });
         }
-        for cache in shared::caches(cx, &organization.authorization_scope_key).await? {
+        for cache in caches {
             places.push(Place {
                 key: cache.authorization_scope_key,
                 name: cache.slug,
@@ -107,9 +114,9 @@ impl Places {
             .offered()
             .map(|place| Choice::new(&place.key, &place.name).about(place.kind))
             .collect();
-        Field::select("scope", "Where does it apply?", choices)
-            .hint("A role on the whole organization also applies to everything inside it.")
-            .help("Choose one registry or cache to give access to nothing else. A project covers the registries directly inside it.")
+        Field::select("scope", "Scope", choices)
+            .hint("Organization roles apply to all child projects, registries, and caches.")
+            .help("Project roles apply to direct child registries only, not subprojects.")
             .value(self.organization_key())
             .required()
     }
@@ -119,7 +126,7 @@ impl Places {
         html! {
             @if self.0.len() > 1 {
                 form.toolbar method="get" action=(cx.here_with(&[])) {
-                    label for="member-scope" { "Show access to" }
+                    label for="member-scope" { "Scope" }
                     select #member-scope.input name="scope" {
                         @for place in self.offered() {
                             option value=(place.key) selected[place.key == selected] {

@@ -16,9 +16,8 @@ use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD};
 use sha2::{Digest as _, Sha256};
 
-const PRIVATE: &str = "This is a private key. Remove it, and paste the public half instead. If it has been anywhere but the machine that signs, replace it: anyone who has it can sign as you.";
-const UNRECOGNIZED: &str =
-    "This isn't an Ed25519 public key. Paste the whole line from your public key file.";
+const PRIVATE: &str = "This is a private key. Paste the public key only; rotate if exposed.";
+const UNRECOGNIZED: &str = "Invalid Ed25519 public key. Paste the complete public key line.";
 
 /// One valid public key, in the forms the service stores.
 #[derive(Clone, Debug, Eq, PartialEq)]

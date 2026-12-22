@@ -25,9 +25,9 @@ const PREVIEWED: u32 = 10;
 /// Filter values and their labels.
 const RUN_STATES: &[(&str, &str)] = &[
     ("", "All"),
-    ("planned", "Previews"),
+    ("planned", "Preview"),
     ("applying", "Running"),
-    ("complete", "Finished"),
+    ("complete", "Completed"),
     ("failed", "Failed"),
 ];
 
@@ -35,12 +35,12 @@ const RUN_STATES: &[(&str, &str)] = &[
 pub(super) async fn overview(cx: &Cx) -> Result<Html, PageError> {
     let configure = cx.allows("registry.configure");
     if !cx.svc.container_rollout.garbage_collection {
-        return Ok(unavailable("Cleaning up container images"));
+        return Ok(unavailable("Container cleanup"));
     }
     let runs = runs(cx).await?;
     Ok(html! {
         (ui::section_with("Cleanup", html! {
-            @if configure { (ui::button("Preview a cleanup", &cx.action_href("container-cleanup"))) }
+            @if configure { (ui::button("Preview cleanup", &cx.action_href("container-cleanup"))) }
         }, runs))
         @if configure {
             (strays::section(cx).await?)
@@ -75,8 +75,8 @@ async fn runs(cx: &Cx) -> Result<Html, PageError> {
             let (tone, label) = state_label(run);
             vec![
                 html! {
-                    a href=(run_href(cx, &run.run_id)) { "Cleanup from " (ui::time(run.created_at)) }
-                    @if run.retire_registry { small { "Removes every image" } }
+                    a href=(run_href(cx, &run.run_id)) { (ui::time(run.created_at)) }
+                    @if run.retire_registry { small { "Retire all" } }
                 },
                 ui::badge(tone, label),
                 html! { (count(run.candidate_object_count, "file", "files")) small { (size(run.reclaimable_byte_size)) } },
@@ -87,9 +87,9 @@ async fn runs(cx: &Cx) -> Result<Html, PageError> {
         .collect();
     let table = ui::table(
         "Cleanups",
-        &["Cleanup", "Status", "To delete", "Deleted", "Finished"],
+        &["Run", "Status", "Candidates", "Deleted", "Finished"],
         &rows,
-        ui::empty("No cleanups yet", None),
+        ui::empty("No cleanups", None),
     );
     let active = newest && response.runs.iter().any(|run| run.state == "applying");
     Ok(html! {
@@ -105,12 +105,12 @@ async fn runs(cx: &Cx) -> Result<Html, PageError> {
 
 fn state_label(run: &pb::ContainerGcRun) -> (Tone, &str) {
     match run.state.as_str() {
-        "planned" if run.blockers.is_empty() => (Tone::Quiet, "Preview, not started"),
-        "planned" => (Tone::Warn, "Preview, can't start"),
-        "applying" => (Tone::Busy, "Deleting files"),
-        "complete" => (Tone::Good, "Finished"),
+        "planned" if run.blockers.is_empty() => (Tone::Quiet, "Preview"),
+        "planned" => (Tone::Warn, "Blocked"),
+        "applying" => (Tone::Busy, "Running"),
+        "complete" => (Tone::Good, "Completed"),
         // The service uses one state for discarded and expired previews.
-        "aborted" => (Tone::Quiet, "Not started, discarded or expired"),
+        "aborted" => (Tone::Quiet, "Discarded"),
         "failed" => (Tone::Bad, "Failed"),
         other => (Tone::Quiet, other),
     }
@@ -122,12 +122,12 @@ fn balance(run: &pb::ContainerGcRun) -> Html {
         .inventory_byte_size
         .saturating_sub(run.reclaimable_byte_size);
     viz::proportion(
-        "How the stored image data divides",
+        "Storage split",
         &[
-            (Share::Keep, "Kept", kept, size(kept)),
+            (Share::Keep, "Retained", kept, size(kept)),
             (
                 Share::Delete,
-                "Deleted",
+                "Reclaimable",
                 run.reclaimable_byte_size,
                 size(run.reclaimable_byte_size),
             ),
@@ -139,27 +139,29 @@ fn balance(run: &pb::ContainerGcRun) -> Html {
 fn explain(blocker: &pb::ContainerGcBlocker) -> String {
     match blocker.kind.as_str() {
         "pending_projection_reconciliation" | "missing_runnable_projection" => {
-            "The Hub is still processing a signed release. Wait a few minutes, then preview again."
-                .into()
+            "Signed release projection pending. Wait and preview again.".into()
         }
         "oci_route_enabled" => {
-            "Images can still be pulled from this registry. Turn off container access and any container address that serves it, then preview again.".into()
+            "Container access or OCI route active. Disable both, then preview again.".into()
         }
-        "missing_placement_inventory" | "incomplete_placement_inventory"
-        | "stale_provider_inventory" | "provider_inventory_incarnation_missing" => {
-            "The Hub doesn't have a recent, complete list of the files in a storage location. Run an inventory on the storage page, then preview again.".into()
+        "missing_placement_inventory"
+        | "incomplete_placement_inventory"
+        | "stale_provider_inventory"
+        | "provider_inventory_incarnation_missing" => {
+            "Storage inventory missing or stale. Run an inventory on Storage, then preview again."
+                .into()
         }
         "conditional_delete_unsupported" => {
-            "A storage location can't guarantee that the Hub deletes only the exact file it checked. Check its credentials and capabilities on the storage page.".into()
+            "Storage replica lacks conditional delete support. Verify binding capabilities.".into()
         }
         "pending_unreferenced_reconciliation" => {
-            "The Hub is still finding out which files aren't used. Preview again to continue.".into()
+            "Unreferenced file reconciliation pending. Preview again shortly.".into()
         }
         "stale_root_identity" | "missing_descriptor_target" | "incomplete_descriptor_graph" => {
-            "An image is missing some of its parts, so the Hub can't tell what's safe to delete. Push that image again, or delete its tag.".into()
+            "Incomplete image descriptor graph. Re-push image or delete its tag.".into()
         }
         "provider_inventory_conflict" | "catalog_identity_conflict" => {
-            "A stored file isn't what the Hub expects. Someone may have changed the storage directly. Check the storage location before cleaning up.".into()
+            "Storage object mismatch; external modification detected. Inspect Storage first.".into()
         }
         _ => sentence(&blocker.detail),
     }
@@ -172,10 +174,10 @@ fn obstacles(blockers: &[pb::ContainerGcBlocker]) -> Html {
     reasons.dedup();
     html! {
         @if !reasons.is_empty() {
-            (ui::note(Tone::Warn, "This cleanup can't start", html! {
+            (ui::note(Tone::Warn, "Cleanup blocked", html! {
                 ul { @for reason in &reasons { li { (reason) } } }
                 details.technical {
-                    summary { "Exact reports" }
+                    summary { "Raw blockers" }
                     ul { @for blocker in blockers { li { (sentence(&blocker.detail)) @if !blocker.digest.is_empty() { " " (ui::hash(&blocker.digest)) } } } }
                 }
             }))
@@ -213,45 +215,40 @@ pub(super) async fn detail(cx: &Cx) -> Result<Page, PageError> {
         (balance(&run))
         (ui::facts(&[
             ("Status", ui::badge(tone, label)),
-            ("Stored now", html! { (count(run.inventory_object_count, "file", "files")) ", " (size(run.inventory_byte_size)) }),
-            ("Still used", html! { (count(run.reachable_object_count, "file", "files")) }),
-            ("To delete", html! { (count(run.candidate_object_count, "file", "files")) ", " (size(run.reclaimable_byte_size)) }),
-            ("Deleted so far", html! { (count(run.deleted_object_count, "file", "files")) ", " (size(run.deleted_byte_size)) }),
+            ("Scope", html! { @if run.retire_registry { "Retire all" } @else { "Unused only" } }),
+            ("Stored", html! { (count(run.inventory_object_count, "file", "files")) ", " (size(run.inventory_byte_size)) }),
+            ("Reachable", html! { (count(run.reachable_object_count, "file", "files")) }),
+            ("Candidates", html! { (count(run.candidate_object_count, "file", "files")) ", " (size(run.reclaimable_byte_size)) }),
+            ("Deleted", html! { (count(run.deleted_object_count, "file", "files")) ", " (size(run.deleted_byte_size)) }),
             ("Previewed", ui::time(run.created_at)),
             ("Started", ui::time(run.started_at)),
             ("Finished", ui::time(run.finished_at)),
         ]))
-        @if !run.failure.is_empty() { (ui::note(Tone::Bad, "What went wrong", html! { p { (sentence(&run.failure)) } })) }
+        @if !run.failure.is_empty() { (ui::note(Tone::Bad, "Cleanup failed", html! { p { (sentence(&run.failure)) } })) }
     };
     let body = html! {
         p { a href=(view_href(cx, "cleanup")) { "All cleanups" } }
         (ui::section("Progress", ui::live("cleanup-status", run.state == "applying", status)))
         (obstacles(&blockers))
-        (ui::section("Files to delete", candidates(cx, id).await?))
-        (ui::section("Deletions by storage location", deletions(cx, id).await?))
+        (ui::section("Candidates", candidates(cx, id).await?))
+        (ui::section("Storage deletions", deletions(cx, id).await?))
         details.technical {
             summary { "Technical details" }
             (ui::facts(&[
-                ("Cleanup ID", html! { code { (run.run_id) } }),
-                ("What was in use", ui::hash(&run.root_set_digest)),
-                ("Storage inventory", ui::hash(&run.placement_inventory_digest)),
-                ("Storage layout", ui::hash(&run.topology_digest)),
+                ("Run ID", html! { code { (run.run_id) } }),
+                ("Root set", ui::hash(&run.root_set_digest)),
+                ("Inventory", ui::hash(&run.placement_inventory_digest)),
+                ("Topology", ui::hash(&run.topology_digest)),
             ]))
         }
     };
-    Ok(Page::new("Cleanup", body)
-        .lead(if run.retire_registry {
-            "This cleanup removes every image, so the registry can be deleted."
-        } else {
-            "Tagged images and signed releases aren't touched."
-        })
-        .action_if(
-            run.state == "planned" && cx.allows("registry.configure"),
-            ui::button_secondary(
-                "Discard preview",
-                &cx.action_href_with("container-cleanup-discard", &[("run", id)]),
-            ),
-        ))
+    Ok(Page::new("Cleanup", body).action_if(
+        run.state == "planned" && cx.allows("registry.configure"),
+        ui::button_secondary(
+            "Discard preview",
+            &cx.action_href_with("container-cleanup-discard", &[("run", id)]),
+        ),
+    ))
 }
 
 async fn blockers(cx: &Cx, run: &str) -> Result<Vec<pb::ContainerGcBlocker>, PageError> {
@@ -321,25 +318,25 @@ fn candidate_table(candidates: &[pb::ContainerGcCandidate]) -> Html {
         })
         .collect();
     ui::table(
-        "Files to delete",
-        &["File", "Repository", "Size", "Status", "Unused since"],
+        "Candidates",
+        &["Digest", "Repositories", "Size", "Status", "Eligible"],
         &rows,
-        html! { p.dim { "There's nothing to delete." } },
+        html! { p.dim { "No candidates." } },
     )
 }
 
 /// Names the role of a stored file from its media type.
 fn part_name(media_type: &str) -> &'static str {
     if media_type.contains("index") || media_type.contains("manifest.list") {
-        "Image for several machines"
+        "Image index"
     } else if media_type.contains("manifest") {
-        "Image description"
+        "Manifest"
     } else if media_type.contains("config") {
-        "Image settings"
+        "Config"
     } else if media_type.contains("layer") || media_type.contains("tar") {
-        "Image layer"
+        "Layer"
     } else {
-        "Image data"
+        "Blob"
     }
 }
 
@@ -383,7 +380,7 @@ async fn deletions(cx: &Cx, run: &str) -> Result<Html, PageError> {
                         a href=(cx.action_href_with("container-cleanup-retry", &[
                             ("run", run), ("deletion", &action.action_id), ("version", &action.resource_version),
                             ("location", &action.placement_name),
-                        ])) { "Try again" }
+                        ])) { "Retry" }
                     }
                 },
             ]
@@ -391,19 +388,19 @@ async fn deletions(cx: &Cx, run: &str) -> Result<Html, PageError> {
         .collect();
     Ok(html! {
         nav.local-nav aria-label="Filter deletions" {
-            @for (value, label) in [("", "All"), ("pending", "Waiting"), ("confirmed_absent", "Deleted"), ("failed", "Failed")] {
+            @for (value, label) in [("", "All"), ("pending", "Pending"), ("confirmed_absent", "Deleted"), ("failed", "Failed")] {
                 a href=(cx.here_with(&[("run", run), ("deletions", value)])) aria-current=[(value == state).then_some("page")] { (label) }
             }
         }
-        (ui::table("Deletions", &["File", "Storage location", "Status", "Tries", "Actions"], &rows, html! { p.dim { "No deletions to show." } }))
+        (ui::table("Storage deletions", &["Digest", "Replica", "Status", "Attempts", "Actions"], &rows, html! { p.dim { "No deletions." } }))
         (ui::pager(first.as_deref(), next.as_deref()))
     })
 }
 
 fn deletion_label(state: &str) -> (Tone, &str) {
     match state {
-        "pending" => (Tone::Quiet, "Waiting"),
-        "claimed" => (Tone::Busy, "Being deleted"),
+        "pending" => (Tone::Quiet, "Pending"),
+        "claimed" => (Tone::Busy, "Running"),
         "confirmed_absent" => (Tone::Good, "Deleted"),
         "failed" => (Tone::Bad, "Failed"),
         other => (Tone::Quiet, other),
@@ -415,17 +412,17 @@ fn deletion_details(action: &pb::ContainerGcPlacementAction) -> Html {
         .expected_provider_version
         .as_deref()
         .filter(|version| !version.is_empty())
-        .unwrap_or("Not recorded");
+        .unwrap_or("Unset");
     html! {
         details.technical {
-            summary { "Exact file" }
+            summary { "Details" }
             (ui::facts(&[
-                ("Path", html! { code { (action.object_key) } }),
+                ("Key", html! { code { (action.object_key) } }),
                 ("ETag", html! { code { (action.expected_strong_etag) } }),
-                ("Object version", html! { code { (version) } }),
-                ("Storage settings revision", html! { (action.binding_write_revision) }),
+                ("Version", html! { code { (version) } }),
+                ("Binding revision", html! { (action.binding_write_revision) }),
                 ("Credential generation", html! { (action.delete_credential_generation) }),
-                ("Confirmed deleted", ui::time(action.confirmed_at)),
+                ("Confirmed", ui::time(action.confirmed_at)),
             ]))
         }
     }
@@ -448,14 +445,14 @@ impl Action for StartCleanup {
     async fn form(&self, cx: &Cx, _values: &Values) -> Result<Form, PageError> {
         let choices = vec![
             Choice::new("unused", "Unused images")
-                .about("Deletes images that nothing uses and whose waiting period is over. This is the usual choice."),
-            Choice::new("everything", "Every image, to delete the registry")
-                .about("Deletes all images, including tagged and released ones. Choose this only as a step toward deleting the whole registry."),
+                .about("Deletes unreferenced images past grace period."),
+            Choice::new("everything", "Retire all images")
+                .about("Deletes all images, including tagged and released. Required before registry deletion."),
         ];
-        Ok(Form::new("Preview a cleanup", view_href(cx, "cleanup"))
-            .submit("Show preview")
+        Ok(Form::new("Preview cleanup", view_href(cx, "cleanup"))
+            .submit("Preview")
             .field(
-                Field::cards("scope", "What should it delete?", choices)
+                Field::cards("scope", "Scope", choices)
                     .value("unused")
                     .required(),
             ))
@@ -486,9 +483,9 @@ impl Action for StartCleanup {
         let preview = list_candidates(cx, &run.run_id, PREVIEWED, "").await?;
 
         let summary = if everything {
-            "delete every container image in this registry."
+            "delete all container images in this registry."
         } else {
-            "delete container images that nothing uses."
+            "delete unreferenced container images."
         };
         let mut review = Review::planned(
             pb::TopologyPlanResponse {
@@ -497,45 +494,44 @@ impl Action for StartCleanup {
             summary,
         )?
         .change(Change::remove(
-            "Files",
+            "Candidates",
             count(run.candidate_object_count, "file", "files"),
         ))
         .change(Change::remove(
-            "Space you get back",
+            "Reclaimable",
             size(run.reclaimable_byte_size),
         ))
         .illustration(html! {
             (balance(&run))
             @if !preview.candidates.is_empty() {
                 (candidate_table(&preview.candidates))
-                p { a href=(run_href(cx, &run.run_id)) { "See every file in this preview" } }
+                p { a href=(run_href(cx, &run.run_id)) { "View all candidates" } }
             }
             (obstacles(&response.blockers))
         })
-        .consequence("Deleted images can't be restored. You'd have to push or publish them again.");
+        .consequence("Irreversible. Deleted images must be re-pushed or republished.");
         // Obstacles are explained above, in words, with what to do.
         review.warnings.clear();
 
         review = if everything {
             review
-                .consequence("Every tag stops working, including those of signed releases.")
-                .confirm("Delete every image")
+                .consequence("Breaks all tags, including signed release tags.")
+                .confirm("Delete all images")
                 .type_to_confirm(registry)
         } else {
             review
                 .consequence(format!(
-                    "Tagged images, signed releases, and running uploads are kept. So are images that lost their last tag less than {} ago.",
+                    "Retains tagged images, signed releases, active uploads, and untagged images under {}.",
                     ui::duration(super::seconds(policy.untagged_grace_period_secs))
                 ))
-                .confirm("Delete unused images")
+                .confirm("Delete unused")
         };
         if !response.blockers.is_empty() {
-            review = review.blocker("The Hub can't yet prove which files are safe to delete. See the list below for what to do.");
+            review = review.blocker("Cleanup blocked. Resolve items listed below first.");
         } else if run.state != "planned" {
-            review =
-                review.blocker("This preview was already used or has expired. Start a new one.");
+            review = review.blocker("Preview already applied or expired. Start a new preview.");
         } else if run.candidate_object_count == 0 && !everything {
-            review = review.blocker("There's nothing to delete. Every stored image is still in use or in its waiting period.");
+            review = review.blocker("No eligible candidates to delete.");
         }
         Ok(review)
     }
@@ -578,22 +574,19 @@ impl Action for CancelCleanup {
             .await?
             .run
             .ok_or(PageError::NotFound)?;
-        Ok(
-            Form::new("Discard this preview?", run_href(cx, &run.run_id))
-                .submit("Discard preview")
-                .field(Field::hidden("run", run.run_id))
-                .field(Field::hidden("version", run.resource_version)),
-        )
+        Ok(Form::new("Discard preview", run_href(cx, &run.run_id))
+            .submit("Discard preview")
+            .field(Field::hidden("run", run.run_id))
+            .field(Field::hidden("version", run.resource_version)))
     }
 
     async fn plan(&self, cx: &Cx, values: &Values, _key: &str) -> Result<Review, ActionError> {
         let run = load(cx, values.get("run")).await?.run.unwrap_or_default();
-        let review = Review::direct("discard this cleanup preview.").confirm("Discard preview");
+        let review = Review::direct("discard cleanup preview.").confirm("Discard preview");
         Ok(if run.state == "planned" {
             review
         } else {
-            review
-                .blocker("This cleanup has already started or finished, so it can't be discarded.")
+            review.blocker("Cleanup already started or finished.")
         })
     }
 
@@ -636,18 +629,16 @@ impl Action for RetryDeletion {
         if values.get("deletion").is_empty() {
             return Err(PageError::NotFound);
         }
-        Ok(
-            Form::new("Try this deletion again?", run_href(cx, values.get("run")))
-                .submit("Try again")
-                .field(Field::hidden("run", values.get("run")))
-                .field(Field::hidden("deletion", values.get("deletion")))
-                .field(Field::hidden("version", values.get("version")))
-                .field(Field::hidden("location", values.get("location"))),
-        )
+        Ok(Form::new("Retry deletion", run_href(cx, values.get("run")))
+            .submit("Retry")
+            .field(Field::hidden("run", values.get("run")))
+            .field(Field::hidden("deletion", values.get("deletion")))
+            .field(Field::hidden("version", values.get("version")))
+            .field(Field::hidden("location", values.get("location"))))
     }
 
     async fn plan(&self, _cx: &Cx, _values: &Values, _key: &str) -> Result<Review, ActionError> {
-        Ok(Review::direct("try this deletion again.").confirm("Try again"))
+        Ok(Review::direct("retry storage deletion.").confirm("Retry"))
     }
 
     async fn apply(
@@ -669,7 +660,7 @@ impl Action for RetryDeletion {
             )
             .await?;
         Ok(Receipt::done(
-            "The Hub will try again",
+            "Deletion queued",
             run_href(cx, values.get("run")),
         ))
     }
@@ -709,12 +700,12 @@ mod tests {
     fn stored_parts_are_named_by_role() {
         assert_eq!(
             part_name("application/vnd.oci.image.index.v1+json"),
-            "Image for several machines"
+            "Image index"
         );
         assert_eq!(
             part_name("application/vnd.oci.image.layer.v1.tar+gzip"),
-            "Image layer"
+            "Layer"
         );
-        assert_eq!(part_name(""), "Image data");
+        assert_eq!(part_name(""), "Blob");
     }
 }

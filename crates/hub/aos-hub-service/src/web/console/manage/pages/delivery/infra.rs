@@ -1,9 +1,7 @@
-//! Shared delivery infrastructure that addresses are built from.
+//! Shared delivery infrastructure available to routes.
 //!
-//! An address combines an endpoint (a hostname and how it's reached), often a
-//! gateway (a provider's connection to storage), and a stored copy. Each is
-//! optional to see, so missing access leaves a list empty instead of failing
-//! the page.
+//! Each resource category loads only when the caller holds its read permission,
+//! leaving unauthorized inventories empty rather than failing the page.
 
 use std::collections::BTreeMap;
 
@@ -19,29 +17,29 @@ use crate::web::console::manage::ui;
 use pb::EndpointIngressKind as Ingress;
 use pb::endpoint_host::Host;
 
-/// Everything that an address of this registry or cache may use.
+/// Shared infrastructure visible to a registry or cache's routes.
 #[derive(Debug, Default)]
 pub(super) struct Infrastructure {
-    /// Hostnames and how they're reached.
+    /// Client endpoints.
     pub(super) endpoints: Vec<pb::Endpoint>,
-    /// Connections from a provider to storage.
+    /// Direct storage gateways.
     pub(super) gateways: Vec<pb::Gateway>,
-    /// Hostnames owned by the organization.
+    /// Managed domains.
     pub(super) domains: Vec<pb::Domain>,
-    /// Networks that can reach an endpoint.
+    /// Network policies.
     pub(super) networks: Vec<pb::NetworkPolicy>,
-    /// Storage connections.
+    /// Storage bindings.
     pub(super) bindings: Vec<pb::Binding>,
-    /// Hostname by domain ID, including shared domains that aren't listed.
+    /// Hostname by domain ID, including shared domains.
     hostnames: BTreeMap<String, String>,
 }
 
 impl Infrastructure {
-    /// Loads what the viewer may see.
+    /// Loads all infrastructure categories the caller can read.
     ///
     /// # Errors
     ///
-    /// Returns service failures other than missing access.
+    /// Returns service failures other than missing read permissions.
     pub(super) async fn load(cx: &Cx, surface: &Surface) -> Result<Self, PageError> {
         let scope = &surface.owner_scope_key;
         let mut infrastructure = Self::default();
@@ -69,9 +67,7 @@ impl Infrastructure {
         Ok(infrastructure)
     }
 
-    /// Looks up hostnames of shared endpoints whose domains belong elsewhere.
-    ///
-    /// A failure only costs a friendlier label, so it is ignored.
+    /// Resolves hostnames for shared endpoints whose domains belong elsewhere.
     async fn name_shared_domains(&mut self, cx: &Cx) {
         for endpoint in &self.endpoints {
             let Some(Host::DomainId(id)) = host(endpoint) else {
@@ -91,22 +87,19 @@ impl Infrastructure {
         }
     }
 
-    /// Finds an endpoint by its ID.
+    /// Finds an endpoint by ID.
     pub(super) fn endpoint(&self, id: &str) -> Option<&pb::Endpoint> {
         self.endpoints
             .iter()
             .find(|endpoint| endpoint.stable_id == id)
     }
 
-    /// Finds a gateway by its ID.
+    /// Finds a gateway by ID.
     pub(super) fn gateway(&self, id: &str) -> Option<&pb::Gateway> {
         self.gateways.iter().find(|gateway| gateway.stable_id == id)
     }
 
     /// Returns an endpoint's origin, such as `https://cdn.example.com`.
-    ///
-    /// Shared endpoints may hide their hostname, in which case an address that
-    /// already uses the endpoint reveals it.
     pub(super) fn origin(&self, topology: &Topology, endpoint: &pb::Endpoint) -> Option<String> {
         let name = match host(endpoint)? {
             Host::DomainId(id) => self.hostnames.get(id).cloned(),
@@ -121,13 +114,13 @@ impl Infrastructure {
             .or_else(|| origin_in_use(topology, &endpoint.stable_id))
     }
 
-    /// Returns a label for an endpoint that is never a bare ID.
+    /// Returns a readable label for an endpoint without exposing a raw ID.
     pub(super) fn endpoint_label(&self, topology: &Topology, endpoint: &pb::Endpoint) -> String {
         self.origin(topology, endpoint)
-            .unwrap_or_else(|| "Shared endpoint (hostname hidden)".to_string())
+            .unwrap_or_else(|| "Shared endpoint".to_string())
     }
 
-    /// Offers endpoints that accept `delivery`.
+    /// Builds endpoint choices matching `delivery`.
     pub(super) fn endpoint_choices(
         &self,
         topology: &Topology,
@@ -148,16 +141,16 @@ impl Infrastructure {
                     })
                     .count();
                 let mut about = match ingress(endpoint) {
-                    Ingress::Hub => "served by the Hub".to_string(),
-                    Ingress::External => "served by a CDN or provider".to_string(),
-                    Ingress::Layer7 => "served by the Hub or a provider".to_string(),
-                    Ingress::Unspecified => "not set up yet".to_string(),
+                    Ingress::Hub => "Hub".to_string(),
+                    Ingress::External => "Gateway / CDN".to_string(),
+                    Ingress::Layer7 => "Layer-7 proxy".to_string(),
+                    Ingress::Unspecified => "Unconfigured".to_string(),
                 };
                 if used > 0 {
-                    about.push_str(", already used here");
+                    about.push_str(", in use");
                 }
                 if !is_endpoint_ready(endpoint) {
-                    about.push_str(", not confirmed to work yet");
+                    about.push_str(", unverified");
                 }
                 Choice::new(&endpoint.stable_id, self.endpoint_label(topology, endpoint))
                     .about(about)
@@ -165,8 +158,7 @@ impl Infrastructure {
             .collect()
     }
 
-    /// Picks an endpoint to preselect: the preferred one if it suits, then one
-    /// that works, then any.
+    /// Selects a default endpoint: preferred, then ready, then first matching.
     pub(super) fn suggested_endpoint(&self, delivery: Delivery, preferred: &str) -> String {
         let suitable = || {
             self.endpoints
@@ -181,7 +173,7 @@ impl Infrastructure {
             .unwrap_or_default()
     }
 
-    /// Suggests a folder on an endpoint that this surface doesn't use yet.
+    /// Suggests an unused path prefix on `endpoint_id`.
     pub(super) fn free_folder(&self, topology: &Topology, endpoint_id: &str) -> String {
         let base = format!("/{}", topology.surface.slug);
         let origin = self
@@ -189,11 +181,11 @@ impl Infrastructure {
             .and_then(|endpoint| self.origin(topology, endpoint))
             .unwrap_or_default();
         let is_free = |folder: &String| {
-            let address = format!("{origin}{folder}");
+            let url = format!("{origin}{folder}");
             !topology
                 .routes
                 .iter()
-                .any(|route| route.canonical_rendered_url == address)
+                .any(|route| route.canonical_rendered_url == url)
         };
         std::iter::once(base.clone())
             .chain((2..100).map(|number| format!("{base}-{number}")))
@@ -201,7 +193,7 @@ impl Infrastructure {
             .unwrap_or(base)
     }
 
-    /// Names a storage connection, or returns an empty string.
+    /// Returns a storage binding's name, or empty string if unknown.
     pub(super) fn binding_name(&self, id: &str) -> String {
         self.bindings
             .iter()
@@ -211,7 +203,7 @@ impl Infrastructure {
             .unwrap_or_default()
     }
 
-    /// Describes a gateway by what it connects.
+    /// Describes a gateway by URL and storage binding.
     pub(super) fn gateway_label(&self, topology: &Topology, gateway: &pb::Gateway) -> String {
         let desired = gateway.desired.clone().unwrap_or_default();
         let origin = self
@@ -224,27 +216,27 @@ impl Infrastructure {
         if storage.is_empty() {
             format!("{origin}{path}")
         } else {
-            format!("{origin}{path} from {storage}")
+            format!("{origin}{path} ({storage})")
         }
     }
 
-    /// Offers gateways that are turned on.
+    /// Builds choices for enabled gateways.
     pub(super) fn gateway_choices(&self, topology: &Topology) -> Vec<Choice> {
         self.gateways
             .iter()
             .filter(|gateway| gateway.enabled)
             .map(|gateway| {
                 let about = if gateway.reconciliation_state == "ready" {
-                    "working".to_string()
+                    "Ready".to_string()
                 } else {
-                    ui::humanize(&gateway.reconciliation_state).to_lowercase()
+                    ui::humanize(&gateway.reconciliation_state)
                 };
                 Choice::new(&gateway.stable_id, self.gateway_label(topology, gateway)).about(about)
             })
             .collect()
     }
 
-    /// Offers networks, with the open internet first.
+    /// Builds network policy choices, placing the public policy first.
     pub(super) fn network_choices(&self) -> Vec<Choice> {
         let mut networks: Vec<_> = self.networks.iter().collect();
         networks.sort_by_key(|network| (!is_open(network), network.name.clone()));
@@ -252,35 +244,32 @@ impl Infrastructure {
             .into_iter()
             .map(|network| {
                 let about = if is_open(network) {
-                    "anyone on the internet can connect".to_string()
+                    "Public internet".to_string()
                 } else {
-                    format!(
-                        "{}, only from inside it",
-                        ui::humanize(&network.kind).to_lowercase()
-                    )
+                    ui::humanize(&network.kind)
                 };
                 Choice::new(&network.stable_id, &network.name).about(about)
             })
             .collect()
     }
 
-    /// Finds a network by its ID.
+    /// Finds a network policy by ID.
     pub(super) fn network(&self, id: &str) -> Option<&pb::NetworkPolicy> {
         self.networks.iter().find(|network| network.stable_id == id)
     }
 }
 
-/// Who sends the bytes for an address.
+/// Which component serves responses for a route.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum Delivery {
-    /// The Hub, or a redirect that the Hub answers with.
+    /// Hub proxies or redirects requests.
     Hub,
-    /// A CDN or storage provider, without the Hub in between.
+    /// CDN or storage gateway serves requests directly.
     Provider,
 }
 
 impl Delivery {
-    /// Returns whether an endpoint can deliver this way.
+    /// Returns whether an endpoint supports this delivery mode.
     pub(super) fn suits(self, endpoint: &pb::Endpoint) -> bool {
         match (self, ingress(endpoint)) {
             (_, Ingress::Layer7)
@@ -291,7 +280,7 @@ impl Delivery {
     }
 }
 
-/// Returns how an endpoint's traffic arrives.
+/// Returns an endpoint's configured ingress kind.
 pub(super) fn ingress(endpoint: &pb::Endpoint) -> Ingress {
     endpoint
         .desired
@@ -299,14 +288,14 @@ pub(super) fn ingress(endpoint: &pb::Endpoint) -> Ingress {
         .map_or(Ingress::Unspecified, |desired| desired.ingress_kind())
 }
 
-/// Returns whether the Hub has seen an endpoint work as configured.
+/// Returns whether the latest endpoint generation has been observed healthy.
 pub(super) fn is_endpoint_ready(endpoint: &pb::Endpoint) -> bool {
     endpoint.observed.as_ref().is_some_and(|observed| {
         observed.observed_generation == endpoint.desired_generation && observed.state == "healthy"
     })
 }
 
-/// Returns whether a network is the open internet.
+/// Returns whether a network policy permits public internet traffic.
 pub(super) fn is_open(network: &pb::NetworkPolicy) -> bool {
     network.kind == "public"
 }
@@ -315,7 +304,7 @@ fn host(endpoint: &pb::Endpoint) -> Option<&Host> {
     endpoint.host.as_ref()?.host.as_ref()
 }
 
-/// Joins an origin, leaving out the port that its scheme implies.
+/// Formats an origin URL, omitting the scheme's default port.
 fn origin_of(scheme: &str, host: &str, port: u32) -> String {
     match (scheme, port) {
         ("https", 0 | 443) | ("http", 0 | 80) => format!("{scheme}://{host}"),
@@ -323,7 +312,7 @@ fn origin_of(scheme: &str, host: &str, port: u32) -> String {
     }
 }
 
-/// Recovers an endpoint's origin from an address that already uses it.
+/// Recovers an endpoint's origin from an existing route using it.
 fn origin_in_use(topology: &Topology, endpoint_id: &str) -> Option<String> {
     topology
         .routes
@@ -407,11 +396,11 @@ async fn domains(cx: &Cx, scope: &str) -> Result<Vec<pb::Domain>, RpcError> {
 
 #[cfg(test)]
 pub(super) mod fixtures {
-    //! Small infrastructure for tests of the delivery pages.
+    //! Small infrastructure fixtures for delivery tests.
 
     use super::*;
 
-    /// Builds an HTTPS endpoint named by a domain with the same ID.
+    /// Builds an HTTPS endpoint backed by a domain with the same ID.
     pub(crate) fn endpoint(id: &str, ingress: Ingress) -> pb::Endpoint {
         pb::Endpoint {
             stable_id: id.into(),

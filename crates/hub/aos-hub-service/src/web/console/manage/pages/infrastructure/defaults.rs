@@ -1,4 +1,4 @@
-//! Defaults: what new registries and caches use when nobody chooses.
+//! Scope defaults for new registries and binary caches.
 
 use aos_hub_api as pb;
 use maud::{Html, html};
@@ -15,39 +15,13 @@ use crate::web::console::manage::problem::{ActionError, PageError};
 use crate::web::console::manage::ui;
 use crate::web::console::manage::values::Values;
 
-/// Kinds that can have a default: field name, label, and purpose.
-const DEFAULTS: &[(Kind, &str, &str, &str)] = &[
-    (
-        Kind::Storage,
-        "storage",
-        "Storage",
-        "Where new registries and caches keep their files.",
-    ),
-    (
-        Kind::Domain,
-        "domain",
-        "Domain",
-        "The hostname suggested for new endpoints.",
-    ),
-    (
-        Kind::Endpoint,
-        "endpoint",
-        "Endpoint",
-        "The address new registries and caches are served from.",
-    ),
-    (
-        Kind::Gateway,
-        "gateway",
-        "Gateway",
-        "The direct path to storage for new download URLs.",
-    ),
+const DEFAULTS: &[(Kind, &str, &str)] = &[
+    (Kind::Storage, "storage", "Storage"),
+    (Kind::Domain, "domain", "Domain"),
+    (Kind::Endpoint, "endpoint", "Endpoint"),
+    (Kind::Gateway, "gateway", "Gateway"),
 ];
 
-/// Reads this scope's defaults.
-///
-/// # Errors
-///
-/// Returns the service failure.
 async fn current(cx: &Cx) -> Result<pb::TopologyDefaults, RpcError> {
     let response = match cx.org_slug() {
         Ok(slug) => {
@@ -60,7 +34,6 @@ async fn current(cx: &Cx) -> Result<pb::TopologyDefaults, RpcError> {
                 )
                 .await?
         }
-        // Only the Hub's own pages have no organization.
         Err(_) => {
             cx.svc
                 .get_instance_topology_defaults(
@@ -83,67 +56,68 @@ fn chosen(defaults: &pb::TopologyDefaults, kind: Kind) -> (&str, i64) {
     }
 }
 
-/// Names a chosen default, including the version where one is pinned.
 fn label(estate: &Estate, defaults: &pb::TopologyDefaults, kind: Kind) -> String {
     let (id, version) = chosen(defaults, kind);
     if id.is_empty() {
-        return "No default".to_string();
+        return "Unset".to_string();
     }
     let name = estate
         .name(kind, id)
-        .unwrap_or_else(|| format!("Something you can't see ({id})"));
+        .unwrap_or_else(|| format!("Hidden ({id})"));
     if version > 0 {
-        format!("{name}, version {version}")
+        format!("{name} (v{version})")
     } else {
         name
     }
 }
 
-/// Shows this scope's defaults.
+/// Renders scope defaults.
 ///
 /// # Errors
 ///
-/// Returns a service failure.
+/// Returns service failures.
 pub(super) async fn page(cx: &Cx) -> Result<Page, PageError> {
     let estate = Estate::load(cx, Kind::ALL).await?;
     let defaults = current(cx).await?;
     let rows: Vec<(&str, Html)> = DEFAULTS
         .iter()
-        .map(|(kind, _, title, about)| {
+        .map(|(kind, _, title)| {
             let (id, version) = chosen(&defaults, *kind);
             let latest = latest_version(&estate, *kind, id);
             let value = html! {
                 @if estate.name(*kind, id).is_some() {
                     a href=(detail_href(cx, *kind, id)) { (label(&estate, &defaults, *kind)) }
                 } @else if id.is_empty() {
-                    span.dim { "No default" }
+                    span.dim { "Unset" }
                 } @else {
                     (label(&estate, &defaults, *kind))
                 }
                 @if version > 0 && latest > version {
-                    " " (ui::badge(ui::Tone::Warn, "Newer version available"))
+                    " " (ui::badge(ui::Tone::Warn, "Stale"))
                 }
-                small { (about) }
             };
             (*title, value)
         })
         .collect();
     let edit = cx
         .allows("binding.manage")
-        .then(|| ui::button("Change defaults", &cx.action_href("defaults-edit")));
+        .then(|| ui::button("Edit defaults", &cx.action_href("defaults-edit")));
     Ok(Page::new(
         "Defaults",
         html! {
-            (ui::section("Used for new registries and caches", ui::facts(&rows)))
+            (ui::section("Storage & delivery", ui::facts(&rows)))
             @if !defaults.resource_version.is_empty() {
                 details.panel {
                     summary { "Technical details" }
-                    (ui::facts(&[("Record version", html! { code { (defaults.resource_version) } })]))
+                    (ui::facts(&[("Version", html! { code { (defaults.resource_version) } })]))
                 }
             }
         },
     )
-    .action_if(edit.is_some(), html! { @if let Some(edit) = edit { (edit) } }))
+    .action_if(
+        edit.is_some(),
+        html! { @if let Some(edit) = edit { (edit) } },
+    ))
 }
 
 fn latest_version(estate: &Estate, kind: Kind, id: &str) -> i64 {
@@ -158,7 +132,7 @@ fn latest_version(estate: &Estate, kind: Kind, id: &str) -> i64 {
     }
 }
 
-/// Changes this scope's defaults.
+/// Edits scope defaults.
 pub(super) struct EditDefaults;
 
 #[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
@@ -175,16 +149,13 @@ impl Action for EditDefaults {
     async fn form(&self, cx: &Cx, _values: &Values) -> Result<Form, PageError> {
         let estate = Estate::load(cx, Kind::ALL).await?;
         let defaults = current(cx).await?;
-        let form = Form::new("Change defaults", cx.page_href("defaults"));
-        Ok(DEFAULTS
-            .iter()
-            .fold(form, |form, (kind, field, title, about)| {
-                form.field(
-                    Field::select(field, *title, choices(&estate, &defaults, *kind))
-                        .hint(*about)
-                        .value(chosen(&defaults, *kind).0),
-                )
-            }))
+        let form = Form::new("Edit defaults", cx.page_href("defaults"));
+        Ok(DEFAULTS.iter().fold(form, |form, (kind, field, title)| {
+            form.field(
+                Field::select(field, *title, choices(&estate, &defaults, *kind))
+                    .value(chosen(&defaults, *kind).0),
+            )
+        }))
     }
 
     async fn plan(&self, cx: &Cx, values: &Values, key: &str) -> Result<Review, ActionError> {
@@ -196,10 +167,10 @@ impl Action for EditDefaults {
             expected_resource_version: before.resource_version.clone(),
             idempotency_key: key.to_string(),
         };
-        let summary = "change what new registries and caches use.";
+        let summary = "update storage and delivery defaults.";
         let changes: Vec<Option<Change>> = DEFAULTS
             .iter()
-            .map(|(kind, _, title, _)| {
+            .map(|(kind, _, title)| {
                 Change::update(
                     *title,
                     label(&estate, &before, *kind),
@@ -208,8 +179,7 @@ impl Action for EditDefaults {
             })
             .collect();
         if changes.iter().all(Option::is_none) {
-            return Ok(Review::direct(summary)
-                .blocker("These are the same defaults as now. Change something first."));
+            return Ok(Review::direct(summary).blocker("No changes made."));
         }
 
         let response = if cx.org_slug().is_ok() {
@@ -223,7 +193,7 @@ impl Action for EditDefaults {
         };
         Ok(Review::planned(response, summary)?
             .changes(changes)
-            .consequence("Registries and caches that already exist stay where they are.")
+            .consequence("Applies to newly created registries and caches only.")
             .confirm("Save defaults"))
     }
 
@@ -243,12 +213,12 @@ impl Action for EditDefaults {
                 .apply_set_instance_topology_defaults(cx.auth(), request)
                 .await?;
         }
-        Ok(Receipt::done("Defaults saved", cx.page_href("defaults")))
+        Ok(Receipt::done("Defaults saved.", cx.page_href("defaults")))
     }
 }
 
 fn choices(estate: &Estate, defaults: &pb::TopologyDefaults, kind: Kind) -> Vec<Choice> {
-    let mut choices = vec![Choice::new("", "No default")];
+    let mut choices = vec![Choice::new("", "Unset")];
     match kind {
         Kind::Storage => choices.extend(estate.bindings.iter().map(|binding| {
             Choice::new(
@@ -280,7 +250,6 @@ fn choices(estate: &Estate, defaults: &pb::TopologyDefaults, kind: Kind) -> Vec<
         Kind::Policy => {}
     }
 
-    // Saving another field must not clear a default this person can't see.
     let (id, _) = chosen(defaults, kind);
     if !id.is_empty() && !choices.iter().any(|choice| choice.value == id) {
         choices.push(Choice::new(id, label(estate, defaults, kind)));
@@ -288,10 +257,6 @@ fn choices(estate: &Estate, defaults: &pb::TopologyDefaults, kind: Kind) -> Vec<
     choices
 }
 
-/// Builds the new defaults from the submitted IDs.
-///
-/// Endpoints and gateways are pinned to a version. Choosing one pins the
-/// version in use now.
 fn selected(
     estate: &Estate,
     before: &pb::TopologyDefaults,
@@ -306,7 +271,7 @@ fn selected(
         let (previous, pinned) = chosen(before, kind);
         let version = match latest_version(estate, kind, id) {
             0 if previous == id => pinned,
-            0 => return Err(ActionError::field(field, "Choose something from the list.")),
+            0 => return Err(ActionError::field(field, "Select a valid option.")),
             latest => latest,
         };
         Ok((id.to_string(), version))

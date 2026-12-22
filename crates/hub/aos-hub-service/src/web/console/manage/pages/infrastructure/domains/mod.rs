@@ -1,4 +1,4 @@
-//! Domains: hostnames that downloads are served from.
+//! Domains: list and detail views.
 
 pub(super) mod configure;
 
@@ -16,7 +16,7 @@ use crate::web::console::manage::problem::PageError;
 use crate::web::console::manage::ui::{self, Tone};
 use crate::web::console::manage::viz::{self, Task};
 
-/// Lists domains, or shows one when the query names it.
+/// Lists domains, or renders one domain when `id` is set.
 ///
 /// # Errors
 ///
@@ -37,7 +37,7 @@ pub(super) async fn page(cx: &Cx) -> Result<Page, PageError> {
                 part_status(&observed.dns_state),
                 part_status(&observed.certificate_state),
                 html! {
-                    @if observed.verified_at > 0 { "Verified " (ui::time(observed.verified_at)) } @else { "Not verified yet" }
+                    @if observed.verified_at > 0 { (ui::time(observed.verified_at)) } @else { span.dim { "Never" } }
                     @if !observed.error.is_empty() { small { (observed.error) } }
                 },
             ]
@@ -48,9 +48,9 @@ pub(super) async fn page(cx: &Cx) -> Result<Page, PageError> {
         .then(|| ui::button("Add domain", &cx.action_href("domain-add")));
     let table = ui::table(
         "Domains",
-        &["Hostname", "DNS", "Certificate", "Last check"],
+        &["Hostname", "DNS", "Certificate", "Verified"],
         &rows,
-        ui::empty("No domains yet", add.clone()),
+        ui::empty("No domains", add.clone()),
     );
     Ok(Page::new(
         "Domains",
@@ -62,13 +62,12 @@ pub(super) async fn page(cx: &Cx) -> Result<Page, PageError> {
     ))
 }
 
-/// Names a DNS or certificate state from the operator's point of view.
 fn part_status(state: &str) -> Html {
     match state {
-        "verified" | "active" => ui::badge(Tone::Good, "Working"),
-        "pending" => ui::badge(Tone::Busy, "Not checked yet"),
-        "failed" => ui::badge(Tone::Bad, "Needs attention"),
-        "unconfigured" | "" => ui::badge(Tone::Quiet, "Not set up"),
+        "verified" | "active" => ui::badge(Tone::Good, "Verified"),
+        "pending" => ui::badge(Tone::Busy, "Pending"),
+        "failed" => ui::badge(Tone::Bad, "Failed"),
+        "unconfigured" | "" => ui::badge(Tone::Quiet, "Unset"),
         other => ui::status(other),
     }
 }
@@ -77,7 +76,6 @@ fn is_working(state: &str) -> bool {
     matches!(state, "verified" | "active")
 }
 
-/// Finds the endpoints that answer on a domain.
 fn endpoints_on<'a>(estate: &'a Estate, domain: &str) -> Vec<&'a pb::Endpoint> {
     estate
         .endpoints
@@ -89,23 +87,16 @@ fn endpoints_on<'a>(estate: &'a Estate, domain: &str) -> Vec<&'a pb::Endpoint> {
         .collect()
 }
 
-/// Says why a check could not succeed yet, if that is already certain.
-///
-/// The check asks the domain's own HTTPS endpoint to prove its identity, so
-/// it needs exactly one on the standard port.
+/// Checks whether the domain has the single HTTPS:443 endpoint required for verification.
 fn check_obstacle(estate: &Estate, domain: &pb::Domain) -> Option<&'static str> {
     let answering = endpoints_on(estate, &domain.stable_id)
         .into_iter()
         .filter(|endpoint| endpoint.scheme == "https" && endpoint.effective_port == 443)
         .count();
     match answering {
-        0 => Some(
-            "The check connects to the domain over HTTPS, so it needs an HTTPS endpoint on the standard port first.",
-        ),
+        0 => Some("Requires an HTTPS endpoint on port 443 before verification."),
         1 => None,
-        _ => Some(
-            "More than one HTTPS endpoint uses this domain on the standard port, so the check can't tell which one should answer. Keep only one.",
-        ),
+        _ => Some("More than one HTTPS:443 endpoint uses this domain. Keep only one."),
     }
 }
 
@@ -119,7 +110,6 @@ async fn detail(cx: &Cx, id: &str) -> Result<Page, PageError> {
     let obstacle = check_obstacle(&estate, domain);
     let verified = is_working(&observed.dns_state) && is_working(&observed.certificate_state);
 
-    // Someone else's checks aren't readable, nor useful to anyone but the owner.
     let checks = if owned {
         recent_checks(
             cx,
@@ -152,7 +142,7 @@ async fn detail(cx: &Cx, id: &str) -> Result<Page, PageError> {
         vec![
             ("Evidence digest", ui::hash(&observed.observation_digest)),
             (
-                "Checked from",
+                "Probe location",
                 super::common::or_unset(&observed.probe_location),
             ),
         ],
@@ -165,48 +155,40 @@ async fn detail(cx: &Cx, id: &str) -> Result<Page, PageError> {
     let body = html! {
         (shared_note(&estate, &domain.owner_scope_key, Kind::Domain))
         @if !observed.error.is_empty() {
-            (ui::note(Tone::Bad, "The last check found a problem", html! {
+            (ui::note(Tone::Bad, "Verification failed", html! {
                 p { (observed.error) }
-                @if !is_working(&observed.dns_state) {
-                    p { "DNS changes can take up to a day to reach everyone. If the record below is in place, wait a little and check again." }
-                }
             }))
         }
         @if checking {
-            (ui::note(Tone::Busy, "Checking", html! { p { "The Hub is looking up the DNS record and connecting over HTTPS." } }))
+            (ui::note(Tone::Busy, "Checking", html! { p { "Verifying DNS and HTTPS probe." } }))
         } @else if last_check == Some("failed") && observed.error.is_empty() && !verified {
-            (ui::note(Tone::Bad, "The last check didn't finish", html! {
-                p { "The Hub couldn't get an answer from this hostname over HTTPS. Make sure that the DNS record is in place, that the certificate is valid, and that the endpoint signs its answers with the key you registered." }
+            (ui::note(Tone::Bad, "Check failed", html! {
+                p { "HTTPS probe did not respond. Verify DNS record, TLS certificate, and endpoint signing key." }
             }))
         }
         @if manageable && !verified { (tasks(cx, domain, endpoints.is_empty(), obstacle)) }
         (ui::section_with(
             "DNS",
-            action(if desired.dns_configuration.is_some() { "Change" } else { "Set up" }, "domain-dns"),
+            action(if desired.dns_configuration.is_some() { "Edit" } else { "Configure" }, "domain-dns"),
             html! { (dns_facts(&domain.hostname, desired.dns_configuration.as_ref())) p { (part_status(&observed.dns_state)) } },
         ))
         (ui::section_with(
             "Certificate",
-            action(if desired.certificate_configuration.is_some() { "Change" } else { "Set up" }, "domain-certificate"),
+            action(if desired.certificate_configuration.is_some() { "Edit" } else { "Configure" }, "domain-certificate"),
             html! { (certificate_facts(desired.certificate_configuration.as_ref())) p { (part_status(&observed.certificate_state)) } },
         ))
         (ui::section(
             "Endpoints",
-            ui::table("Endpoints", &["Address", "Status"], &endpoint_rows, html! { p.dim { "Nothing answers on this hostname yet." } }),
+            ui::table("Endpoints", &["Endpoint", "Status"], &endpoint_rows, html! { p.dim { "No endpoints." } }),
         ))
         (technical)
     };
-    let page =
-        Page::new(domain.hostname.clone(), ui::live("domain", checking, body)).lead(if verified {
-            "DNS and the certificate both work."
-        } else {
-            "This domain isn't ready to serve downloads yet."
-        });
+    let page = Page::new(domain.hostname.clone(), ui::live("domain", checking, body));
     Ok(page.action_if(
         manageable,
         html! {
             @if obstacle.is_none() {
-                (ui::button("Check now", &cx.action_href_with("domain-check", &[("id", id)]))) " "
+                (ui::button("Verify", &cx.action_href_with("domain-check", &[("id", id)]))) " "
             }
             (ui::button_danger("Delete", &cx.action_href_with(Delete::key(Kind::Domain), &[("id", id)])))
         },
@@ -225,44 +207,41 @@ fn tasks(cx: &Cx, domain: &pb::Domain, no_endpoint: bool, obstacle: Option<&'sta
         )
     });
     ui::section(
-        "Finish setting up",
+        "Setup",
         viz::checklist(&[
             Task {
-                title: "Point the hostname".to_string(),
-                about:
-                    "Say where the hostname should lead, then add the record at your DNS provider."
-                        .to_string(),
+                title: "Configure DNS".to_string(),
+                about: "Record expected target and add DNS record.".to_string(),
                 done: desired.dns_configuration.is_some(),
-                action: step("Set up DNS", "domain-dns"),
+                action: step("Configure DNS", "domain-dns"),
             },
             Task {
-                title: "Choose a certificate".to_string(),
-                about: "Needed for HTTPS.".to_string(),
+                title: "Configure certificate".to_string(),
+                about: "Set external reference or managed issuer.".to_string(),
                 done: desired.certificate_configuration.is_some(),
-                action: step("Set up certificate", "domain-certificate"),
+                action: step("Configure cert", "domain-certificate"),
             },
             Task {
-                title: "Add an endpoint".to_string(),
+                title: "Add HTTPS endpoint".to_string(),
                 about: obstacle
-                    .unwrap_or("An endpoint is the address that answers on this hostname.")
+                    .unwrap_or("Port 443 endpoint on this domain.")
                     .to_string(),
                 done: !no_endpoint && obstacle.is_none(),
                 action: endpoint,
             },
             Task {
-                title: "Check that it works".to_string(),
-                about: "The Hub looks up the record and connects over HTTPS.".to_string(),
+                title: "Verify domain".to_string(),
+                about: "Run DNS and HTTPS probe check.".to_string(),
                 done: false,
                 action: obstacle
                     .is_none()
-                    .then(|| step("Check now", "domain-check"))
+                    .then(|| step("Verify", "domain-check"))
                     .flatten(),
             },
         ]),
     )
 }
 
-/// Chooses the record type that can hold a target.
 fn record_type(target: &str) -> &'static str {
     match target.parse::<IpAddr>() {
         Ok(IpAddr::V4(_)) => "A",
@@ -271,26 +250,25 @@ fn record_type(target: &str) -> &'static str {
     }
 }
 
-/// Shows the record to create, ready to copy.
 fn dns_facts(hostname: &str, configuration: Option<&pb::DnsConfiguration>) -> Html {
     use pb::dns_configuration::Configuration;
 
     match configuration.and_then(|configuration| configuration.configuration.as_ref()) {
-        None => html! { p.dim { "The Hub doesn't know yet where this hostname should lead." } },
-        Some(Configuration::External(external)) => html! {
-            p { "Create this record at your DNS provider:" }
-            (ui::facts(&[
-                ("Type", html! { code { (record_type(&external.expected_target)) } }),
-                ("Name", ui::copyable(hostname)),
-                ("Value", ui::copyable(&external.expected_target)),
-            ]))
-        },
-        Some(Configuration::HubManaged(managed)) => ui::facts(&[
-            ("Kept up to date by", html! { (managed.provider) }),
-            ("Zone", html! { code { (managed.zone_id) } }),
-            ("Leads to", html! { code { (managed.target) } }),
+        None => html! { p.dim { "Unconfigured." } },
+        Some(Configuration::External(external)) => ui::facts(&[
             (
-                "Remembered for",
+                "Type",
+                html! { code { (record_type(&external.expected_target)) } },
+            ),
+            ("Name", ui::copyable(hostname)),
+            ("Value", ui::copyable(&external.expected_target)),
+        ]),
+        Some(Configuration::HubManaged(managed)) => ui::facts(&[
+            ("Provider", html! { (managed.provider) }),
+            ("Zone", html! { code { (managed.zone_id) } }),
+            ("Target", html! { code { (managed.target) } }),
+            (
+                "TTL",
                 html! { (ui::duration(i64::from(managed.ttl_seconds))) },
             ),
         ]),
@@ -301,22 +279,16 @@ fn certificate_facts(configuration: Option<&pb::CertificateConfiguration>) -> Ht
     use pb::certificate_configuration::Configuration;
 
     match configuration.and_then(|configuration| configuration.configuration.as_ref()) {
-        None => html! { p.dim { "No certificate is set up." } },
+        None => html! { p.dim { "Unconfigured." } },
         Some(Configuration::HubManaged(managed)) => ui::facts(&[
-            ("Renewed automatically", html! { "Yes" }),
-            ("Issued by", html! { (managed.issuer) }),
-            (
-                "Proves ownership through",
-                html! { (managed.dns_challenge_provider) },
-            ),
+            ("Source", html! { "Managed" }),
+            ("Issuer", html! { (managed.issuer) }),
+            ("DNS challenge", html! { (managed.dns_challenge_provider) }),
         ]),
         Some(Configuration::External(external)) => ui::facts(&[
+            ("Source", html! { "External" }),
             (
-                "Renewed automatically",
-                html! { "No. You replace it before it expires" },
-            ),
-            (
-                "Kept at",
+                "Secret ref",
                 html! { code { (external.certificate_secret_ref) } },
             ),
         ]),

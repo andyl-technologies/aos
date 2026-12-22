@@ -143,12 +143,11 @@ fn provider_step(cx: &Cx, current: &pb::IdentityProvider) -> Step {
     let connected = !current.issuer.is_empty();
     Step::new("Provider")
         .aside(html! {
-            (ui::note(Tone::Quiet, "Use this redirect address there", ui::copyable(&sso::redirect_uri(cx))))
+            (ui::note(Tone::Quiet, "Redirect URI", ui::copyable(&sso::redirect_uri(cx))))
         })
         .field(
-            Field::text("issuer", "Issuer address")
-                .hint("Identifies your provider, like https://login.example.com. It's in the application's settings.")
-                .help("Examples: https://accounts.google.com, https://YOUR-COMPANY.okta.com, or https://login.microsoftonline.com/TENANT-ID/v2.0.")
+            Field::text("issuer", "Issuer URL")
+                .help("Must match the issuer claim in OIDC discovery and ID tokens exactly.")
                 .placeholder("https://login.example.com")
                 .value(&current.issuer)
                 .required()
@@ -157,12 +156,11 @@ fn provider_step(cx: &Cx, current: &pb::IdentityProvider) -> Step {
         .field(
             Field::cards(
                 "discovery",
-                "Sign-in addresses",
+                "Endpoints",
                 vec![
-                    Choice::new("automatic", "Find them automatically")
-                        .about("Works with nearly every provider. You'll see what was found before saving."),
-                    Choice::new("manual", "Enter them myself")
-                        .about("For a provider that doesn't publish its configuration, or that the Hub can't reach."),
+                    Choice::new("automatic", "Automatic discovery")
+                        .about("Fetch /.well-known/openid-configuration."),
+                    Choice::new("manual", "Manual").about("Enter endpoint URLs directly."),
                 ],
             )
             // Editing keeps the stored addresses unless someone asks again.
@@ -170,24 +168,21 @@ fn provider_step(cx: &Cx, current: &pb::IdentityProvider) -> Step {
             .required(),
         )
         .field(
-            Field::text("authorization_endpoint", "Authorization address")
-                .hint("Where people are sent to sign in.")
+            Field::text("authorization_endpoint", "Authorization URL")
                 .value(&current.authorization_endpoint)
                 .required()
                 .rule(Rule::HttpsUrl)
                 .when("discovery", &["manual"]),
         )
         .field(
-            Field::text("token_endpoint", "Token address")
-                .hint("Where the Hub confirms a sign-in.")
+            Field::text("token_endpoint", "Token URL")
                 .value(&current.token_endpoint)
                 .required()
                 .rule(Rule::HttpsUrl)
                 .when("discovery", &["manual"]),
         )
         .field(
-            Field::text("jwks_uri", "Signing keys address")
-                .hint("Often called the JWKS URI.")
+            Field::text("jwks_uri", "JWKS URI")
                 .value(&current.jwks_uri)
                 .required()
                 .rule(Rule::HttpsUrl)
@@ -198,18 +193,11 @@ fn provider_step(cx: &Cx, current: &pb::IdentityProvider) -> Step {
 fn application_step(current: &pb::IdentityProvider) -> Step {
     let mut choices = Vec::new();
     if current.client_secret_configured {
-        choices.push(
-            Choice::new("keep", "Keep the current secret").about("Nothing changes for sign-in."),
-        );
+        choices.push(Choice::new("keep", "Keep current secret"));
     }
-    choices.push(
-        Choice::new("replace", "Enter a secret")
-            .about("The Hub stores it encrypted and never shows it again."),
-    );
-    choices.push(
-        Choice::new("none", "The application has no secret")
-            .about("Only for applications registered as public clients."),
-    );
+    choices
+        .push(Choice::new("replace", "Set client secret").about("Stored encrypted; write-only."));
+    choices.push(Choice::new("none", "No client secret").about("Public OIDC clients only."));
     let default = if current.client_secret_configured {
         "keep"
     } else if current.issuer.is_empty() {
@@ -235,8 +223,8 @@ fn application_step(current: &pb::IdentityProvider) -> Step {
                 .when("secret_mode", &["replace"]),
         )
         .field(
-            Field::text("scopes", "Requested information")
-                .hint("Leave this as it is unless your provider needs an extra scope to share groups.")
+            Field::text("scopes", "Scopes")
+                .hint("Must include openid; add provider group scope if needed.")
                 .value(if current.scopes.is_empty() {
                     DEFAULT_SCOPES
                 } else {
@@ -261,33 +249,38 @@ fn people_step(current: &pb::IdentityProvider) -> Step {
         "mapped"
     };
     Step::new("Roles")
+        .aside(ui::note(
+            Tone::Warn,
+            "Overwrites manual org roles on every SSO login.",
+            html! {},
+        ))
         .field(
-            Field::switch("allow_jit", "Create accounts for new people")
-                .hint("Otherwise, people need a Hub account before they can sign in this way.")
+            Field::switch("allow_jit", "Auto-create accounts")
+                .hint("Create Hub account on first SSO login.")
                 .on(current.issuer.is_empty() || current.allow_jit),
         )
         .field(
-            Field::select("default_role", "Role for everyone", roles)
-                .hint("Given to anyone your provider lets in, unless one of their groups says otherwise.")
+            Field::select("default_role", "Default role", roles)
+                .hint("Overwrites manual org roles on every SSO login.")
                 .value(default_role)
                 .required(),
         )
         .field(
             Field::cards(
                 "groups",
-                "Use groups from your provider?",
+                "Group mapping",
                 vec![
-                    Choice::new("none", "No").about("Everyone gets the role above."),
-                    Choice::new("mapped", "Yes, map groups to roles")
-                        .about("Someone who joins or leaves a group gets the matching role the next time they sign in."),
+                    Choice::new("none", "Disabled").about("Assign default role to all users."),
+                    Choice::new("mapped", "Map groups to roles")
+                        .about("Sync role from token groups on each login."),
                 ],
             )
             .value(groups)
             .required(),
         )
         .field(
-            Field::text("groups_claim", "Name of the groups claim")
-                .hint("What your provider calls the list of groups in its tokens. Usually “groups”.")
+            Field::text("groups_claim", "Groups claim")
+                .hint("Token claim name for groups (usually groups).")
                 .value(if current.groups_claim.is_empty() {
                     "groups"
                 } else {
@@ -298,9 +291,9 @@ fn people_step(current: &pb::IdentityProvider) -> Step {
                 .when("groups", &["mapped"]),
         )
         .field(
-            Field::area("role_map", "Groups and roles", 6)
-                .hint("One per line: group name, equals sign, role. Roles are owner, admin, maintainer, developer, and viewer.")
-                .help("If someone is in several groups, the most powerful role wins. Group names must match your provider's exactly, including capitals.")
+            Field::area("role_map", "Role map", 6)
+                .hint("One per line: group = role (owner, admin, maintainer, developer, viewer).")
+                .help("Highest matching role wins. Group names are case-sensitive.")
                 .placeholder("Release team = maintainer\nHub admins = admin")
                 .value(role_lines(&parse_role_map(&current.role_map_json)))
                 .required()
@@ -309,21 +302,25 @@ fn people_step(current: &pb::IdentityProvider) -> Step {
 }
 
 fn requirement_step(current: &pb::IdentityProvider) -> Step {
-    Step::new("Requirement")
-        .field(
-            Field::cards(
-                "enforce",
-                "Do people have to use it?",
-                vec![
-                    Choice::new("optional", "Optional (recommended at first)")
-                        .about("People can still use a sign-in link, passkey, or password."),
-                    Choice::new("required", "Required")
-                        .about("Everyone with an address at a verified email domain must use it. Owners keep another way in, for emergencies."),
-                ],
-            )
-            .value(if current.enforce_sso { "required" } else { "optional" })
-            .required(),
+    Step::new("Enforcement").field(
+        Field::cards(
+            "enforce",
+            "Enforcement",
+            vec![
+                Choice::new("optional", "Optional")
+                    .about("Allows email link, passkey, or password alongside SSO."),
+                Choice::new("required", "Required")
+                    .about("Required for verified domains. Owners retain fallback login."),
+            ],
         )
+        .hint("Verify login while Optional before switching to Required.")
+        .value(if current.enforce_sso {
+            "required"
+        } else {
+            "optional"
+        })
+        .required(),
+    )
 }
 
 /// Returns the mapping the draft describes, ignoring hidden fields.
@@ -349,9 +346,9 @@ impl Action for ConfigureSso {
     async fn form(&self, cx: &Cx, _values: &Values) -> Result<Form, PageError> {
         let current = sso::provider(cx).await?;
         let title = if current.is_some() {
-            "Edit single sign-on"
+            "Edit SSO"
         } else {
-            "Set up single sign-on"
+            "Configure SSO"
         };
         let version = current.as_ref().map_or_else(
             || "absent".to_string(),
@@ -372,10 +369,7 @@ impl Action for ConfigureSso {
         }
         let scopes = values.get("scopes");
         if !scopes.is_empty() && !scopes.split_whitespace().any(|scope| scope == "openid") {
-            errors.insert(
-                "scopes".into(),
-                "Include “openid”. Sign-in doesn't work without it.".into(),
-            );
+            errors.insert("scopes".into(), "Include openid scope.".into());
         }
         for field in [
             "issuer",
@@ -391,14 +385,14 @@ impl Action for ConfigureSso {
             if address.contains(['?', '#', '@']) {
                 errors.insert(
                     field.into(),
-                    "Remove everything from the first “?” or “#”, and any user name.".into(),
+                    "Remove query, fragment, and userinfo components.".into(),
                 );
             } else if address.starts_with("https://")
                 && aos_hub_model::url_guard::is_safe_remote_url(address).is_err()
             {
                 errors.insert(
                     field.into(),
-                    "The Hub can't use an address inside a private network.".into(),
+                    "URL must be publicly reachable (no private network addresses).".into(),
                 );
             }
         }
@@ -451,52 +445,39 @@ impl Action for ConfigureSso {
         let before = current.unwrap_or_default();
         let changes = differences(&before, &request, first_time);
         if changes.iter().all(Option::is_none) {
-            return Err(ActionError::field(
-                "unchanged",
-                "These are the current settings. Change something first, or cancel.",
-            ));
+            return Err(ActionError::field("unchanged", "No settings changed."));
         }
         let mut review = Review::planned(
             response,
             if first_time {
-                "connect your identity provider."
+                "configure SSO."
             } else {
-                "change how your team signs in."
+                "update SSO settings."
             },
         )?
         .changes(changes)
-        .confirm(if first_time {
-            "Turn on single sign-on"
-        } else {
-            "Save changes"
-        });
+        .confirm(if first_time { "Enable SSO" } else { "Save SSO" });
         // The service only says that sign-in may change; say what changes.
         review.warnings.clear();
         if enforce && verified && !before.enforce_sso {
             review = review.warning(
-                "If the connection doesn't work, only owners can still sign in. Keep this browser signed in until you've tested it.",
+                "Verify login while Optional before switching to Required. Keep this session open while testing.",
             );
         }
         if enforce && !verified {
-            review = review
-                .consequence("Nobody is required to use it until you verify an email domain.");
+            review = review.consequence("Not enforced until an email domain is verified.");
         }
         if matches!(default_role, "owner" | "admin") {
             review = review.warning(format!(
-                "Everyone your provider lets in becomes {}. Restrict who can use the application there.",
-                if default_role == "owner" { "an owner" } else { "an admin" }
+                "Every authenticated SSO user becomes {}. Restrict application access at your IdP.",
+                roles::label(default_role)
             ));
         }
         Ok(review
-            .consequence(format!(
-                "When someone signs in this way, their role on the organization becomes {}, whatever it was before. The last owner is never demoted.",
-                if role_map.is_empty() {
-                    roles::label(default_role).to_lowercase()
-                } else {
-                    format!("the one for their group, or {}", roles::label(default_role).to_lowercase())
-                }
-            ))
-            .consequence("People who are signed in now stay signed in."))
+            .consequence(
+                "Overwrites manual org roles on every SSO login. Last owner is never demoted.",
+            )
+            .consequence("Existing browser sessions remain active."))
     }
 
     async fn apply(
@@ -509,7 +490,7 @@ impl Action for ConfigureSso {
             .apply_set_identity_provider(cx.auth(), confirm!(confirmed, ApplyTopologyPlanRequest))
             .await?;
         Ok(Receipt::done(
-            "Single sign-on saved. Test it in a private window next.",
+            "SSO saved. Test login in a private window.",
             cx.page_href("sso"),
         ))
     }
@@ -528,59 +509,44 @@ fn differences(
             Change::update(label, old, new)
         }
     };
-    let people = |jit: bool| {
-        if jit {
-            "Get an account when they first sign in"
-        } else {
-            "Must already have an account"
-        }
-        .to_string()
-    };
+    let people = |jit: bool| if jit { "Enabled" } else { "Disabled" }.to_string();
     let requirement = |enforced: bool| if enforced { "Required" } else { "Optional" }.to_string();
     let mapping = |json: &str| role_lines(&parse_role_map(json));
 
     let secret = match (after.replace_client_secret, after.client_secret.is_empty()) {
-        (true, false) => Some(Change::add("Client secret", "The one you entered")),
+        (true, false) => Some(Change::add("Client secret", "Updated")),
         (true, true) if before.client_secret_configured => {
-            Some(Change::remove("Client secret", "Stored secret"))
+            Some(Change::remove("Client secret", "Configured"))
         }
         _ => None,
     };
     vec![
-        compare("Issuer", before.issuer.clone(), after.issuer.clone()),
+        compare("Issuer URL", before.issuer.clone(), after.issuer.clone()),
         compare(
-            "Authorization address",
+            "Authorization URL",
             before.authorization_endpoint.clone(),
             after.authorization_endpoint.clone(),
         ),
         compare(
-            "Token address",
+            "Token URL",
             before.token_endpoint.clone(),
             after.token_endpoint.clone(),
         ),
-        compare(
-            "Signing keys address",
-            before.jwks_uri.clone(),
-            after.jwks_uri.clone(),
-        ),
+        compare("JWKS URI", before.jwks_uri.clone(), after.jwks_uri.clone()),
         compare(
             "Client ID",
             before.client_id.clone(),
             after.client_id.clone(),
         ),
         secret,
+        compare("Scopes", before.scopes.clone(), after.scopes.clone()),
         compare(
-            "Requested information",
-            before.scopes.clone(),
-            after.scopes.clone(),
-        ),
-        compare(
-            "New people",
+            "Auto-create accounts",
             people(before.allow_jit),
             people(after.allow_jit),
         ),
         compare(
-            "Role for everyone",
+            "Default role",
             roles::label(&before.default_role).to_string(),
             roles::label(&after.default_role).to_string(),
         ),
@@ -590,12 +556,12 @@ fn differences(
             after.groups_claim.clone(),
         ),
         compare(
-            "Groups and roles",
+            "Role map",
             mapping(&before.role_map_json),
             mapping(&after.role_map_json),
         ),
         compare(
-            "Requirement",
+            "Enforcement",
             requirement(before.enforce_sso),
             requirement(after.enforce_sso),
         ),

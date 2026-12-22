@@ -2,7 +2,7 @@
 
 use axum::http::HeaderMap;
 
-use aos_hub_db::db::{IndexStatus, RegistryRecord, SurfaceTarget};
+use aos_hub_db::db::{IndexStatus, RegistryRecord};
 use aos_hub_model::clock::Instant;
 
 use super::access::{

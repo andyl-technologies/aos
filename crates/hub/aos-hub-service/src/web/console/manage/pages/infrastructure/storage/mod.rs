@@ -1,4 +1,4 @@
-//! Storage bindings: where registries and caches keep their files.
+//! Storage bindings: list and detail views.
 
 pub(super) mod create;
 pub(super) mod credentials;
@@ -16,7 +16,7 @@ use crate::web::console::manage::problem::PageError;
 use crate::web::console::manage::ui::{self, Tone};
 use crate::web::console::manage::viz::{self, Task};
 
-/// Lists storage, or shows one binding when the query names it.
+/// Lists storage bindings, or renders one binding when `id` is set.
 ///
 /// # Errors
 ///
@@ -48,9 +48,9 @@ pub(super) async fn page(cx: &Cx) -> Result<Page, PageError> {
         .then(|| ui::button("Add storage", &cx.action_href("binding-create")));
     let table = ui::table(
         "Storage",
-        &["Name", "Kept in", "Status", "The Hub can", "Used by"],
+        &["Name", "Provider", "Status", "Capabilities", "Used by"],
         &rows,
-        ui::empty("No storage yet", add.clone()),
+        ui::empty("No storage", add.clone()),
     );
     Ok(Page::new(
         "Storage",
@@ -58,24 +58,18 @@ pub(super) async fn page(cx: &Cx) -> Result<Page, PageError> {
             (ui::filterable("storage bindings", rows.len(), table))
             (pager)
             @if complete {
-                p.dim { "The Hub has one storage of its own, which was set up when it was deployed. Share it with organizations that should use it. To use other buckets, add them from an organization's storage page." }
+                p.dim { "Instance supports one built-in storage binding. Share it or add buckets per organization." }
             }
         },
     )
     .action_if(!rows.is_empty(), html! { @if let Some(add) = add { (add) } }))
 }
 
-/// Says where files physically go.
-/// Returns whether the Hub's operators already have the one binding that the
-/// service allows them. Organizations can always add more.
+/// Returns whether the instance already has its single built-in storage binding.
 fn is_complete(estate: &Estate) -> bool {
     estate.scope == "instance" && !estate.bindings.is_empty()
 }
 
-/// Says where a binding's files are, in one line.
-///
-/// A shared server folder stays unnamed: how the operator's disks are laid out
-/// is of no use to an organization and may be sensitive.
 fn location(estate: &Estate, binding: &pb::Binding) -> String {
     use pb::binding_spec::Provider;
 
@@ -97,12 +91,11 @@ fn location(estate: &Estate, binding: &pb::Binding) -> String {
         Some(Provider::LocalFilesystem(_)) => String::new(),
         Some(Provider::S3(provider)) => object(&provider.bucket, &provider.prefix),
         Some(Provider::R2(provider)) => object(&provider.bucket, &provider.prefix),
-        Some(Provider::DeploymentR2(_)) => "Set up with the Hub".to_string(),
+        Some(Provider::DeploymentR2(_)) => "Deployment R2".to_string(),
         None => String::new(),
     }
 }
 
-/// Returns whether the Hub needs credentials to use this binding.
 fn needs_credentials(binding: &pb::Binding) -> bool {
     access_mode(binding) == Some("private")
 }
@@ -129,55 +122,41 @@ fn health(binding: &pb::Binding) -> Html {
             @if !health.error.is_empty() { small { (health.error) } }
         },
         _ if needs_credentials(binding) && !readable => ui::badge(Tone::Warn, "Needs credentials"),
-        _ if readable => ui::badge(Tone::Good, "Readable"),
-        _ => ui::badge(Tone::Quiet, "Not checked yet"),
+        _ if readable => ui::badge(Tone::Good, "Read-only"),
+        _ => ui::badge(Tone::Quiet, "Unchecked"),
     }
 }
 
-/// Lists what the Hub can do, in the words of the credential form.
-fn abilities(binding: &pb::Binding) -> Vec<(&'static str, &'static str, bool)> {
+fn capabilities_summary(binding: &pb::Binding) -> String {
     let capabilities = binding.capabilities.unwrap_or_default();
-    vec![
+    let enabled: Vec<&str> = [
+        (capabilities.reads_supported, "Read"),
+        (capabilities.writes_supported, "Write"),
         (
-            "Read files",
-            "Serve downloads.",
-            capabilities.reads_supported,
-        ),
-        (
-            "Write files",
-            "Accept uploads and publishes.",
-            capabilities.writes_supported,
-        ),
-        (
-            "Prevent conflicting writes",
-            "Reject a write when someone else changed the file first.",
             capabilities.conditional_writes_supported,
+            "Conditional writes",
         ),
-        (
-            "Delete files",
-            "Free space during cleanup.",
-            capabilities.deletes_supported,
-        ),
-        (
-            "List files",
-            "Find what is stored, for cleanup and repair.",
-            capabilities.lists_supported,
-        ),
-        (
-            "Sign download links",
-            "Let clients download straight from the bucket.",
-            capabilities.presigns_supported,
-        ),
+        (capabilities.deletes_supported, "Delete"),
+        (capabilities.lists_supported, "List"),
+        (capabilities.presigns_supported, "Presign"),
     ]
+    .into_iter()
+    .filter_map(|(on, label)| on.then_some(label))
+    .collect();
+    if enabled.is_empty() {
+        "None".to_string()
+    } else {
+        enabled.join(", ")
+    }
 }
 
 fn access_summary(binding: &pb::Binding) -> &'static str {
     let capabilities = binding.capabilities.unwrap_or_default();
     match (capabilities.reads_supported, capabilities.writes_supported) {
-        (true, true) => "Read and write",
-        (true, false) => "Read only",
-        (false, true) => "Write only",
-        (false, false) => "Nothing yet",
+        (true, true) => "Read, Write",
+        (true, false) => "Read",
+        (false, true) => "Write",
+        (false, false) => "None",
     }
 }
 
@@ -189,19 +168,6 @@ async fn detail(cx: &Cx, id: &str) -> Result<Page, PageError> {
     let name = binding_name(binding);
     let private = needs_credentials(binding);
 
-    let ability_rows: Vec<Vec<Html>> = abilities(binding)
-        .into_iter()
-        .map(|(label, about, able)| {
-            vec![
-                html! { (label) small { (about) } },
-                if able {
-                    ui::badge(Tone::Good, "Yes")
-                } else {
-                    ui::badge(Tone::Quiet, "No")
-                },
-            ]
-        })
-        .collect();
     let current = if private && manageable {
         cx.svc.current_binding_credentials(cx.auth(), id).await?
     } else {
@@ -230,20 +196,20 @@ async fn detail(cx: &Cx, id: &str) -> Result<Page, PageError> {
         @if private && manageable && !binding.capabilities.unwrap_or_default().reads_supported {
             (setup_tasks(cx, id, current.iter().any(|credential| credential.purpose == "read")))
         }
-        (ui::section("Location", facts(&estate, binding)))
-        (ui::section("What the Hub can do here", ui::table("Abilities", &["Ability", "Available"], &ability_rows, html! {})))
+        (ui::section("Details", facts(&estate, binding)))
         (credentials)
         (gateways(cx, &estate, binding))
         (grants)
         (writes)
         (technical)
     };
-    let page = Page::new(name, body).lead(format!(
-        "{}. Used by: {}.",
-        provider_label(binding),
-        super::pins::summary(&super::pins::live(&binding.grants))
-    ));
-    // The service never deletes the storage a deployment starts with.
+    let loc = location(&estate, binding);
+    let lead = if loc.is_empty() {
+        provider_label(binding).to_string()
+    } else {
+        format!("{} · {loc}", provider_label(binding))
+    };
+    let page = Page::new(name, body).lead(lead);
     Ok(page.action_if(
         manageable && !is_instance_default(binding),
         ui::button_danger(
@@ -253,7 +219,6 @@ async fn detail(cx: &Cx, id: &str) -> Result<Page, PageError> {
     ))
 }
 
-/// Returns whether this is the storage the Hub was deployed with.
 fn is_instance_default(binding: &pb::Binding) -> bool {
     use pb::binding_spec::Provider;
 
@@ -271,19 +236,17 @@ fn is_instance_default(binding: &pb::Binding) -> bool {
 
 fn setup_tasks(cx: &Cx, id: &str, connected: bool) -> Html {
     ui::section(
-        "Finish setting up",
+        "Setup",
         viz::checklist(&[
             Task {
-                title: "Add the storage".to_string(),
-                about: "The Hub knows where to look.".to_string(),
+                title: "Create storage binding".to_string(),
+                about: String::new(),
                 done: true,
                 action: None,
             },
             Task {
                 title: "Connect credentials".to_string(),
-                about:
-                    "Give the Hub a key for reading, and one for writing if you'll publish here."
-                        .to_string(),
+                about: "Connect read credential (and write credential for uploads).".to_string(),
                 done: connected,
                 action: Some((
                     "Connect".to_string(),
@@ -291,13 +254,12 @@ fn setup_tasks(cx: &Cx, id: &str, connected: bool) -> Html {
                 )),
             },
             Task {
-                title: "Check that they work".to_string(),
-                about: "The Hub tries each key against the bucket before relying on it."
-                    .to_string(),
+                title: "Validate credentials".to_string(),
+                about: "Verify bucket access before use.".to_string(),
                 done: false,
                 action: connected.then(|| {
                     (
-                        "Check now".to_string(),
+                        "Check".to_string(),
                         cx.action_href_with(
                             "binding-credential-check",
                             &[("id", id), ("purpose", "read")],
@@ -312,6 +274,7 @@ fn setup_tasks(cx: &Cx, id: &str, connected: bool) -> Html {
 fn facts(estate: &Estate, binding: &pb::Binding) -> Html {
     use pb::binding_spec::Provider;
 
+    let capabilities = capabilities_summary(binding);
     let object = |bucket: &str,
                   prefix: &str,
                   endpoint: Option<&pb::StorageEndpoint>,
@@ -323,17 +286,18 @@ fn facts(estate: &Estate, binding: &pb::Binding) -> Html {
         ui::facts(&[
             ("Bucket", html! { code { (bucket) } }),
             (
-                "Folder",
-                html! { @if prefix.is_empty() { "The whole bucket" } @else { code { (prefix) } } },
+                "Prefix",
+                html! { @if prefix.is_empty() { "Root" } @else { code { (prefix) } } },
             ),
-            ("Service address", html! { code { (address) } }),
+            ("Endpoint", html! { code { (address) } }),
             ("Region", html! { code { (region) } }),
             (
-                "Who can read the bucket",
+                "Access",
                 html! {
-                    @if access == "public" { "Anyone. The Hub reads it without credentials" } @else { "Only holders of a credential" }
+                    @if access == "public" { "Public (read-only)" } @else { "Private" }
                 },
             ),
+            ("Capabilities", html! { (capabilities) }),
         ])
     };
     match binding
@@ -342,14 +306,15 @@ fn facts(estate: &Estate, binding: &pb::Binding) -> Html {
         .and_then(|spec| spec.provider.as_ref())
     {
         Some(Provider::LocalFilesystem(provider)) if estate.owns(&binding.owner_scope_key) => {
-            ui::facts(&[(
-                "Folder on the server",
-                html! { code { (provider.root_path) } },
-            )])
+            ui::facts(&[
+                ("Path", html! { code { (provider.root_path) } }),
+                ("Capabilities", html! { (capabilities) }),
+            ])
         }
-        Some(Provider::LocalFilesystem(_)) => html! {
-            p { "In a folder on the Hub's server, looked after by the people who run the Hub." }
-        },
+        Some(Provider::LocalFilesystem(_)) => ui::facts(&[
+            ("Provider", html! { "Local filesystem (instance-managed)" }),
+            ("Capabilities", html! { (capabilities) }),
+        ]),
         Some(Provider::S3(provider)) => object(
             &provider.bucket,
             &provider.prefix,
@@ -364,15 +329,14 @@ fn facts(estate: &Estate, binding: &pb::Binding) -> Html {
             &provider.signing_region,
             &provider.access_mode,
         ),
-        Some(Provider::DeploymentR2(provider)) => ui::facts(&[(
-            "Bucket",
-            html! { "Attached to the Hub's deployment as " code { (provider.bucket_binding) } },
-        )]),
-        None => html! { p.dim { "The location isn't available." } },
+        Some(Provider::DeploymentR2(provider)) => ui::facts(&[
+            ("Attachment", html! { code { (provider.bucket_binding) } }),
+            ("Capabilities", html! { (capabilities) }),
+        ]),
+        None => ui::facts(&[("Capabilities", html! { (capabilities) })]),
     }
 }
 
-/// Shows the public paths that lead straight to this storage.
 fn gateways(cx: &Cx, estate: &Estate, binding: &pb::Binding) -> Html {
     let using: Vec<&pb::Gateway> = estate
         .gateways
@@ -392,11 +356,11 @@ fn gateways(cx: &Cx, estate: &Estate, binding: &pb::Binding) -> Html {
         )
     });
     ui::section_with(
-        "Direct downloads",
+        "Gateways",
         html! { @if let Some(add) = add { (add) } },
         html! {
             @if using.is_empty() {
-                p.dim { "No gateway leads here. Downloads go through the Hub." }
+                p.dim { "No gateways." }
             }
             @for gateway in using {
                 @let spec = gateway.desired.clone().unwrap_or_default();
@@ -424,15 +388,9 @@ fn domain_of<'a>(estate: &'a Estate, endpoint_id: &str) -> Option<(&'a str, Tone
     }
 }
 
-/// Lists which credential writes used over time.
-///
-/// Moves between credentials are gradual, so the history explains why an
-/// older one may still be needed.
 async fn write_history(cx: &Cx, binding: &pb::Binding, owned: bool) -> Result<Html, PageError> {
     use pb::binding_ref::Target;
 
-    // The service addresses a binding here by its owner and name, which only
-    // covers the Hub's default and an organization's own storage.
     let target = if is_instance_default(binding) {
         Target::InstanceDefault(true)
     } else if let (true, Ok(organization)) = (owned, cx.org_slug()) {
@@ -465,20 +423,20 @@ async fn write_history(cx: &Cx, binding: &pb::Binding, owned: bool) -> Result<Ht
         .iter()
         .map(|revision| {
             vec![
-                html! { "Setup " (revision.revision) small { (ui::time(revision.created_at)) } },
+                html! { "r" (revision.revision) small { (ui::time(revision.created_at)) } },
                 html! {
                     @if revision.write_credential_generation > 0 {
-                        "Credential version " (revision.write_credential_generation)
+                        "v" (revision.write_credential_generation)
                         small { code { (revision.write_credential_version_ref) } }
-                    } @else { "None needed" }
+                    } @else { span.dim { "None" } }
                 },
                 html! {
                     (if revision.writes_supported { "Yes" } else { "No" })
-                    @if revision.conditional_writes_supported { small { "Prevents conflicting writes" } }
+                    @if revision.conditional_writes_supported { small { "Conditional writes" } }
                 },
                 html! {
                     (ui::status(&revision.validation_state))
-                    small { @if revision.validation_error.is_empty() { "Checked " (ui::time(revision.validated_at)) } @else { (revision.validation_error) } }
+                    small { @if revision.validation_error.is_empty() { (ui::time(revision.validated_at)) } @else { (revision.validation_error) } }
                 },
                 ui::hash(&revision.revision_fingerprint),
             ]
@@ -492,9 +450,9 @@ async fn write_history(cx: &Cx, binding: &pb::Binding, owned: bool) -> Result<Ht
     let next = (!response.next_page_token.is_empty())
         .then(|| cx.here_with(&[("id", id), ("writes", &response.next_page_token)]));
     Ok(ui::section(
-        "Write history",
+        "Write revisions",
         html! {
-            (ui::table("Write history", &["Setup", "Writes with", "Can write", "Check", "Fingerprint"], &rows, html! {}))
+            (ui::table("Write revisions", &["Revision", "Credential", "Writable", "Validation", "Digest"], &rows, html! {}))
             (ui::pager(first.as_deref(), next.as_deref()))
         },
     ))
@@ -539,6 +497,6 @@ mod tests {
         }));
         assert!(needs_credentials(&private));
         assert!(health(&private).into_string().contains("Needs credentials"));
-        assert_eq!(access_summary(&private), "Nothing yet");
+        assert_eq!(access_summary(&private), "None");
     }
 }

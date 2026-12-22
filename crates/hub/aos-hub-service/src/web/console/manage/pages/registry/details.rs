@@ -9,7 +9,7 @@ use crate::web::console::manage::action::{
     Action, Change, Confirmed, Meta, Receipt, Review, Risk, confirm,
 };
 use crate::web::console::manage::cx::Cx;
-use crate::web::console::manage::form::{Errors, Field, Form, Rule, Step, Suggestion};
+use crate::web::console::manage::form::{Errors, Field, Form, Rule, Suggestion};
 use crate::web::console::manage::problem::{ActionError, PageError};
 use crate::web::console::manage::ui;
 use crate::web::console::manage::values::Values;
@@ -25,36 +25,43 @@ pub(super) async fn section(cx: &Cx, registry: &pb::Registry) -> Html {
     if registry.last_indexed_commit.is_empty() {
         return html! {};
     }
-    let about = "Shown on the registry's public pages. It's part of the signed configuration, so changes are merged with a signing key.";
     // The rest of the overview stays useful when signed content can't be read.
     let Ok((metadata, _)) = load(cx).await else {
         return ui::section(
-            "Name and description",
-            html! { p.dim { "The signed description can't be read right now. Try again in a moment." } },
+            "Details",
+            html! { p.dim { "Signed metadata unavailable. Retry shortly." } },
         );
+    };
+    let latest_release = if metadata.default_release.trim().is_empty() {
+        latest_release(cx).await
+    } else {
+        None
     };
     let edit = html! {
         @if cx.allows("registry.configure") { (ui::button_secondary("Edit details", &cx.action_href("details"))) }
     };
     ui::section_with(
-        "Name and description",
+        "Details",
         edit,
         ui::facts(&[
-            ("Name", html! { (metadata.name) }),
+            ("Display name", html! { (metadata.name) }),
             ("Description", or_unset(&metadata.description)),
             (
-                "Introduction",
+                "README",
                 html! {
-                    @if metadata.readme.trim().is_empty() { span.dim { "Not set" } }
-                    @else { (metadata.readme.lines().count()) " lines, shown on the registry's front page" }
+                    @if metadata.readme.trim().is_empty() { span.dim { "Unset" } }
+                    @else { (metadata.readme.lines().count()) " lines" }
                 },
             ),
-            ("Default release", or_unset(&metadata.default_release)),
+            (
+                "Default release",
+                default_release_html(&metadata.default_release, latest_release.as_deref()),
+            ),
             (
                 "Support policy",
                 html! {
-                    @if metadata.support_toml.trim().is_empty() { span.dim { "Not set" } }
-                    @else { details.technical { summary { "Published" } pre { code { (metadata.support_toml) } } } }
+                    @if metadata.support_toml.trim().is_empty() { span.dim { "Unset" } }
+                    @else { details.technical { summary { "View TOML" } pre { code { (metadata.support_toml) } } } }
                 },
             ),
         ]),
@@ -62,7 +69,38 @@ pub(super) async fn section(cx: &Cx, registry: &pb::Registry) -> Html {
 }
 
 fn or_unset(value: &str) -> Html {
-    html! { @if value.trim().is_empty() { span.dim { "Not set" } } @else { (value) } }
+    html! { @if value.trim().is_empty() { span.dim { "Unset" } } @else { (value) } }
+}
+
+fn default_release_html(configured: &str, latest: Option<&str>) -> Html {
+    if !configured.trim().is_empty() {
+        return html! { (configured) };
+    }
+    match latest {
+        Some(semver) => html! { "Auto (" (semver) ")" },
+        None => html! { span.dim { "Auto" } },
+    }
+}
+
+async fn latest_release(cx: &Cx) -> Option<String> {
+    let slug = cx.registry_slug().ok()?.to_string();
+    let response = cx
+        .svc
+        .list_releases(
+            cx.auth(),
+            pb::ListReleasesRequest {
+                slug,
+                page_size: 1,
+                page_token: String::new(),
+            },
+        )
+        .await
+        .ok()?;
+    response
+        .releases
+        .into_iter()
+        .next()
+        .map(|release| release.semver)
 }
 
 async fn load(cx: &Cx) -> Result<(pb::RegistryMetadata, String), PageError> {
@@ -97,43 +135,34 @@ impl Action for EditDetails {
 
     async fn form(&self, cx: &Cx, _values: &Values) -> Result<Form, PageError> {
         let (metadata, _) = load(cx).await?;
-        Ok(Form::new("Edit registry details", cx.route.base_path.clone())
-            .step(
-                Step::new("Name")
-                    .field(
-                        Field::text("name", "Name")
-                            .hint(format!("The address stays /{}, so existing machines keep working.", cx.registry_slug()?))
-                            .value(metadata.name)
-                            .required()
-                            .rule(Rule::MaxLength(256)),
-                    )
-                    .field(
-                        Field::area("description", "Short description", 3)
-                            .hint("One or two sentences, shown in lists and search results.")
-                            .value(metadata.description)
-                            .rule(Rule::MaxLength(4_096)),
-                    ),
+        Ok(Form::new("Edit details", cx.route.base_path.clone())
+            .field(
+                Field::text("name", "Display name")
+                    .hint(format!("Slug /{} does not change.", cx.registry_slug()?))
+                    .value(metadata.name)
+                    .required()
+                    .rule(Rule::MaxLength(256)),
             )
-            .step(
-                Step::new("Introduction").field(
-                    Field::area("readme", "Introduction", 14)
-                        .hint("Shown on the registry's front page. You can use Markdown.")
-                        .value(metadata.readme),
-                ),
+            .field(
+                Field::area("description", "Description", 3)
+                    .value(metadata.description)
+                    .rule(Rule::MaxLength(4_096)),
             )
-            .step(
-                Step::new("Releases and support")
-                    .field(
-                        Field::combobox("default_release", "Default release")
-                            .hint("The version visitors see first. Leave it empty to always show the newest.")
-                            .value(metadata.default_release),
-                    )
-                    .field(
-                        Field::code("support", "Support policy", 8)
-                            .hint("Which releases you maintain and for how long, written as TOML.")
-                            .help("The Hub uses this to label releases as supported or past their end of life. Leave it empty if you don't make promises about support.")
-                            .value(metadata.support_toml),
-                    ),
+            .field(
+                Field::area("readme", "README", 14)
+                    .hint("Markdown, max 64 KiB.")
+                    .value(metadata.readme),
+            )
+            .field(
+                Field::combobox("default_release", "Default release")
+                    .hint("Blank defaults to latest release.")
+                    .value(metadata.default_release),
+            )
+            .field(
+                Field::code("support", "Support policy", 8)
+                    .hint("TOML, max 64 KiB.")
+                    .help("Controls supported and end-of-life release labels.")
+                    .value(metadata.support_toml),
             ))
     }
 
@@ -168,16 +197,13 @@ impl Action for EditDetails {
                 let excess = ui_size(size - MAX_BYTES);
                 errors.insert(
                     field.to_string(),
-                    format!("This is {excess} too long. The limit is 64 KiB."),
+                    format!("Exceeds 64 KiB limit by {excess}."),
                 );
             }
         }
         if let Err(error) = toml::from_str::<toml::Table>(values.raw("support")) {
             errors.entry("support".to_string()).or_insert_with(|| {
-                format!(
-                    "This isn't valid TOML: {}.",
-                    error.message().trim_end_matches('.')
-                )
+                format!("Invalid TOML: {}.", error.message().trim_end_matches('.'))
             });
         }
         Ok(errors)
@@ -210,10 +236,7 @@ impl Action for EditDetails {
         .map(|(field, _, _)| field.to_string())
         .collect();
         if mask.is_empty() {
-            return Err(ActionError::field(
-                "name",
-                "Nothing has changed yet. Edit a field to continue.",
-            ));
+            return Err(ActionError::field("name", "No fields changed."));
         }
 
         let summary = |text: &str| match text.trim().lines().count() {
@@ -230,13 +253,13 @@ impl Action for EditDetails {
             })
         };
         let changes = [
-            Change::update("Name", current.name.clone(), desired.name.clone()),
+            Change::update("Display name", current.name.clone(), desired.name.clone()),
             Change::update(
-                "Short description",
+                "Description",
                 current.description.clone(),
                 desired.description.clone(),
             ),
-            long_change("readme", "Introduction", &current.readme, &desired.readme),
+            long_change("readme", "README", &current.readme, &desired.readme),
             Change::update(
                 "Default release",
                 current.default_release.clone(),
@@ -263,7 +286,7 @@ impl Action for EditDetails {
                 },
             )
             .await?;
-        let mut review = Review::planned(response, "change how the registry describes itself.")?
+        let mut review = Review::planned(response, "update registry details.")?
             .changes(changes)
             .confirm("Save draft");
         // The service's only warning repeats the draft consequence in jargon.

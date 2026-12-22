@@ -1,17 +1,6 @@
-//! Setting up a download address, from "where should people download from?"
-//! to a reviewed change.
-//!
-//! The answer decides which of the service's two flows applies:
-//!
-//! - The Hub serves the address itself. That is one change, and downloads work
-//!   as soon as it's applied.
-//! - A CDN or storage provider serves it. The Hub prepares the pieces, waits
-//!   until it has seen the provider answer, and then asks for activation. The
-//!   [`super::setups`] module shows that progress.
-//!
-//! People choose by outcome and never see that split, except as a choice of
-//! who does the serving.
+//! Guided route setup for Hub-served and provider-served delivery routes.
 
+use aos_hub_api as pb;
 use maud::{Html, html};
 
 use super::describe::{audience_choices, audience_label};
@@ -27,9 +16,8 @@ use crate::web::console::manage::problem::{ActionError, PageError};
 use crate::web::console::manage::ui;
 use crate::web::console::manage::values::Values;
 use crate::web::console::manage::viz::{self, Task};
-use aos_hub_api as pb;
 
-/// Guided setup of a download address.
+/// Guided setup for a new route.
 pub(super) struct SetUp;
 
 #[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
@@ -45,9 +33,9 @@ impl Action for SetUp {
 
     async fn form(&self, cx: &Cx, values: &Values) -> Result<Form, PageError> {
         let options = Options::load(cx).await?;
-        let form = Form::new("Set up a download address", cx.page_href("delivery"));
+        let form = Form::new("Add route", cx.page_href("delivery"));
         if options.ways().is_empty() {
-            return Ok(form.step(Step::new("Before you start").aside(options.nothing_usable(cx))));
+            return Ok(form.step(Step::new("Prerequisites").aside(options.nothing_usable(cx))));
         }
         Ok(form
             .step(options.goal_step())
@@ -76,6 +64,11 @@ impl Action for SetUp {
 
     async fn plan(&self, cx: &Cx, values: &Values, key: &str) -> Result<Review, ActionError> {
         let options = Options::load(cx).await?;
+        if options.ways().is_empty() {
+            return Ok(Review::direct("add a route.")
+                .blocker("Prerequisites are missing.")
+                .illustration(options.nothing_usable(cx)));
+        }
         if values.get("via") == HUB {
             options.plan_hub(cx, values, key).await
         } else {
@@ -109,7 +102,7 @@ impl Action for SetUp {
             .workflow
             .unwrap_or_default();
         Ok(Receipt::done(
-            "Setup has started. Follow the steps below to finish it.",
+            "Route setup started.",
             with_query(
                 &cx.page_href("delivery"),
                 &[("setup", &workflow.workflow_id)],
@@ -118,26 +111,22 @@ impl Action for SetUp {
     }
 }
 
-/// Offers to point clients at an address that the Hub now serves.
+/// Offers publishing links after creating a Hub-served route.
 fn hub_receipt(cx: &Cx, values: &Values, route: &pb::Route) -> Receipt {
     let page = with_query(&cx.page_href("delivery"), &[("address", &route.stable_id)]);
     let mut tasks = vec![Task {
-        title: "Set up the address".into(),
-        about: "The Hub checks it now, which takes a minute or so.".into(),
+        title: "Create route".into(),
+        about: "Probing in progress.".into(),
         done: true,
         action: None,
     }];
-    // Container clients find the address through the registry itself.
     for audience in values.list("serves").iter().filter(|key| *key != "oci") {
         tasks.push(Task {
-            title: format!(
-                "Tell clients to use it for {}",
-                audience_label(audience).to_lowercase()
-            ),
-            about: "Do this once the address works. New setups then use it automatically.".into(),
+            title: format!("Publish {} route", audience_label(audience)),
+            about: "Advertise to new clients once Ready.".into(),
             done: false,
             action: Some((
-                "Choose".into(),
+                "Publish".into(),
                 cx.action_href_with(
                     "address-publish",
                     &[("audience", audience), ("address", &route.stable_id)],
@@ -145,12 +134,12 @@ fn hub_receipt(cx: &Cx, values: &Values, route: &pb::Route) -> Receipt {
             )),
         });
     }
-    Receipt::done("The address is set up", page.clone())
+    Receipt::done("Route created", page.clone())
         .page(html! {
             (ui::copyable(&route.canonical_rendered_url))
             (viz::checklist(&tasks))
         })
-        .link("Open the address", page)
+        .link("Open route", page)
 }
 
 impl Options {
@@ -158,35 +147,30 @@ impl Options {
         let recommended = self.recommended_way();
         let ways = self.ways();
         let option = |way: &'static str, label: &str, about: &str| {
-            let about = if way == recommended {
-                format!("Recommended. {about}")
-            } else {
-                about.to_string()
-            };
             ways.contains(&way)
                 .then(|| Choice::new(way, label).about(about))
         };
         let choices = [
             option(
                 HUB,
-                "From this Hub, on an address it already answers",
-                "Works right away. The Hub can also check who may download.",
+                "Hub endpoint",
+                "Active immediately; supports Hub authentication.",
             ),
             option(
                 PROVIDER,
-                "From a CDN or storage provider that's already connected",
-                "Fast everywhere, and downloads keep working when the Hub is down.",
+                "Existing provider endpoint",
+                "Served by CDN or storage gateway; survives Hub outages.",
             ),
             option(
                 HOSTNAME,
-                "From a CDN or storage provider, on a new hostname",
-                "For a name of your own, like packages.example.com. You'll need the provider's settings at hand.",
+                "New provider hostname",
+                "Creates endpoint, gateway, and domain for a custom hostname.",
             ),
         ];
-        Step::new("Goal").field(
+        Step::new("Delivery").field(
             Field::cards(
                 "via",
-                "Where should people download from?",
+                "Delivery mode",
                 choices.into_iter().flatten().collect(),
             )
             .value(recommended)
@@ -196,33 +180,36 @@ impl Options {
 
     fn address_step(&self, values: &Values) -> Step {
         let endpoint_field = |name, way, delivery| {
-            Field::select(name, "Hostname", self.endpoints(delivery))
+            Field::select(name, "Endpoint", self.endpoints(delivery))
                 .value(self.recommended_endpoint(delivery))
                 .required()
                 .when("via", &[way])
         };
-        Step::new("Address")
+        Step::new("Route")
             .aside(preview("preview-address", self, values))
             .field(endpoint_field("hub_endpoint", HUB, Delivery::Hub))
-            .field(endpoint_field("provider_endpoint", PROVIDER, Delivery::Provider))
+            .field(endpoint_field(
+                "provider_endpoint",
+                PROVIDER,
+                Delivery::Provider,
+            ))
             .field(
-                Field::combobox("hostname", "New hostname")
-                    .hint("Domains you already manage are suggested. For a new one, the Hub helps you prove that it's yours.")
-                    .help("You need to be able to change this hostname's DNS records. Domains you already manage are listed under Domains in the organization's settings.")
+                Field::combobox("hostname", "Hostname")
+                    .hint("Suggests managed domains; new domains require DNS verification.")
                     .placeholder("packages.example.com")
                     .rule(Rule::Hostname)
                     .required()
                     .when("via", &[HOSTNAME]),
             )
             .field(
-                Field::text("folder", "Folder in the address")
-                    .hint("Keeps this apart from anything else on the same hostname. Leave it empty to use the whole hostname.")
+                Field::text("folder", "Path prefix")
+                    .hint("Blank uses root path. Must be blank for containers.")
                     .value(self.free_folder())
                     .when("via", &[HUB]),
             )
             .field(
-                Field::text("prefix", "Folder in front")
-                    .hint("The copy's own folder is always added after it, as the preview shows.")
+                Field::text("prefix", "Path prefix")
+                    .hint("Prepended before the replica storage prefix.")
                     .placeholder("/packages")
                     .when("via", &[PROVIDER, HOSTNAME]),
             )
@@ -239,24 +226,19 @@ impl Options {
         Step::new("Content")
             .aside(preview("preview-content", self, values))
             .field(
-                Field::cards("copy", "Which copy should it serve?", self.copies())
+                Field::cards("copy", "Replica", self.copies())
                     .value(self.recommended_copy())
                     .required(),
             )
             .field(
-                Field::checks(
-                    "serves",
-                    "What can people get here?",
-                    audience_choices(is_cache, true),
-                )
-                .hint("Container images need an address of their own, served by the Hub without a folder.")
-                .selected(usual.clone())
-                .required(),
+                Field::checks("serves", "Serves", audience_choices(is_cache, true))
+                    .hint("Containers require a Hub route with no path prefix.")
+                    .selected(usual.clone())
+                    .required(),
             )
             .field(
-                Field::checks("official", "Tell clients to use this address for", official)
-                    .hint("New setups use this address automatically once it's active. Choose at least one.")
-                    .help("Each kind of download has one published address. Choosing it here replaces the current one when you activate the address, not before.")
+                Field::checks("official", "Publish for", official)
+                    .hint("Replaces current published route upon activation.")
                     .selected(usual)
                     .required()
                     .when("via", &[PROVIDER, HOSTNAME]),
@@ -265,10 +247,10 @@ impl Options {
 
     fn access_step(&self) -> Step {
         self.access_form()
-            .add(Step::new("Who can download"), &self.infrastructure, None)
+            .add(Step::new("Access"), &self.infrastructure, None)
     }
 
-    /// Asks for the provider's side of a new hostname.
+    /// Collects provider endpoint and probe-signing details for a new hostname.
     fn connection_step(&self) -> Step {
         const ONLY: &[&str] = &[HOSTNAME];
         let networks = self.infrastructure.network_choices();
@@ -282,82 +264,77 @@ impl Options {
             .unwrap_or_default();
         Step::new("Provider")
             .field(
-                Field::select("network", "Who can connect to the hostname?", networks)
+                Field::select("network", "Network policy", networks)
                     .value(open)
                     .required()
                     .when("via", ONLY),
             )
             .field(
-                Field::text("listener", "Provider's name for the hostname's entry point")
-                    .hint("The distribution, zone, or load balancer that answers for the hostname.")
-                    .help("Often called a listener, distribution, or custom domain. The Hub checks that exactly this one answers.")
+                Field::text("listener", "Listener ref")
+                    .hint("Provider distribution, zone, or load balancer identifier.")
                     .required()
                     .when("via", ONLY),
             )
             .field(
-                Field::text("tls_provider", "Who issues the certificate?")
-                    .hint("The service that keeps the HTTPS certificate, such as cloudflare or acm.")
+                Field::text("tls_provider", "TLS provider")
+                    .placeholder("cloudflare")
                     .required()
                     .when("via", ONLY),
             )
             .field(
-                Field::text("certificate", "Certificate name or ID")
-                    .hint("As shown by that service. Never paste the certificate or its key.")
+                Field::text("certificate", "Certificate ref")
+                    .hint("Provider certificate ID—never paste certificates or keys.")
                     .required()
                     .when("via", ONLY),
             )
             .field(
-                Field::switch("client_certificate", "Clients must show a certificate")
-                    .hint("Leave this off for public downloads. Most clients can't do this.")
+                Field::switch("client_certificate", "Require client certs")
+                    .hint("Enforces mTLS; incompatible with public downloads.")
                     .when("via", ONLY),
             )
             .field(
                 Field::cards(
                     "signer",
-                    "How does the provider sign its test answer?",
+                    "Probe key store",
                     vec![
-                        Choice::new("external", "The provider signs it")
-                            .about("The key stays with the provider or your own signing service."),
-                        Choice::new("worker_secret", "A secret in a Cloudflare Worker")
-                            .about("For hostnames that a Worker answers."),
-                        Choice::new("native_file", "A key file on the Hub's server")
-                            .about("For Hubs you run yourself."),
+                        Choice::new("external", "External provider")
+                            .about("Key held by your CDN or signing service."),
+                        Choice::new("worker_secret", "Cloudflare Worker")
+                            .about("Secret bound to a Cloudflare Worker."),
+                        Choice::new("native_file", "Hub host file")
+                            .about("Key file on self-hosted Hub."),
                     ],
                 )
-                .hint("The Hub sends a test request and checks the signature on the answer, so nobody else can pretend to be your provider.")
                 .value("external")
                 .required()
                 .when("via", ONLY),
             )
             .field(
-                Field::text("signer_secret", "Name of the signing secret")
-                    .hint("Only its name in the secret store, never the secret itself.")
+                Field::text("signer_secret", "Key reference")
+                    .hint("Secret store reference only—never paste private keys.")
                     .required()
                     .when("via", ONLY),
             )
             .field(
-                Field::text("signer_key", "Public key for checking the signature")
-                    .hint("An Ed25519 public key: 43 letters, numbers, hyphens, and underscores.")
+                Field::text("signer_key", "Public key")
+                    .hint("43-char base64url Ed25519 public key.")
                     .required()
                     .when("via", ONLY),
             )
     }
 }
 
-/// Shows the resulting address and request path while the draft changes.
-///
-/// `hub.js` refreshes elements marked `data-preview` from the server, so the
-/// preview and the review are computed by the same code.
+/// Renders live preview of the resulting URL and request path.
 fn preview(id: &str, options: &Options, values: &Values) -> Html {
     let draft = options.with_defaults(values);
-    let address = options.address(&draft);
+    let url = options.address(&draft);
     html! {
         div id=(id) data-preview aria-live="polite" {
             div.notice.notice-info {
-                strong.notice-title { "People will use" }
-                p { @match &address {
-                    Some(address) => code { (address) },
-                    None => span.dim { "Fill in the fields below to see the address." },
+                strong.notice-title { "Route URL" }
+                p { @match &url {
+                    Some(url) => code { (url) },
+                    None => span.dim { "Complete required fields to preview URL." },
                 } }
             }
             (options.path(&draft))

@@ -1,4 +1,4 @@
-//! Pieces that every infrastructure page and form shares.
+//! Shared helpers for infrastructure pages and forms.
 
 use aos_hub_api as pb;
 use maud::{Html, html};
@@ -14,7 +14,7 @@ use crate::web::console::manage::ui::{self, Tone};
 use crate::web::console::manage::values::Values;
 use crate::web::console::manage::viz::{self, Stop};
 
-/// Cuts one page out of a complete list and links to its neighbours.
+/// Slices one page out of a complete list and renders pagination links.
 pub(super) fn page_of<'a, T>(cx: &Cx, items: &'a [T]) -> (&'a [T], Html) {
     let size = PAGE_SIZE as usize;
     let last = items.len().div_ceil(size).max(1);
@@ -31,29 +31,29 @@ pub(super) fn page_of<'a, T>(cx: &Cx, items: &'a [T]) -> (&'a [T], Html) {
     (shown, ui::pager(first.as_deref(), next.as_deref()))
 }
 
-/// Marks something another organization or the Hub shares with this scope.
+/// Renders a badge when a resource is owned by another scope.
 pub(super) fn shared_badge(estate: &Estate, owner: &str) -> Html {
     html! {
-        @if !estate.owns(owner) { " " (ui::badge(Tone::Quiet, "Shared with you")) }
+        @if !estate.owns(owner) { " " (ui::badge(Tone::Quiet, "Shared")) }
     }
 }
 
-/// Explains why a shared resource offers no changes.
+/// Notes that a shared resource is read-only in this scope.
 pub(super) fn shared_note(estate: &Estate, owner: &str, kind: Kind) -> Html {
     html! {
         @if !estate.owns(owner) {
-            (ui::note(Tone::Quiet, "Shared with you", html! {
-                p { "You can use this " (kind.noun()) ", but only its owner can change it." }
+            (ui::note(Tone::Quiet, "Shared resource", html! {
+                p { "Only the owning scope can modify this " (kind.noun()) "." }
             }))
         }
     }
 }
 
-/// Renders the technical details that support and automation need.
+/// Renders collapsed technical metadata for a resource.
 ///
 /// # Errors
 ///
-/// Returns a failure to name the owner.
+/// Returns a failure to resolve the owner scope name.
 pub(super) async fn technical(
     cx: &Cx,
     estate: &Estate,
@@ -67,12 +67,11 @@ pub(super) async fn technical(
     let mut rows = vec![
         ("Permanent ID", ui::copyable(id)),
         ("Owner", html! { (directory.name(owner)) }),
-        ("Record version", html! { code { (version) } }),
+        ("Version", html! { code { (version) } }),
     ];
-    // Built-in resources were never created by anyone.
     if created > 0 {
         rows.push(("Created", ui::time(created)));
-        rows.push(("Last changed", ui::time(updated)));
+        rows.push(("Updated", ui::time(updated)));
     }
     rows.extend(extra);
     Ok(html! {
@@ -80,26 +79,20 @@ pub(super) async fn technical(
     })
 }
 
-/// Lets someone who automates against the API choose a permanent ID.
-pub(super) fn id_field(kind: Kind) -> Field {
+/// Optional permanent ID field for infrastructure resources.
+pub(super) fn id_field(_kind: Kind) -> Field {
     Field::text("permanent_id", "Permanent ID")
-        .hint("Leave blank unless your automation needs to know it in advance.")
-        .help(format!(
-            "The API and command line refer to this {} by its permanent ID. It can never be changed or used again, even after deletion. The Hub makes one from the name when you leave this blank.",
-            kind.noun()
-        ))
+        .hint("Immutable API/CLI ID; never reusable, even after deletion. Auto-generated if blank.")
 }
 
-/// Adds a correction for an unusable permanent ID.
+/// Validates a submitted permanent ID.
 pub(super) fn check_id(values: &Values, errors: &mut Errors) {
     if let Some(problem) = id_problem(values.get("permanent_id")) {
         errors.insert("permanent_id".to_string(), problem.to_string());
     }
 }
 
-/// Draws how a download reaches storage.
-///
-/// Stops left as `None` still have to be set up.
+/// Draws the request path across domain, endpoint, gateway, and storage.
 pub(super) fn request_path(
     domain: Option<(&str, Tone)>,
     endpoint: Option<(&str, Tone)>,
@@ -113,7 +106,7 @@ pub(super) fn request_path(
         )
     };
     viz::path(
-        "How a download reaches your files",
+        "Delivery path",
         &[
             stop("Domain", domain),
             stop("Endpoint", endpoint),
@@ -123,14 +116,11 @@ pub(super) fn request_path(
     )
 }
 
-/// Asks which consumers keep access when a new version is made.
-///
-/// Access to endpoints and gateways is granted per version, so silently
-/// dropping someone here would break them later.
+/// Checkbox group selecting which consumers keep access on a new generation.
 ///
 /// # Errors
 ///
-/// Returns a failure to name the consumers.
+/// Returns a failure to resolve consumer scope names.
 pub(super) async fn carry_field(
     cx: &Cx,
     estate: &Estate,
@@ -148,21 +138,18 @@ pub(super) async fn carry_field(
         .map(|key| Choice::new(key, directory.name(key)))
         .collect();
     Ok(Some(
-        Field::checks("carry", "Keep sharing the new version with", choices)
-            .hint("Anyone you leave out keeps the old version but can't use the new one.")
+        Field::checks("carry", "Carry forward grants", choices)
+            .hint("Unchecked consumers stay pinned to the previous version.")
             .selected(keys),
     ))
 }
 
-/// Renders what currently relies on a resource, when anything does.
+/// Summarizes live dependencies across grants.
 pub(super) fn usage(shared: &[pb::ConsumerScopeGrant]) -> Html {
     html! { (pins::summary(&pins::live(shared))) }
 }
 
-/// Loads the latest background checks of a resource, newest first.
-///
-/// A check that never reached its target leaves no trace on the resource
-/// itself, so pages look here to tell "failed" from "never tried".
+/// Loads recent verification operations for a resource, newest first.
 ///
 /// # Errors
 ///
@@ -195,7 +182,7 @@ pub(super) async fn recent_checks(
     Ok(operations)
 }
 
-/// Returns the state of an operation, such as `running` or `failed`.
+/// Returns an operation's state string.
 pub(super) fn operation_state(operation: &pb::OperationDetail) -> &str {
     operation
         .operation
@@ -203,22 +190,21 @@ pub(super) fn operation_state(operation: &pb::OperationDetail) -> &str {
         .map_or("", |found| found.state.as_str())
 }
 
-/// Turns an empty string into "Not set" so that a fact is never blank.
+/// Renders `"Unset"` when `value` is empty.
 pub(super) fn or_unset(value: &str) -> Html {
     html! {
-        @if value.is_empty() { span.dim { "Not set" } } @else { (value) }
+        @if value.is_empty() { span.dim { "Unset" } } @else { (value) }
     }
 }
 
-/// Replaces wording from the service that assumes knowledge of its internals.
+/// Normalizes internal service warnings for operator review screens.
 pub(super) fn plain_warnings(warnings: &mut Vec<String>) {
-    // True of every reviewed change, so it warns about nothing.
     warnings.retain(|warning| !warning.contains("begins only after apply"));
     for warning in warnings {
         if warning.contains("cleartext") || warning.contains("plain HTTP") {
-            *warning = "Anyone on the network path can read or change what is sent over HTTP. Use HTTPS unless this address is only reachable through a protected network.".to_string();
+            *warning = "Unencrypted HTTP traffic can be intercepted. Use HTTPS unless inside a private network policy.".to_string();
         } else if warning.contains("verification is queued separately") {
-            *warning = "The domain counts as unverified until you check it again.".to_string();
+            *warning = "Domain remains unverified until you run Verify.".to_string();
         }
     }
 }

@@ -37,28 +37,30 @@ pub(super) async fn list(cx: &Cx) -> Result<Html, PageError> {
         .map(|schedule| {
             let target = [("schedule", schedule.schedule_id.as_str())];
             vec![
-                html! { (schedule.name) small { "Added by " (actors.name(&schedule.created_by)) } },
+                html! { (schedule.name) small { (actors.name(&schedule.created_by)) } },
                 html! { (check_names(&schedule.profiles)) },
                 html! { "Every " (ui::duration(schedule.interval_seconds)) },
-                html! { @if schedule.enabled { (ui::badge(Tone::Good, "On")) small { "Next " (ui::time(schedule.next_due_at)) } } @else { (ui::badge(Tone::Quiet, "Paused")) } },
+                html! { @if schedule.enabled { (ui::badge(Tone::Good, "Active")) small { "Next " (ui::time(schedule.next_due_at)) } } @else { (ui::badge(Tone::Quiet, "Paused")) } },
                 html! {
                     @if schedule.last_scan_id.is_empty() { (ui::time(schedule.last_run_at)) }
                     @else { a href=(cx.here_with(&[("scan", &schedule.last_scan_id)])) { (ui::time(schedule.last_run_at)) } }
                 },
                 html! { @if can_manage {
-                    a href=(cx.action_href_with("schedule-save", &target)) { "Edit" span.sr-only { " " (schedule.name) } } " "
-                    a href=(cx.action_href_with("schedule-delete", &target)) { "Delete" span.sr-only { " " (schedule.name) } }
+                    a href=(cx.action_href_with("schedule-save", &target)) { "Edit" } " "
+                    a href=(cx.action_href_with("schedule-delete", &target)) { "Delete" }
                 } },
             ]
         })
         .collect();
-    let empty = ui::empty("No schedules yet", can_manage.then(|| add.clone()));
+    let empty = ui::empty("No schedules", can_manage.then(|| add.clone()));
     Ok(ui::section_with(
         "Schedules",
         html! { @if can_manage && !rows.is_empty() { (add) } },
         ui::table(
             "Schedules",
-            &["Name", "Checks", "Repeats", "Status", "Last run", "Actions"],
+            &[
+                "Name", "Checks", "Interval", "Status", "Last run", "Actions",
+            ],
             &rows,
             empty,
         ),
@@ -122,7 +124,7 @@ impl Action for SaveSchedule {
             if editing {
                 "Edit schedule"
             } else {
-                "Add a schedule"
+                "Add schedule"
             },
             assessments::view_href(cx, "schedules"),
         )
@@ -139,22 +141,18 @@ impl Action for SaveSchedule {
                 .rule(Rule::MaxLength(128))
         })
         .field(
-            Field::checks("checks", "What should it check?", check_choices())
+            Field::checks("checks", "Checks", check_choices())
                 .selected(current.profiles)
                 .required(),
         )
         .field(
-            Field::duration("interval", "Repeat every")
-                .hint("Once a day suits most registries. From 5 minutes to 30 days.")
+            Field::duration("interval", "Interval")
+                .hint("5 minutes to 30 days.")
                 .base_units(current.interval_seconds)
                 .required(),
         )
         .field(account_field(cx, current.service_account_id).await?)
-        .field(
-            Field::switch("enabled", "Run this schedule")
-                .hint("Turn it off to pause without losing the settings.")
-                .on(current.enabled),
-        );
+        .field(Field::switch("enabled", "Enabled").on(current.enabled));
         Ok(form)
     }
 
@@ -166,17 +164,13 @@ impl Action for SaveSchedule {
         {
             errors.insert(
                 "interval".into(),
-                "Choose between 5 minutes and 30 days.".into(),
+                "Must be between 5 minutes and 30 days.".into(),
             );
         }
         if values.get("schedule").is_empty() {
             let name = values.get("name");
             if load_all(cx).await?.iter().any(|it| it.name == name) {
-                errors.insert(
-                    "name".into(),
-                    "A schedule with this name already exists. Choose another name, or edit that one."
-                        .into(),
-                );
+                errors.insert("name".into(), "Schedule name already exists.".into());
             }
         }
         Ok(errors)
@@ -207,10 +201,10 @@ impl Action for SaveSchedule {
             )
             .await?;
         let before = current.unwrap_or_default();
-        let state = |on: bool| if on { "On" } else { "Paused" };
+        let state = |on: bool| if on { "Active" } else { "Paused" };
         Ok(Review::planned(
             response,
-            format!("save the schedule “{}”.", values.get("name")),
+            format!("save schedule \"{}\".", values.get("name")),
         )?
         .changes([
             Change::update(
@@ -219,7 +213,7 @@ impl Action for SaveSchedule {
                 check_names(&checks),
             ),
             Change::update(
-                "Repeats every",
+                "Interval",
                 ui::duration(before.interval_seconds),
                 ui::duration(interval),
             ),
@@ -274,9 +268,9 @@ async fn account_field(cx: &Cx, current: i64) -> Result<Field, PageError> {
     if accounts.is_empty() && current == 0 {
         return Ok(Field::hidden("account", "0"));
     }
-    let mut choices = vec![Choice::new("0", "The Hub itself")];
+    let mut choices = vec![Choice::new("0", "Hub")];
     if current != 0 && !accounts.iter().any(|account| account.id == current) {
-        choices.push(Choice::new(current.to_string(), "The account set now"));
+        choices.push(Choice::new(current.to_string(), "Current account"));
     }
     choices.extend(
         accounts
@@ -284,7 +278,7 @@ async fn account_field(cx: &Cx, current: i64) -> Result<Field, PageError> {
             .map(|account| Choice::new(account.id.to_string(), account.name)),
     );
     Ok(Field::select("account", "Run as", choices)
-        .hint("Scans appear in the audit log under this name.")
+        .hint("Recorded as actor in audit log.")
         .value(current.to_string()))
 }
 
@@ -306,11 +300,10 @@ impl Action for DeleteSchedule {
         let schedule = load(cx, values.get("schedule"))
             .await?
             .ok_or(PageError::NotFound)?;
-        Ok(Form::new(
-            format!("Delete “{}”", schedule.name),
-            assessments::view_href(cx, "schedules"),
+        Ok(
+            Form::new("Delete schedule", assessments::view_href(cx, "schedules"))
+                .field(Field::hidden("schedule", schedule.schedule_id)),
         )
-        .field(Field::hidden("schedule", schedule.schedule_id)))
     }
 
     async fn plan(&self, cx: &Cx, values: &Values, key: &str) -> Result<Review, ActionError> {
@@ -329,23 +322,21 @@ impl Action for DeleteSchedule {
                 },
             )
             .await?;
-        Ok(Review::planned(
-            response,
-            format!("delete the schedule “{}”.", schedule.name),
-        )?
-        .change(Change::remove(
-            "Schedule",
-            format!(
-                "{} every {}",
-                check_names(&schedule.profiles),
-                ui::duration(schedule.interval_seconds)
-            ),
-        ))
-        .consequence("Results from earlier scans are kept.")
-        .consequence(
-            "Nobody is alerted to new vulnerabilities unless another schedule covers them.",
+        Ok(
+            Review::planned(response, format!("delete schedule \"{}\".", schedule.name))?
+                .change(Change::remove("Name", schedule.name))
+                .change(Change::remove(
+                    "Schedule",
+                    format!(
+                        "{} every {}",
+                        check_names(&schedule.profiles),
+                        ui::duration(schedule.interval_seconds)
+                    ),
+                ))
+                .consequence("Existing scan results are preserved.")
+                .consequence("New findings will not trigger alerts without another schedule.")
+                .confirm("Delete schedule"),
         )
-        .confirm("Delete schedule"))
     }
 
     async fn apply(

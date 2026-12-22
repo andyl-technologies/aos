@@ -92,17 +92,18 @@ async fn context(
     let grants = session.grants(&deps.db).await?;
     let path = route.href(route.page);
     let permissions = route_permissions(&deps.db, &grants, Some(&path)).await?;
-    Ok(Cx {
+    let bearer = session.api_bearer(&deps)?;
+    Ok(Cx::new(
         svc,
-        bearer: session.api_bearer(&deps)?,
-        csrf: session.csrf(),
-        email: session.email.clone(),
-        query: Values::from_query(uri.query().unwrap_or_default()),
         deps,
         route,
-        permissions,
+        Values::from_query(uri.query().unwrap_or_default()),
+        session.email.clone(),
+        session.csrf(),
         started,
-    })
+        bearer,
+        permissions,
+    ))
 }
 
 /// Requires access to the scope, then the specific permission.
@@ -312,7 +313,8 @@ async fn apply(
 }
 
 fn outcome(cx: &Cx, receipt: &Receipt) -> Response {
-    if let Some(body) = &receipt.body {
+    #[allow(unused_mut)]
+    let mut response = if let Some(body) = &receipt.body {
         let mut page = Page::new(
             receipt.message.clone(),
             html! {
@@ -327,21 +329,27 @@ fn outcome(cx: &Cx, receipt: &Receipt) -> Response {
         );
         page.focused = true;
         page.section.clone_from(&receipt.next);
-        return html_response(StatusCode::OK, cx, &page, None);
-    }
-
-    let mut response = Redirect::to(&receipt.next).into_response();
-    let secure = if cx.deps.external_url.starts_with("https://") {
-        "; Secure"
+        html_response(StatusCode::OK, cx, &page, None)
     } else {
-        ""
+        let mut response = Redirect::to(&receipt.next).into_response();
+        let secure = if cx.deps.external_url.starts_with("https://") {
+            "; Secure"
+        } else {
+            ""
+        };
+        append_cookie(
+            &mut response,
+            &format!(
+                "{FLASH_COOKIE}={}; Path=/; Max-Age=60; HttpOnly; SameSite=Lax{secure}",
+                urlencode(&receipt.message)
+            ),
+        );
+        response
     };
-    append_cookie(
-        &mut response,
-        &format!(
-            "{FLASH_COOKIE}={}; Path=/; Max-Age=60; HttpOnly; SameSite=Lax{secure}",
-            urlencode(&receipt.message)
-        ),
+    #[cfg(target_arch = "wasm32")]
+    response.headers_mut().insert(
+        header::HeaderName::from_static("x-aos-state-changed"),
+        HeaderValue::from_static("1"),
     );
     response
 }

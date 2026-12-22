@@ -115,14 +115,14 @@ pub(crate) fn compare_page(
             a href=(compare_href(slug, to, from)) { "Swap" }
         }
         @if is_backwards {
-            p.warn { (to) " is older than " (from) ", so this shows what going back would change." }
+            p.warn { (to) " is older than " (from) "; showing downgrade diff." }
         }
         @match changes {
             None => (ui::empty(
-                "This comparison is not ready",
+                "Comparison not ready",
                 None,
             )),
-            Some(changes) if changes.is_empty() => p { "Both releases contain exactly the same packages." },
+            Some(changes) if changes.is_empty() => p.dim { "No package differences." },
             Some(changes) => (changes_body(slug, from, to, changes)),
         }
     };
@@ -187,7 +187,6 @@ fn changes_body(slug: &str, from: &str, to: &str, changes: &PackageChanges) -> H
         @if !changes.rebuilt.is_empty() {
             details {
                 summary { "Rebuilt without a version change (" (changes.rebuilt.len()) ")" }
-                p.dim { "Usually because something they depend on changed." }
                 ul.deps { @for (name, version) in &changes.rebuilt {
                     li { (package(name, to)) " " span.dim { (version) } }
                 } }

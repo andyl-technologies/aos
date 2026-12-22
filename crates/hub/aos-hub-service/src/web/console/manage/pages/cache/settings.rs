@@ -12,31 +12,31 @@ use crate::web::console::manage::form::{Choice, Field, Form, Rule};
 use crate::web::console::manage::problem::{ActionError, PageError};
 use crate::web::console::manage::values::Values;
 
-/// Names a visibility level by who it includes.
+/// Names a visibility level using canonical terminology.
 pub(super) fn visibility_label(visibility: &str) -> &str {
     match visibility {
-        "public" => "Everyone",
-        "internal" => "Organization members",
-        "private" => "People you choose",
+        "public" => "Public",
+        "internal" => "Organization",
+        "private" => "Private",
         other => other,
     }
 }
 
-/// Explains a visibility level.
+/// Summarizes the access tradeoff of a visibility level.
 pub(super) fn visibility_about(visibility: &str) -> &'static str {
     match visibility {
-        "public" => "Anyone can download, without signing in.",
-        "internal" => "Every member of the organization can download, using a token.",
-        "private" => "Only people and tokens given access to this cache can see that it exists.",
+        "public" => "Anonymous downloads allowed.",
+        "internal" => "Organization members with a token.",
+        "private" => "Explicit grants and tokens only.",
         _ => "",
     }
 }
 
-/// Names a compression method.
+/// Names a compression method using canonical terminology.
 pub(super) fn compression_label(compression: &str) -> &str {
     match compression {
-        "zstd" => "Zstandard",
-        "xz" => "XZ",
+        "zstd" => "zstd",
+        "xz" => "xz",
         "none" => "None",
         other => other,
     }
@@ -111,7 +111,7 @@ impl Action for EditDetails {
         Ok(Form::new("Rename cache", cx.route.base_path.clone())
             .submit("Save")
             .field(
-                Field::text("name", "Name")
+                Field::text("name", "Display name")
                     .value(cache.name)
                     .rule(Rule::MaxLength(100))
                     .required(),
@@ -126,7 +126,7 @@ impl Action for EditDetails {
         })
         .await?;
         Ok(review_of(response, format!("rename {}.", cache.slug))?
-            .changes([Change::update("Name", &cache.name, name)])
+            .changes([Change::update("Display name", &cache.name, name)])
             .confirm("Rename cache"))
     }
 
@@ -160,8 +160,8 @@ impl Action for ChangeVisibility {
             .map(|level| Choice::new(level, visibility_label(level)).about(visibility_about(level)))
             .to_vec();
         Ok(
-            Form::new("Change cache visibility", cx.route.base_path.clone()).field(
-                Field::cards("visibility", "Who can use this cache?", choices)
+            Form::new("Change visibility", cx.route.base_path.clone()).field(
+                Field::cards("visibility", "Visibility", choices)
                     .value(cache.visibility)
                     .required(),
             ),
@@ -174,7 +174,7 @@ impl Action for ChangeVisibility {
         if chosen == cache.visibility {
             return Err(ActionError::field(
                 "visibility",
-                "This is already the current setting. Choose another to make a change.",
+                "Already selected. Choose a different visibility.",
             ));
         }
 
@@ -182,7 +182,7 @@ impl Action for ChangeVisibility {
             desired.visibility = chosen.to_string();
         })
         .await;
-        let summary = format!("change who can download from {}.", cache.slug);
+        let summary = format!("change visibility of {}.", cache.slug);
         let review = match planned {
             Ok(response) => review_of(response, summary)?,
             Err(error) => match public_routes(cx, chosen).await? {
@@ -191,7 +191,7 @@ impl Action for ChangeVisibility {
             },
         }
         .changes([Change::update(
-            "Can download",
+            "Visibility",
             visibility_label(&cache.visibility),
             visibility_label(chosen),
         )])
@@ -204,12 +204,10 @@ impl Action for ChangeVisibility {
             _ => 0,
         };
         Ok(if rank(chosen) > rank(&cache.visibility) {
-            review.consequence(
-                "Files people have already downloaded can't be taken back if you change this later.",
-            )
+            review.consequence("Downloaded files cannot be recalled if visibility narrows later.")
         } else {
             review.warning(
-                "Machines that download without a token will fall back to building from source, or fail. Give them a token first.",
+                "Unauthenticated clients will fall back to source builds or fail. Issue tokens first.",
             )
         })
     }
@@ -254,14 +252,14 @@ async fn public_routes(cx: &Cx, chosen: &str) -> Result<Vec<String>, PageError> 
 
 fn blocked_by_routes(cx: &Cx, summary: String, routes: &[String]) -> Review {
     Review::direct(summary)
-        .blocker("An address of this cache is still open to everyone. Turn it off or restrict it, then come back.")
+        .blocker("Disable or restrict public routes before narrowing visibility.")
         .illustration(maud::html! {
             ul { @for route in routes { li { code { (route) } } } }
-            p { a href=(cx.page_href("delivery")) { "Open delivery" } }
+            p { a href=(cx.page_href("delivery")) { "Manage routes" } }
         })
 }
 
-/// Changes priority, bulk lookups, and compression.
+/// Changes priority, mass queries, and compression.
 pub(super) struct ChangeClientBehavior;
 
 #[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
@@ -278,28 +276,26 @@ impl Action for ChangeClientBehavior {
     async fn form(&self, cx: &Cx, _values: &Values) -> Result<Form, PageError> {
         let cache = cx.cache().await?;
         let compression = vec![
-            Choice::new("zstd", "Zstandard").about("Recommended. Small files that unpack quickly."),
-            Choice::new("xz", "XZ").about("Smallest files, but slower to pack and unpack."),
-            Choice::new("none", "None")
-                .about("Fastest to serve on a local network. Uses the most storage and bandwidth."),
+            Choice::new("zstd", "zstd").about("Fast decompression, small archives."),
+            Choice::new("xz", "xz").about("Smallest archives, slower compression."),
+            Choice::new("none", "None").about("Uncompressed; highest storage and bandwidth."),
         ];
         Ok(Form::new("Client behavior", cx.route.base_path.clone())
             .field(
                 Field::text("priority", "Priority")
-                    .hint("Lower numbers are asked first. cache.nixos.org uses 40.")
-                    .help("Nix asks each cache in priority order and downloads from the first one that has the file. Use a number below 40 to prefer this cache over the public one.")
+                    .hint("Lower number is queried first (cache.nixos.org = 40).")
                     .value(cache.nix_priority.to_string())
                     .rule(Rule::Range(1, 2_147_483_647))
                     .required(),
             )
             .field(
-                Field::switch("mass_query", "Allow bulk lookups")
-                    .hint("Lets Nix ask about thousands of files at once. Turn it off only if the storage behind this cache is slow.")
+                Field::switch("mass_query", "Mass queries")
+                    .hint("Disable only on high-latency or per-request billed storage.")
                     .on(cache.want_mass_query),
             )
             .field(
-                Field::cards("compression", "Compression for new uploads", compression)
-                    .hint("Files already stored keep the compression they have.")
+                Field::cards("compression", "Upload compression", compression)
+                    .hint("Applies to new uploads only.")
                     .value(cache.compression)
                     .required(),
             ))
@@ -310,7 +306,7 @@ impl Action for ChangeClientBehavior {
         let priority = values
             .integer("priority")
             .and_then(|priority| u32::try_from(priority).ok())
-            .ok_or_else(|| ActionError::field("priority", "Enter a whole number of 1 or more."))?;
+            .ok_or_else(|| ActionError::field("priority", "Enter an integer of 1 or more."))?;
         let mass_query = values.flag("mass_query");
         let compression = values.get("compression");
 
@@ -321,21 +317,18 @@ impl Action for ChangeClientBehavior {
                 priority.to_string(),
             ),
             Change::update(
-                "Bulk lookups",
-                allowed(cache.want_mass_query),
-                allowed(mass_query),
+                "Mass queries",
+                enabled_label(cache.want_mass_query),
+                enabled_label(mass_query),
             ),
             Change::update(
-                "Compression for new uploads",
+                "Upload compression",
                 compression_label(&cache.compression),
                 compression_label(compression),
             ),
         ];
         if changes.iter().all(Option::is_none) {
-            return Err(ActionError::field(
-                "priority",
-                "Nothing is different yet. Change a setting to continue.",
-            ));
+            return Err(ActionError::field("priority", "No changes to save."));
         }
 
         let fields = ["nix_priority", "want_mass_query", "compression"];
@@ -348,14 +341,12 @@ impl Action for ChangeClientBehavior {
 
         let mut review = review_of(
             response,
-            format!("change how Nix clients use {}.", cache.slug),
+            format!("update client behavior for {}.", cache.slug),
         )?
         .changes(changes)
         .confirm("Save changes");
         if priority != cache.nix_priority {
-            review = review.consequence(
-                "Machines remember a cache's priority for up to a week, so the new order takes effect gradually.",
-            );
+            review = review.consequence("Clients cache priority for up to 7 days.");
         }
         Ok(review)
     }
@@ -366,10 +357,10 @@ impl Action for ChangeClientBehavior {
         _values: &Values,
         confirmed: &Confirmed,
     ) -> Result<Receipt, RpcError> {
-        apply_update(cx, confirmed, "Client behavior changed").await
+        apply_update(cx, confirmed, "Client behavior updated").await
     }
 }
 
-fn allowed(on: bool) -> &'static str {
-    if on { "Allowed" } else { "Discouraged" }
+fn enabled_label(on: bool) -> &'static str {
+    if on { "Enabled" } else { "Disabled" }
 }

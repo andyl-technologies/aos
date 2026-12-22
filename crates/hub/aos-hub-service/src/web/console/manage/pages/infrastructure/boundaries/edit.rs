@@ -1,4 +1,4 @@
-//! Creates network policies and writes new versions of their rules.
+//! Creates network policies and publishes new rule revisions.
 
 use aos_hub_api as pb;
 
@@ -14,12 +14,9 @@ use crate::web::console::manage::form::{Choice, Errors, Field, Form, Rule, Step}
 use crate::web::console::manage::problem::{ActionError, PageError};
 use crate::web::console::manage::values::Values;
 
-/// Name recorded for where checks run, when nobody chose a specific one.
-///
-/// The service requires a value, and says so only when the change is applied.
 const DEFAULT_PROBE_LOCATION: &str = "probe:default";
 
-/// Creates a network policy together with its first version.
+/// Creates a network policy and its initial revision.
 pub(in super::super) struct AddPolicy;
 
 #[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
@@ -49,55 +46,53 @@ impl Action for AddPolicy {
         .fold(Step::new("Advanced"), Step::field);
         let proof = proof_fields(None)
             .into_iter()
-            .fold(Step::new("Proxy"), Step::field);
+            .fold(Step::new("Ingress auth"), Step::field);
 
-        Ok(Form::new("Add a network policy", cx.page_href("boundaries"))
+        Ok(Form::new("Add network policy", cx.page_href("boundaries"))
             .step(
-                Step::new("Who can connect")
-                    .field(Field::cards("kind", "Who should be able to connect?", kinds).required())
+                Step::new("Type")
+                    .field(Field::cards("kind", "Type", kinds).required())
                     .field(
                         Field::text("name", "Name")
-                            .hint("Something people recognize, like Berlin office.")
+                            .placeholder("berlin-office")
                             .required()
                             .rule(Rule::MaxLength(100)),
                     ),
             )
             .step(
-                Step::new("The network")
+                Step::new("Network")
                     .field(
-                        range_field("cidrs", "Allowed IP addresses", &[])
+                        range_field("cidrs", "Allowed CIDRs", &[])
                             .required()
                             .when("kind", &["source_allowlist"]),
                     )
                     .field(
-                        Field::text("provider", "Who provides the network?")
-                            .hint("A short lowercase name, like cloudflare, aws, or tailscale.")
+                        Field::text("provider", "Provider")
                             .placeholder("cloudflare")
                             .required()
                             .when("kind", WITH_ACCOUNT),
                     )
                     .field(
-                        Field::text("account", "Account or tenant ID")
-                            .hint("How the provider identifies your account, in lowercase.")
+                        Field::text("account", "Account ID")
+                            .hint("Lowercase provider account or tenant ID.")
                             .required()
                             .when("kind", WITH_ACCOUNT),
                     )
                     .field(
-                        Field::text("resource", "ID of the network")
-                            .hint("The provider's own ID for the VPN, cloud network, or tunnel, like vpc-0a1b2c3d.")
+                        Field::text("resource", "Network ID")
+                            .placeholder("vpc-0a1b2c3d")
                             .required()
                             .rule(Rule::MaxLength(512))
                             .when("kind", &["vpn", "vpc", "tunnel"]),
                     )
                     .field(
-                        Field::text("listener", "ID of the proxy's listener")
-                            .hint("How the provider identifies the exact address your proxy listens on.")
+                        Field::text("listener", "Listener ID")
                             .required()
                             .rule(Rule::MaxLength(512))
                             .when("kind", &["trusted_ingress"]),
                     )
                     .field(
-                        range_field("extra_cidrs", "Also limit to these IP addresses", &[])
+                        range_field("extra_cidrs", "Additional CIDRs", &[])
                             .when("kind", WITH_ACCOUNT),
                     ),
             )
@@ -119,7 +114,7 @@ impl Action for AddPolicy {
         if taken {
             errors.insert(
                 "name".to_string(),
-                "You already have a network policy with this name.".to_string(),
+                "Network policy name already exists.".to_string(),
             );
         }
         Ok(errors)
@@ -135,8 +130,6 @@ impl Action for AddPolicy {
             .plan_create_network_policy(
                 cx.auth(),
                 pb::PlanNetworkPolicyMutationRequest {
-                    // The list needs an identity of its own; the policy's is
-                    // already unique.
                     identity: Some(identity(values, &stable_id)?),
                     stable_id,
                     owner_scope_key: cx.scope_key().await?,
@@ -149,12 +142,11 @@ impl Action for AddPolicy {
             )
             .await?;
 
-        let mut review = Review::planned(response, format!("add the network policy {name}."))?
-            .change(Change::add("Who can connect", kind_label(kind)))
+        let mut review = Review::planned(response, format!("add network policy {name}."))?
+            .change(Change::add("Type", kind_label(kind)))
             .changes(rule_changes(None, &spec))
-            .consequence("Nothing uses it yet, so nobody loses access.")
-            .consequence("Before it can take effect, the system that runs the network has to confirm that the network matches. Then you put it into effect.")
-            .consequence("You can change the rules later, but not which network this is.")
+            .consequence("Verify and activate revision v1 before attaching endpoints.")
+            .consequence("Network identity is immutable; only rules can be revised.")
             .confirm("Add network policy");
         if cidr::admits_everyone(&spec.source_allowlist_cidrs) {
             review = review.warning(OPEN_WARNING);
@@ -178,15 +170,15 @@ impl Action for AddPolicy {
             .network_policy
             .unwrap_or_default();
         Ok(Receipt::done(
-            "Network policy added",
+            "Network policy added.",
             detail_href(cx, Kind::Policy, &policy.stable_id),
         ))
     }
 }
 
-const OPEN_WARNING: &str = "The list includes a range ending in /0, which lets everyone in. Remove it unless you mean that.";
+const OPEN_WARNING: &str = "Contains a /0 CIDR matching all addresses on the internet.";
 
-/// Writes a new version of a policy's rules.
+/// Publishes a new revision for an existing network policy.
 pub(in super::super) struct RevisePolicy;
 
 impl RevisePolicy {
@@ -202,8 +194,6 @@ impl RevisePolicy {
             .cloned()
             .ok_or(PageError::NotFound)?;
         let revisions = revisions(cx, id).await?;
-        // Start from what is in effect. Before that exists, start from the
-        // latest draft.
         let base = revisions
             .iter()
             .find(|revision| revision.revision == policy.default_revision)
@@ -228,21 +218,14 @@ impl Action for RevisePolicy {
     async fn form(&self, cx: &Cx, values: &Values) -> Result<Form, PageError> {
         let id = values.get("id");
         let (policy, base) = self.load(cx, id).await?;
-        let mut ranges = range_field(
-            "cidrs",
-            "Allowed IP addresses",
-            &base.source_allowlist_cidrs,
-        );
+        let mut ranges = range_field("cidrs", "Allowed CIDRs", &base.source_allowlist_cidrs);
         if policy.kind == "source_allowlist" {
             ranges = ranges.required();
         }
 
-        let form = Form::new(
-            format!("Change the rules of {}", policy_name(&policy)),
-            detail_href(cx, Kind::Policy, id),
-        )
-        .field(Field::hidden("id", id))
-        .field(ranges);
+        let form = Form::new("New policy revision", detail_href(cx, Kind::Policy, id))
+            .field(Field::hidden("id", id))
+            .field(ranges);
         Ok(proof_fields(base.trusted_ingress.as_ref())
             .into_iter()
             .chain([
@@ -261,10 +244,9 @@ impl Action for RevisePolicy {
         let (policy, base) = self.load(cx, id).await?;
         let spec = spec(values, "cidrs")?;
         let changes: Vec<_> = rule_changes(Some(&base), &spec);
-        let summary = format!("write new rules for {}.", policy_name(&policy));
+        let summary = format!("stage new revision for {}.", policy_name(&policy));
         if changes.iter().all(Option::is_none) {
-            return Ok(Review::direct(summary)
-                .blocker("These are the same rules as before. Change something first."));
+            return Ok(Review::direct(summary).blocker("No changes made."));
         }
 
         let response = cx
@@ -289,8 +271,8 @@ impl Action for RevisePolicy {
             .await?;
         let mut review = Review::planned(response, summary)?
             .changes(changes)
-            .consequence("Nobody's access changes yet. The new version waits until the network is confirmed and you put it into effect.")
-            .confirm("Save new version");
+            .consequence("Does not affect live traffic until verified and activated.")
+            .confirm("Save revision");
         if cidr::admits_everyone(&spec.source_allowlist_cidrs) {
             review = review.warning(OPEN_WARNING);
         }
@@ -310,7 +292,7 @@ impl Action for RevisePolicy {
             )
             .await?;
         Ok(Receipt::done(
-            "New version saved",
+            "Revision saved.",
             detail_href(cx, Kind::Policy, values.get("id")),
         ))
     }
@@ -318,23 +300,19 @@ impl Action for RevisePolicy {
 
 fn range_field(name: &'static str, label: &str, current: &[String]) -> Field {
     Field::code(name, label, 6)
-        .hint("One address or range per line, like 203.0.113.7 or 203.0.113.0/24.")
-        .help("A range is written with a slash. The smaller the number after it, the more addresses it covers: 203.0.113.0/24 covers the 256 addresses from 203.0.113.0 to 203.0.113.255. The Hub sorts the list and removes duplicates for you.")
+        .hint("One IP or CIDR per line (e.g. 203.0.113.0/24).")
+        .help("Single IPs and unaligned ranges are normalized, sorted, and deduplicated.")
         .value(current.join("\n"))
 }
 
 fn encryption_field(on: bool) -> Field {
-    Field::switch(
-        "protected",
-        "Require encryption all the way to the endpoint",
-    )
-    .hint("Leave this on unless the network itself already encrypts everything, as a VPN does.")
-    .on(on)
+    Field::switch("protected", "Require encryption")
+        .hint("Disable only if the underlying network encrypts transport.")
+        .on(on)
 }
 
 fn probe_field(current: &str) -> Field {
-    Field::text("probe", "Check from")
-        .hint("The name of the location that confirms the network matches. Keep the suggestion unless your operator gave you another name.")
+    Field::text("probe", "Probe location")
         .value(if current.is_empty() {
             DEFAULT_PROBE_LOCATION
         } else {
@@ -344,7 +322,6 @@ fn probe_field(current: &str) -> Field {
         .rule(Rule::MaxLength(512))
 }
 
-/// Asks how a proxy proves that a request came through it.
 fn proof_fields(current: Option<&pb::TrustedIngressConfiguration>) -> Vec<Field> {
     use pb::trusted_ingress_configuration::Configuration;
 
@@ -366,45 +343,39 @@ fn proof_fields(current: Option<&pb::TrustedIngressConfiguration>) -> Vec<Field>
     vec![
         Field::cards(
             "proof",
-            "How does the proxy prove itself?",
+            "Ingress auth",
             vec![
-                Choice::new("none", "There is no proxy")
-                    .about("Clients connect directly, or the network alone decides."),
-                Choice::new("mtls", "With a certificate")
-                    .about("The proxy presents a client certificate, also called mutual TLS."),
-                Choice::new("signed", "With a signed statement")
-                    .about("The proxy adds a signed token to each request."),
+                Choice::new("none", "None")
+                    .about("Direct client connection or network-only check."),
+                Choice::new("mtls", "mTLS").about("Proxy presents a client certificate."),
+                Choice::new("signed", "Signed assertion").about("Proxy attaches a signed token."),
             ],
         )
         .value(mode)
         .required(),
-        Field::text("ca", "Where is the certificate authority kept?")
-            .hint("The location in your secret manager of the authority that signs the proxy's certificate.")
+        Field::text("ca", "CA secret ref")
             .placeholder("vault://network/proxy-ca/v1")
             .value(mtls.ca_secret_ref)
             .required()
             .rule(Rule::MaxLength(512))
             .when("proof", &["mtls"]),
-        Field::area("sans", "Accepted certificate names", 3)
-            .hint("One per line. Leave blank to accept any certificate from that authority.")
+        Field::area("sans", "Client SANs", 3)
+            .hint("One per line. Blank accepts any cert from CA.")
             .placeholder("proxy.internal.example.com")
             .value(mtls.client_sans.join("\n"))
             .when("proof", &["mtls"]),
-        Field::text("issuer", "Who signs the statement?")
-            .hint("The issuer your proxy writes into its tokens, often an address.")
+        Field::text("issuer", "Issuer")
             .placeholder("https://access.example.com")
             .value(signed.issuer)
             .required()
             .rule(Rule::MaxLength(512))
             .when("proof", &["signed"]),
-        Field::text("audience", "Who is it for?")
-            .hint("The audience your proxy writes into its tokens, so that a token for another service isn't accepted here.")
+        Field::text("audience", "Audience")
             .value(signed.audience)
             .required()
             .rule(Rule::MaxLength(512))
             .when("proof", &["signed"]),
-        Field::text("key_ref", "Where is the verification key kept?")
-            .hint("The location in your secret manager of the key that checks the signature.")
+        Field::text("key_ref", "Key secret ref")
             .placeholder("vault://network/access-key/v1")
             .value(signed.verification_key_secret_ref)
             .required()
@@ -413,7 +384,6 @@ fn proof_fields(current: Option<&pb::TrustedIngressConfiguration>) -> Vec<Field>
     ]
 }
 
-/// Returns which address list applies to the chosen kind of network.
 fn ranges_field(values: &Values) -> &'static str {
     if values.get("kind") == "source_allowlist" {
         "cidrs"
@@ -484,7 +454,7 @@ fn identity(values: &Values, stable_id: &str) -> Result<pb::NetworkPolicyIdentit
         } else {
             Err(ActionError::field(
                 name,
-                "Use lowercase letters, numbers, hyphens, or underscores.",
+                "Use lowercase ASCII letters, digits, hyphens, or underscores.",
             ))
         }
     };
@@ -509,7 +479,7 @@ fn identity(values: &Values, stable_id: &str) -> Result<pb::NetworkPolicyIdentit
         "trusted_ingress" => {
             Identity::TrustedIngress(network(String::new(), values.get("listener").to_string()))
         }
-        _ => return Err(ActionError::field("kind", "Choose an option.")),
+        _ => return Err(ActionError::field("kind", "Select a network policy type.")),
     };
     Ok(pb::NetworkPolicyIdentity {
         identity: Some(identity),
@@ -524,13 +494,13 @@ fn rule_changes(
         if spec.protected_transport_required {
             "Required"
         } else {
-            "Not required"
+            "Optional"
         }
         .to_string()
     };
     let ranges = |spec: &pb::NetworkPolicyRevisionSpec| {
         if spec.source_allowlist_cidrs.is_empty() {
-            "Any address in this network".to_string()
+            "Any in network".to_string()
         } else {
             spec.source_allowlist_cidrs.join("\n")
         }
@@ -546,10 +516,10 @@ fn rule_changes(
         )
     };
     vec![
-        compare("Allowed IP addresses", &ranges),
+        compare("Allowed CIDRs", &ranges),
         compare("Encryption", &encryption),
-        compare("Proxy", &proof),
-        compare("Checked from", &probe),
+        compare("Ingress auth", &proof),
+        compare("Probe location", &probe),
     ]
 }
 
@@ -559,14 +529,14 @@ fn describe_proof(ingress: Option<&pb::TrustedIngressConfiguration>) -> String {
     match ingress.and_then(|ingress| ingress.configuration.as_ref()) {
         Some(Configuration::Mtls(mtls)) => {
             let names = if mtls.client_sans.is_empty() {
-                "any name".to_string()
+                "any SAN".to_string()
             } else {
                 mtls.client_sans.join(", ")
             };
-            format!("Certificate signed by {}, {names}", mtls.ca_secret_ref)
+            format!("mTLS ({}, {names})", mtls.ca_secret_ref)
         }
         Some(Configuration::SignedAssertion(signed)) => format!(
-            "Statement signed by {} for {}, checked with {}",
+            "Signed assertion ({} → {}, {})",
             signed.issuer, signed.audience, signed.verification_key_secret_ref
         ),
         Some(Configuration::None(_)) | None => "None".to_string(),

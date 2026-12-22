@@ -117,17 +117,17 @@ pub(in super::super) fn object_link(cx: &Cx, hash: &str, name: &str) -> Html {
     }
 }
 
-/// Explains one reason an object is kept.
+/// Explains one reason an object is retained.
 pub(in super::super) fn reason(reason: &pb::RootReason) -> String {
     let registry = &reason.registry_id;
     match reason.source_kind.as_str() {
-        "manual" => "Pinned by hand, until someone removes the pin".to_string(),
-        "lease" => "Pinned by hand, for a limited time".to_string(),
-        "registry_catalog" => format!("In the current catalog of {registry}"),
-        "channel" => format!("In a release that a channel of {registry} points to"),
-        "release" => format!("In a release of {registry} that its keep rule covers"),
-        _ if registry.is_empty() => "Kept by this cache".to_string(),
-        _ => format!("Kept for {registry}"),
+        "manual" => "Pinned manually".to_string(),
+        "lease" => "Pinned temporarily".to_string(),
+        "registry_catalog" => format!("Current catalog of {registry}"),
+        "channel" => format!("Channel target of {registry}"),
+        "release" => format!("Retention rule for {registry}"),
+        _ if registry.is_empty() => "Retained by cache".to_string(),
+        _ => format!("Retained for {registry}"),
     }
 }
 
@@ -324,7 +324,7 @@ pub(in super::super) fn started(
 ) -> Result<pb::OperationRef, RpcError> {
     let operation = response
         .operation
-        .ok_or_else(|| RpcError::Unavailable("the Hub didn't say what it started".into()))?;
+        .ok_or_else(|| RpcError::Unavailable("missing operation in response".into()))?;
     if operation.state == "failed" {
         return Err(RpcError::FailedPrecondition(advice.to_string()));
     }

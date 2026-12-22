@@ -38,13 +38,12 @@ fn generate_help(cx: &Cx) -> Html {
         _ => "ssh-keygen -t ed25519 -f release-signing-key",
     };
     html! {
-        details open {
-            summary { "Don't have a key pair yet?" }
-            p { "Run this on the machine that signs, never on a shared one. It writes two files." }
+        details.technical {
+            summary { "Generate key pair" }
+            p.hint { "Run on the signing host. Paste the public file; keep the private file offline." }
             (ui::copyable(command))
-            p { "Paste the contents of the public file here. Keep the other file secret: the Hub never needs it, and nobody can recover it for you." }
             @if matches!(cx.route.scope, ConsoleScope::Registry { .. }) {
-                p { "If you already publish with the aos registry tools, " code { "apr keys list" } " shows the public keys you have." }
+                p.hint { "Existing AOS keys: " code { "apr keys list" } }
             }
         }
     }
@@ -52,8 +51,8 @@ fn generate_help(cx: &Cx) -> Html {
 
 fn key_field(label: &str) -> Field {
     Field::code("public_key", label, 4)
-        .hint("Paste the whole line. AOS, Nix, OpenSSH, and PEM formats all work.")
-        .help("Only the public half belongs here. If the text says PRIVATE KEY, or came from a .secret file, it's the wrong one.")
+        .hint("Accepts AOS, Nix, OpenSSH, or PEM public keys.")
+        .help("Public key only. Never paste a PRIVATE KEY or .secret file.")
         .placeholder("release-2026:Ed25519:…")
         .required()
         .rule(Rule::MaxLength(2_000))
@@ -120,7 +119,13 @@ impl Action for EnrollKey {
 
     async fn form(&self, cx: &Cx, _values: &Values) -> Result<Form, PageError> {
         let signing = signing::load(cx).await?;
-        let mut naming = Step::new("Name");
+        let is_cache = matches!(cx.route.scope, ConsoleScope::Cache { .. });
+        let mut step = Step::new("")
+            .aside(html! {
+                p.hint { "Public key only. Never paste a PRIVATE KEY or .secret file." }
+                (generate_help(cx))
+            })
+            .field(key_field("Public key"));
         if signing.scopes.len() > 1 {
             let choices = signing
                 .scopes
@@ -128,35 +133,29 @@ impl Action for EnrollKey {
                 .enumerate()
                 .map(|(index, scope)| {
                     Choice::new(&scope.key, &scope.label).about(if index == 0 {
-                        "Usable only here."
+                        "Local to this resource."
                     } else {
-                        "Usable by everything it owns, so one key can sign for several."
+                        "Shared across owned resources."
                     })
                 })
                 .collect();
-            naming = naming.field(
-                Field::cards("scope", "Who does this key belong to?", choices)
+            step = step.field(
+                Field::cards("scope", "Scope", choices)
                     .value(&signing.scopes[0].key)
                     .required(),
             );
         }
-        let is_cache = matches!(cx.route.scope, ConsoleScope::Cache { .. });
-        Ok(Form::new("Add a signing key", home(cx))
-            .step(
-                Step::new("Public key")
-                    .aside(generate_help(cx))
-                    .field(key_field("Public key")),
-            )
-            .step(naming.field(
-                Field::text("name", "Key name")
-                    .hint(if is_cache {
-                        "Must match the name inside the key file, because Nix writes it into every signature. Leave blank to use that name."
-                    } else {
-                        "Leave blank to use the name that came with the key. Letters, numbers, periods, underscores, and hyphens."
-                    })
-                    .placeholder("release-2026")
-                    .rule(Rule::MaxLength(64)),
-            )))
+        step = step.field(
+            Field::text("name", "Key name")
+                .hint(if is_cache {
+                    "Must match key file name. Blank uses key name."
+                } else {
+                    "Blank uses key name. Letters, numbers, ., _, -."
+                })
+                .placeholder("release-2026")
+                .rule(Rule::MaxLength(64)),
+        );
+        Ok(Form::new("Add signing key", home(cx)).step(step))
     }
 
     async fn check(&self, cx: &Cx, values: &Values) -> Result<Errors, PageError> {
@@ -170,7 +169,7 @@ impl Action for EnrollKey {
             if values.contains("name") {
                 errors.insert(
                     "name".into(),
-                    "This key has no name of its own, so enter one.".into(),
+                    "Key has no embedded name. Enter a key name.".into(),
                 );
             }
             return Ok(errors);
@@ -178,7 +177,7 @@ impl Action for EnrollKey {
         if !public_key::is_name(&name) {
             errors.insert(
                 "name".into(),
-                "Use up to 64 letters, numbers, periods, underscores, or hyphens.".into(),
+                "Max 64 chars: letters, numbers, periods, underscores, hyphens.".into(),
             );
         } else if matches!(cx.route.scope, ConsoleScope::Cache { .. })
             && key.name.as_ref().is_some_and(|own| *own != name)
@@ -186,7 +185,7 @@ impl Action for EnrollKey {
             errors.insert(
                 "name".into(),
                 format!(
-                    "Nix will sign as “{}”, so this name must be the same.",
+                    "Must match Nix key name “{}”.",
                     key.name.unwrap_or_default()
                 ),
             );
@@ -198,7 +197,7 @@ impl Action for EnrollKey {
         let signing = signing::load(cx).await?;
         let public = parse_key(values)?;
         let name = chosen_name(values, &public)
-            .ok_or_else(|| ActionError::field("name", "Enter a name for this key."))?;
+            .ok_or_else(|| ActionError::field("name", "Enter a key name."))?;
         let scope = signing
             .scopes
             .iter()
@@ -212,9 +211,7 @@ impl Action for EnrollKey {
         {
             return Err(ActionError::field(
                 "name",
-                format!(
-                    "There is already a key called {name}. Choose another name, or replace that key from the list."
-                ),
+                format!("Key {name} already exists. Use another name or replace it."),
             ));
         }
         let duplicate = signing
@@ -230,15 +227,15 @@ impl Action for EnrollKey {
                 mutation(&scope.key, &name, &public, "absent", key),
             )
             .await?;
-        let mut review = restated(response, format!("add the public key {name}."))?
+        let mut review = restated(response, format!("add signing key {name}."))?
             .change(Change::add("Key", &name))
-            .change(Change::add("Belongs to", &scope.label))
-            .change(Change::add("Fingerprint (SHA-256)", public.fingerprint))
-            .consequence("Adding a key doesn't check anything yet. Assign it next.")
-            .consequence("The private key stays outside the Hub.")
+            .change(Change::add("Scope", &scope.label))
+            .change(Change::add("SHA-256 fingerprint", public.fingerprint))
+            .consequence("Not enforced until assigned to a target.")
+            .consequence("Rotation order: add new key, publish with it, then remove old key.")
             .confirm("Add key");
         if let Some(other) = duplicate {
-            review = review.warning(format!("this is the same key as {other}"));
+            review = review.warning(format!("Duplicate public key of {other}."));
         }
         Ok(review)
     }
@@ -258,12 +255,12 @@ impl Action for EnrollKey {
             .unwrap_or_default();
         Ok(Receipt::done("Key added", home(cx))
             .page(html! {
-                (ui::note(Tone::Busy, "One more step", html! {
-                    p { "Nothing is checked against this key until you assign it. Start signing with it first, so nothing you publish is refused." }
+                (ui::note(Tone::Busy, "Assign key next", html! {
+                    p { "Start signing with this key before assigning it to avoid rejected uploads." }
                 }))
-                (ui::section("Share the public key", ui::copyable(&signing::public_line(cx, &key))))
+                (ui::section("Public key", ui::copyable(&signing::public_line(cx, &key))))
             })
-            .link("Assign this key", cx.action_href_with("signing-use", &[("key", &key.stable_id)])))
+            .link("Assign key", cx.action_href_with("signing-use", &[("key", &key.stable_id)])))
     }
 }
 
@@ -305,8 +302,11 @@ impl Action for ReplaceKey {
         let signing = signing::load(cx).await?;
         let key = listed_key(&signing, values)?;
         let form = Form::new(format!("Replace {}", key.name), home(cx)).step(
-            Step::new("New public key")
-                .aside(generate_help(cx))
+            Step::new("")
+                .aside(html! {
+                    p.hint { "Rotation order: add new key, publish with it, then remove old key." }
+                    (generate_help(cx))
+                })
                 .field(key_field("New public key")),
         );
         Ok(key_fields(form, key))
@@ -323,7 +323,7 @@ impl Action for ReplaceKey {
             errors.insert(
                 "public_key".into(),
                 format!(
-                    "Nix will sign as “{own}”, but this key is called “{}”. Add it as a new key instead.",
+                    "Nix key name “{own}” does not match “{}”. Add as a new key instead.",
                     values.get("name")
                 ),
             );
@@ -339,7 +339,7 @@ impl Action for ReplaceKey {
         if public.encoded == version.public_key {
             return Err(ActionError::field(
                 "public_key",
-                "This is the key already in use. Create a new key pair and paste its public half.",
+                "Key matches current version. Paste a new public key.",
             ));
         }
         let response = cx
@@ -356,7 +356,7 @@ impl Action for ReplaceKey {
             )
             .await?;
 
-        let mut review = restated(response, format!("replace the key {}.", current.name))?
+        let mut review = restated(response, format!("replace signing key {}.", current.name))?
             .changes([
                 Change::update(
                     "Version",
@@ -364,24 +364,20 @@ impl Action for ReplaceKey {
                     (version.generation + 1).to_string(),
                 ),
                 Change::update(
-                    "Fingerprint (SHA-256)",
+                    "SHA-256 fingerprint",
                     version.public_key_fingerprint,
                     public.fingerprint,
                 ),
             ])
-            .consequence("Content signed with the old key can still be verified.")
+            .consequence("Rotation order: add new key, publish with it, then remove old key.")
             .confirm("Replace key");
         let uses = relying(&signing, current);
-        review = if uses.is_empty() {
-            review.consequence("Nothing here relies on this key, so there is nothing to move.")
-        } else {
-            review
-                .consequence(format!(
-                    "These stay on the old version until you move them: {}.",
-                    uses.join(", ")
-                ))
-                .consequence("Keep signing with the old private key until you do.")
-        };
+        if !uses.is_empty() {
+            review = review.consequence(format!(
+                "Reassign targets when switching signers: {}.",
+                uses.join(", ")
+            ));
+        }
         Ok(review)
     }
 
@@ -413,10 +409,17 @@ impl Action for RetireKey {
     async fn form(&self, cx: &Cx, values: &Values) -> Result<Form, PageError> {
         let signing = signing::load(cx).await?;
         let key = listed_key(&signing, values)?;
-        Ok(key_fields(
-            Form::new(format!("Retire {}", key.name), home(cx)).submit("Continue"),
-            key,
-        ))
+        Ok(Form::new(format!("Retire {}", key.name), home(cx))
+            .step(
+                Step::new("")
+                    .aside(ui::facts(&[
+                        ("Key", html! { (key.name) }),
+                        ("Scope", html! { (signing.owner(key)) }),
+                    ]))
+                    .field(Field::hidden("scope", &key.scope_key))
+                    .field(Field::hidden("name", &key.name)),
+            )
+            .submit("Continue"))
     }
 
     async fn plan(&self, cx: &Cx, values: &Values, key: &str) -> Result<Review, ActionError> {
@@ -434,18 +437,16 @@ impl Action for RetireKey {
                 },
             )
             .await?;
-        let mut review = restated(
-            response,
-            format!("retire the key {} for good.", current.name),
-        )?
-        .changes([Change::update("Status", "Active", "Retired")])
-        .consequence("Content it signed can still be verified.")
-        .confirm("Retire key")
-        .type_to_confirm(&current.name);
+        let mut review = restated(response, format!("retire signing key {}.", current.name))?
+            .changes([Change::update("Status", "Active", "Retired")])
+            .consequence("Retired key names cannot be reused.")
+            .consequence("Previously signed content remains verifiable.")
+            .confirm("Retire key")
+            .type_to_confirm(&current.name);
         let uses = relying(&signing, current);
         if !uses.is_empty() {
             review = review.warning(format!(
-                "retiring doesn't stop the Hub accepting this key for: {}. If the private key has leaked, choose “Stop checking” or assign another key for each of them",
+                "Still assigned to: {}. Remove or reassign these if the key was compromised.",
                 uses.join(", ")
             ));
         }
@@ -469,15 +470,11 @@ impl Action for RetireKey {
 /// Says what is checked once a key is assigned.
 fn enforcement(purpose: &str) -> &'static str {
     match purpose {
-        "narinfo" => {
-            "From now on, uploads to this cache are refused unless they're signed by this key."
-        }
+        "narinfo" => "Rejects cache uploads not signed by this key.",
         "channel_frontier" => {
-            "From now on, every move of this channel must be signed by this key or by one of the registry's trusted keys."
+            "Requires channel updates signed by this key or a trusted registry key."
         }
-        _ => {
-            "From now on, every release must be signed by this key or by one of the registry's trusted keys."
-        }
+        _ => "Requires releases signed by this key or a trusted registry key.",
     }
 }
 
@@ -487,10 +484,10 @@ fn existing_content(purpose: &str) -> Option<&'static str> {
     match purpose {
         "narinfo" => None,
         "channel_frontier" => Some(
-            "this also covers the channel's current position. If that isn't signed by an accepted key, the Hub stops taking in updates until it is, and visitors keep seeing the last version that worked",
+            "Also verifies current channel position. If unsigned by an accepted key, updates halt until signed.",
         ),
         _ => Some(
-            "this also covers releases you've already published. If one isn't signed by an accepted key, the Hub stops taking in updates, and visitors keep seeing the last version that worked. Keep the key that signed older releases among the registry's trusted keys",
+            "Also verifies existing releases. Keep older signing keys trusted while their releases remain published.",
         ),
     }
 }
@@ -531,7 +528,7 @@ async fn apply_use(cx: &Cx, confirmed: &Confirmed, message: &str) -> Result<Rece
 }
 
 fn versioned(name: &str, generation: u64) -> String {
-    format!("{name}, version {generation}")
+    format!("{name} (v{generation})")
 }
 
 /// Describes the current assignment of a use.
@@ -539,7 +536,7 @@ fn assigned(signing: &Signing, entry: &Use) -> String {
     entry.assignment().map_or_else(String::new, |usage| {
         let name = signing
             .key(&usage.signing_key_stable_id)
-            .map_or("A key you can't view", |key| &key.name);
+            .map_or("External key", |key| &key.name);
         versioned(name, usage.signing_key_generation)
     })
 }
@@ -567,23 +564,23 @@ impl Action for AssignKey {
             .filter(|key| signing::is_active(key))
             .map(|key| {
                 Choice::new(&key.stable_id, &key.name).about(format!(
-                    "{}, version {}",
+                    "{} · v{}",
                     signing.owner(key),
                     latest(key).generation
                 ))
             })
             .collect::<Vec<_>>();
-        let mut what = Field::select("for", "What should be checked?", uses.clone()).required();
+        let mut what = Field::select("for", "Target", uses.clone()).required();
         if let [only] = uses.as_slice() {
             what = what.value(&only.value);
         }
-        let mut which = Field::cards("key", "Which key signs it?", keys.clone())
-            .hint("The key's current version is used.")
+        let mut which = Field::cards("key", "Signing key", keys.clone())
+            .hint("Uses current key version.")
             .required();
         if let [only] = keys.as_slice() {
             which = which.value(&only.value);
         }
-        Ok(Form::new("Assign a signing key", home(cx))
+        Ok(Form::new("Assign signing key", home(cx))
             .field(what)
             .field(which))
     }
@@ -592,10 +589,10 @@ impl Action for AssignKey {
         let signing = signing::load(cx).await?;
         let entry = signing
             .find_use(values.get("for"))
-            .ok_or_else(|| ActionError::field("for", "Choose what should be checked."))?;
+            .ok_or_else(|| ActionError::field("for", "Select a target."))?;
         let chosen = signing
             .key(values.get("key"))
-            .ok_or_else(|| ActionError::field("key", "Choose a key."))?;
+            .ok_or_else(|| ActionError::field("key", "Select a key."))?;
         let generation = latest(chosen).generation;
         if entry.assignment().is_some_and(|usage| {
             usage.signing_key_stable_id == chosen.stable_id
@@ -603,7 +600,7 @@ impl Action for AssignKey {
         }) {
             return Err(ActionError::field(
                 "key",
-                "This key is already assigned here. Choose another to make a change.",
+                "Already assigned. Choose another key.",
             ));
         }
         let response = plan_use(cx, entry, &chosen.stable_id, generation, ACTIVE, key).await?;
@@ -611,30 +608,23 @@ impl Action for AssignKey {
         let after = versioned(&chosen.name, generation);
         let before = assigned(&signing, entry);
         let replaces = !before.is_empty();
-        let mut review = restated(
-            response,
-            format!("change which key signs: {}.", entry.label),
-        )?
-        .change(if replaces {
-            Change::update(entry.label.as_str(), before, after.as_str())
-                .unwrap_or_else(|| Change::add(entry.label.as_str(), after.as_str()))
-        } else {
-            Change::add(entry.label.as_str(), after)
-        })
-        .consequence(enforcement(entry.purpose))
-        .confirm("Assign key");
+        let mut review = restated(response, format!("assign key to {}.", entry.label))?
+            .change(if replaces {
+                Change::update(entry.label.as_str(), before, after.as_str())
+                    .unwrap_or_else(|| Change::add(entry.label.as_str(), after.as_str()))
+            } else {
+                Change::add(entry.label.as_str(), after)
+            })
+            .consequence(enforcement(entry.purpose))
+            .confirm("Assign key");
         if let Some(warning) = existing_content(entry.purpose) {
             review = review.warning(warning);
         }
         if replaces {
-            review = review.consequence(
-                "The previous key is no longer accepted through this assignment. Switch the machine that signs at the same time.",
-            );
+            review = review.consequence("Previous key is detached; switch signers simultaneously.");
         }
         if entry.purpose == "narinfo" {
-            review = review.consequence(
-                "People who use this cache must add the new public key to trusted-public-keys, or their machines will ignore it.",
-            );
+            review = review.consequence("Clients must add the public key to trusted-public-keys.");
         }
         Ok(review)
     }
@@ -665,8 +655,15 @@ impl Action for StopChecking {
             .find_use(values.get("for"))
             .filter(|entry| entry.assignment().is_some())
             .ok_or(PageError::NotFound)?;
-        Ok(Form::new("Stop checking signatures", home(cx))
-            .field(Field::hidden("for", entry.id()))
+        Ok(Form::new("Remove key assignment", home(cx))
+            .step(
+                Step::new("")
+                    .aside(ui::facts(&[
+                        ("Target", html! { (entry.label) }),
+                        ("Key", html! { (assigned(&signing, entry)) }),
+                    ]))
+                    .field(Field::hidden("for", entry.id())),
+            )
             .submit("Continue"))
     }
 
@@ -694,27 +691,23 @@ impl Action for StopChecking {
         .await?;
         Ok(restated(
             response,
-            format!("stop checking signatures for: {}.", entry.label),
+            format!("remove key assignment for {}.", entry.label),
         )?
         .change(Change::remove(
             entry.label.as_str(),
             assigned(&signing, entry),
         ))
         .consequence(match entry.purpose {
-            "narinfo" => "Uploads to this cache will be accepted without a signature.",
-            "channel_frontier" => {
-                "This key no longer counts as proof for this channel. Unless the registry requires signatures, unsigned moves will be accepted."
-            }
-            _ => {
-                "This key no longer counts as proof for releases. Unless the registry requires signatures, unsigned releases will be accepted."
-            }
+            "narinfo" => "Accepts unsigned cache uploads.",
+            "channel_frontier" => "Key no longer verifies this channel.",
+            _ => "Key no longer verifies releases.",
         })
         .consequence(if reusable {
-            "The key itself stays available, and you can assign it again."
+            "Key stays active and can be reassigned."
         } else {
-            "This version of the key is no longer current, so it can't be assigned again."
+            "Superseded version cannot be reassigned."
         })
-        .confirm("Stop checking"))
+        .confirm("Remove assignment"))
     }
 
     async fn apply(
@@ -723,6 +716,6 @@ impl Action for StopChecking {
         _values: &Values,
         confirmed: &Confirmed,
     ) -> Result<Receipt, RpcError> {
-        apply_use(cx, confirmed, "Signature check removed").await
+        apply_use(cx, confirmed, "Key assignment removed").await
     }
 }

@@ -136,10 +136,38 @@ serve the same pages from the same code. There is no client application:
 - a page works before, or without, its script; and
 - the browser holds a bearer only while uploading files.
 
-First-party scripts under `/_assets/` only enhance the page: live field checks,
-suggestions, form steps, copy buttons, and the command palette. They are plain
-JavaScript, and the content security policy forbids inline and third-party
-scripts. File uploads are the one management feature that requires a script.
+### Cross-mode runtime behavior
+
+- **Native-only (`aos-hub`)**: serves embedded static assets, renders pages
+  in-process against local SQLite or PostgreSQL, and uses zero external proxies.
+- **Hybrid (Cloudflare Worker + Native origin)**: the lean hybrid Worker does
+  not link `aos-hub-service` HTML rendering (`index.wasm` stays well below 2 MiB
+  gzipped); Cloudflare `[assets]` serves `/_assets/*` directly at the edge,
+  anonymous browse HTML is edge-cached, and signed-in management GET/POST
+  requests proxy to Native under a dedicated `SignedIn` origin-shield class.
+- **Worker-only (Cloudflare Worker + `HubDb` / request-shard DOs)**: runs the
+  same Maud templates inside resource-affine Durable Objects (`Control`,
+  `Tenant`, `Registry`, `Cache` shards). Per-request scope memoization in `Cx`,
+  concurrent RPC joins, client-side rule validation in `hub.js` before server
+  checks, and gentle live-region backoff keep DO round-trips bounded while
+  keeping `worker-only` `index.wasm` well below the 9 MiB gzipped CI budget.
+  Committed management actions stamp an internal signal stripped by the outer
+  Worker to invalidate the browse directory KV revision immediately, including
+  on `303 See Other` redirects.
+
+### Directive copy standard
+
+All Hub pages follow an engineer-to-engineer, directive copy standard: no
+explanatory page ledes, section intros, concept tutorials, or reassuring filler.
+Copy is retained only for dynamic object identity, required syntax/limits,
+irreversible/security consequences, unimplemented-feature limitations, or
+actionable error recovery.
+
+First-party scripts under `/_assets/` only enhance the page: client-side and
+server-assisted field checks, suggestions, form steps, copy buttons, and the
+command palette. They are plain JavaScript, and the content security policy
+forbids inline and third-party scripts. File uploads are the one management
+feature that requires a script.
 
 ### Guided changes
 
@@ -344,30 +372,30 @@ group. The remaining pages are grouped as follows:
 | Scope | Group | Pages |
 | --- | --- | --- |
 | Instance | Infrastructure | Storage, Domains, Network policies, Endpoints, Gateways, Defaults, Container routes |
-| Instance | Access & trust | Sign-up & sign-in, Access tokens |
+| Instance | Access | Sign-in, Tokens |
 | Instance | Policy | Resource defaults |
 | Instance | Appearance | Branding |
 | Instance | Activity | Operations |
-| Organization | Resources | Projects, Registries, Binary caches, Guided setup |
+| Organization | Resources | Projects, Registries, Binary caches, Setup |
 | Organization | Infrastructure | Storage, Domains, Network policies, Endpoints, Gateways, Defaults |
-| Organization | Access & trust | Identity & access, Members, Single sign-on, Signing keys, Access tokens |
+| Organization | Access | Service accounts, Members, SSO, Signing keys, Tokens |
 | Organization | Automation | Webhooks |
 | Organization | Activity | Operations, Audit log |
 | Organization | Danger zone | Danger zone |
-| Registry | Storage & delivery | Storage & replicas, Delivery, Binary caches |
-| Registry | Access & trust | Access, Signing keys, Access tokens |
-| Registry | Publishing | Staged releases, Containers, Upstream mirror |
+| Registry | Storage & delivery | Replicas, Delivery, Binary caches |
+| Registry | Access | Access, Signing keys, Tokens |
+| Registry | Publishing | Staged releases, Containers, Mirror |
 | Registry | Activity | Configuration history, Change requests, Publications, Assessments, Operations |
 | Registry | Danger zone | Danger zone |
-| Binary cache | Storage & delivery | Storage & replicas, Delivery |
-| Binary cache | Content | Objects, Connected registries |
-| Binary cache | Access & trust | Access, Signing keys, Access tokens |
-| Binary cache | Retention | What to keep, Clean up |
+| Binary cache | Storage & delivery | Replicas, Delivery |
+| Binary cache | Content | Objects, Registries |
+| Binary cache | Access | Access, Signing keys, Tokens |
+| Binary cache | Retention | Retention, Cleanup |
 | Binary cache | Activity | Operations |
 | Binary cache | Danger zone | Danger zone |
 
-Sidebar labels name the task in plain words. Page keys, routes, and API names
-keep the resource nouns the CLI uses, so "Storage" lists bindings and "Clean up"
+Sidebar labels use canonical, terse nouns. Page keys, routes, and API names
+keep the resource nouns the CLI uses, so "Storage" lists bindings and "Cleanup"
 runs garbage collection.
 
 Pages have one primary mutation domain. Topological context appears as links

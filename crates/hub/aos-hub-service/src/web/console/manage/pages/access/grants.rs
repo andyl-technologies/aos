@@ -19,7 +19,7 @@ use crate::service::RpcError;
 use crate::web::console::manage::cx::{Cx, PAGE_SIZE, collect};
 use crate::web::console::manage::permissions;
 use crate::web::console::manage::problem::PageError;
-use crate::web::console::manage::ui::{self, Tone};
+use crate::web::console::manage::ui;
 
 pub(super) const USER: &str = "user";
 pub(super) const SERVICE_ACCOUNT: &str = "service_account";
@@ -38,21 +38,19 @@ pub(super) struct Layer {
 
 /// Renders the access page of a registry or cache.
 pub(super) async fn page(cx: &Cx) -> Result<Page, PageError> {
-    let (visibility, noun) = match &cx.route.scope {
-        ConsoleScope::Registry { .. } => (cx.registry().await?.visibility, "registry"),
-        ConsoleScope::Cache { .. } => (cx.cache().await?.visibility, "cache"),
+    let visibility = match &cx.route.scope {
+        ConsoleScope::Registry { .. } => cx.registry().await?.visibility,
+        ConsoleScope::Cache { .. } => cx.cache().await?.visibility,
         _ => return Err(PageError::NotFound),
     };
     let everyone = html! {
         (ui::section_with(
-            "Who can view and download",
-            html! { @if cx.allows("registry.configure") { (ui::button_secondary("Change visibility", &visibility_href(cx))) } },
-            ui::facts(&[("Visible to", html! { (visibility_sentence(&visibility)) })]),
+            "Visibility",
+            html! { @if cx.allows("registry.configure") { (ui::button_secondary("Edit visibility", &visibility_href(cx))) } },
+            ui::facts(&[("Visibility", html! { (visibility_label(&visibility)) })]),
         ))
     };
-    let page = Page::new("Access", html! {}).lead(format!(
-        "Who can use and manage this {noun}, and where their access comes from."
-    ));
+    let page = Page::new("Access", html! {});
 
     let organization = owning_organization(cx)
         .await?
@@ -62,17 +60,17 @@ pub(super) async fn page(cx: &Cx) -> Result<Page, PageError> {
         return Ok(Page {
             body: html! {
                 (everyone)
-                (ui::section("Your access", html! {
+                (ui::section("Your permissions", html! {
                     ul { @for verb in cx.permissions() { li { (permissions::label(verb)) } } }
                 }))
-                (related(cx, noun, &organization))
+                (related(cx, &organization))
             },
             ..page
         });
     }
 
     let layers = layers(cx).await?;
-    let give = ui::button("Give access", &cx.action_href("access-grant"));
+    let give = ui::button("Grant role", &cx.action_href("access-grant"));
     let hidden: Vec<&str> = layers
         .iter()
         .filter(|layer| layer.members.is_none())
@@ -80,48 +78,17 @@ pub(super) async fn page(cx: &Cx) -> Result<Page, PageError> {
         .collect();
     let body = html! {
         (everyone)
-        (ui::section("People and service accounts", html! {
-            (holder_table(cx, &layers, noun))
+        (ui::section("Members", html! {
+            (holder_table(cx, &layers))
             @if !hidden.is_empty() {
-                p.dim { "Others may have access through " (hidden.join(" and ")) ". You don't have permission to see who." }
+                p.dim { "Inherited roles from " (hidden.join(" and ")) " are hidden by permissions." }
             }
             (roles::comparison())
         }))
-        (related(cx, noun, &organization))
+        (related(cx, &organization))
         (identifiers(&layers))
     };
     Ok(Page { body, ..page }.action(give))
-}
-
-/// Lists the instance's administrators, for the identity page.
-///
-/// # Errors
-///
-/// Returns permission or service failures.
-pub(in crate::web::console::manage::pages) async fn administrators(
-    cx: &Cx,
-) -> Result<Html, PageError> {
-    let members = members_at(cx, "instance").await?;
-    let owners = human_owners(&members);
-    let layer = Layer {
-        scope: "instance".to_string(),
-        name: "this Hub".to_string(),
-        href: None,
-        members: Some(members),
-    };
-    Ok(ui::section_with(
-        "Administrators",
-        ui::button_secondary("Add someone", &cx.action_href("access-grant")),
-        html! {
-            @if owners == 1 {
-                (ui::note(Tone::Warn, "There is only one owner", html! {
-                    p { "If they lose access to their account, nobody can manage this Hub. Add a second owner you trust." }
-                }))
-            }
-            (holder_table(cx, std::slice::from_ref(&layer), "Hub"))
-            (roles::comparison())
-        },
-    ))
 }
 
 /// Counts the people, not service accounts, who own a scope.
@@ -361,13 +328,14 @@ fn holders(layers: &[Layer]) -> Vec<Holder<'_>> {
     holders
 }
 
-fn holder_table(cx: &Cx, layers: &[Layer], noun: &str) -> Html {
+fn holder_table(cx: &Cx, layers: &[Layer]) -> Html {
     let holders = holders(layers);
+    let show_source = layers.len() > 1;
     let rows: Vec<Vec<Html>> = holders
         .iter()
         .map(|holder| {
             let direct = holder.roles.iter().find(|(index, _)| *index == 0);
-            vec![
+            let mut row = vec![
                 html! {
                     (holder.reference)
                     @if is_viewer(cx, holder.kind, holder.reference) { " " span.dim { "(you)" } }
@@ -376,34 +344,44 @@ fn holder_table(cx: &Cx, layers: &[Layer], noun: &str) -> Html {
                 html! {
                     @for (_, role) in &holder.roles { div { (roles::label(role)) } }
                 },
-                html! {
+            ];
+            if show_source {
+                row.push(html! {
                     @for (index, _) in &holder.roles {
                         div {
-                            @if *index == 0 { "Given directly" } @else { (inherited(&layers[*index])) }
+                            @if *index == 0 { "Direct" } @else { (inherited(&layers[*index])) }
                         }
                     }
-                },
-                html! {
-                    @if let Some((_, role)) = direct {
-                        @let subject = [("kind", holder.kind), ("who", holder.reference), ("role", *role)];
-                        a href=(cx.action_href_with("access-change", &subject)) { "Change" span.sr-only { " access for " (holder.reference) } }
-                        " "
-                        a href=(cx.action_href_with("access-revoke", &subject[..2])) { "Remove" span.sr-only { " " (holder.reference) } }
-                    } @else { span.dim { "Managed where it was given" } }
-                },
-            ]
+                });
+            }
+            row.push(html! {
+                @if let Some((_, role)) = direct {
+                    @let subject = [("kind", holder.kind), ("who", holder.reference), ("role", *role)];
+                    a href=(cx.action_href_with("access-change", &subject))
+                        aria-label=(format!("Change role for {}", holder.reference)) { "Change role" }
+                    " "
+                    a href=(cx.action_href_with("access-revoke", &subject[..2]))
+                        aria-label=(format!("Revoke role for {}", holder.reference)) { "Revoke" }
+                } @else { span.dim { "Inherited" } }
+            });
+            row
         })
         .collect();
+    let headers: &[&str] = if show_source {
+        &["Principal", "Role", "Source", "Actions"]
+    } else {
+        &["Principal", "Role", "Actions"]
+    };
     ui::filterable(
-        "people and accounts",
+        "principals",
         rows.len(),
         ui::table(
-            "Who has access",
-            &["Who", "Role", "Why", "Actions"],
+            "Members",
+            headers,
             &rows,
             ui::empty(
-                "Nobody has been given a role yet",
-                Some(ui::button("Give access", &cx.action_href("access-grant"))),
+                "No roles assigned",
+                Some(ui::button("Grant role", &cx.action_href("access-grant"))),
             ),
         ),
     )
@@ -411,7 +389,6 @@ fn holder_table(cx: &Cx, layers: &[Layer], noun: &str) -> Html {
 
 fn inherited(layer: &Layer) -> Html {
     html! {
-        "Through "
         @if let Some(href) = &layer.href { a href=(href) { (layer.name) } } @else { (layer.name) }
     }
 }
@@ -428,29 +405,29 @@ fn visibility_href(cx: &Cx) -> String {
     }
 }
 
-fn visibility_sentence(visibility: &str) -> &str {
+fn visibility_label(visibility: &str) -> &str {
     match visibility {
-        "public" => "Everyone, without signing in",
-        "internal" => "Every member of the organization",
-        "private" => "Only the people, service accounts, and tokens given access",
+        "public" => "Public",
+        "internal" => "Organization",
+        "private" => "Private",
         other => other,
     }
 }
 
 /// Links to the other places that decide who can act on the resource.
-fn related(cx: &Cx, noun: &str, organization: &str) -> Html {
+fn related(cx: &Cx, organization: &str) -> Html {
     ui::section(
-        "Other ways in",
+        "Related",
         html! {
             ul {
                 @if cx.allows("tokens.self") || cx.allows("tokens.manage") {
-                    li { a href=(cx.page_href("tokens")) { "Access tokens" } " let command-line tools and CI use this " (noun) "." }
+                    li { a href=(cx.page_href("tokens")) { "Access tokens" } }
                 }
                 @if cx.allows("keys.manage") {
-                    li { a href=(cx.page_href("signing")) { "Signing keys" } " decide whose signatures are accepted." }
+                    li { a href=(cx.page_href("signing")) { "Signing keys" } }
                 }
                 @if !organization.is_empty() && cx.allows("members.manage") {
-                    li { a href=(format!("/-/org/{organization}/members")) { "Organization members" } " have access to everything in " (organization) "." }
+                    li { a href=(format!("/-/org/{organization}/members")) { "Organization members" } }
                 }
             }
         },
@@ -461,7 +438,7 @@ fn related(cx: &Cx, noun: &str, organization: &str) -> Html {
 fn identifiers(layers: &[Layer]) -> Html {
     html! {
         details.technical {
-            summary { "Identifiers for the command line and API" }
+            summary { "Scope IDs" }
             @for layer in layers { p { (layer.name) } (ui::copyable(&layer.scope)) }
         }
     }

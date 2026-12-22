@@ -35,30 +35,19 @@ document.querySelector('#runtime-file')?.addEventListener('change', async (event
 fn page(outcome: Markup) -> String {
     let body = html! {
         h1 { "Runtime abilities" }
-        p.lede { "Read a package's configuration reference, or see what an update would do before you apply it." }
         (outcome)
         form.document-form method="post" action="/-/runtime-abilities" {
-            h2 { "Open a document" }
-            p {
-                "Choose " code { "options.json" } " from a package's documentation, or an exported "
-                code { "aos.package.transaction" } ". The Hub shows it to you and does not keep it."
+            h2 { "Inspect JSON document" }
+            p.dim {
+                "Accepts " code { "options.json" } " or "
+                code { "aos.package.transaction" } " JSON. Not stored."
             }
-            label for="runtime-file" { "Choose a JSON document" }
+            label for="runtime-file" { "JSON file" }
             input #runtime-file type="file" accept="application/json,.json";
-            label for="runtime-json" { "Or paste its contents" }
+            label for="runtime-json" { "JSON content" }
             textarea #runtime-json name="document" rows="12" required spellcheck="false"
                 data-limit=(VIEWER_DOCUMENT_BYTES) {}
             button type="submit" { "Inspect document" }
-        }
-        details {
-            summary { "Where these documents come from" }
-            ol {
-                li { "Packages are built together with the modules that configure them." }
-                li { "AOS combines those modules with your own configuration." }
-                li { "The result is a list of steps, in order, which is what a transaction document holds." }
-                li { "APM carries out the steps and records the new system generation." }
-            }
-            p.dim { "A document describes a plan. It is not proof of what is running on a machine." }
         }
         script src="/_assets/runtime-documentation.js" defer {}
     };

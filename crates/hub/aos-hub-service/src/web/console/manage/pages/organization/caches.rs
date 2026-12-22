@@ -12,7 +12,7 @@ use crate::web::console::manage::action::{
     Action, Change, Confirmed, Meta, Receipt, Review, Risk, confirm,
 };
 use crate::web::console::manage::cx::Cx;
-use crate::web::console::manage::form::{Choice, Errors, Field, Form, Rule, Step};
+use crate::web::console::manage::form::{Choice, Errors, Field, Form, Rule};
 use crate::web::console::manage::problem::{ActionError, PageError};
 use crate::web::console::manage::ui::{self, Tone};
 use crate::web::console::manage::values::Values;
@@ -24,18 +24,10 @@ const COMPRESSIONS: &[(&str, &str, &str)] = &[
     (
         "zstd",
         "Zstandard (recommended)",
-        "Fast to download and unpack. Right for almost everyone.",
+        "Fast compression and decompression.",
     ),
-    (
-        "xz",
-        "xz",
-        "Smaller downloads, but much slower to pack and unpack.",
-    ),
-    (
-        "none",
-        "No compression",
-        "For content that's already compressed, or a very fast local network.",
-    ),
+    ("xz", "xz", "Smaller downloads; slower compression."),
+    ("none", "None", "Uncompressed; for fast local networks."),
 ];
 
 fn compression_label(value: &str) -> &str {
@@ -62,7 +54,7 @@ pub(in super::super) fn rows(caches: &[pb::BinaryCache]) -> Vec<Vec<maud::Html>>
                 },
                 html! {
                     @if cache.placement_count == 0 { (ui::badge(Tone::Warn, "Needs storage")) }
-                    @else if !cache.signed { (ui::badge(Tone::Warn, "Not signed")) }
+                    @else if !cache.signed { (ui::badge(Tone::Warn, "Unsigned")) }
                     @else { (ui::badge(Tone::Good, "Ready")) }
                 },
                 html! { (ui::time(cache.updated_at.max(cache.created_at))) },
@@ -73,7 +65,7 @@ pub(in super::super) fn rows(caches: &[pb::BinaryCache]) -> Vec<Vec<maud::Html>>
 
 /// Column headings matching [`rows`].
 pub(in super::super) const HEADERS: &[&str] =
-    &["Cache", "Visible to", "Stored", "Status", "Last changed"];
+    &["Cache", "Visibility", "Stored", "Status", "Updated"];
 
 /// Lists the organization's caches.
 pub(super) async fn page(cx: &Cx) -> Result<Page, PageError> {
@@ -84,7 +76,7 @@ pub(super) async fn page(cx: &Cx) -> Result<Page, PageError> {
         "Binary caches",
         HEADERS,
         &rows(&caches),
-        ui::empty("No caches yet", can_create.then(|| create.clone())),
+        ui::empty("No caches", can_create.then(|| create.clone())),
     );
     Ok(Page::new(
         "Binary caches",
@@ -93,15 +85,10 @@ pub(super) async fn page(cx: &Cx) -> Result<Page, PageError> {
     .action_if(can_create && !caches.is_empty(), create))
 }
 
-/// Explains cache creation at its bookmarkable address.
+/// Bookmarkable entry page for cache creation.
 pub(super) fn start(cx: &Cx) -> Page {
     shared::start_page(
-        "Create a binary cache",
-        "A cache stores finished builds, so machines and CI download them instead of building again.",
-        &[
-            "Decide on a short name. It becomes a permanent part of the cache's address.",
-            "Know where files should be stored, or decide that later.",
-        ],
+        "Create cache",
         "Create cache",
         &cx.action_href("cache-create"),
     )
@@ -127,43 +114,36 @@ impl Action for CreateCache {
             .iter()
             .map(|(value, label, about)| Choice::new(*value, *label).about(*about))
             .collect();
-        Ok(Form::new("Create a binary cache", cx.page_href("caches"))
-            .step(
-                Step::new("Name")
-                    .field(
-                        Field::text("name", "Address")
-                            .hint(format!("Lowercase and permanent, like {organization}/builds."))
-                            .placeholder("builds")
-                            .required(),
-                    )
-                    .field(
-                        Field::text("title", "Display name")
-                            .hint("Optional. Shown in lists instead of the address.")
-                            .placeholder("CI builds")
-                            .rule(Rule::MaxLength(120)),
-                    ),
+        Ok(Form::new("Create cache", cx.page_href("caches"))
+            .field(
+                Field::text("name", "Slug")
+                    .hint(format!("Lowercase slug under {organization}/. Permanent."))
+                    .placeholder("builds")
+                    .required(),
             )
-            .step(
-                Step::new("Visibility")
-                    .field(visibility_field("cache")),
+            .field(
+                Field::text("title", "Display name")
+                    .placeholder("CI builds")
+                    .rule(Rule::MaxLength(120)),
             )
-            .step(storage::step(cx, "cache").await?)
-            .step(
-                Step::new("Fine-tuning")
-                    .field(Field::cards("compression", "How are uploads compressed?", compressions).value("zstd").required())
-                    .field(
-                        Field::text("priority", "Priority")
-                            .hint("Machines that use several caches ask the one with the lowest number first.")
-                            .help("The public NixOS cache uses 40. Use a lower number, such as 30, to have this cache asked before it.")
-                            .value(DEFAULT_PRIORITY.to_string())
-                            .rule(Rule::Range(1, 1_000_000))
-                            .required(),
-                    )
-                    .field(
-                        Field::switch("mass_query", "Let clients check many files at once")
-                            .hint("Speeds up large downloads. Turn it off only if your storage charges per lookup.")
-                            .on(true),
-                    ),
+            .field(visibility_field("cache"))
+            .field(storage::field(cx).await?)
+            .field(
+                Field::select("compression", "Compression", compressions)
+                    .value("zstd")
+                    .required(),
+            )
+            .field(
+                Field::text("priority", "Priority")
+                    .hint("Lower number is queried first (cache.nixos.org = 40).")
+                    .value(DEFAULT_PRIORITY.to_string())
+                    .rule(Rule::Range(1, 1_000_000))
+                    .required(),
+            )
+            .field(
+                Field::switch("mass_query", "Mass queries")
+                    .hint("Disable only on high-latency or per-request billed storage.")
+                    .on(true),
             ))
     }
 
@@ -228,22 +208,22 @@ impl Action for CreateCache {
                 shared::taken(
                     error,
                     "name",
-                    format!("{slug} is already in use. Choose another name."),
+                    format!("{slug} is already in use. Choose another slug."),
                 )
             })?;
 
-        let mut review = Review::planned(response, format!("create the cache {slug}."))?
-            .change(Change::add("Address", &slug))
+        let mut review = Review::planned(response, format!("create cache {slug}."))?
+            .change(Change::add("Slug", &slug))
             .change(Change::add("Display name", title))
             .change(Change::add(
-                "Visible to",
+                "Visibility",
                 visibility_label(values.get("visibility")),
             ))
             .change(Change::add(
                 "Storage",
                 binding
                     .as_ref()
-                    .map_or("Decide later", |binding| storage::name(binding)),
+                    .map_or("Configure later", |binding| storage::name(binding)),
             ))
             .change(Change::add(
                 "Compression",
@@ -251,15 +231,12 @@ impl Action for CreateCache {
             ))
             .change(Change::add("Priority", priority.to_string()))
             .change(Change::add(
-                "Bulk lookups",
-                if mass_query { "Allowed" } else { "Not allowed" },
+                "Mass queries",
+                if mass_query { "Enabled" } else { "Disabled" },
             ))
-            .consequence("The address is permanent.")
-            .consequence(
-                "Builds can be uploaded once its storage is ready and a signing key is set.",
-            )
+            .consequence("Slug is permanent.")
+            .consequence("Uploads require verified storage and a signing key.")
             .confirm("Create cache");
-        // Replaced by the consequences above, which avoid internal terms.
         review.warnings.clear();
         Ok(review)
     }
@@ -291,14 +268,14 @@ impl Action for CreateCache {
         Ok(Receipt::done("Cache created", cx.page_href("caches"))
             .page(html! {
                 (storage)
-                (ui::section("What's next", html! {
+                (ui::section("Next steps", html! {
                     ol {
-                        li { a href=(settings("placements")) { "Choose where uploads go" } ", once storage has been checked." }
-                        li { a href=(settings("signing")) { "Set a signing key" } ", so machines can trust what they download." }
-                        li { a href=(settings("integrations")) { "Use it in a registry" } ", so everyone who uses the registry gets the cache too." }
+                        li { a href=(settings("placements")) { "Set primary replica" } }
+                        li { a href=(settings("signing")) { "Add signing key" } }
+                        li { a href=(settings("integrations")) { "Attach to registry" } }
                     }
                 }))
             })
-            .link("Open the cache", settings("overview")))
+            .link("Open cache", settings("overview")))
     }
 }

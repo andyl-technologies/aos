@@ -1,13 +1,7 @@
-//! Reads lists of IP address ranges the way people type them.
-//!
-//! The service stores ranges in one exact spelling and order and refuses
-//! anything else, naming no line. This module accepts single addresses,
-//! ranges that aren't aligned, any order, and duplicates, and explains
-//! mistakes line by line.
+//! Parses, validates, and canonicalizes IP/CIDR allowlists.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
-/// One address range in canonical form, ordered the way the service stores it.
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 struct Range {
     family: u8,
@@ -16,11 +10,11 @@ struct Range {
     text: String,
 }
 
-/// Parses one range per line into canonical, sorted, unique ranges.
+/// Parses one IP or CIDR per line into canonical, sorted, deduplicated ranges.
 ///
 /// # Errors
 ///
-/// Returns one message that lists each line that needs correcting.
+/// Returns line-numbered errors for invalid entries.
 pub(super) fn parse(text: &str) -> Result<Vec<String>, String> {
     let mut ranges = Vec::new();
     let mut problems = Vec::new();
@@ -50,16 +44,15 @@ fn parse_line(line: &str) -> Result<Range, String> {
     };
     let address: IpAddr = address
         .parse()
-        .map_err(|_| format!("“{address}” isn't an IP address. Use a form like 203.0.113.0/24."))?;
+        .map_err(|_| format!("“{address}” is not a valid IP or CIDR (e.g. 203.0.113.0/24)."))?;
     let widest = if address.is_ipv4() { 32 } else { 128 };
     let prefix = match prefix {
-        // A bare address means exactly that one computer.
         None => widest,
         Some(prefix) => prefix
             .parse::<u8>()
             .ok()
             .filter(|prefix| *prefix <= widest)
-            .ok_or_else(|| format!("the number after the slash must be from 0 to {widest}."))?,
+            .ok_or_else(|| format!("prefix length must be 0 to {widest}."))?,
     };
 
     Ok(match address {
@@ -75,7 +68,7 @@ fn parse_line(line: &str) -> Result<Range, String> {
         }
         IpAddr::V6(address) => {
             if let Some(plain) = address.to_ipv4_mapped() {
-                return Err(format!("enter this address in its IPv4 form, {plain}."));
+                return Err(format!("use IPv4 form ({plain})."));
             }
             let mask = u128::MAX.checked_shl(128 - u32::from(prefix)).unwrap_or(0);
             let network = Ipv6Addr::from(u128::from(address) & mask);
@@ -89,7 +82,7 @@ fn parse_line(line: &str) -> Result<Range, String> {
     })
 }
 
-/// Returns whether a canonical list admits every address of a family.
+/// Returns whether any canonical range allows all addresses (`/0`).
 pub(super) fn admits_everyone(ranges: &[String]) -> bool {
     ranges.iter().any(|range| range.ends_with("/0"))
 }

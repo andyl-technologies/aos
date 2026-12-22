@@ -21,23 +21,20 @@ const ROLES: &[Role] = &[
     Role::Owner,
 ];
 
-/// Capabilities that tell the roles apart, each decided by one permission.
+/// Capabilities that distinguish roles, each tied to one permission.
 const CAPABILITIES: &[(&str, Permission)] = &[
     ("View and download", Permission::Read),
-    ("Create their own access tokens", Permission::TokensSelf),
-    ("Start security scans", Permission::AssessmentScan),
+    ("Create own tokens", Permission::TokensSelf),
+    ("Run security scans", Permission::AssessmentScan),
     ("Publish releases and cache objects", Permission::Publish),
-    ("Move releases through channels", Permission::ChannelAdvance),
+    ("Advance channels", Permission::ChannelAdvance),
     ("Manage signing keys", Permission::KeysManage),
     (
-        "Change settings, storage, and delivery",
+        "Configure settings, storage, and delivery",
         Permission::RegistryConfigure,
     ),
-    (
-        "Manage access and everyone's tokens",
-        Permission::MembersManage,
-    ),
-    ("Administer owners and sign-in", Permission::IamAdmin),
+    ("Manage members and tokens", Permission::MembersManage),
+    ("Administer owners and SSO", Permission::IamAdmin),
 ];
 
 /// Names a stored role for people.
@@ -53,18 +50,14 @@ pub(super) fn label(role: &str) -> &str {
     }
 }
 
-/// Says what a role is for.
+/// Summarizes a role's scope.
 fn about(role: Role) -> &'static str {
     match role {
-        Role::Owner => "Full control, including who else is an owner.",
-        Role::Admin => {
-            "Manages settings, storage, and people. Can't publish or manage signing keys."
-        }
-        Role::Maintainer => {
-            "Publishes releases, moves channels, and manages signing keys. Can't change settings or people."
-        }
-        Role::Developer => "Views and downloads, creates their own tokens, and starts scans.",
-        Role::Viewer => "Views and downloads. Changes nothing.",
+        Role::Owner => "Full control, including owners, SSO, and deletion.",
+        Role::Admin => "Settings, storage, and members. Cannot publish or manage signing keys.",
+        Role::Maintainer => "Publish releases, advance channels, and manage signing keys.",
+        Role::Developer => "Read, download, own tokens, and security scans.",
+        Role::Viewer => "Read-only access.",
     }
 }
 
@@ -114,10 +107,10 @@ pub(super) fn comparison() -> Html {
         .collect();
     html! {
         details.technical {
-            summary { "What each role can do" }
+            summary { "Role permissions" }
             (ui::table(
-                "What each role can do",
-                &["Can they…", "Viewer", "Developer", "Maintainer", "Admin", "Owner"],
+                "Role permissions",
+                &["Capability", "Viewer", "Developer", "Maintainer", "Admin", "Owner"],
                 &rows,
                 html! {},
             ))

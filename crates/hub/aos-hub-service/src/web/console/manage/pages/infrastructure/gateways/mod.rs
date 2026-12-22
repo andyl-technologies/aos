@@ -1,4 +1,4 @@
-//! Gateways: paths that lead from an endpoint straight to storage.
+//! Gateways: list and detail views.
 
 mod access;
 pub(super) mod edit;
@@ -17,7 +17,7 @@ use crate::web::console::manage::cx::Cx;
 use crate::web::console::manage::problem::PageError;
 use crate::web::console::manage::ui::{self, Tone};
 
-/// Lists gateways, or shows one when the query names it.
+/// Lists gateways, or renders one gateway when `id` is set.
 ///
 /// # Errors
 ///
@@ -28,7 +28,6 @@ pub(super) async fn page(cx: &Cx) -> Result<Page, PageError> {
     }
 
     let mut estate = Estate::load(cx, Kind::ALL).await?;
-    // Keep gateways to the same storage together.
     let mut gateways = std::mem::take(&mut estate.gateways);
     gateways.sort_by_cached_key(|gateway| {
         (
@@ -56,21 +55,14 @@ pub(super) async fn page(cx: &Cx) -> Result<Page, PageError> {
     let add = cx
         .allows("gateway.manage")
         .then(|| ui::button("Add gateway", &cx.action_href("gateway-create")));
-    let explanation = html! {
-        (ui::empty(
-            "No gateways yet",
-            add.clone(),
-        ))
-        (request_path(None, None, None, None))
-    };
     Ok(Page::new(
         "Gateways",
         html! {
             (ui::filterable("gateways", rows.len(), ui::table(
                 "Gateways",
-                &["Address", "Storage", "Status", "Who can download", "Used by"],
+                &["Gateway", "Storage", "Status", "Access", "Used by"],
                 &rows,
-                explanation,
+                ui::empty("No gateways", add.clone()),
             )))
             (pager)
         },
@@ -88,27 +80,27 @@ fn binding_of(gateway: &pb::Gateway) -> &str {
         .map_or("", |spec| spec.binding_id.as_str())
 }
 
-/// Returns whether the Hub has confirmed the latest settings.
+/// Returns whether the latest gateway generation has been reconciled.
 pub(super) fn is_ready(gateway: &pb::Gateway) -> bool {
     gateway.reconciliation_state == "ready"
         && gateway.observed_generation == gateway.desired_generation
 }
 
-/// Renders whether a gateway is on and whether it works.
+/// Renders gateway status badge and any reconciliation error.
 pub(super) fn health(gateway: &pb::Gateway) -> Html {
     let badge = if gateway.reconciliation_state == "failed" {
-        ui::badge(Tone::Bad, "Not working")
+        ui::badge(Tone::Bad, "Failed")
     } else if !is_ready(gateway) {
-        ui::badge(Tone::Busy, "Being prepared")
+        ui::badge(Tone::Busy, "Updating")
     } else if gateway.enabled {
-        ui::badge(Tone::Good, "On")
+        ui::badge(Tone::Good, "Active")
     } else {
-        ui::badge(Tone::Quiet, "Ready, but off")
+        ui::badge(Tone::Quiet, "Disabled")
     };
     html! {
         (badge)
         @if !gateway.reconciliation_error.is_empty() { small { (gateway.reconciliation_error) } }
-        @else if gateway.enabled && !is_ready(gateway) { small { "Turned on. The latest change isn't live yet" } }
+        @else if gateway.enabled && !is_ready(gateway) { small { "Pending reconciliation" } }
     }
 }
 
@@ -129,13 +121,10 @@ async fn detail(cx: &Cx, id: &str) -> Result<Page, PageError> {
         &gateway.resource_version,
         (gateway.created_at, gateway.updated_at),
         vec![
+            ("Desired generation", html! { "v" (gateway.desired_generation) }),
             (
-                "Settings version",
-                html! { (gateway.desired_generation) },
-            ),
-            (
-                "Confirmed version",
-                html! { @if gateway.observed_generation > 0 { (gateway.observed_generation) } @else { "None yet" } },
+                "Observed generation",
+                html! { @if gateway.observed_generation > 0 { "v" (gateway.observed_generation) } @else { span.dim { "None" } } },
             ),
         ],
     )
@@ -153,7 +142,7 @@ async fn detail(cx: &Cx, id: &str) -> Result<Page, PageError> {
         .collect();
     let edit = (manageable && cx.allows("gateway.grant")).then(|| {
         ui::button_secondary(
-            "Change",
+            "Edit gateway",
             &cx.action_href_with("gateway-edit", &[("id", id)]),
         )
     });
@@ -166,11 +155,11 @@ async fn detail(cx: &Cx, id: &str) -> Result<Page, PageError> {
     let body = html! {
         (shared_note(&estate, &gateway.owner_scope_key, Kind::Gateway))
         @if !gateway.reconciliation_error.is_empty() {
-            (ui::note(Tone::Bad, "This gateway has a problem", html! { p { (gateway.reconciliation_error) } }))
+            (ui::note(Tone::Bad, "Reconciliation failed", html! { p { (gateway.reconciliation_error) } }))
         } @else if is_ready(gateway) && !gateway.enabled && manageable {
-            (ui::note(Tone::Quiet, "Ready to turn on", html! { p { "The Hub has confirmed the settings. Nobody can download through this gateway until you turn it on." } }))
+            (ui::note(Tone::Quiet, "Disabled", html! { p { "Reconciled. Enable gateway to serve traffic." } }))
         } @else if !is_ready(gateway) {
-            (ui::note(Tone::Busy, "Waiting for confirmation", html! { p { "The Hub checks that the endpoint and storage work together. This continues on its own." } }))
+            (ui::note(Tone::Busy, "Updating", html! { p { "Reconciling endpoint and storage attachment." } }))
         }
         (diagram(&estate, gateway))
         (ui::section_with(
@@ -180,21 +169,21 @@ async fn detail(cx: &Cx, id: &str) -> Result<Page, PageError> {
                 ("Status", health(gateway)),
                 ("Endpoint", html! {
                     (linked(Kind::Endpoint, &spec.endpoint_id, estate.address_of(&spec.endpoint_id)))
-                    small { "Version " (spec.endpoint_generation) }
+                    small { "v" (spec.endpoint_generation) }
                 }),
-                ("Path on the endpoint", html! { @if is_root(&spec.client_base_path) { "The whole address" } @else { code { (spec.client_base_path) } } }),
+                ("Client path", html! { @if is_root(&spec.client_base_path) { "/" } @else { code { (spec.client_base_path) } } }),
                 ("Storage", html! {
                     (linked(Kind::Storage, &spec.binding_id, estate.binding_name(&spec.binding_id)))
                     @if let Some(binding) = binding { small { (provider_label(binding)) } }
                 }),
-                ("Folder in storage", html! { @if is_root(&spec.origin_prefix) { "Everything" } @else { code { (spec.origin_prefix) } } }),
-                ("Who can download", html! { (access::describe(&estate, spec.access_policy.as_ref())) }),
+                ("Origin prefix", html! { @if is_root(&spec.origin_prefix) { "/" } @else { code { (spec.origin_prefix) } } }),
+                ("Access", html! { (access::describe(&estate, spec.access_policy.as_ref())) }),
             ]),
         ))
         (ui::section(
-            "URLs it serves",
-            ui::table("URLs it serves", &["URL", "Copy it comes from", "Path"], &route_rows, html! {
-                p.dim { "Nothing uses this gateway yet. Choose it in the delivery settings of a registry or cache." }
+            "Routes",
+            ui::table("Gateway routes", &["Route", "Replica", "Path"], &route_rows, html! {
+                p.dim { "No routes." }
             }),
         ))
         (grants)
@@ -207,20 +196,20 @@ async fn detail(cx: &Cx, id: &str) -> Result<Page, PageError> {
             manageable,
             html! {
                 @if gateway.enabled {
-                    (ui::button_danger("Turn off", &cx.action_href_with("gateway-disable", &query)))
+                    (ui::button_danger("Disable", &cx.action_href_with("gateway-disable", &query)))
                 } @else {
-                    @if is_ready(gateway) { (ui::button("Turn on", &cx.action_href_with("gateway-enable", &query))) " " }
+                    @if is_ready(gateway) { (ui::button("Enable", &cx.action_href_with("gateway-enable", &query))) " " }
                     (ui::button_danger("Delete", &cx.action_href_with(Delete::key(Kind::Gateway), &query)))
                 }
             },
         ))
 }
 
-/// Loads the URLs that go through a gateway.
+/// Loads route previews served through `id`.
 ///
 /// # Errors
 ///
-/// Returns the service failure.
+/// Returns service failures other than missing access.
 pub(super) async fn routes(cx: &Cx, id: &str) -> Result<Vec<pb::GatewayRoutePreview>, PageError> {
     let previewed = cx
         .svc
@@ -233,8 +222,6 @@ pub(super) async fn routes(cx: &Cx, id: &str) -> Result<Vec<pb::GatewayRoutePrev
         .await;
     match previewed {
         Ok(response) => Ok(response.routes),
-        // Someone the gateway is shared with may use it but not see who else
-        // does.
         Err(RpcError::NotFound(_) | RpcError::PermissionDenied(_)) => Ok(Vec::new()),
         Err(error) => Err(error.into()),
     }
@@ -244,7 +231,6 @@ fn is_root(path: &str) -> bool {
     path.trim_matches('/').is_empty()
 }
 
-/// Draws the whole way from hostname to storage.
 fn diagram(estate: &Estate, gateway: &pb::Gateway) -> Html {
     let spec = gateway.desired.clone().unwrap_or_default();
     let endpoint = estate.endpoint(&spec.endpoint_id);
@@ -257,7 +243,7 @@ fn diagram(estate: &Estate, gateway: &pb::Gateway) -> Html {
     let endpoint_address = estate.address_of(&spec.endpoint_id);
     let storage = estate.binding_name(&spec.binding_id);
     let path = if is_root(&spec.client_base_path) {
-        "Whole address"
+        "/"
     } else {
         &spec.client_base_path
     };
@@ -303,12 +289,12 @@ mod tests {
             reconciliation_state: "ready".into(),
             ..Default::default()
         };
-        assert!(health(&gateway).into_string().contains("Being prepared"));
+        assert!(health(&gateway).into_string().contains("Updating"));
         gateway.observed_generation = 2;
-        assert!(health(&gateway).into_string().contains(" On<"));
+        assert!(health(&gateway).into_string().contains("Active"));
         gateway.enabled = false;
-        assert!(health(&gateway).into_string().contains("off"));
+        assert!(health(&gateway).into_string().contains("Disabled"));
         gateway.reconciliation_state = "failed".into();
-        assert!(health(&gateway).into_string().contains("Not working"));
+        assert!(health(&gateway).into_string().contains("Failed"));
     }
 }

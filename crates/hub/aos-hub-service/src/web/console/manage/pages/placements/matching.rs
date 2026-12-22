@@ -1,7 +1,4 @@
-//! Copies confirmed to be the same files in the same place.
-//!
-//! The service calls this placement equivalence. It only confirms two copies
-//! that resolve to the same physical storage and list the same files.
+//! Placement equivalence: pairs of replicas confirmed to share physical storage.
 
 use aos_hub_api as pb;
 use maud::{Html, html};
@@ -13,14 +10,12 @@ use crate::web::console::manage::action::{
     Action, Change, Confirmed, Meta, Receipt, Review, Risk, confirm,
 };
 use crate::web::console::manage::cx::Cx;
-use crate::web::console::manage::form::{Errors, Field, Form};
+use crate::web::console::manage::form::{Errors, Field, Form, Step};
 use crate::web::console::manage::problem::{ActionError, PageError};
-use crate::web::console::manage::ui;
+use crate::web::console::manage::ui::{self, Tone};
 use crate::web::console::manage::values::Values;
 
-/// Lists confirmed pairs on the storage overview.
-///
-/// With fewer than two copies there is nothing to compare, so nothing shows.
+/// Renders confirmed replica equivalence pairs on the replicas overview.
 pub(super) fn section(cx: &Cx, topology: &Topology) -> Html {
     let manages = cx.allows("placement.manage");
     if topology.placements.len() < 2 && topology.equivalences.is_empty() {
@@ -31,7 +26,7 @@ pub(super) fn section(cx: &Cx, topology: &Topology) -> Html {
         .iter()
         .map(|pair| {
             vec![
-                html! { (pair.placement_a) " and " (pair.placement_b) },
+                html! { (pair.placement_a) " ↔ " (pair.placement_b) },
                 ui::status(&pair.state),
                 ui::time(pair.confirmed_at),
                 ui::hash(&pair.evidence_digest),
@@ -45,21 +40,21 @@ pub(super) fn section(cx: &Cx, topology: &Topology) -> Html {
         .collect();
     let confirm = cx.action_href("matching-confirm");
     ui::section_with(
-        "Shared storage",
-        html! { @if manages && !rows.is_empty() { (ui::button_secondary("Confirm a pair", &confirm)) } },
+        "Equivalent replicas",
+        html! { @if manages && !rows.is_empty() { (ui::button_secondary("Confirm pair", &confirm)) } },
         ui::table(
-            "Copies that share storage",
-            &["Copies", "Status", "Confirmed", "Evidence", ""],
+            "Equivalent replicas",
+            &["Replicas", "Status", "Confirmed", "Digest", ""],
             &rows,
             ui::empty(
                 "No confirmed pairs",
-                manages.then(|| ui::button_secondary("Confirm a pair", &confirm)),
+                manages.then(|| ui::button_secondary("Confirm pair", &confirm)),
             ),
         ),
     )
 }
 
-/// Confirms that two copies are the same files.
+/// Confirms that two replicas share physical storage and inventory.
 pub(super) struct Confirm;
 
 #[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
@@ -76,31 +71,45 @@ impl Action for Confirm {
     async fn form(&self, cx: &Cx, _values: &Values) -> Result<Form, PageError> {
         let topology = Topology::load(cx).await?;
         let choices = copy_choices(&topology, topology.sources());
-        let nothing = choices.len() < 2;
-        let form = Form::new("Confirm shared storage", cx.page_href("placements"))
+        if choices.len() < 2 {
+            return Ok(Form::new("Confirm pair", cx.page_href("placements")).step(
+                Step::new("Prerequisites").aside(ui::note(
+                    Tone::Warn,
+                    "Insufficient replicas",
+                    html! {
+                        p { "Requires at least two complete, ready replicas." }
+                        p { (ui::button("View replicas", &cx.page_href("placements"))) }
+                    },
+                )),
+            ));
+        }
+        Ok(Form::new("Confirm pair", cx.page_href("placements"))
             .field(
-                Field::select("first", "First copy", choices.clone())
-                    .hint("Only complete, working copies are listed.")
+                Field::select("first", "First replica", choices.clone())
+                    .hint("Complete, ready replicas only.")
                     .required(),
             )
-            .field(Field::select("second", "Second copy", choices).required());
-        Ok(form)
+            .field(Field::select("second", "Second replica", choices).required()))
     }
 
     async fn check(&self, _cx: &Cx, values: &Values) -> Result<Errors, PageError> {
         let mut errors = Errors::new();
         if !values.get("second").is_empty() && values.get("first") == values.get("second") {
-            errors.insert("second".into(), "Choose a different copy.".into());
+            errors.insert("second".into(), "Select a different replica.".into());
         }
         Ok(errors)
     }
 
     async fn plan(&self, cx: &Cx, values: &Values, key: &str) -> Result<Review, ActionError> {
         let topology = Topology::load(cx).await?;
+        if topology.sources().count() < 2 {
+            return Ok(Review::direct("confirm equivalent replicas.")
+                .blocker("Requires at least two complete, ready replicas."));
+        }
         let find = |field: &'static str| {
             topology
                 .placement(values.get(field))
-                .ok_or_else(|| ActionError::field(field, "Choose a copy from the list."))
+                .ok_or_else(|| ActionError::field(field, "Select a replica."))
         };
         let (first, second) = (find("first")?, find("second")?);
         let response = cx
@@ -123,12 +132,15 @@ impl Action for Confirm {
             .await;
         Ok(planned_or_blocked(
             response,
-            format!("confirm that {} and {} are the same files.", first.name, second.name),
+            format!(
+                "confirm equivalence between {} and {}.",
+                first.name, second.name
+            ),
         )?
         .change(Change::add(first.name.clone(), location(first)))
         .change(Change::add(second.name.clone(), location(second)))
-        .consequence("The Hub treats either copy as a stand-in for the other.")
-        .consequence("They share one storage location, so they don't protect each other from an outage or from losing files.")
+        .consequence("Hub treats both replicas as identical physical storage.")
+        .consequence("Shared physical storage provides no outage or data-loss isolation.")
         .confirm("Confirm pair"))
     }
 
@@ -143,7 +155,7 @@ impl Action for Confirm {
             .await?;
         Ok(Receipt::done(
             format!(
-                "Confirmed that {} and {} share storage.",
+                "Confirmed equivalence: {} ↔ {}.",
                 values.get("first"),
                 values.get("second")
             ),
@@ -152,7 +164,7 @@ impl Action for Confirm {
     }
 }
 
-/// Withdraws a confirmed pair.
+/// Removes a confirmed replica equivalence pair.
 pub(super) struct Forget;
 
 #[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
@@ -169,20 +181,23 @@ impl Action for Forget {
     async fn form(&self, cx: &Cx, values: &Values) -> Result<Form, PageError> {
         let topology = Topology::load(cx).await?;
         let pair = pair(&topology, values)?;
-        Ok(Form::new(
-            format!(
-                "Remove the pair {} and {}",
-                pair.placement_a, pair.placement_b
-            ),
-            cx.page_href("placements"),
-        )
-        .field(Field::hidden("pair", &pair.stable_id)))
+        Ok(Form::new("Remove pair", cx.page_href("placements")).step(
+            Step::default()
+                .aside(ui::facts(&[
+                    ("Resource", html! { code { (topology.surface.slug) } }),
+                    (
+                        "Pair",
+                        html! { code { (pair.placement_a) " ↔ " (pair.placement_b) } },
+                    ),
+                ]))
+                .field(Field::hidden("pair", &pair.stable_id)),
+        ))
     }
 
     async fn plan(&self, cx: &Cx, values: &Values, key: &str) -> Result<Review, ActionError> {
         let topology = Topology::load(cx).await?;
         let pair = pair(&topology, values)?;
-        let names = format!("{} and {}", pair.placement_a, pair.placement_b);
+        let names = format!("{} ↔ {}", pair.placement_a, pair.placement_b);
         let response = cx
             .svc
             .plan_delete_placement_equivalence(
@@ -194,13 +209,12 @@ impl Action for Forget {
                 },
             )
             .await;
-        Ok(planned_or_blocked(
-            response,
-            format!("stop treating {names} as the same files."),
-        )?
-        .change(Change::remove("Shared storage", names))
-        .consequence("Both copies and all their files stay. You can confirm the pair again later.")
-        .confirm("Remove pair"))
+        Ok(
+            planned_or_blocked(response, format!("remove equivalence for {names}."))?
+                .change(Change::remove("Equivalent pair", names))
+                .consequence("Replicas and stored files remain untouched.")
+                .confirm("Remove pair"),
+        )
     }
 
     async fn apply(
@@ -215,10 +229,7 @@ impl Action for Forget {
                 confirm!(confirmed, ApplyDeleteTopologyResourceRequest),
             )
             .await?;
-        Ok(Receipt::done(
-            "Removed the pair.",
-            cx.page_href("placements"),
-        ))
+        Ok(Receipt::done("Pair removed.", cx.page_href("placements")))
     }
 }
 

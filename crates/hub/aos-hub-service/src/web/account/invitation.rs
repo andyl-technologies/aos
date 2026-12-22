@@ -10,7 +10,7 @@ use maud::{Html, html};
 
 use super::{Width, csrf_field, document, with_query};
 use crate::web::chrome::SessionIndicator;
-use crate::web::console::manage::ui::{self, Tone};
+use crate::web::console::manage::ui;
 
 /// An open invitation for the signed-in address.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -26,21 +26,24 @@ pub(crate) struct OpenInvitation {
 /// Returns the plain meaning of a role.
 pub(crate) fn role_summary(role: &str) -> (&'static str, &'static str) {
     match role {
-        "owner" => ("Owner", "Full control, including members and deletion."),
+        "owner" => (
+            "Owner",
+            "Full control, including owners, SSO, and deletion.",
+        ),
         "admin" => (
-            "Administrator",
-            "Manages members, registries, delivery, storage, and signing keys.",
+            "Admin",
+            "Settings, storage, and members. Cannot publish or manage signing keys.",
         ),
         "maintainer" => (
             "Maintainer",
-            "Publishes releases and moves them through channels.",
+            "Publish releases, advance channels, and manage signing keys.",
         ),
         "developer" => (
             "Developer",
-            "Views private content and creates tokens for personal use.",
+            "Read, download, own tokens, and security scans.",
         ),
-        "viewer" => ("Viewer", "Views private content."),
-        _ => ("Member", "Has access set by the organization."),
+        "viewer" => ("Viewer", "Read-only access."),
+        _ => ("Member", "Organization-defined access."),
     }
 }
 
@@ -60,15 +63,14 @@ pub(crate) fn review(
     }
     let action = accept_path(org_slug);
     let body = html! {
-        h1 { "Join " (org_slug) "?" }
-        p.lead { "You've been invited to the organization " strong { (org_slug) } "." }
+        h1 { "Join " (org_slug) }
         @if let [invitation] = open {
             (summary(email, invitation))
         } @else {
-            p { "You have several open invitations. Accepting uses the one whose link you followed:" }
+            p.hint { "Accepting applies the invitation from this URL:" }
             ul {
                 @for invitation in open {
-                    li { strong { (role_summary(&invitation.role).0) } " for " (invitation.scope) }
+                    li { strong { (role_summary(&invitation.role).0) } " — " (invitation.scope) }
                 }
             }
         }
@@ -76,13 +78,12 @@ pub(crate) fn review(
             (csrf_field(csrf))
             div.actions {
                 button.primary type="submit" { "Join " (org_slug) }
-                (ui::button_secondary("Not now", "/"))
+                (ui::button_secondary("Cancel", "/"))
             }
         }
         p.hint {
-            "The organization's administrators will see that you joined. "
-            "The invitation works once and only for " (email) ". "
-            a href=(switch_account(org_slug)) { "Use a different account" }
+            "Single-use for " (email) ". "
+            a href=(switch_account(org_slug)) { "Switch account" }
         }
     };
     page(email, started, body)
@@ -91,30 +92,28 @@ pub(crate) fn review(
 fn summary(email: &str, invitation: &OpenInvitation) -> Html {
     let (role, about) = role_summary(&invitation.role);
     ui::facts(&[
-        ("You'll join as", html! { (email) }),
-        ("Your role", html! { strong { (role) } br; (about) }),
-        ("Where it applies", html! { (invitation.scope) }),
-        ("Invitation expires", ui::time(invitation.expires_at)),
+        ("Account", html! { (email) }),
+        ("Role", html! { strong { (role) } br; (about) }),
+        ("Scope", html! { (invitation.scope) }),
+        ("Expires", ui::time(invitation.expires_at)),
     ])
 }
 
 /// Renders the explanation for an invitation this account cannot accept.
 pub(crate) fn refused(email: &str, org_slug: &str, started: Instant) -> String {
     let body = html! {
-        h1 { "This invitation can't be used" }
-        p.lead { "You're signed in as " strong { (email) } ". One of these is the reason:" }
+        h1 { "Invitation unavailable" }
+        p.lead { "Signed in as " strong { (email) } "." }
         ul {
-            li { "It was sent to a different email address." }
-            li { "It was already accepted, or an administrator cancelled it." }
-            li { "It expired." }
+            li { "Sent to a different email address." }
+            li { "Already accepted or cancelled." }
+            li { "Expired." }
         }
         div.actions {
-            (ui::button("Use a different account", &switch_account(org_slug)))
-            (ui::button_secondary("Go to your organizations", "/-/orgs"))
+            (ui::button("Switch account", &switch_account(org_slug)))
+            (ui::button_secondary("Organizations", "/-/orgs"))
         }
-        p.hint {
-            "If the message was sent to " (email) ", ask whoever invited you for a new invitation."
-        }
+        p.hint { "Request a new invitation if this was sent to " (email) "." }
     };
     page(email, started, body)
 }
@@ -122,15 +121,9 @@ pub(crate) fn refused(email: &str, org_slug: &str, started: Instant) -> String {
 /// Renders the explanation for a visit without a followed invitation link.
 pub(crate) fn link_missing(session: &SessionIndicator, started: Instant) -> String {
     let body = html! {
-        h1 { "Open your invitation link again" }
-        p.lead {
-            "Follow the link in your invitation message, in this browser. "
-            "For your security, the Hub only remembers it for 30 minutes."
-        }
-        (ui::note(Tone::Quiet, "Is the link incomplete?", html! {
-            p { "Some mail programs break long links. Copy the whole address into your browser, or ask for a new invitation." }
-        }))
-        div.actions { (ui::button_secondary("Go to the home page", "/")) }
+        h1 { "Reopen invitation URL" }
+        p.lead { "Follow the complete invitation URL in this browser. Pending links expire after 30 minutes." }
+        div.actions { (ui::button_secondary("Home", "/")) }
     };
     document("Invitation", Width::Focused, session, started, body)
 }
@@ -170,7 +163,7 @@ mod tests {
         }];
         let html = review("a@example.test", "acme", "csrf", &open, Instant::now());
 
-        assert!(html.contains("Publishes releases"));
+        assert!(html.contains("Publish releases"));
         assert!(html.contains("action=\"/-/org/acme/invitations/accept\""));
     }
 

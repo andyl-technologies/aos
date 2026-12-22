@@ -49,22 +49,22 @@ pub(super) async fn list(cx: &Cx) -> Result<Html, PageError> {
                     @if !repository.description.is_empty() { small { (repository.description) } }
                 },
                 html! { (repository.tag_count) },
-                html! { (size(repository.compressed_byte_size)) small { (size(repository.unique_byte_size)) " not shared" } },
+                html! { (size(repository.compressed_byte_size)) small { (size(repository.unique_byte_size)) " unique" } },
                 html! { (ui::status(&repository.lifecycle_state)) },
                 html! { (ui::time(repository.updated_at)) },
             ]
         })
         .collect();
     let empty = if find.is_empty() {
-        ui::empty("No container images yet", None)
+        ui::empty("No repositories", None)
     } else {
-        ui::empty("No repositories match", None)
+        ui::empty("No matching repositories", None)
     };
     Ok(html! {
         form.filter method="get" {
-            label for="repository-find" { span.sr-only { "Find repositories by the start of their name" } }
-            input.input id="repository-find" type="search" name="find" value=(find) placeholder="Name starts with";
-            " " button.button.secondary type="submit" { "Find" }
+            label for="repository-find" { span.sr-only { "Filter repositories" } }
+            input.input id="repository-find" type="search" name="find" value=(find) placeholder="Filter by prefix";
+            " " button.button.secondary type="submit" { "Filter" }
         }
         (ui::table("Repositories", &["Repository", "Tags", "Size", "Status", "Updated"], &rows, empty))
         (ui::pager(first.as_deref(), next.as_deref()))
@@ -79,18 +79,18 @@ pub(super) async fn detail(cx: &Cx) -> Result<Page, PageError> {
     let configure = administration && cx.allows("registry.configure");
     let target = [("repository", name)];
     let body = html! {
-        p { a href=(cx.page_href("containers")) { "All repositories" } }
+        p { a href=(cx.page_href("containers")) { "Repositories" } }
         (ui::facts(&[
             ("Status", ui::status(&repository.lifecycle_state)),
             ("Tags", html! { (repository.tag_count) }),
-            ("Image versions", html! { (repository.manifest_count) }),
-            ("Size", html! { (size(repository.compressed_byte_size)) ", of which " (size(repository.unique_byte_size)) " isn't shared with other repositories" }),
+            ("Manifests", html! { (repository.manifest_count) }),
+            ("Size", html! { (size(repository.compressed_byte_size)) " (" (size(repository.unique_byte_size)) " unique)" }),
             ("Visibility", html! { (ui::humanize(&repository.visibility)) }),
             ("Created", ui::time(repository.created_at)),
             ("Updated", ui::time(repository.updated_at)),
         ]))
         (ui::section("Tags", tags::list(cx, name).await?))
-        (ui::section("Pull an image", pull_commands(&repository.distribution_reference, None, None)))
+        (ui::section("Pull", pull_commands(&repository.distribution_reference, None, None)))
         (ui::section("Tag history", tags::history(cx, name, "").await?))
     };
     let mut page = Page::new(name.to_string(), body)
@@ -111,7 +111,7 @@ pub(super) async fn detail(cx: &Cx) -> Result<Page, PageError> {
         .action_if(
             administration && cx.allows("publish"),
             ui::button(
-                "Add a tag",
+                "Add tag",
                 &cx.action_href_with("container-tag-set", &target),
             ),
         );
@@ -123,16 +123,15 @@ pub(super) async fn detail(cx: &Cx) -> Result<Page, PageError> {
 
 fn description_field(current: String) -> Field {
     Field::area("description", "Description", 3)
-        .hint("What the image is for, in a sentence or two.")
         .value(current)
         .rule(Rule::MaxLength(OCI_REPOSITORY_DESCRIPTION_MAX_BYTES))
 }
 
 /// Says what is wrong with a repository name, if anything.
 fn name_problem(name: &str) -> Option<String> {
-    RepositoryName::parse(name).err().map(|_| {
-        "Use lowercase letters, numbers, and single separators such as - . or _ between them. Use / to group repositories, like base/runtime.".to_string()
-    })
+    RepositoryName::parse(name)
+        .err()
+        .map(|_| "Use lowercase letters, numbers, -, ., _, and / separators.".to_string())
 }
 
 /// Creates an empty repository.
@@ -150,17 +149,15 @@ impl Action for CreateRepository {
     }
 
     async fn form(&self, cx: &Cx, _values: &Values) -> Result<Form, PageError> {
-        Ok(
-            Form::new("New repository", cx.page_href("containers"))
-                .submit("Create repository")
-                .field(
-                    Field::text("name", "Name")
-                        .hint("This becomes part of the address people pull from. It can't be changed later.")
-                        .placeholder("base/runtime")
-                        .required(),
-                )
-                .field(description_field(String::new())),
-        )
+        Ok(Form::new("Create repository", cx.page_href("containers"))
+            .submit("Create repository")
+            .field(
+                Field::text("name", "Name")
+                    .hint("Permanent path segment.")
+                    .placeholder("base/runtime")
+                    .required(),
+            )
+            .field(description_field(String::new())))
     }
 
     async fn check(&self, cx: &Cx, values: &Values) -> Result<Errors, PageError> {
@@ -171,7 +168,7 @@ impl Action for CreateRepository {
         let problem = match name_problem(name) {
             Some(problem) => Some(problem),
             None => match load_repository(cx, name).await {
-                Ok(_) => Some("A repository with this name already exists.".to_string()),
+                Ok(_) => Some("Repository already exists.".to_string()),
                 Err(PageError::NotFound | PageError::Rpc(RpcError::NotFound(_))) => None,
                 Err(error) => return Err(error),
             },
@@ -198,7 +195,7 @@ impl Action for CreateRepository {
             .await?;
         Ok(Review::planned(
             response,
-            format!("create the repository {}.", values.get("name")),
+            format!("create repository {}.", values.get("name")),
         )?
         .change(Change::add("Repository", values.get("name")))
         .confirm("Create repository"))
@@ -240,7 +237,7 @@ impl Action for EditRepository {
     async fn form(&self, cx: &Cx, values: &Values) -> Result<Form, PageError> {
         let repository = load_repository(cx, values.get("repository")).await?;
         Ok(Form::new(
-            format!("Edit {}", repository.repository),
+            "Edit repository",
             repository_href(cx, &repository.repository),
         )
         .submit("Save")
@@ -267,7 +264,7 @@ impl Action for EditRepository {
             .await?;
         Ok(Review::planned(
             response,
-            format!("change the description of {}.", current.repository),
+            format!("update description of {}.", current.repository),
         )?
         .changes([Change::update(
             "Description",
@@ -313,7 +310,7 @@ impl Action for DeleteRepository {
     async fn form(&self, cx: &Cx, values: &Values) -> Result<Form, PageError> {
         let repository = load_repository(cx, values.get("repository")).await?;
         Ok(Form::new(
-            format!("Delete {}", repository.repository),
+            "Delete repository",
             repository_href(cx, &repository.repository),
         )
         .field(Field::hidden("repository", repository.repository)))
@@ -322,17 +319,17 @@ impl Action for DeleteRepository {
     async fn plan(&self, cx: &Cx, values: &Values, key: &str) -> Result<Review, ActionError> {
         let repository = load_repository(cx, values.get("repository")).await?;
         let name = repository.repository.clone();
-        let summary = format!("delete the repository {name}.");
+        let summary = format!("delete repository {name}.");
         if repository.tag_count > 0 || repository.manifest_count > 0 {
             return Ok(Review::direct(summary)
                 .change(Change::remove("Repository", name.clone()))
                 .blocker(format!(
-                    "This repository still holds {} and {}. Delete its tags, then run a cleanup to remove the images. Tags that belong to a release can't be deleted by themselves",
+                    "Repository still contains {} and {}. Delete manual tags and run cleanup first.",
                     count(repository.tag_count, "tag", "tags"),
-                    count(repository.manifest_count, "image version", "image versions"),
+                    count(repository.manifest_count, "manifest", "manifests"),
                 ))
                 .illustration(html! {
-                    p { a href=(repository_href(cx, &name)) { "See its tags" } " or " a href=(super::view_href(cx, "cleanup")) { "open cleanup" } "." }
+                    p { a href=(repository_href(cx, &name)) { "Tags" } " · " a href=(super::view_href(cx, "cleanup")) { "Cleanup" } }
                 }));
         }
         let response = cx
@@ -349,8 +346,8 @@ impl Action for DeleteRepository {
             .await?;
         let mut review = Review::planned(response, summary)?
             .change(Change::remove("Repository", name.clone()))
-            .consequence("It's empty, so no images are lost.")
-            .consequence("Pushing an image to this name later creates the repository again.")
+            .consequence("Repository is empty; no images deleted.")
+            .consequence("Pushing to this name recreates the repository.")
             .confirm("Delete repository")
             .type_to_confirm(name);
         review.warnings.clear();

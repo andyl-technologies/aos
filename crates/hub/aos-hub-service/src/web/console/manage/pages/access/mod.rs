@@ -13,7 +13,7 @@ mod signing;
 mod signing_actions;
 mod tokens;
 
-pub(super) use grants::{administrators, human_owners, members_at};
+pub(super) use grants::{human_owners, members_at};
 
 use super::Page;
 use crate::service::{RpcError, RpcErrorCode, RpcErrorReason};

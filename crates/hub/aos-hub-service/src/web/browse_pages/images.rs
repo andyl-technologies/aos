@@ -20,7 +20,7 @@ use crate::web::render::human_size;
 
 /// Every place an image can run, with its query token and display name.
 const TARGETS: [(ImageTarget, &str, &str); 5] = [
-    (ImageTarget::BareMetal, "bare-metal", "Physical machine"),
+    (ImageTarget::BareMetal, "bare-metal", "Bare metal"),
     (ImageTarget::QemuKvm, "qemu-kvm", "QEMU/KVM"),
     (ImageTarget::Openstack, "openstack", "OpenStack"),
     (ImageTarget::Vmware, "vmware", "VMware"),
@@ -179,26 +179,30 @@ pub fn images_page(
         ("target", browse.target),
     ]);
 
+    let show_channel = context.is_all();
+    let image_noun = if matches.len() == 1 {
+        "image"
+    } else {
+        "images"
+    };
+
     let body = html! {
         (context.bar(slug, "images", &path, &kept))
         h1 { "Images" }
-        p.lede {
-            "Each image is a disk that boots a complete AOS system. Choose where it will run, then the machine's architecture."
-        }
         (target_picker(&path, context.query_value(), &browse))
-        (filter_form(&path, images, channels, &browse, context.query_value()))
+        (filter_form(&path, images, channels, &browse, context.query_value(), show_channel))
         @if matches.is_empty() {
             (ui::empty(
-                "No matching signed disk images are published.",
+                "No matching images",
                 Some(clear_link(&path, context.query_value())),
             ))
         } @else {
-            p.dim { (matches.len()) " images · page " (pager.page()) " of " (pager.pages()) }
+            p.dim { (matches.len()) " " (image_noun) " · page " (pager.page()) " of " (pager.pages()) }
             div.table-scroll role="region" aria-label="System images" tabindex="0" {
                 table.images-table {
                     thead { tr {
                         th scope="col" { "Release" }
-                        th scope="col" { "Channel" }
+                        @if show_channel { th scope="col" { "Channel" } }
                         th scope="col" { "Architecture" }
                         th scope="col" { "Format" }
                         th scope="col" { "Size" }
@@ -207,11 +211,11 @@ pub fn images_page(
                     @for (index, image) in page.iter().enumerate() {
                         @let starts_release = index == 0 || page[index - 1].release != image.release;
                         @if context.is_all() && starts_release {
-                            tbody.release-group { tr { th colspan="6" {
+                            tbody.release-group { tr { th colspan=(if show_channel { 6 } else { 5 }) {
                                 a href=(release_href(slug, &image.release)) { "Release " (image.release) }
                             } } }
                         }
-                        (image_rows(image, channels_of(image), &origin))
+                        (image_rows(image, channels_of(image), show_channel, &origin))
                     }
                 }
             }
@@ -270,9 +274,9 @@ fn target_picker(path: &str, release: Option<&str>, browse: &ImageBrowse<'_>) ->
         }
     };
     html! {
-        nav.target-picker aria-label="Where will it run?" {
-            span { "Where will it run?" }
-            a href=(href(None)) aria-current=[browse.target.is_none().then_some("true")] { "Anywhere" }
+        nav.target-picker aria-label="Target" {
+            span { "Target" }
+            a href=(href(None)) aria-current=[browse.target.is_none().then_some("true")] { "All" }
             @for (_, token, label) in TARGETS {
                 a href=(href(Some(token))) aria-current=[(browse.target == Some(token)).then_some("true")] { (label) }
             }
@@ -286,6 +290,7 @@ fn filter_form(
     channels: &[ChannelSummary],
     browse: &ImageBrowse<'_>,
     release: Option<&str>,
+    show_channel: bool,
 ) -> Html {
     let options = |values: BTreeSet<&str>| {
         values
@@ -304,12 +309,13 @@ fn filter_form(
         .iter()
         .map(|channel| (channel.name.clone(), channel.name.clone()))
         .collect();
-    let targets = TARGETS.map(|(_, token, label)| (token.to_string(), label.to_string()));
-    let kept: Vec<_> = release
-        .filter(|release| !release.is_empty())
-        .map(|release| ("release", release))
-        .into_iter()
-        .collect();
+    let mut kept: Vec<(&str, &str)> = Vec::new();
+    if let Some(release) = release.filter(|release| !release.is_empty()) {
+        kept.push(("release", release));
+    }
+    if let Some(target) = browse.target {
+        kept.push(("target", target));
+    }
 
     html! {
         form.catalog-filters method="get" data-live role="search" aria-label="Search images" {
@@ -324,19 +330,26 @@ fn filter_form(
                 (clear_link(path, release))
             }
             div.catalog-filter-fields {
-                (catalog_select("channel", "Channel", "All channels", &channels, browse.channel))
+                @if show_channel {
+                    (catalog_select("channel", "Channel", "All channels", &channels, browse.channel))
+                }
                 (catalog_select("architecture", "Architecture", "All architectures", &architectures, browse.architecture))
                 (catalog_select("format", "Format", "All formats", &formats, browse.format))
-                (catalog_select("target", "Runs on", "Anywhere", &targets, browse.target))
             }
         }
     }
 }
 
-fn image_rows(image: &IndexedSystemImage, channels: &BTreeSet<&str>, origin: &Origin<'_>) -> Html {
+fn image_rows(
+    image: &IndexedSystemImage,
+    channels: &BTreeSet<&str>,
+    show_channel: bool,
+    origin: &Origin<'_>,
+) -> Html {
     let slug = &origin.registry.slug;
     let delivery = &image.delivery;
     let target_labels: Vec<_> = targets(image).into_iter().map(|(_, label)| label).collect();
+    let detail_colspan = if show_channel { 5 } else { 4 };
 
     html! {
         tbody.image-artifact {
@@ -345,11 +358,13 @@ fn image_rows(image: &IndexedSystemImage, channels: &BTreeSet<&str>, origin: &Or
                     a href=(release_href(slug, &image.release)) { (image.release) }
                     div.subline { (image.package) }
                 }
-                td {
-                    @if channels.is_empty() { "—" }
-                    @for (index, channel) in channels.iter().enumerate() {
-                        @if index > 0 { ", " }
-                        a href=(format!("/{slug}/-/channels/{}", urlencode(channel))) { (channel) }
+                @if show_channel {
+                    td {
+                        @if channels.is_empty() { "—" }
+                        @for (index, channel) in channels.iter().enumerate() {
+                            @if index > 0 { ", " }
+                            a href=(format!("/{slug}/-/channels/{}", urlencode(channel))) { (channel) }
+                        }
                     }
                 }
                 td { (delivery.architecture) }
@@ -358,20 +373,15 @@ fn image_rows(image: &IndexedSystemImage, channels: &BTreeSet<&str>, origin: &Or
                 td { (download(image, origin)) }
             }
             tr.image-detail {
-                th scope="row" { "details" }
-                td colspan="5" {
+                th scope="row" { "Details" }
+                td colspan=(detail_colspan) {
                     details {
-                        summary { "Verify a download" }
-                        p {
-                            code { "aos image download" } " checks the signature, size, and checksum for you. "
-                            "For a file you got another way, run this in its folder. It should print "
-                            code { "OK" } "."
+                        summary { "Verify & details" }
+                        p.dim {
+                            code { "aos image download" } " verifies automatically. For manual downloads:"
                         }
                         (command("checksum command", &checksum_command(&delivery.sha256, &delivery.filename)))
-                        p.dim { "On macOS, use " code { "shasum -a 256 --check" } " in place of " code { "sha256sum --check" } "." }
-                    }
-                    details {
-                        summary { "Details" }
+                        p.dim { "macOS: replace " code { "sha256sum" } " with " code { "shasum -a 256" } "." }
                         (image_facts(image, &target_labels.join(", ")))
                     }
                 }
@@ -460,15 +470,11 @@ fn image_facts(image: &IndexedSystemImage, targets: &str) -> Html {
     html! {
         table.image-facts aria-label=(format!("Details for {}", delivery.filename)) {
             tbody {
-                tr { th scope="row" { "Runs on" } td { (targets) } }
+                tr { th scope="row" { "Target" } td { (targets) } }
                 tr { th scope="row" { "File" } td { (delivery.filename) } }
                 tr { th scope="row" { "SHA-256" } td { (hash(&delivery.sha256)) } }
                 @if compressed {
                     tr { th scope="row" { "Uncompressed SHA-256" } td { (hash(&delivery.logical_disk_sha256)) } }
-                }
-                @if !image.store_path.is_empty() {
-                    tr { th scope="row" { "Store path" } td { code.image-store-path { (image.store_path) } } }
-                    tr { th scope="row" { "NAR hash" } td { (hash(&image.nar_hash)) } }
                 }
             }
         }
@@ -595,15 +601,18 @@ mod tests {
         assert!(default.contains("name=\"channel\""));
         assert!(default.contains("name=\"architecture\""));
         assert!(default.contains("name=\"format\""));
-        assert!(default.contains("name=\"target\""));
+        assert!(!default.contains("<select name=\"target\""));
+        assert!(default.contains("class=\"target-picker\""));
         assert!(default.contains("class=\"catalog-filter-fields\""));
         assert!(default.contains("class=\"catalog-search\""));
         assert!(default.contains("class=\"image-summary\""));
         assert!(default.contains("class=\"image-facts\""));
+        assert!(default.contains("<summary>Verify &amp; details</summary>"));
         assert!(default.contains("<th scope=\"row\">SHA-256</th>"));
         assert!(default.contains("class=\"hash-control\""));
-        // Internal format names mean nothing to someone downloading an image.
+        // Internal format and store paths mean nothing to someone downloading an image.
         assert!(!default.contains("aos.test.boot-artifacts/v1"));
+        assert!(!default.contains("Store path"));
         assert!(default.contains(&format!("data-copy-value=\"{}\"", "a".repeat(64))));
         assert!(default.contains("aos-2026.08.img.zst"));
         assert!(default.contains("aos-2026.09.qcow2"));
@@ -630,7 +639,29 @@ mod tests {
         );
         assert!(filtered.contains("aos-2026.08.img.zst"));
         assert!(!filtered.contains("aos-2026.09.qcow2"));
-        assert!(filtered.contains("value=\"bare-metal\" selected"));
+        assert!(filtered.contains("1 image · page 1 of 1"));
+        assert!(filtered.contains("target=bare-metal\" aria-current=\"true\">Bare metal</a>"));
+        assert!(filtered.contains("<input type=\"hidden\" name=\"target\" value=\"bare-metal\">"));
+    }
+
+    #[test]
+    fn single_release_images_page_omits_channel_column() {
+        let single_context = super::super::fixtures::release_context("2026.08");
+        let images = vec![indexed_image("raw", "2026.08")];
+        let html = images_page(
+            &registry(),
+            None,
+            &images,
+            &image_channels(),
+            Some("https://download.example/demo"),
+            "https://hub.example",
+            &ImageBrowse::default(),
+            &single_context,
+            Instant::now(),
+            &anon(),
+        );
+        assert!(!html.contains("<th scope=\"col\">Channel</th>"));
+        assert!(html.contains("1 image · page 1 of 1"));
     }
 
     #[test]
@@ -680,7 +711,7 @@ mod tests {
             Instant::now(),
             &anon(),
         );
-        assert!(empty.contains("No matching signed disk images are published."));
+        assert!(empty.contains("No matching images"));
 
         let mut private = registry();
         private.visibility = "private".into();

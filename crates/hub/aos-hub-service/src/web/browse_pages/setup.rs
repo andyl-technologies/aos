@@ -131,14 +131,6 @@ impl RegistrySetup {
         )
     }
 
-    /// Builds a search command for this registry.
-    pub(super) fn search_command(&self) -> String {
-        format!(
-            "apm search NAME --registry {}",
-            shell_argument(&self.client_name)
-        )
-    }
-
     /// Builds the equivalent declarative AOS module configuration.
     pub(super) fn module_stanza(&self) -> Option<String> {
         let url = self.registry_url.as_deref()?;

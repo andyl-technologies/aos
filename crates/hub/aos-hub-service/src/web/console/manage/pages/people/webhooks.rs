@@ -52,52 +52,54 @@ pub(super) async fn page(cx: &Cx) -> Result<Page, PageError> {
             ];
             copy.extend(webhook.events.iter().map(|event| ("events", event.as_str())));
             vec![
-                html! { (webhook.url) small { "Signed with " code { (webhook.secret_version_ref) } } },
+                html! { (webhook.url) small { code { (webhook.secret_version_ref) } } },
                 html! { (summarize(&webhook.events)) },
                 html! {
-                    @if webhook.active { (ui::badge(Tone::Good, "On")) } @else { (ui::badge(Tone::Quiet, "Off")) }
+                    @if webhook.active { (ui::badge(Tone::Good, "Active")) } @else { (ui::badge(Tone::Quiet, "Disabled")) }
                 },
                 html! { (ui::time(webhook.created_at)) },
                 html! {
-                    a href=(cx.action_href_with("webhook-create", &copy)) { "Copy" span.sr-only { " " (webhook.url) } }
+                    a href=(cx.action_href_with("webhook-create", &copy))
+                        aria-label=(format!("Copy {}", webhook.url)) { "Copy" }
                     " "
-                    a href=(cx.action_href_with("webhook-delete", &[("id", &id)])) { "Delete" span.sr-only { " " (webhook.url) } }
+                    a href=(cx.action_href_with("webhook-delete", &[("id", &id)]))
+                        aria-label=(format!("Delete {}", webhook.url)) { "Delete" }
                 },
             ]
         })
         .collect();
     let table = ui::table(
         "Webhooks",
-        &["Address", "Events", "Status", "Added", "Actions"],
+        &["URL", "Events", "Status", "Added", "Actions"],
         &rows,
-        ui::empty("No webhooks yet", Some(create.clone())),
+        ui::empty("No webhooks", Some(create.clone())),
     );
     let body = html! {
         (ui::filterable("webhooks", rows.len(), table))
         @if !rows.is_empty() {
-            p.dim { "To change a webhook, copy it with the new settings, then delete the old one." }
+            p.dim { "To edit a webhook, copy it with updated settings and delete the old one." }
         }
         (receiving())
     };
     Ok(Page::new("Webhooks", body).action_if(!rows.is_empty() && rows.len() < LIMIT, create))
 }
 
-/// Explains what a receiver gets, since the Hub cannot send a test message.
+/// Collapsed reference for webhook headers and HMAC verification.
 fn receiving() -> maud::Html {
-    ui::section(
-        "Receiving webhooks",
-        html! {
+    html! {
+        details.technical {
+            summary { "Receiving webhooks" }
             ul {
-                li { "Each event is a POST request with a JSON body. Its type is in " code { "X-AOS-Event" } "." }
-                li { "Answer with a 2xx status quickly, and do slow work afterwards. The Hub tries again a few times over about ten minutes, then gives up." }
-                li { "The same event can arrive twice. " code { "X-AOS-Delivery-ID" } " is the same both times." }
+                li { "POST JSON with event type in " code { "X-AOS-Event" } "." }
+                li { "Return 2xx promptly; retries stop after ~10 minutes." }
+                li { "At-least-once delivery; deduplicate using " code { "X-AOS-Delivery-ID" } "." }
                 li {
-                    "Check " code { "X-AOS-Signature" } " before trusting a message. It's " code { "sha256=" }
-                    " followed by the HMAC-SHA256 of the exact body, keyed with your secret, in hexadecimal."
+                    "Verify " code { "X-AOS-Signature" } ": " code { "sha256=" }
+                    " + lowercase hex HMAC-SHA256 of raw request body."
                 }
             }
-        },
-    )
+        }
+    }
 }
 
 fn summarize(chosen: &[String]) -> String {
@@ -114,7 +116,7 @@ fn reference_problem(reference: &str) -> Option<&'static str> {
     aos_hub_model::secret_version::validate_secret_version_ref(reference)
         .is_err()
         .then_some(
-            "Use the form provider://namespace/name/version, like vault://hub/webhook/v1. Enter where the secret is stored, not the secret itself.",
+            "Format: <vault|worker|native|secret>://<namespace>/<name>/v<N>. Reference only—never paste the secret.",
         )
 }
 
@@ -158,11 +160,11 @@ impl Action for CreateWebhook {
             )
             .await?
             .supported_event_types;
-        Ok(Form::new("Add a webhook", cx.page_href("webhooks"))
+        Ok(Form::new("Add webhook", cx.page_href("webhooks"))
             .step(
-                Step::new("Address").field(
-                    Field::text("url", "Receiving address")
-                        .hint("Messages are sent here. It has to be a public https:// address.")
+                Step::new("URL").field(
+                    Field::text("url", "URL")
+                        .hint("Publicly reachable HTTPS endpoint.")
                         .placeholder("https://ci.example.com/hooks/hub")
                         .required()
                         .rule(Rule::HttpsUrl)
@@ -174,43 +176,42 @@ impl Action for CreateWebhook {
                     .field(
                         Field::cards(
                             "which",
-                            "What should it hear about?",
+                            "Events",
                             vec![
-                                Choice::new("some", "Chosen events").about("Releases and security alerts are selected to start with."),
-                                Choice::new("all", "Everything").about("Including kinds of events added in the future."),
+                                Choice::new("some", "Selected events")
+                                    .about("Defaults to releases and security alerts."),
+                                Choice::new("all", "All events")
+                                    .about("Includes future event types."),
                             ],
                         )
                         .value("some")
                         .required(),
                     )
                     .field(
-                        Field::checks("events", "Events", events::choices(&supported))
+                        Field::checks("events", "Event types", events::choices(&supported))
                             .selected(events::RECOMMENDED.iter().map(ToString::to_string).collect())
                             .required()
                             .when("which", &["some"]),
                     ),
             )
             .step(
-                Step::new("Signing secret")
+                Step::new("Secret")
                     .aside(html! {
                         details.technical {
-                            summary { "Create a secret and its fingerprint" }
-                            p { "Create the secret, and store exactly this value:" }
+                            summary { "Generate secret & fingerprint" }
                             (ui::copyable("SECRET=$(openssl rand -hex 32); printf '%s' \"$SECRET\""))
-                            p { "Then calculate its fingerprint:" }
                             (ui::copyable("printf '%s' \"$SECRET\" | openssl dgst -sha256 -r"))
                         }
                     })
                     .field(
-                        Field::text("secret_version_ref", "Secret location")
-                            .hint("Where the secret is stored, like vault://hub/webhook/v1. Never paste the secret itself.")
-                            .help("The form is provider://namespace/name/version. The provider is vault, worker, native, or secret, depending on how this Hub is set up. The version is “v” and a number, and makes sure a changed secret is never used by surprise.")
+                        Field::text("secret_version_ref", "Secret reference")
+                            .hint("Format: <vault|worker|native|secret>://<namespace>/<name>/v<N>. Reference only—never paste the secret.")
                             .placeholder("vault://hub/webhook/v1")
                             .required(),
                     )
                     .field(
-                        Field::text("fingerprint", "Secret fingerprint")
-                            .hint("The SHA-256 of the secret: 64 characters, 0 to 9 and a to f. The Hub compares it, to catch a mix-up before anything is sent.")
+                        Field::text("fingerprint", "SHA-256 fingerprint")
+                            .hint("64 lowercase hex characters.")
                             .required(),
                     ),
             ))
@@ -227,12 +228,12 @@ impl Action for CreateWebhook {
             if decorated {
                 errors.insert(
                     "url".into(),
-                    "Remove the user name, password, or “#” part. The signature proves who sent a message.".into(),
+                    "Remove userinfo and #fragment from the URL.".into(),
                 );
             } else if aos_hub_model::url_guard::is_safe_remote_url(url).is_err() {
                 errors.insert(
                     "url".into(),
-                    "The Hub can't send to a private or local address. Use a public one.".into(),
+                    "Public HTTPS URL required (no private or local addresses).".into(),
                 );
             }
         }
@@ -246,14 +247,13 @@ impl Action for CreateWebhook {
         if !fingerprint.is_empty() && !is_fingerprint(fingerprint) {
             errors.insert(
                 "fingerprint".into(),
-                "This isn't a SHA-256 fingerprint. It has exactly 64 characters, 0 to 9 and a to f."
-                    .into(),
+                "Invalid SHA-256 fingerprint. Enter 64 hex characters.".into(),
             );
         }
         if list(cx).await?.len() >= LIMIT {
             errors.insert(
                 "limit".into(),
-                format!("You already have {LIMIT} webhooks, the most allowed. Delete one first."),
+                format!("Limit of {LIMIT} webhooks reached. Delete one first."),
             );
         }
         Ok(errors)
@@ -279,7 +279,7 @@ impl Action for CreateWebhook {
             )
             .await?;
         let shown = if chosen.is_empty() {
-            "Everything, including kinds added later".to_string()
+            "All events (including future types)".to_string()
         } else {
             chosen
                 .iter()
@@ -287,19 +287,19 @@ impl Action for CreateWebhook {
                 .collect::<Vec<_>>()
                 .join("\n")
         };
-        let mut review = Review::planned(response, format!("send events to {url}."))?
-            .change(Change::add("Address", url))
+        let mut review = Review::planned(response, format!("add webhook for {url}."))?
+            .change(Change::add("URL", url))
             .change(Change::add("Events", shown))
             .change(Change::add(
-                "Signed with",
+                "Secret reference",
                 values.get("secret_version_ref"),
             ))
-            .consequence("Messages start with the next matching event. Earlier ones aren't sent.")
-            .consequence("Messages name your registries, releases, and settings. Send them only to systems you trust.")
+            .consequence("Delivers future matching events only.")
+            .consequence("Payloads include registry, release, and configuration metadata.")
             .confirm("Add webhook");
         if duplicate {
             review = review.warning(
-                "Another webhook already sends to this address. It gets events twice unless you delete the other one.",
+                "Another webhook targets this URL; duplicate deliveries will occur unless removed.",
             );
         }
         Ok(review)
@@ -343,9 +343,15 @@ impl Action for DeleteWebhook {
 
     async fn form(&self, cx: &Cx, values: &Values) -> Result<Form, PageError> {
         let webhook = load(cx, values).await?;
-        Ok(Form::new("Delete a webhook", cx.page_href("webhooks"))
-            .field(Field::hidden("id", webhook.id.to_string()))
-            .field(Field::hidden("version", webhook.resource_version)))
+        Ok(Form::new("Delete webhook", cx.page_href("webhooks")).step(
+            Step::new("")
+                .aside(ui::facts(&[
+                    ("URL", html! { (webhook.url) }),
+                    ("Events", html! { (summarize(&webhook.events)) }),
+                ]))
+                .field(Field::hidden("id", webhook.id.to_string()))
+                .field(Field::hidden("version", webhook.resource_version)),
+        ))
     }
 
     async fn plan(&self, cx: &Cx, values: &Values, key: &str) -> Result<Review, ActionError> {
@@ -361,13 +367,11 @@ impl Action for DeleteWebhook {
                 },
             )
             .await?;
-        let mut review =
-            Review::planned(response, format!("stop sending events to {}.", webhook.url))?
-                .change(Change::remove("Webhook", &webhook.url))
-                .change(Change::remove("Events", summarize(&webhook.events)))
-                .consequence("Whatever acts on these messages stops being told.")
-                .consequence("Messages that are still waiting to be sent are dropped.")
-                .confirm("Delete webhook");
+        let mut review = Review::planned(response, format!("delete webhook for {}.", webhook.url))?
+            .change(Change::remove("URL", &webhook.url))
+            .change(Change::remove("Events", summarize(&webhook.events)))
+            .consequence("Stops event delivery and drops queued retries.")
+            .confirm("Delete webhook");
         // The service's warning is the last consequence in its own terms.
         review.warnings.clear();
         Ok(review)

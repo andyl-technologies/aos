@@ -1,13 +1,13 @@
-//! Connecting a registry: one guided change over three service plans.
+//! Connecting a registry: one guided change over retention and client offer plans.
 //!
-//! The service treats offering a cache to clients, keeping releases, and
-//! copying them as unrelated changes with separate plans. People decide them
-//! together, so this action reviews them together. The review carries every
-//! plan's identity, and applying confirms each one:
+//! The service treats offering a cache to clients and retaining releases as
+//! unrelated changes with separate plans. People decide them together, so this
+//! action reviews them together. The review carries every plan's identity, and
+//! applying confirms each one:
 //!
 //! ```text
-//! plan id   keep=<id>|copy=<id>|offer=<id>
-//! hash      <hash>|<hash>|<hash>
+//! plan id   keep=<id>|offer=<id>
+//! hash      <hash>|<hash>
 //! ```
 //!
 //! Protection comes first and exposure last, so an interruption never leaves
@@ -19,7 +19,6 @@ use maud::html;
 
 use super::super::cache_cleanup::retention;
 use super::super::cache_cleanup::rules::{DEFAULT_GRACE, Inventory, describe, recommended};
-use super::population;
 use super::shared::{client_url, integrations, registries, registry_choices, topology};
 use crate::service::RpcError;
 use crate::web::console::manage::action::{Action, Change, Confirmed, Meta, Receipt, Review, Risk};
@@ -34,28 +33,24 @@ use crate::web::console::manage::values::Values;
 enum Part {
     /// Protect releases from cleanup.
     Keep,
-    /// Ask for releases to be copied.
-    Copy,
     /// List the cache in the registry's configuration.
     Offer,
 }
 
 impl Part {
-    const ALL: [Self; 3] = [Self::Keep, Self::Copy, Self::Offer];
+    const ALL: [Self; 2] = [Self::Keep, Self::Offer];
 
     fn key(self) -> &'static str {
         match self {
             Self::Keep => "keep",
-            Self::Copy => "copy",
             Self::Offer => "offer",
         }
     }
 
     fn title(self) -> &'static str {
         match self {
-            Self::Keep => "Keep releases",
-            Self::Copy => "Copy settings",
-            Self::Offer => "Offer to clients",
+            Self::Keep => "Retention rule",
+            Self::Offer => "Offer cache",
         }
     }
 }
@@ -151,6 +146,24 @@ impl Action for ConnectRegistry {
             return Err(PageError::Denied("registry.configure"));
         }
 
+        let has_url = topology(cx)
+            .await?
+            .is_some_and(|topology| client_url(&topology).is_some());
+        if !has_url {
+            return Ok(Form::new("Connect registry", cx.page_href("integrations"))
+                .submit("Check again")
+                .step(
+                    Step::new("")
+                        .aside(html! {
+                            (ui::note(Tone::Warn, "Delivery route required", html! {
+                                p { "Add a delivery route before connecting registries." }
+                                p { (ui::button("Add route", &cx.page_href("delivery"))) }
+                            }))
+                        })
+                        .field(Field::hidden("blocked", "route")),
+                ));
+        }
+
         let choices = registry_choices(&registries(cx).await?, cx.org_slug().unwrap_or_default());
         // A link may name a registry that already uses part of the connection.
         let current = integrations(cx)
@@ -158,28 +171,17 @@ impl Action for ConnectRegistry {
             .into_iter()
             .find(|integration| integration.registry_id == values.get("registry"))
             .unwrap_or_default();
-        let has_url = topology(cx)
-            .await?
-            .is_some_and(|topology| client_url(&topology).is_some());
 
-        let mut form = Form::new("Connect a registry", cx.page_href("integrations"))
-            .submit("Preview the connection")
-            .step(
-                Step::new("Registry").field(
-                    Field::select("registry", "Which registry?", choices)
-                        .hint("You can connect any registry that you may configure.")
-                        .required(),
-                ),
-            );
+        let mut form = Form::new("Connect registry", cx.page_href("integrations"))
+            .submit("Review connection")
+            .field(Field::select("registry", "Registry", choices).required());
         if can_configure {
-            let offer = current.publications.is_empty() && has_url;
-            form = form.step(offer_step(cx, offer, has_url));
+            form = form.field(offer_field(current.publications.is_empty()));
         }
         if can_keep {
-            form = form.step(keep_step(current.retention.is_some()));
-        }
-        if can_configure {
-            form = form.step(copy_step());
+            for field in retention_fields(current.retention.is_some()) {
+                form = form.field(field);
+            }
         }
         Ok(form)
     }
@@ -204,24 +206,29 @@ impl Action for ConnectRegistry {
             "offer",
             values.get("offer") == "yes",
             has(|integration| !integration.publications.is_empty()),
-            "This registry already offers this cache to its clients. Choose No to leave that as it is.",
+            "Already offered to this registry. Choose Do not offer.",
         );
         taken(
             "keep",
             !matches!(values.get("keep"), "" | "none"),
             has(|integration| integration.retention.is_some()),
-            "This registry already has a keep rule here. Choose Don't add a rule, and edit the existing one on the retention page.",
-        );
-        taken(
-            "copy",
-            !matches!(values.get("copy"), "" | "none"),
-            has(|integration| integration.population.is_some()),
-            "Copying is already set up for this registry. Choose Don't request copies, and edit the existing setting on the Connected registries page.",
+            "Retention rule already exists. Edit it on the Retention page.",
         );
         Ok(errors)
     }
 
     async fn plan(&self, cx: &Cx, values: &Values, key: &str) -> Result<Review, ActionError> {
+        let has_url = topology(cx)
+            .await?
+            .is_some_and(|topology| client_url(&topology).is_some());
+        if !has_url {
+            return Ok(Review::direct("connect a registry.")
+                .blocker("Cache has no delivery route. Add a route first.")
+                .illustration(html! {
+                    p { (ui::button("Add route", &cx.page_href("delivery"))) }
+                }));
+        }
+
         let registry = values.get("registry");
         let mut bundle = Bundle::default();
         let mut review = Review::default();
@@ -233,43 +240,22 @@ impl Action for ConnectRegistry {
                 retention::plan_rule(cx, registry, rule, None, &part_key(key, Part::Keep)).await?;
             bundle.add(Part::Keep, response)?;
             review = review
-                .change(Change::add("Keeps", describe(&selector).join("; ")))
+                .change(Change::add(
+                    "Retention rule",
+                    describe(&selector).join("; "),
+                ))
                 .illustration(inventory.preview(&selector))
-                .consequence(
-                    "Cleanup won't delete what the rule covers, once each object is uploaded here.",
-                );
-        }
-
-        if !matches!(values.get("copy"), "" | "none") {
-            let desired = pb::PopulationTargetSpec {
-                trigger: values.get("copy").to_string(),
-                ..population::recommended()
-            };
-            let label = population::trigger_label(&desired.trigger).to_string();
-            let response =
-                population::plan_target(cx, registry, desired, None, &part_key(key, Part::Copy))
-                    .await?;
-            bundle.add(Part::Copy, response)?;
-            review = review
-                .change(Change::add("Copying", label))
-                .warning(population::NOT_AUTOMATIC);
+                .consequence("Protects matching objects once uploaded.");
         }
 
         if values.get("offer") == "yes" {
             let response = plan_offer(cx, registry, &part_key(key, Part::Offer)).await?;
             bundle.add(Part::Offer, response)?;
             review = review
-                .change(Change::add(
-                    "Clients of the registry",
-                    "Download from this cache",
-                ))
-                .consequence(format!(
-                    "Clients start using this cache only after someone merges the change request this opens in {registry}."
-                ));
+                .change(Change::add("Client access", "Offer cache"))
+                .consequence(format!("Active after change request merges in {registry}."));
             if cx.cache().await?.visibility != "public" {
-                review = review.warning(
-                    "This cache isn't open to everyone, so clients without a token for it can't download from it.",
-                );
+                review = review.warning("Non-public cache; clients require a token to download.");
             }
         }
 
@@ -281,7 +267,7 @@ impl Action for ConnectRegistry {
             };
             return Err(ActionError::field(
                 field,
-                "Nothing would change. Choose at least one way to use this cache.",
+                "Select at least one option to apply.",
             ));
         }
 
@@ -291,9 +277,7 @@ impl Action for ConnectRegistry {
         )?;
         review.plan = planned.plan;
         review.summary = planned.summary;
-        Ok(review
-            .consequence("You can change each part later without affecting the others.")
-            .confirm("Connect registry"))
+        Ok(review.confirm("Connect registry"))
     }
 
     async fn apply(
@@ -303,7 +287,7 @@ impl Action for ConnectRegistry {
         confirmed: &Confirmed,
     ) -> Result<Receipt, RpcError> {
         let parts = Bundle::confirmations(confirmed)
-            .ok_or_else(|| RpcError::InvalidArgument("the review is incomplete".into()))?;
+            .ok_or_else(|| RpcError::InvalidArgument("incomplete review".into()))?;
         let registry = values.get("registry");
         let next = cx.page_href("integrations");
 
@@ -324,93 +308,53 @@ impl Action for ConnectRegistry {
         }
 
         let offered = done.contains(&Part::Offer);
-        let receipt = Receipt::done(format!("{registry} is connected"), next).page(html! {
+        let receipt = Receipt::done(format!("Connected {registry}"), next).page(html! {
             ul { @for part in &done { li { "✓ " (part.title()) } } }
             (notes)
         });
         Ok(if offered {
-            receipt.link("Review the change request", changes_href(registry))
+            receipt.link("Review change request", changes_href(registry))
         } else {
             receipt
         })
     }
 }
 
-fn offer_step(cx: &Cx, recommended: bool, has_url: bool) -> Step {
-    let yes = Choice::new("yes", "Yes, offer it");
-    let yes = if has_url {
-        yes.about("Opens a change request in the registry. Clients use the cache once it's merged.")
-    } else {
-        yes.about("Not possible yet: this cache has no delivery address.")
-    };
+fn offer_field(recommended: bool) -> Field {
     let choices = vec![
-        yes,
-        Choice::new("no", "No, or not now").about("The registry's configuration stays the same."),
+        Choice::new("yes", "Offer cache").about("Opens a change request in the registry."),
+        Choice::new("no", "Do not offer"),
     ];
-    let field = Field::cards(
-        "offer",
-        "Should the registry's clients download from here?",
-        choices,
-    )
-    .value(if recommended { "yes" } else { "no" })
-    .required();
-    let step = Step::new("Clients");
-    if has_url {
-        step.field(field)
-    } else {
-        step.field(field).aside(html! {
-            p { a href=(cx.page_href("delivery")) { "Add a delivery route" } " first if you want clients to download from here." }
-        })
-    }
+    Field::cards("offer", "Client access", choices)
+        .value(if recommended { "yes" } else { "no" })
+        .required()
 }
 
-fn keep_step(has_rule: bool) -> Step {
+fn retention_fields(has_rule: bool) -> Vec<Field> {
     let choices = vec![
-        Choice::new("current", "What people use now")
-            .about("Recommended. Keeps the current catalog and every release a channel points to."),
-        Choice::new("recent", "What people use now, plus recent releases")
-            .about("Also keeps the newest releases, so machines can roll back."),
-        Choice::new("all", "Every release")
-            .about("Nothing is ever cleaned up. Storage grows with each release."),
-        Choice::new("none", "Don't add a rule")
-            .about("A cleanup may remove any object of this registry."),
+        Choice::new("current", "Current catalog and channels"),
+        Choice::new("recent", "Current plus recent releases"),
+        Choice::new("all", "All releases").about("Storage grows without bound."),
+        Choice::new("none", "No retention rule").about("Cleanup may delete any object."),
     ];
-    Step::new("Keep releases")
-        .field(
-            Field::cards("keep", "What should this cache keep?", choices)
-                .value(if has_rule { "none" } else { "current" })
-                .required(),
-        )
-        .field(
-            Field::text("recent_count", "How many recent releases?")
-                .value("5")
-                .rule(Rule::Range(1, 100))
-                .required()
-                .when("keep", &["recent"]),
-        )
-        .field(
-            Field::duration("grace", "Extra time before letting go")
-                .hint("How long objects stay after the rule stops covering them.")
-                .base_units(DEFAULT_GRACE)
-                .required()
-                .when("keep", &["current", "recent", "all"]),
-        )
-}
-
-fn copy_step() -> Step {
-    let mut choices = vec![
-        Choice::new("none", "Don't request copies")
-            .about("Recommended. Upload releases yourself, for example from CI."),
-    ];
-    choices.extend(population::trigger_choices());
-    Step::new("Copying").field(
-        Field::cards("copy", "Request copies ahead of time?", choices)
-            .value("none")
+    vec![
+        Field::cards("keep", "Retention rule", choices)
+            .value(if has_rule { "none" } else { "current" })
             .required(),
-    )
+        Field::text("recent_count", "Recent releases")
+            .value("5")
+            .rule(Rule::Range(1, 100))
+            .required()
+            .when("keep", &["recent"]),
+        Field::duration("grace", "Grace period")
+            .hint("Wait time before unmatched objects become eligible for deletion.")
+            .base_units(DEFAULT_GRACE)
+            .required()
+            .when("keep", &["current", "recent", "all"]),
+    ]
 }
 
-/// Reads the chosen keep rule, or `None` when no rule is wanted.
+/// Reads the chosen retention rule, or `None` when no rule is wanted.
 fn keep_rule(values: &Values) -> Result<Option<pb::RetentionSubscriptionSpec>, ActionError> {
     let mut rule = recommended();
     let selector = rule.selector.get_or_insert_default();
@@ -420,7 +364,7 @@ fn keep_rule(values: &Values) -> Result<Option<pb::RetentionSubscriptionSpec>, A
             let count = values
                 .integer("recent_count")
                 .and_then(|count| u32::try_from(count).ok())
-                .ok_or_else(|| ActionError::field("recent_count", "Enter a whole number."))?;
+                .ok_or_else(|| ActionError::field("recent_count", "Enter an integer."))?;
             selector.recent_releases = Some(pb::RecentReleaseSelector {
                 count,
                 include_prereleases: false,
@@ -431,7 +375,7 @@ fn keep_rule(values: &Values) -> Result<Option<pb::RetentionSubscriptionSpec>, A
     }
     rule.removal_grace_seconds = values
         .quantity("grace")
-        .ok_or_else(|| ActionError::field("grace", "Enter how long, or 0 for no extra time."))?;
+        .ok_or_else(|| ActionError::field("grace", "Enter a duration, or 0 for none."))?;
     Ok(Some(rule))
 }
 
@@ -452,9 +396,7 @@ async fn plan_offer(
     if !accepts_changes(cx, registry).await? {
         return Err(ActionError::field(
             "offer",
-            format!(
-                "{registry} has no storage location that accepts changes, so a change request can't be saved there. Set one up in the registry's storage settings, or choose No for now."
-            ),
+            format!("{registry} has no writable storage. Configure storage in {registry} first."),
         ));
     }
     let source =
@@ -481,7 +423,7 @@ async fn plan_offer(
             RpcError::FailedPrecondition(message) if message.contains("route is not ready") => {
                 ActionError::field(
                     "offer",
-                    "Clients can't reach this cache yet. Give it a working delivery address first, or choose No for now.",
+                    "Delivery route is not ready. Fix the route on Delivery first.",
                 )
             }
             error => error.into(),
@@ -527,12 +469,6 @@ async fn apply_part(
                 Err(error) => retention::refresh_problem(&error),
             })
         }
-        Part::Copy => {
-            cx.svc
-                .set_population_target(cx.auth(), confirm!(confirmed, ApplyCachePlanRequest))
-                .await?;
-            Ok(html! {})
-        }
         Part::Offer => {
             cx.svc
                 .create_consumer_cache_changeset(
@@ -541,7 +477,7 @@ async fn apply_part(
                 )
                 .await?;
             Ok(html! {
-                p { "A change request is waiting in " (registry) ". Clients use this cache after it's merged." }
+                p { "Change request opened in " (registry) ". Merge it to activate for clients." }
             })
         }
     }
@@ -560,19 +496,19 @@ fn partly_done(
 ) -> Receipt {
     let problem = Problem::from_rpc(error);
     let message = problem.detail.unwrap_or(problem.title);
-    Receipt::done(format!("{registry} is only partly connected"), next)
+    Receipt::done(format!("Partially connected {registry}"), next)
         .page(html! {
             ul {
                 @for part in done { li { "✓ " (part.title()) } }
-                li { strong { "Not done: " (failed.title()) } }
+                li { strong { "Failed: " (failed.title()) } }
             }
-            (ui::note(Tone::Warn, "One part didn't work", html! {
+            (ui::note(Tone::Warn, "Step failed", html! {
                 p { (sentence(&message)) }
-                p { "The parts marked as done are saved. Connect the registry again to add the rest." }
+                p { "Completed steps were saved. Re-run to finish remaining steps." }
             }))
         })
         .link(
-            "Finish connecting",
+            "Finish setup",
             cx.action_href_with("cache-connect", &[("registry", registry)]),
         )
 }
@@ -626,7 +562,7 @@ mod tests {
                 idempotency_key: String::new(),
             })
         };
-        assert!(confirmations("keep=a|copy=b", "one").is_none());
+        assert!(confirmations("keep=a|offer=b", "one").is_none());
         assert!(confirmations("other=a", "one").is_none());
         assert!(confirmations("", "").is_none());
     }

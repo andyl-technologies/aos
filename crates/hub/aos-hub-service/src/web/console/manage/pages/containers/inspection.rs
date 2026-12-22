@@ -41,24 +41,24 @@ pub(super) async fn page(cx: &Cx) -> Result<Page, PageError> {
         (ui::facts(&[
             ("Digest", ui::hash(&manifest.digest)),
             ("Kind", html! { (kind(&manifest)) }),
-            ("Contains", html! { (contents(&manifest)) }),
+            ("Contents", html! { (contents(&manifest)) }),
             ("Added", ui::time(manifest.created_at)),
-            ("Attached to", html! {
-                @if manifest.subject_digest.is_empty() { span.dim { "Nothing" } }
+            ("Subject", html! {
+                @if manifest.subject_digest.is_empty() { span.dim { "None" } }
                 @else { a href=(image_href(cx, name, &manifest.subject_digest, "")) { code { (short(&manifest.subject_digest)) } } }
             }),
         ]))
-        (ui::section("Pull this image", pull_commands(&repository.distribution_reference, None, Some(digest))))
-        (ui::section("Who vouches for it", evidence))
-        (ui::section("Kinds of machine", platform_table(cx, name, &platforms)))
+        (ui::section("Pull", pull_commands(&repository.distribution_reference, None, Some(digest))))
+        (ui::section("Provenance", evidence))
+        (ui::section("Platforms", platform_table(cx, name, &platforms)))
         (ui::section("Layers", layer_tables(&platforms, &layers, digest)))
-        (ui::section("Attachments", referrer_table(cx, name, &referrers)))
+        (ui::section("Referrers", referrer_table(cx, name, &referrers)))
         details.technical {
             summary { "Technical details" }
             (ui::facts(&[
                 ("Media type", html! { code { (manifest.media_type) } }),
                 ("Manifest size", html! { (size(manifest.byte_size)) }),
-                ("Configuration", ui::hash(&manifest.config_digest)),
+                ("Config", ui::hash(&manifest.config_digest)),
             ]))
             @if has_content(&manifest.annotations_json) {
                 h3 { "Annotations" }
@@ -71,11 +71,11 @@ pub(super) async fn page(cx: &Cx) -> Result<Page, PageError> {
 
 fn kind(manifest: &pb::ContainerManifest) -> String {
     if !manifest.artifact_type.is_empty() {
-        format!("Attachment ({})", manifest.artifact_type)
+        format!("Referrer ({})", manifest.artifact_type)
     } else if manifest.child_count > 0 {
-        "Image for several kinds of machine".to_string()
+        "Multi-platform index".to_string()
     } else {
-        "Image for one kind of machine".to_string()
+        "Single-platform image".to_string()
     }
 }
 
@@ -207,10 +207,10 @@ fn platform_table(cx: &Cx, repository: &str, platforms: &[pb::ContainerPlatform]
         })
         .collect();
     ui::table(
-        "Kinds of machine",
-        &["Machine", "Download size", "Layers", "Image", "Settings"],
+        "Platforms",
+        &["Platform", "Size", "Layers", "Digest", "Config"],
         &rows,
-        html! { p.dim { "This image doesn't list separate machine types." } },
+        html! { p.dim { "No platforms listed." } },
     )
 }
 
@@ -231,7 +231,7 @@ fn layer_tables(
         @for (label, manifest) in &groups {
             @let rows: Vec<_> = layers.iter().filter(|layer| layer.manifest_digest == *manifest).map(layer_row).collect();
             @if !label.is_empty() { h3 { (label) } }
-            (ui::table("Layers", &["Layer", "Size", "Shared", "Digest"], &rows, html! { p.dim { "The Hub lists layers only for images that belong to a signed release." } }))
+            (ui::table("Layers", &["#", "Size", "Shared", "Digest"], &rows, html! { p.dim { "Layers are listed for signed release images only." } }))
         }
     }
 }
@@ -244,12 +244,12 @@ fn layer_row(layer: &pb::ContainerLayer) -> Vec<Html> {
         },
         html! { (size(layer.compressed_byte_size)) small { (size(layer.unpacked_byte_size)) " unpacked" } },
         html! {
-            @if layer.shared_repository_count > 1 { "In " (layer.shared_repository_count) " repositories" }
-            @else { span.dim { "Only here" } }
+            @if layer.shared_repository_count > 1 { (layer.shared_repository_count) " repos" }
+            @else { span.dim { "Unique" } }
         },
         html! {
             (ui::hash(&layer.digest))
-            details.technical { summary { "More" } p { "Unpacked digest " (ui::hash(&layer.diff_id)) } p { code { (layer.media_type) } } }
+            details.technical { summary { "Details" } p { "Diff ID " (ui::hash(&layer.diff_id)) } p { code { (layer.media_type) } } }
         },
     ]
 }
@@ -269,16 +269,16 @@ fn referrer_table(cx: &Cx, repository: &str, referrers: &[pb::ContainerReferrer]
                 html! { (size(referrer.byte_size)) },
                 html! { (ui::time(referrer.created_at)) },
                 html! { @if has_content(&referrer.annotations_json) {
-                    details { summary { "Show" } (json(&referrer.annotations_json)) }
+                    details { summary { "View" } (json(&referrer.annotations_json)) }
                 } },
             ]
         })
         .collect();
     ui::table(
-        "Attachments",
-        &["Kind", "Check", "Size", "Added", "Annotations"],
+        "Referrers",
+        &["Type", "Status", "Size", "Added", "Annotations"],
         &rows,
-        html! { p.dim { "Nothing is attached to this image." } },
+        html! { p.dim { "None" } },
     )
 }
 
@@ -297,14 +297,11 @@ async fn provenance(
                 label.field-label for="image-release" { "Release" }
                 input.input id="image-release" name="release" value=(release) placeholder="2026.08.1" required;
             }
-            div.form-actions { button.button.secondary type="submit" { "Check release" } }
+            div.form-actions { button.button.secondary type="submit" { "Verify" } }
         }
     };
     if release.is_empty() {
-        return Ok(html! {
-            p { "Enter a release to check that it really contains this image. Images that someone pushed by hand don't belong to one." }
-            (lookup)
-        });
+        return Ok(lookup);
     }
     let result = cx
         .svc
@@ -322,8 +319,8 @@ async fn provenance(
         Ok(response) => response.provenance.unwrap_or_default(),
         Err(RpcError::NotFound(_)) => {
             return Ok(html! {
-                (ui::note(Tone::Warn, "No signed record", html! {
-                    p { "Release " (release) " doesn't vouch for this image. Check the release name." }
+                (ui::note(Tone::Warn, "Not in release", html! {
+                    p { "Release " (release) " does not reference this digest." }
                 }))
                 (lookup)
             });
@@ -335,7 +332,7 @@ async fn provenance(
         .iter()
         .map(|member| {
             vec![
-                html! { code { (member.store_path) } @if member.direct { small { "Included directly" } } },
+                html! { code { (member.store_path) } @if member.direct { small { "Direct" } } },
                 html! { (size(member.nar_size)) },
                 ui::hash(&member.layer_digest),
                 ui::hash(&member.nar_hash),
@@ -358,21 +355,21 @@ async fn provenance(
         (ui::facts(&[
             ("Release", html! { a href=(format!("/{slug}/-/releases/{}", provenance.release)) { (provenance.release) } }),
             ("Channel", html! { @if provenance.channel.is_empty() { span.dim { "None" } } @else { (provenance.channel) } }),
-            ("Built from package", html! { (provenance.package) }),
+            ("Package", html! { (provenance.package) }),
             ("Signature", ui::status(&provenance.verification)),
-            ("Checked", ui::time(provenance.verified_at)),
+            ("Verified", ui::time(provenance.verified_at)),
         ]))
         details.technical {
-            summary { "Software inside (" (count(u64::try_from(members.len()).unwrap_or(u64::MAX), "item", "items")) ")" }
-            (ui::table("Software inside", &["Item", "Size", "Layer", "Contents hash"], &members, html! { p.dim { "None listed." } }))
+            summary { "Closure (" (count(u64::try_from(members.len()).unwrap_or(u64::MAX), "path", "paths")) ")" }
+            (ui::table("Closure", &["Store path", "Size", "Layer", "NAR hash"], &members, html! { p.dim { "None" } }))
         }
         details.technical {
-            summary { "Signed evidence" }
+            summary { "Evidence" }
             (ui::facts(&[
-                ("Release signature", ui::hash(&provenance.signed_release_root)),
+                ("Release root", ui::hash(&provenance.signed_release_root)),
                 ("Catalog", ui::hash(&provenance.catalog_digest)),
             ]))
-            (ui::table("Signed evidence", &["Kind", "Check", "Digest"], &evidence, html! { p.dim { "None listed." } }))
+            (ui::table("Evidence", &["Kind", "Status", "Digest"], &evidence, html! { p.dim { "None" } }))
         }
     })
 }

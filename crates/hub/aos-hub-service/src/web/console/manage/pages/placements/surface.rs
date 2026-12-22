@@ -54,11 +54,6 @@ impl Surface {
         })
     }
 
-    /// Returns "cache" or "registry".
-    pub(crate) fn noun(&self) -> &'static str {
-        if self.is_cache { "cache" } else { "registry" }
-    }
-
     /// Returns the service's reference to this surface.
     pub(crate) fn reference(&self) -> pb::SurfaceRef {
         use pb::surface_ref::Target as Reference;
@@ -70,15 +65,6 @@ impl Surface {
         };
         pb::SurfaceRef {
             target: Some(target),
-        }
-    }
-
-    /// Names the people a delivery problem would reach.
-    pub(crate) fn people(&self) -> String {
-        if self.public {
-            format!("anyone who downloads from {}", self.slug)
-        } else {
-            format!("everyone with access to {}", self.slug)
         }
     }
 }

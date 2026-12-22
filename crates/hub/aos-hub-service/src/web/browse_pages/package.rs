@@ -89,28 +89,35 @@ pub fn package_page(
     let release = context.selected();
     let latest = detail.versions.first().map(|version| &version.version);
     let page_path = format!("/{slug}/-/packages/{}", urlencode(&detail.name));
+    let has_images = artifacts(detail).any(|(_, artifact)| !artifact.images.is_empty());
+    let show_docs = documentation.is_some() || documentation_unavailable;
+    let show_abilities = ability_reference.is_some() || ability_reference_unavailable;
 
     let body = html! {
         (context.bar(slug, "packages", &page_path, &[]))
         h1 #overview { (detail.name) @if let Some(latest) = latest { " " span.dim { (latest) } } }
         @if !detail.description.is_empty() { p.lede { (detail.description) } }
         (platform_chips(detail))
-        (install(detail, setup, release))
         nav.package-section-nav aria-label="Package documentation sections" {
-            a href="#overview" { "Overview" }
             a href="#install" { "Install" }
-            a href="#about" { "About" }
+            @if has_images { a href="#images" { "Disk images" } }
             a href="#versions" { "Versions" }
-            a href="#configure" { "Documentation" }
-            a href="#abilities" { "Abilities" }
+            a href="#about" { "About" }
+            @if show_docs { a href="#configure" { "Documentation" } }
+            @if show_abilities { a href="#abilities" { "Abilities" } }
             a href="#dependencies" { "Dependencies" }
             a href="#integrity" { "Integrity" }
         }
-        (about(detail, latest.map(String::as_str)))
+        (install(detail, setup, release))
         (disk_images(slug, detail))
         (versions(detail, setup))
-        (documentation_link(slug, release, documentation, documentation_unavailable))
-        (abilities(ability_reference, ability_reference_unavailable))
+        (about(detail, latest.map(String::as_str)))
+        @if show_docs {
+            (documentation_link(slug, release, documentation, documentation_unavailable))
+        }
+        @if show_abilities {
+            (abilities(ability_reference, ability_reference_unavailable))
+        }
         (dependencies(slug, release, closures, setup))
         section #integrity {
             details.raw-metadata {
@@ -177,7 +184,7 @@ fn install(detail: &PackageDetail, setup: &RegistrySetup, release: Option<&str>)
         return html! {
             section #install {
                 h2 { "Install" }
-                p.dim { "Install commands appear here once the registry has a public address to download from." }
+                p.dim { "Configure a public delivery route to generate install commands." }
             }
         };
     };
@@ -185,18 +192,17 @@ fn install(detail: &PackageDetail, setup: &RegistrySetup, release: Option<&str>)
         section #install {
             h2 { "Install" }
             (command("install command", &pinned.package_command(subcommand, &detail.name)))
-            p {
+            p.dim {
                 @match release {
                     Some(release) => {
-                        "First time? Add the registry before installing. This entry is pinned to release "
-                        strong { (release) } ", so it keeps giving you the same version:"
+                        "Add registry first (pinned to release " strong { (release) } "):"
                     },
-                    None => "First time? Add the registry before installing:",
+                    None => "Add registry first:",
                 }
             }
             (command("command to add the registry", &add))
             @if detail.sysroot {
-                p.dim { "This package is a complete operating system. Installing it prepares an upgrade of the machine you run it on." }
+                p.dim { "System package: installing stages a full OS upgrade on this host." }
             }
         }
     }
@@ -241,13 +247,9 @@ fn disk_images(slug: &str, detail: &PackageDetail) -> Html {
         return html! {};
     }
     html! {
-        section {
+        section #images {
             h2 { "Disk images" }
-            p.dim {
-                "Bootable disks built from this package. "
-                a href=(format!("/{slug}/-/images")) { "The images page" }
-                " helps you pick one and shows how to verify it."
-            }
+            p { a href=(format!("/{slug}/-/images")) { "Browse all images →" } }
             div.table-scroll role="region" aria-label="Disk images" tabindex="0" {
                 table {
                     thead { tr {
@@ -280,11 +282,8 @@ fn versions(detail: &PackageDetail, setup: &RegistrySetup) -> Html {
         section #versions {
             h2 { "Versions" }
             @if detail.versions.is_empty() {
-                p.dim { "This release lists no versions of this package." }
+                p.dim { "No versions in this release." }
             } @else {
-                p.dim {
-                    "Download is the package itself. Installed is the package together with everything it needs."
-                }
                 div.table-scroll role="region" aria-label="Package artifacts" tabindex="0" {
                     table.artifact-table {
                         thead { tr {
@@ -363,14 +362,11 @@ fn documentation_link(
                     ("digest", Some(documentation.document_sha256.as_str())),
                     ("release", release),
                 ]);
-                p { "Every option this package accepts, with its type, default, and meaning." }
                 p { a href=(format!("{path}?{query}")) { "View package documentation →" } }
             } @else if unavailable {
-                (ui::note(Tone::Warn, "Documentation is temporarily unavailable for this release.", html! {
-                    p { "The rest of this page is complete. Reload to try again." }
+                (ui::note(Tone::Warn, "Documentation temporarily unavailable", html! {
+                    p { "Reload to retry." }
                 }))
-            } @else {
-                p.dim { "No documentation was published for this package in this release." }
             }
         }
     }
@@ -380,16 +376,13 @@ fn abilities(reference: Option<&RuntimeDocument>, unavailable: bool) -> Html {
     html! {
         section #abilities {
             h2 { "Abilities" }
-            p.dim { "Operations this package offers to, or needs from, the system it runs on." }
             @if let Some(reference) = reference {
                 // The document renderer escapes published text itself.
                 (Html::from_already_escaped(reference.render_html()))
             } @else if unavailable {
-                (ui::note(Tone::Warn, "Native reference is temporarily unavailable.", html! {
-                    p { "Reload to try again." }
+                (ui::note(Tone::Warn, "Abilities temporarily unavailable", html! {
+                    p { "Reload to retry." }
                 }))
-            } @else {
-                p.dim { "No native module reference was published for this package." }
             }
         }
     }
@@ -547,7 +540,13 @@ mod tests {
 
         assert!(html.contains("apm registry --system add https://download.example/demo/"));
         assert!(html.contains("apm image install aos-system --registry demo-2026.08"));
+        assert!(html.contains("System package: installing stages a full OS upgrade on this host."));
         assert!(!html.contains("apm install aos-system"));
+        assert!(!html.contains("href=\"#overview\""));
+        assert!(!html.contains("href=\"#configure\""));
+        assert!(!html.contains("href=\"#abilities\""));
+        assert!(html.find("id=\"install\"").unwrap() < html.find("id=\"versions\"").unwrap());
+        assert!(html.find("id=\"versions\"").unwrap() < html.find("id=\"about\"").unwrap());
     }
 
     #[tokio::test]

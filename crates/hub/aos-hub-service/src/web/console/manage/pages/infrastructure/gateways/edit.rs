@@ -1,6 +1,7 @@
-//! Adds gateways and changes where they lead.
+//! Creates and edits gateways.
 
 use aos_hub_api as pb;
+use maud::{Html, html};
 
 use super::super::common::{carry_field, check_id, id_field, plain_warnings, request_path};
 use super::super::endpoints::can_serve_storage;
@@ -17,7 +18,53 @@ use crate::web::console::manage::problem::{ActionError, PageError};
 use crate::web::console::manage::ui::{self, Tone};
 use crate::web::console::manage::values::Values;
 
-/// Adds a gateway, which starts turned off.
+/// Builds the prerequisite blocker when no non-Hub endpoint or storage binding exists.
+fn gateway_blocker(cx: &Cx, has_endpoints: bool, has_storage: bool) -> (String, Html) {
+    match (has_endpoints, has_storage) {
+        (false, false) => {
+            let msg = "Requires a non-Hub endpoint and a storage binding.";
+            let note = ui::note(
+                Tone::Warn,
+                "Prerequisites missing",
+                html! {
+                    p { (msg) }
+                    p {
+                        (ui::button("Add endpoint", &cx.action_href_with("endpoint-create", &[("ingress", "external")]))) " "
+                        (ui::button_secondary("Add storage", &cx.action_href("binding-create")))
+                    }
+                },
+            );
+            (msg.to_string(), note)
+        }
+        (false, true) => {
+            let msg = "Requires a CDN, storage, or Layer-7 proxy endpoint.";
+            let note = ui::note(
+                Tone::Warn,
+                "No eligible endpoint",
+                html! {
+                    p { (msg) }
+                    p { (ui::button("Add endpoint", &cx.action_href_with("endpoint-create", &[("ingress", "external")]))) }
+                },
+            );
+            (msg.to_string(), note)
+        }
+        (true, false) => {
+            let msg = "Requires a storage binding.";
+            let note = ui::note(
+                Tone::Warn,
+                "No storage bindings",
+                html! {
+                    p { (msg) }
+                    p { (ui::button("Add storage", &cx.action_href("binding-create"))) }
+                },
+            );
+            (msg.to_string(), note)
+        }
+        (true, true) => (String::new(), html! {}),
+    }
+}
+
+/// Creates a gateway (starts disabled).
 pub(in super::super) struct AddGateway;
 
 #[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
@@ -41,7 +88,13 @@ impl Action for AddGateway {
                 )
             })
             .collect();
-        // Other pages link here with only the endpoint's ID.
+        if endpoints.is_empty() || estate.bindings.is_empty() {
+            let (_, blocker) =
+                gateway_blocker(cx, !endpoints.is_empty(), !estate.bindings.is_empty());
+            return Ok(Form::new("Add gateway", cx.page_href("gateways"))
+                .step(Step::new("Prerequisites").aside(blocker)));
+        }
+
         let preselected = endpoints
             .iter()
             .find(|choice| {
@@ -51,35 +104,16 @@ impl Action for AddGateway {
             .map(|choice| choice.value.clone())
             .unwrap_or_default();
 
-        let mut start = Step::new("Where it leads");
-        if endpoints.is_empty() {
-            start = start.aside(ui::note(
-                Tone::Warn,
-                "You need an endpoint first",
-                maud::html! { p { "A gateway needs an endpoint that a CDN, storage service, or proxy answers. " a href=(cx.action_href_with("endpoint-create", &[("ingress", "external")])) { "Add an endpoint" } "." } },
-            ));
-        }
-        if estate.bindings.is_empty() {
-            start = start.aside(ui::note(
-                Tone::Warn,
-                "You need storage first",
-                maud::html! { p { a href=(cx.action_href("binding-create")) { "Add storage" } " for the gateway to lead to." } },
-            ));
-        }
-        let start = start
+        let start = Step::new("Target")
             .field(
                 Field::select("endpoint", "Endpoint", endpoints)
-                    .hint("Where clients connect. Endpoints that the Hub answers itself aren't listed, because they don't need a gateway.")
+                    .hint("Non-Hub endpoints only.")
                     .value(preselected)
                     .required(),
             )
             .field(path_field("/"))
-            .field(
-                Field::select("binding", "Storage", estate.binding_choices())
-                    .hint("Where the files are kept.")
-                    .required(),
-            );
-        Ok(Form::new("Add a gateway", cx.page_href("gateways"))
+            .field(Field::select("binding", "Storage", estate.binding_choices()).required());
+        Ok(Form::new("Add gateway", cx.page_href("gateways"))
             .step(start)
             .step(access::step(&estate, None))
             .step(
@@ -98,6 +132,14 @@ impl Action for AddGateway {
 
     async fn plan(&self, cx: &Cx, values: &Values, key: &str) -> Result<Review, ActionError> {
         let estate = Estate::load(cx, Kind::ALL).await?;
+        let has_endpoints = usable_endpoints(&estate).next().is_some();
+        if !has_endpoints || estate.bindings.is_empty() {
+            let (reason, blocker) = gateway_blocker(cx, has_endpoints, !estate.bindings.is_empty());
+            return Ok(Review::direct("add a gateway.")
+                .blocker(reason)
+                .illustration(blocker));
+        }
+
         let spec = spec(values)?;
         let address = address(&estate, &spec);
         let response = cx
@@ -120,16 +162,17 @@ impl Action for AddGateway {
             .await?;
         let storage = estate.binding_name(&spec.binding_id);
         let endpoint = estate.address_of(&spec.endpoint_id);
-        let mut review = Review::planned(response, format!("add the gateway {address}."))?
-            .change(Change::add("Address", &address))
+        let mut review = Review::planned(response, format!("add gateway {address}."))?
+            .change(Change::add("Gateway", &address))
             .change(Change::add("Storage", &storage))
-            .change(Change::add("Folder in storage", folder(&spec.origin_prefix)))
+            .change(Change::add("Origin prefix", folder(&spec.origin_prefix)))
             .change(Change::add(
-                "Who can download",
+                "Access",
                 access::describe(&estate, spec.access_policy.as_ref()),
             ))
-            .consequence("The gateway starts turned off. Turn it on once the Hub has confirmed that it works.")
-            .consequence("The Hub doesn't configure your CDN or proxy. It has to send this path to the storage folder.")
+            .consequence("Starts disabled; enable once reconciliation succeeds.")
+            .consequence("Bypasses Hub authentication and permissions.")
+            .consequence("Hub does not configure your CDN or proxy.")
             .illustration(request_path(
                 None,
                 Some((&endpoint, Tone::Quiet)),
@@ -157,15 +200,16 @@ impl Action for AddGateway {
             .gateway
             .unwrap_or_default();
         Ok(Receipt::done(
-            "Gateway added. Turn it on once it's ready",
+            "Gateway added (disabled).",
             detail_href(cx, Kind::Gateway, &gateway.stable_id),
         ))
     }
 }
 
-const OPEN_WARNING: &str = "Anyone who can reach the address can download every file in this folder, including files of registries and caches that are private on the Hub.";
+const OPEN_WARNING: &str =
+    "Public access exposes all objects under this prefix, including private registries and caches.";
 
-/// Changes a gateway by writing a new version of its settings.
+/// Edits a gateway by publishing a new generation.
 pub(in super::super) struct EditGateway;
 
 async fn owned(cx: &Cx, id: &str) -> Result<(Estate, pb::Gateway), PageError> {
@@ -196,18 +240,18 @@ impl Action for EditGateway {
         let current = format!("{}#{}", spec.endpoint_id, spec.endpoint_generation);
         let endpoints = version_choices(cx, &estate, &spec).await?;
 
-        let mut start = Step::new("Where it leads")
+        let mut start = Step::new("Target")
             .field(Field::hidden("id", id))
             .field(
                 Field::select("endpoint", "Endpoint", endpoints)
-                    .hint("Choose a newer version here to move the gateway to it.")
+                    .hint("Select a staged generation to migrate.")
                     .value(current)
                     .required(),
             )
             .field(path_field(or_root(&spec.client_base_path)))
             .field(
                 Field::select("binding", "Storage", estate.binding_choices())
-                    .hint("The files have to be in the new storage already. The Hub doesn't copy them.")
+                    .hint("Objects must already exist in target storage.")
                     .value(&spec.binding_id)
                     .required(),
             )
@@ -215,12 +259,11 @@ impl Action for EditGateway {
         if let Some(carry) = carry_field(cx, &estate, &gateway.grants).await? {
             start = start.field(carry);
         }
-        Ok(Form::new(
-            format!("Change {}", estate.gateway_address(&gateway)),
-            detail_href(cx, Kind::Gateway, id),
+        Ok(
+            Form::new("Edit gateway", detail_href(cx, Kind::Gateway, id))
+                .step(start)
+                .step(access::step(&estate, spec.access_policy.as_ref())),
         )
-        .step(start)
-        .step(access::step(&estate, spec.access_policy.as_ref())))
     }
 
     async fn check(&self, cx: &Cx, values: &Values) -> Result<Errors, PageError> {
@@ -233,11 +276,10 @@ impl Action for EditGateway {
         let (estate, gateway) = owned(cx, id).await?;
         let before = gateway.desired.clone().unwrap_or_default();
         let after = spec(values)?;
-        let summary = format!("change the gateway {}.", estate.gateway_address(&gateway));
+        let summary = format!("update gateway {}.", estate.gateway_address(&gateway));
         let update_mask = changed_fields(&before, &after);
         if update_mask.is_empty() {
-            return Ok(Review::direct(summary)
-                .blocker("These are the same settings as now. Change something first."));
+            return Ok(Review::direct(summary).blocker("No changes made."));
         }
 
         let carried = values.list("carry");
@@ -260,14 +302,14 @@ impl Action for EditGateway {
         let mut review = Review::planned(response, summary)?
             .changes([
                 Change::update(
-                    "Address",
+                    "Gateway",
                     address(&estate, &before),
                     address(&estate, &after),
                 ),
                 Change::update(
-                    "Endpoint version",
-                    before.endpoint_generation.to_string(),
-                    after.endpoint_generation.to_string(),
+                    "Endpoint generation",
+                    format!("v{}", before.endpoint_generation),
+                    format!("v{}", after.endpoint_generation),
                 ),
                 Change::update(
                     "Storage",
@@ -275,22 +317,22 @@ impl Action for EditGateway {
                     estate.binding_name(&after.binding_id),
                 ),
                 Change::update(
-                    "Folder in storage",
+                    "Origin prefix",
                     folder(&before.origin_prefix),
                     folder(&after.origin_prefix),
                 ),
                 Change::update(
-                    "Who can download",
+                    "Access",
                     access::describe(&estate, before.access_policy.as_ref()),
                     access::describe(&estate, after.access_policy.as_ref()),
                 ),
             ])
-            .consequence("The Hub checks the new settings before they go live.")
-            .confirm("Save changes");
+            .consequence("Reconciles before going live.")
+            .confirm("Save gateway");
         if urls > 0 {
             review = review.warning(format!(
-                "{urls} registry or cache {} through this gateway. Update your CDN or proxy to match, or downloads can fail.",
-                if urls == 1 { "URL goes" } else { "URLs go" }
+                "Affects {urls} {}. Update CDN/proxy config to match or downloads fail.",
+                if urls == 1 { "route" } else { "routes" }
             ));
         }
         if is_public(&after) && !is_public(&before) {
@@ -299,7 +341,7 @@ impl Action for EditGateway {
         if !carried.is_empty() {
             let directory = Directory::load(cx, &estate.scope, &carried).await?;
             let names: Vec<String> = carried.iter().map(|key| directory.name(key)).collect();
-            review = review.consequence(format!("It stays shared with {}.", names.join(", ")));
+            review = review.consequence(format!("Shared with {}.", names.join(", ")));
         }
         plain_warnings(&mut review.warnings);
         Ok(review)
@@ -315,7 +357,7 @@ impl Action for EditGateway {
             .update_gateway(cx.auth(), confirm!(confirmed, ApplyGatewayMutationRequest))
             .await?;
         Ok(Receipt::done(
-            "Gateway changed",
+            "Gateway updated.",
             detail_href(cx, Kind::Gateway, values.get("id")),
         ))
     }
@@ -330,10 +372,6 @@ fn usable_endpoints(estate: &Estate) -> impl Iterator<Item = &pb::Endpoint> {
     })
 }
 
-/// Lists every endpoint version a gateway may move to.
-///
-/// An endpoint can only switch versions after its gateways have moved, so
-/// prepared versions must be selectable here.
 async fn version_choices(
     cx: &Cx,
     estate: &Estate,
@@ -355,7 +393,7 @@ async fn version_choices(
             if usable {
                 choices.push(Choice::new(
                     format!("{}#{}", endpoint.stable_id, endpoint.desired_generation),
-                    format!("{address}, version {}", endpoint.desired_generation),
+                    format!("{address} (v{})", endpoint.desired_generation),
                 ));
             }
             continue;
@@ -371,25 +409,24 @@ async fn version_choices(
                 })
                 .map(|generation| {
                     let state = if generation.selected {
-                        "in use"
+                        "active"
                     } else {
-                        "not in use"
+                        "staged"
                     };
                     Choice::new(
                         format!("{}#{}", endpoint.stable_id, generation.generation),
-                        format!("{address}, version {} ({state})", generation.generation),
+                        format!("{address} (v{}, {state})", generation.generation),
                     )
                 }),
         );
     }
 
-    // Keep the present choice selectable even if it is no longer visible.
     let value = format!("{}#{}", current.endpoint_id, current.endpoint_generation);
     if !choices.iter().any(|choice| choice.value == value) {
         choices.push(Choice::new(
             value,
             format!(
-                "{}, version {} (used now)",
+                "{} (v{}, current)",
                 estate.address_of(&current.endpoint_id),
                 current.endpoint_generation
             ),
@@ -399,33 +436,31 @@ async fn version_choices(
 }
 
 fn path_field(value: &str) -> Field {
-    Field::text("path", "Path on the endpoint")
-        .hint("Enter / to use the whole address, or something like /downloads to share the address with other gateways.")
+    Field::text("path", "Client path")
+        .hint("Use / for root or a prefix like /downloads.")
         .value(value)
         .required()
 }
 
 fn folder_field(value: &str) -> Field {
-    Field::text("folder", "Folder in storage")
-        .hint("Requests are answered from this folder. / means the storage as you set it up.")
+    Field::text("folder", "Origin prefix")
+        .hint("Storage subfolder; / uses binding root.")
         .value(value)
         .required()
 }
 
-/// Shows an empty stored path the way people enter it.
 fn or_root(path: &str) -> &str {
     if path.is_empty() { "/" } else { path }
 }
 
 fn folder(prefix: &str) -> String {
     if super::is_root(prefix) {
-        "Everything".to_string()
+        "/".to_string()
     } else {
         prefix.to_string()
     }
 }
 
-/// Brings a typed path into the one form the service accepts.
 fn path(field: &'static str, typed: &str) -> Result<String, ActionError> {
     let trimmed = typed.trim_matches('/');
     if trimmed.is_empty() {
@@ -445,14 +480,14 @@ fn path(field: &'static str, typed: &str) -> Result<String, ActionError> {
     } else {
         Err(ActionError::field(
             field,
-            "Enter a path like /downloads, without a hostname, spaces, ?, #, or %.",
+            "Invalid path (e.g. /downloads; no scheme, whitespace, ?, #, or %).",
         ))
     }
 }
 
 fn spec(values: &Values) -> Result<pb::GatewayRevisionSpec, ActionError> {
     let (endpoint_id, endpoint_generation) = split_version(values.get("endpoint"))
-        .ok_or_else(|| ActionError::field("endpoint", "Choose an endpoint."))?;
+        .ok_or_else(|| ActionError::field("endpoint", "Select an endpoint."))?;
     Ok(pb::GatewayRevisionSpec {
         binding_id: values.get("binding").to_string(),
         endpoint_id: endpoint_id.to_string(),
@@ -503,7 +538,7 @@ fn answer_errors(estate: &Estate, values: &Values, editing: Option<&pb::Gateway>
     if taken {
         Errors::from([(
             "path".to_string(),
-            "Another gateway already uses this path on this endpoint.".to_string(),
+            "Client path already in use on this endpoint.".to_string(),
         )])
     } else {
         Errors::new()
@@ -521,7 +556,6 @@ fn changed_fields(
             "endpoint_generation",
             before.endpoint_generation != after.endpoint_generation,
         ),
-        // The service stores the root as an empty path.
         (
             "client_base_path",
             before.client_base_path.trim_matches('/') != after.client_base_path.trim_matches('/'),

@@ -1,16 +1,10 @@
-//! Storage and replicas of a registry or cache.
+//! Replicas and storage topology for a registry or binary cache.
 //!
-//! The service calls a stored copy of a surface a *placement*. These pages
-//! call it a copy, because that is what it is to the people who run one: the
-//! main copy takes uploads and the others are replicas, partial copies, or
-//! archives.
-//!
-//! - [`surface`] loads the storage and delivery state that both this group and
-//!   the delivery group show.
-//! - [`describe`] turns that state into words and diagrams.
-//! - [`overview`] and [`detail`] are the pages.
+//! - [`surface`] loads the shared storage and delivery snapshot.
+//! - [`describe`] formats replica status, roles, and topology diagrams.
+//! - [`overview`] and [`detail`] render replica views.
 //! - [`setup`], [`lifecycle`], [`contents`], [`rules`], and [`matching`] hold
-//!   the guided changes.
+//!   the guided actions.
 
 mod contents;
 pub(super) mod describe;

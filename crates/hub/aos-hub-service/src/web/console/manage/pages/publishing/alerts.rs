@@ -18,7 +18,7 @@ use crate::web::console::manage::values::Values;
 /// Filter values and their labels. Open alerts come first: they need someone.
 const STATES: &[(&str, &str)] = &[
     ("open", "Open"),
-    ("acknowledged", "Being handled"),
+    ("acknowledged", "Acknowledged"),
     ("resolved", "Resolved"),
     ("all", "All"),
 ];
@@ -72,7 +72,7 @@ pub(super) async fn list(cx: &Cx) -> Result<Html, PageError> {
                     @if alert.state == "open" && cx.allows("assessment.alert.acknowledge") {
                         a href=(cx.action_href_with("alert-acknowledge", &[
                             ("alert", &alert.alert_id), ("version", &alert.revision.to_string()), ("title", &alert.title),
-                        ])) { "Acknowledge" span.sr-only { " " (alert.title) } }
+                        ])) { "Acknowledge" }
                     }
                 },
             ]
@@ -98,8 +98,8 @@ fn state_cell(actors: &Actors, alert: &pb::AssessmentAlert) -> Html {
     match alert.state.as_str() {
         "open" => ui::badge(Tone::Warn, "Open"),
         "acknowledged" => html! {
-            (ui::badge(Tone::Busy, "Being handled"))
-            small { "By " (actors.name(&alert.acknowledged_by)) ", " (ui::time(alert.acknowledged_at)) }
+            (ui::badge(Tone::Busy, "Acknowledged"))
+            small { (actors.name(&alert.acknowledged_by)) " · " (ui::time(alert.acknowledged_at)) }
             @if !alert.acknowledgement_note.is_empty() { small { (alert.acknowledgement_note) } }
         },
         "resolved" => {
@@ -128,16 +128,12 @@ impl Action for AcknowledgeAlert {
             return Err(PageError::NotFound);
         }
         Ok(
-            Form::new("Acknowledge an alert", assessments::view_href(cx, "alerts"))
+            Form::new("Acknowledge alert", assessments::view_href(cx, "alerts"))
                 .submit("Acknowledge")
                 .field(Field::hidden("alert", values.get("alert")))
                 .field(Field::hidden("version", values.get("version")))
                 .field(Field::hidden("title", values.get("title")))
-                .field(
-                    Field::area("note", "Note", 3)
-                        .hint("What you're doing about it, for whoever looks next.")
-                        .rule(Rule::MaxLength(1_000)),
-                ),
+                .field(Field::area("note", "Note", 3).rule(Rule::MaxLength(1_000))),
         )
     }
 
@@ -155,11 +151,12 @@ impl Action for AcknowledgeAlert {
                 },
             )
             .await?;
-        Ok(
-            Review::planned(response, format!("take on “{}”.", values.get("title")))?
-                .changes([Change::update("Status", "Open", "Being handled")])
-                .confirm("Acknowledge"),
-        )
+        Ok(Review::planned(
+            response,
+            format!("acknowledge \"{}\".", values.get("title")),
+        )?
+        .changes([Change::update("Status", "Open", "Acknowledged")])
+        .confirm("Acknowledge"))
     }
 
     async fn apply(

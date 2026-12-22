@@ -1,11 +1,9 @@
-//! Work on what a copy holds: checking, copying, and repairing.
-//!
-//! These start background operations, so the outcome links to Operations
-//! rather than claiming the work is done.
+//! Replica background operations: scan, replicate, and repair.
 
 use aos_hub_api as pb;
+use maud::html;
 
-use super::describe::{copy_choices, health, planned_or_blocked};
+use super::describe::{copy_choices, health, location, planned_or_blocked};
 use super::lifecycle::{copy_href, selected};
 use super::surface::{Topology, desired_state};
 use crate::service::RpcError;
@@ -13,17 +11,13 @@ use crate::web::console::manage::action::{
     Action, Change, Confirmed, Meta, Receipt, Review, Risk, confirm,
 };
 use crate::web::console::manage::cx::Cx;
-use crate::web::console::manage::form::{Choice, Errors, Field, Form};
+use crate::web::console::manage::form::{Choice, Errors, Field, Form, Step};
 use crate::web::console::manage::problem::{ActionError, PageError};
+use crate::web::console::manage::ui::{self, Tone};
 use crate::web::console::manage::values::Values;
 
-/// Submitted value that lets the service pick a healthy source.
 const ANY_SOURCE: &str = "-";
 
-/// Reviews work that runs in the background.
-///
-/// The service attaches a note to every such plan that work starts only after
-/// confirming, which is true of any review and would read as a warning.
 fn background_work(
     response: Result<pb::TopologyPlanResponse, RpcError>,
     summary: String,
@@ -35,7 +29,7 @@ fn background_work(
     Ok(review)
 }
 
-/// Compares a copy's stored files with what should be there.
+/// Scans a replica's stored objects against expected inventory.
 pub(super) struct Scan;
 
 #[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
@@ -50,13 +44,18 @@ impl Action for Scan {
     }
 
     async fn form(&self, cx: &Cx, values: &Values) -> Result<Form, PageError> {
-        let (_, copy) = selected(cx, values).await?;
-        Ok(Form::new(
-            format!("Check the contents of {}", copy.name),
-            copy_href(cx, &copy.name),
-        )
-        .submit("Start checking")
-        .field(Field::hidden("copy", &copy.name)))
+        let (topology, copy) = selected(cx, values).await?;
+        Ok(Form::new("Scan replica", copy_href(cx, &copy.name))
+            .submit("Start scan")
+            .step(
+                Step::default()
+                    .aside(ui::facts(&[
+                        ("Resource", html! { code { (topology.surface.slug) } }),
+                        ("Replica", html! { code { (copy.name) } }),
+                        ("Storage", html! { code { (location(&copy)) } }),
+                    ]))
+                    .field(Field::hidden("copy", &copy.name)),
+            ))
     }
 
     async fn plan(&self, cx: &Cx, values: &Values, key: &str) -> Result<Review, ActionError> {
@@ -73,11 +72,12 @@ impl Action for Scan {
                 },
             )
             .await;
-        Ok(
-            background_work(response, format!("check the contents of {}.", copy.name))?
-                .consequence("Nothing is changed, and downloads keep working.")
-                .confirm("Start checking"),
-        )
+        Ok(background_work(
+            response,
+            format!("scan replica {} on {}.", copy.name, topology.surface.slug),
+        )?
+        .consequence("Read-only scan; runs in Operations.")
+        .confirm("Start scan"))
     }
 
     async fn apply(
@@ -89,11 +89,11 @@ impl Action for Scan {
         cx.svc
             .scan_placement(cx.auth(), confirm!(confirmed, ApplyTopologyPlanRequest))
             .await?;
-        Ok(started(cx, values, "Checking"))
+        Ok(started(cx, values, "Scanning"))
     }
 }
 
-/// Brings one copy up to date from another.
+/// Replicates missing objects from a complete replica to a destination replica.
 pub(super) struct Replicate;
 
 #[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
@@ -114,21 +114,34 @@ impl Action for Replicate {
         });
         let destinations = copy_choices(&topology, destinations);
         let sources = source_choices(&topology, "");
+        if sources.is_empty() || destinations.is_empty() {
+            let reason = if sources.is_empty() {
+                "No complete, ready source replica. Scan a replica first."
+            } else {
+                "No active secondary destination replica available."
+            };
+            return Ok(Form::new("Replicate", back(cx, values)).step(
+                Step::new("Prerequisites").aside(ui::note(
+                    Tone::Warn,
+                    "Cannot replicate",
+                    html! {
+                        p { (reason) }
+                        p { (ui::button("View replicas", &cx.page_href("placements"))) }
+                    },
+                )),
+            ));
+        }
+
         let source = preferred(&topology, &sources);
-        let intro = if sources.is_empty() {
-            "No copy is known to be complete yet, so there's nothing to copy from. Check the contents of your main copy first."
-        } else {
-            "Fills a copy with everything it's missing. Files that are already there are skipped."
-        };
-        Ok(Form::new("Copy content", back(cx, values))
+        Ok(Form::new("Replicate", back(cx, values))
             .field(
-                Field::select("source", "Copy from", sources)
-                    .hint("Only complete, working copies are listed.")
+                Field::select("source", "Source replica", sources)
+                    .hint("Complete, ready replicas only.")
                     .value(source)
                     .required(),
             )
             .field(
-                Field::select("copy", "Copy to", destinations)
+                Field::select("copy", "Target replica", destinations)
                     .value(values.get("copy"))
                     .required(),
             ))
@@ -139,7 +152,16 @@ impl Action for Replicate {
     }
 
     async fn plan(&self, cx: &Cx, values: &Values, key: &str) -> Result<Review, ActionError> {
-        let (topology, copy) = selected(cx, values).await?;
+        let topology = Topology::load(cx).await?;
+        let sources = source_choices(&topology, "");
+        if sources.is_empty() {
+            return Ok(Review::direct("replicate contents.")
+                .blocker("No complete, ready source replica. Scan a replica first."));
+        }
+        let copy = topology
+            .placement(values.get("copy"))
+            .cloned()
+            .ok_or(PageError::NotFound)?;
         let source = values.get("source");
         let response = cx
             .svc
@@ -156,18 +178,19 @@ impl Action for Replicate {
             .await;
         Ok(background_work(
             response,
-            format!("copy everything from {source} to {}.", copy.name),
+            format!(
+                "replicate {source} to {} on {}.",
+                copy.name, topology.surface.slug
+            ),
         )?
         .changes([Change::update(
             copy.name.clone(),
             health(&copy).label,
-            format!("Same content as {source}"),
+            format!("Synced from {source}"),
         )])
-        .consequence("Copying runs in the background. Uploads and downloads keep working.")
-        .consequence(
-            "Your storage providers may charge for the data that's transferred and stored.",
-        )
-        .confirm("Start copying"))
+        .consequence("Runs asynchronously in Operations; traffic stays active.")
+        .consequence("Storage egress and write charges may apply.")
+        .confirm("Start replication"))
     }
 
     async fn apply(
@@ -179,11 +202,11 @@ impl Action for Replicate {
         cx.svc
             .replicate_placement(cx.auth(), confirm!(confirmed, ApplyTopologyPlanRequest))
             .await?;
-        Ok(started(cx, values, "Copying content to"))
+        Ok(started(cx, values, "Replicating to"))
     }
 }
 
-/// Replaces missing or damaged files in a copy.
+/// Repairs missing or corrupt objects in a replica from a healthy source.
 pub(super) struct Repair;
 
 #[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
@@ -200,19 +223,17 @@ impl Action for Repair {
     async fn form(&self, cx: &Cx, values: &Values) -> Result<Form, PageError> {
         let (topology, copy) = selected(cx, values).await?;
         let mut sources = vec![
-            Choice::new(ANY_SOURCE, "Any healthy copy")
-                .about("Recommended. The Hub picks a complete, working copy."),
+            Choice::new(ANY_SOURCE, "Any complete replica")
+                .about("Hub selects a complete, ready source automatically."),
         ];
         sources.extend(source_choices(&topology, &copy.name));
-        Ok(
-            Form::new(format!("Repair {}", copy.name), copy_href(cx, &copy.name))
-                .field(Field::hidden("copy", &copy.name))
-                .field(
-                    Field::cards("source", "Take good files from", sources)
-                        .value(ANY_SOURCE)
-                        .required(),
-                ),
-        )
+        Ok(Form::new("Repair replica", copy_href(cx, &copy.name))
+            .field(Field::hidden("copy", &copy.name))
+            .field(
+                Field::cards("source", "Source replica", sources)
+                    .value(ANY_SOURCE)
+                    .required(),
+            ))
     }
 
     async fn plan(&self, cx: &Cx, values: &Values, key: &str) -> Result<Review, ActionError> {
@@ -236,19 +257,19 @@ impl Action for Repair {
                 },
             )
             .await;
-        Ok(
-            background_work(response, format!("repair the copy {}.", copy.name))?
-                .changes([
-                    Change::update(copy.name.clone(), health(&copy).label, "Up to date"),
-                    Some(Change::add(
-                        "Good files come from",
-                        if any { "Any healthy copy" } else { source },
-                    )),
-                ])
-                .consequence("Repairs run in the background. Uploads and downloads keep working.")
-                .consequence("Files that are already fine aren't touched.")
-                .confirm("Start repair"),
-        )
+        Ok(background_work(
+            response,
+            format!("repair replica {} on {}.", copy.name, topology.surface.slug),
+        )?
+        .changes([
+            Change::update(copy.name.clone(), health(&copy).label, "Ready"),
+            Some(Change::add(
+                "Source replica",
+                if any { "Any complete replica" } else { source },
+            )),
+        ])
+        .consequence("Runs asynchronously in Operations; valid objects are skipped.")
+        .confirm("Start repair"))
     }
 
     async fn apply(
@@ -264,7 +285,6 @@ impl Action for Repair {
     }
 }
 
-/// Returns to the copy a change started from, or to the overview.
 fn back(cx: &Cx, values: &Values) -> String {
     values
         .optional("copy")
@@ -274,7 +294,7 @@ fn back(cx: &Cx, values: &Values) -> String {
 fn started(cx: &Cx, values: &Values, doing: &str) -> Receipt {
     let name = values.get("copy");
     Receipt::done(
-        format!("{doing} {name}. Follow the progress under Operations."),
+        format!("{doing} {name}. Track progress in Operations."),
         copy_href(cx, name),
     )
 }
@@ -286,7 +306,6 @@ fn source_choices(topology: &Topology, except: &str) -> Vec<Choice> {
     )
 }
 
-/// Prefers the main copy, which is never behind.
 fn preferred(topology: &Topology, sources: &[Choice]) -> String {
     sources
         .iter()
@@ -301,7 +320,7 @@ fn same_copy_error(values: &Values) -> Errors {
     if !values.get("copy").is_empty() && values.get("copy") == values.get("source") {
         errors.insert(
             "copy".into(),
-            "Choose a different copy than the one you're copying from.".into(),
+            "Target replica must differ from source replica.".into(),
         );
     }
     errors

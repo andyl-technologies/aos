@@ -40,9 +40,14 @@ pub(super) async fn section(cx: &Cx) -> Result<Html, PageError> {
         rows.push(row(cx, pin, can_manage).await?);
     }
     let add = html! {
-        @if can_manage { (ui::button_secondary("Pin an object", &cx.action_href("pin-add"))) }
+        @if can_manage && !rows.is_empty() {
+            (ui::button_secondary("Pin object", &cx.action_href("pin-add")))
+        }
     };
-    let empty = ui::empty("Nothing is pinned", None);
+    let empty = ui::empty(
+        "No pins",
+        can_manage.then(|| ui::button_secondary("Pin object", &cx.action_href("pin-add"))),
+    );
     let first = (!page.is_empty()).then(|| cx.here_with(&[]));
     let next = (!found.next_page_token.is_empty())
         .then(|| cx.here_with(&[("pins", &found.next_page_token)]));
@@ -51,7 +56,7 @@ pub(super) async fn section(cx: &Cx) -> Result<Html, PageError> {
         "Pins",
         add,
         html! {
-            (ui::table("Pins", &["Object", "Why", "Until", "Pinned by", ""], &rows, empty))
+            (ui::table("Pins", &["Object", "Reason", "Expires", "Created by", ""], &rows, empty))
             (ui::pager(first.as_deref(), next.as_deref()))
         },
     ))
@@ -96,7 +101,7 @@ async fn row(
         html! {
             (object_link(cx, &pin.store_hash, name))
             // A pin on something absent stops every cleanup, so it stands out.
-            @if object.is_none() { (ui::badge(Tone::Bad, "Not in this cache, blocks cleanup")) }
+            @if object.is_none() { (ui::badge(Tone::Bad, "Missing; blocks cleanup")) }
         },
         html! { (pin.reason) },
         until(pin),
@@ -104,7 +109,7 @@ async fn row(
         html! { @if can_manage {
             @if temporary {
                 a href=(link("pin-extend")) { "Extend" } " · "
-                a href=(link("pin-expire")) { "Expire now" } " · "
+                a href=(link("pin-expire")) { "Expire" } " · "
             }
             a href=(link("pin-remove")) { "Remove" }
         } },
@@ -143,18 +148,18 @@ fn active_lease(pin: &pb::ManualRetentionRoot) -> Option<&pb::RetentionLease> {
 
 fn until(pin: &pb::ManualRetentionRoot) -> Html {
     match &pin.current_lease {
-        None => html! { "Someone removes it" },
+        None => html! { "Never" },
         Some(lease) if lease.state == "active" && lease.expires_at > now_unix_secs() => {
             ui::time(lease.expires_at)
         }
-        Some(_) => ui::badge(Tone::Quiet, "Expired, no longer kept"),
+        Some(_) => ui::badge(Tone::Quiet, "Expired"),
     }
 }
 
 /// Describes when a pin ends, for reviews.
 fn until_text(expires_at: Option<i64>) -> String {
     expires_at.map_or_else(
-        || "Until someone removes it".to_string(),
+        || "Never".to_string(),
         |time| {
             format!(
                 "{} UTC ({})",
@@ -189,7 +194,7 @@ async fn pinned_name(cx: &Cx, pin: &pb::ManualRetentionRoot) -> Result<String, P
 }
 
 fn length_field() -> Field {
-    Field::duration("length", "Keep it for")
+    Field::duration("length", "Pin duration")
         .base_units(DEFAULT_LENGTH)
         .required()
 }
@@ -199,10 +204,8 @@ fn expiry(values: &Values) -> Result<i64, String> {
     match values.quantity("length") {
         Some(length @ 1..=MAX_LENGTH) => Ok(now_unix_secs().saturating_add(length)),
         Some(0) => Err("Enter at least 1.".to_string()),
-        Some(_) => {
-            Err("Enter less than 100 years, or keep it until someone removes it.".to_string())
-        }
-        None => Err("Enter a whole number.".to_string()),
+        Some(_) => Err("Maximum 100 years; choose Permanent for no expiry.".to_string()),
+        None => Err("Enter an integer.".to_string()),
     }
 }
 
@@ -229,27 +232,23 @@ impl Action for AddPin {
 
     async fn form(&self, cx: &Cx, _values: &Values) -> Result<Form, PageError> {
         let lengths = vec![
-            Choice::new("limited", "For a limited time").about(
-                "Recommended. The pin ends by itself, so forgotten pins don't fill the cache.",
-            ),
-            Choice::new("forever", "Until someone removes it")
-                .about("For builds you must be able to reproduce or audit."),
+            Choice::new("limited", "Temporary").about("Expires automatically."),
+            Choice::new("forever", "Permanent").about("Remains until manually removed."),
         ];
-        Ok(Form::new("Pin an object", cx.page_href("retention"))
+        Ok(Form::new("Pin object", cx.page_href("retention"))
             .field(
                 Field::combobox("object", "Object")
-                    .hint("Start typing a name, or paste a /nix/store path.")
+                    .hint("Name, store hash, or /nix/store path.")
                     .required(),
             )
             .field(
-                Field::text("reason", "Why keep it?")
-                    .hint("Helps whoever cleans up later decide whether it's still needed.")
-                    .placeholder("Investigating the March crash")
+                Field::text("reason", "Reason")
+                    .placeholder("Incident #142 reproduction")
                     .rule(Rule::MaxLength(500))
                     .required(),
             )
             .field(
-                Field::cards("until", "How long?", lengths)
+                Field::cards("until", "Duration", lengths)
                     .value("limited")
                     .required(),
             )
@@ -338,14 +337,13 @@ impl Action for AddPin {
             object.store_name
         };
         Ok(review_of(response, format!("pin {name}."))?
-            .change(Change::add("Pinned object", name))
+            .change(Change::add("Object", name))
             .change(Change::add("Reason", reason))
-            .change(Change::add("Kept", until_text(expires_at)))
+            .change(Change::add("Expires", until_text(expires_at)))
             .consequence(format!(
-                "The pin holds {}, including everything the object needs.",
+                "Retains {} including transitive references.",
                 bytes(closure.total_size)
             ))
-            .consequence("You can remove the pin at any time.")
             .confirm("Pin object"))
     }
 
@@ -362,10 +360,8 @@ impl Action for AddPin {
     }
 }
 
-const PASTE_ADVICE: &str =
-    "Choose an object from the list, or paste its full /nix/store path or 32-character hash.";
-const ABSENT_ADVICE: &str =
-    "This cache doesn't hold that object, so there's nothing to pin. Upload it first.";
+const PASTE_ADVICE: &str = "Select an object or enter a /nix/store path or 32-char hash.";
+const ABSENT_ADVICE: &str = "Object not in cache. Upload it before pinning.";
 
 async fn object_problem(cx: &Cx, input: &str) -> Result<Option<String>, PageError> {
     let Some(hash) = store_hash(input) else {
@@ -392,12 +388,9 @@ impl Action for ExtendPin {
 
     async fn form(&self, cx: &Cx, values: &Values) -> Result<Form, PageError> {
         let pin = existing(cx, values).await?;
-        let name = pinned_name(cx, &pin).await?;
-        Ok(Form::new("Keep a pin longer", cx.page_href("retention"))
+        Ok(Form::new("Extend pin", cx.page_href("retention"))
             .field(Field::hidden("pin", pin.root_id))
-            .field(length_field().hint(
-                "Counted from now. A pin can only be made longer; to end it sooner, expire it.",
-            )))
+            .field(length_field().hint("Measured from now; must exceed current expiry.")))
     }
 
     async fn check(&self, _cx: &Cx, values: &Values) -> Result<Errors, PageError> {
@@ -416,7 +409,7 @@ impl Action for ExtendPin {
             return Err(ActionError::field(
                 "length",
                 format!(
-                    "This pin already lasts until {}. Enter a longer time, or expire the pin to end it sooner.",
+                    "Must exceed current expiry ({}). Use Expire to end early.",
                     until_text(Some(lease.expires_at)),
                 ),
             ));
@@ -435,15 +428,13 @@ impl Action for ExtendPin {
             .await?;
 
         let name = pinned_name(cx, &pin).await?;
-        Ok(
-            review_of(response, format!("keep {name} pinned for longer."))?
-                .changes([Change::update(
-                    "Kept until",
-                    until_text(Some(lease.expires_at)),
-                    until_text(Some(expires_at)),
-                )])
-                .confirm("Extend pin"),
-        )
+        Ok(review_of(response, format!("extend pin on {name}."))?
+            .changes([Change::update(
+                "Expires",
+                until_text(Some(lease.expires_at)),
+                until_text(Some(expires_at)),
+            )])
+            .confirm("Extend pin"))
     }
 
     async fn apply(
@@ -475,7 +466,7 @@ impl Action for ExpirePin {
 
     async fn form(&self, cx: &Cx, values: &Values) -> Result<Form, PageError> {
         let pin = existing(cx, values).await?;
-        Ok(Form::new("Expire pin now", cx.page_href("retention"))
+        Ok(Form::new("Expire pin", cx.page_href("retention"))
             .field(Field::hidden("pin", pin.root_id)))
     }
 
@@ -493,13 +484,13 @@ impl Action for ExpirePin {
             .plan_revoke_retention_lease(cx.auth(), request)
             .await?;
         let name = pinned_name(cx, &pin).await?;
-        Ok(review_of(response, format!("end the pin on {name} now."))?
+        Ok(review_of(response, format!("expire pin on {name}."))?
             .changes([Change::update(
-                "Kept until",
+                "Expires",
                 until_text(Some(lease.expires_at)),
                 "Now",
             )])
-            .consequence("The pin stays in the list as expired, so its reason isn't lost. Its date can't be extended again.")
+            .consequence("Record stays as expired and cannot be re-extended.")
             .consequence(UNPINNED)
             .confirm("Expire pin"))
     }
@@ -517,7 +508,7 @@ impl Action for ExpirePin {
     }
 }
 
-const UNPINNED: &str = "Unless a keep rule or another kept object still needs it, a later cleanup may delete the object.";
+const UNPINNED: &str = "Object becomes eligible for cleanup unless retained elsewhere.";
 
 /// Removes a pin.
 pub(super) struct RemovePin;
@@ -552,13 +543,10 @@ impl Action for RemovePin {
             .plan_delete_manual_retention_root(cx.auth(), request)
             .await?;
         let name = pinned_name(cx, &pin).await?;
-        Ok(review_of(response, format!("remove the pin on {name}."))?
-            .change(Change::remove("Pinned object", name))
+        Ok(review_of(response, format!("remove pin on {name}."))?
+            .change(Change::remove("Object", name))
             .change(Change::remove("Reason", &pin.reason))
             .consequence(UNPINNED)
-            .consequence(
-                "Nothing is deleted now. You can pin the object again while it's still stored.",
-            )
             .confirm("Remove pin"))
     }
 

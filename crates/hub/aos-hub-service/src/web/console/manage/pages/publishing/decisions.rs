@@ -29,17 +29,17 @@ const DECISIONS: &[(&str, &str, &str)] = &[
     (
         "not-affected",
         "Not affected",
-        "The vulnerable part isn't used or can't be reached.",
+        "Vulnerable code path unreachable or unused.",
     ),
     (
         "mitigated",
-        "Protected another way",
-        "Something else prevents the problem, such as a setting or a firewall.",
+        "Mitigated",
+        "Blocked by external control or configuration.",
     ),
     (
         "accepted-risk",
-        "Risk accepted",
-        "The problem is real, and you've decided to live with it for now.",
+        "Accepted risk",
+        "Known issue accepted until expiry.",
     ),
 ];
 
@@ -79,23 +79,23 @@ pub(super) async fn list(cx: &Cx) -> Result<Html, PageError> {
                 state(decision, now),
                 html! { (actors.name(&decision.reviewed_by)) small { (ui::time(decision.reviewed_at)) } },
                 html! { @if can_decide && is_current(decision, now) {
-                    a href=(cx.action_href_with("risk-withdraw", &[("decision", &decision.disposition_id)])) { "Withdraw" span.sr-only { " decision on " (decision.advisory_id) } }
+                    a href=(cx.action_href_with("risk-withdraw", &[("decision", &decision.disposition_id)])) { "Withdraw" }
                 } },
             ]
         })
         .collect();
     let toggle = if everything {
-        html! { a href=(cx.here_with(&[("view", "decisions")])) { "Show only current decisions" } }
+        html! { a href=(cx.here_with(&[("view", "decisions")])) { "Active only" } }
     } else {
-        html! { a href=(cx.here_with(&[("view", "decisions"), ("show", "all")])) { "Include expired and withdrawn decisions" } }
+        html! { a href=(cx.here_with(&[("view", "decisions"), ("show", "all")])) { "Include expired and withdrawn" } }
     };
-    let add = html! { @if can_decide { (ui::button_secondary("Record a decision", &cx.action_href("risk-record"))) } };
+    let add = html! { @if can_decide { (ui::button_secondary("Record decision", &cx.action_href("risk-record"))) } };
     Ok(ui::section_with(
         "Accepted risks",
         add,
         html! {
-            (ui::filterable("decisions", rows.len(), ui::table("Accepted risks", &["Vulnerability", "Decision", "Status", "Decided by", "Actions"], &rows,
-                ui::empty("No decisions recorded", None))))
+            (ui::filterable("decisions", rows.len(), ui::table("Accepted risks", &["Advisory", "Decision", "Status", "Author", "Actions"], &rows,
+                ui::empty("No decisions", None))))
             p { (toggle) }
         },
     ))
@@ -111,7 +111,7 @@ fn state(decision: &pb::AssessmentDisposition, now: i64) -> Html {
     } else if decision.expires_at <= now {
         html! { (ui::badge(Tone::Quiet, "Expired")) small { (ui::time(decision.expires_at)) } }
     } else {
-        html! { (ui::badge(Tone::Good, "In effect")) small { "Expires " (ui::time(decision.expires_at)) } }
+        html! { (ui::badge(Tone::Good, "Active")) small { "Expires " (ui::time(decision.expires_at)) } }
     }
 }
 
@@ -202,30 +202,30 @@ impl Action for RecordDecision {
     async fn form(&self, cx: &Cx, _values: &Values) -> Result<Form, PageError> {
         let findings = open_findings(cx).await?;
         let hint = if findings.is_empty() {
-            "There are no undecided vulnerabilities in the latest scan."
+            "No undecided vulnerabilities in latest scan."
         } else {
-            "Undecided vulnerabilities from the latest scan."
+            ""
         };
         let decisions = DECISIONS
             .iter()
             .map(|(value, label, about)| Choice::new(*value, *label).about(*about))
             .collect();
+        let mut finding_field = Field::select("finding", "Vulnerability", findings).required();
+        if !hint.is_empty() {
+            finding_field = finding_field.hint(hint);
+        }
         Ok(
-            Form::new("Record a decision", assessments::view_href(cx, "decisions"))
+            Form::new("Record decision", assessments::view_href(cx, "decisions"))
+                .field(finding_field)
+                .field(Field::cards("decision", "Decision", decisions).required())
                 .field(
-                    Field::select("finding", "Vulnerability", findings)
-                        .hint(hint)
-                        .required(),
-                )
-                .field(Field::cards("decision", "What did you conclude?", decisions).required())
-                .field(
-                    Field::area("reason", "Why?", 4)
-                        .hint("Write it for an auditor who reads it a year from now.")
+                    Field::area("reason", "Justification", 4)
+                        .hint("Permanent audit record.")
                         .required(),
                 )
                 .field(
-                    Field::duration("lifetime", "Look at it again after")
-                        .hint("Then it counts as a problem again until someone decides anew.")
+                    Field::duration("lifetime", "Expires after")
+                        .hint("Re-opens automatically after expiry.")
                         .base_units(DEFAULT_LIFETIME)
                         .required(),
                 ),
@@ -235,16 +235,10 @@ impl Action for RecordDecision {
     async fn check(&self, _cx: &Cx, values: &Values) -> Result<Errors, PageError> {
         let mut errors = Errors::new();
         if values.get("reason").len() > MAX_REASON {
-            errors.insert(
-                "reason".into(),
-                "Shorten this to about 2,000 characters.".into(),
-            );
+            errors.insert("reason".into(), "Max 2,048 bytes.".into());
         }
         if values.quantity("lifetime") == Some(0) {
-            errors.insert(
-                "lifetime".into(),
-                "Enter how long the decision should last.".into(),
-            );
+            errors.insert("lifetime".into(), "Must be greater than zero.".into());
         }
         Ok(errors)
     }
@@ -253,12 +247,12 @@ impl Action for RecordDecision {
         let (advisory, subject) = values
             .get("finding")
             .split_once(' ')
-            .ok_or_else(|| ActionError::field("finding", "Choose a vulnerability."))?;
+            .ok_or_else(|| ActionError::field("finding", "Select a vulnerability."))?;
         let decision = values.get("decision");
         let lifetime = values.quantity("lifetime").unwrap_or(DEFAULT_LIFETIME);
         let expires_at = aos_hub_model::clock::now_unix_secs()
             .checked_add(lifetime)
-            .ok_or_else(|| ActionError::field("lifetime", "Choose a shorter time."))?;
+            .ok_or_else(|| ActionError::field("lifetime", "Duration exceeds maximum."))?;
         let response = cx
             .svc
             .plan_create_assessment_disposition(
@@ -276,15 +270,13 @@ impl Action for RecordDecision {
             )
             .await?;
         Ok(
-            Review::planned(response, format!("record a decision about {advisory}."))?
+            Review::planned(response, format!("record decision for {advisory}."))?
                 .change(Change::add("Package", subject))
                 .change(Change::add("Decision", label(decision)))
-                .change(Change::add("Reason", values.get("reason")))
-                .change(Change::add("Lasts", ui::duration(lifetime)))
-                .consequence(
-                    "The vulnerability stops counting as a problem for this package until then.",
-                )
-                .consequence("Your name and reason are kept as a permanent record.")
+                .change(Change::add("Justification", values.get("reason")))
+                .change(Change::add("Duration", ui::duration(lifetime)))
+                .consequence("Suppresses finding for this package until expiry.")
+                .consequence("Recorded permanently in audit history.")
                 .confirm("Record decision"),
         )
     }
@@ -331,11 +323,10 @@ impl Action for WithdrawDecision {
 
     async fn form(&self, cx: &Cx, values: &Values) -> Result<Form, PageError> {
         let decision = Self::load(cx, values.get("decision")).await?;
-        Ok(Form::new(
-            format!("Withdraw the decision on {}", decision.advisory_id),
-            assessments::view_href(cx, "decisions"),
+        Ok(
+            Form::new("Withdraw decision", assessments::view_href(cx, "decisions"))
+                .field(Field::hidden("decision", decision.disposition_id)),
         )
-        .field(Field::hidden("decision", decision.disposition_id)))
     }
 
     async fn plan(&self, cx: &Cx, values: &Values, key: &str) -> Result<Review, ActionError> {
@@ -354,12 +345,13 @@ impl Action for WithdrawDecision {
             .await?;
         Ok(Review::planned(
             response,
-            format!("withdraw the decision on {}.", decision.advisory_id),
+            format!("withdraw decision for {}.", decision.advisory_id),
         )?
+        .change(Change::remove("Advisory", decision.advisory_id))
         .change(Change::remove("Decision", label(&decision.decision)))
-        .change(Change::remove("Reason", decision.justification))
-        .consequence("The vulnerability counts as a problem again and can raise an alert.")
-        .consequence("The record that it was once accepted is kept.")
+        .change(Change::remove("Justification", decision.justification))
+        .consequence("Finding becomes active and can trigger alerts.")
+        .consequence("Historical decision record is preserved.")
         .confirm("Withdraw decision"))
     }
 

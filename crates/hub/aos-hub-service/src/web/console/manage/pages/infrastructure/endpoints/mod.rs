@@ -1,8 +1,4 @@
-//! Endpoints: the addresses clients connect to.
-//!
-//! An endpoint's address and network policy never change. How it is served is
-//! versioned: a new version is prepared first and selected once nothing
-//! depends on the old one.
+//! Endpoints: list and detail views.
 
 pub(super) mod create;
 mod probe;
@@ -22,7 +18,7 @@ use crate::web::console::manage::cx::Cx;
 use crate::web::console::manage::problem::PageError;
 use crate::web::console::manage::ui::{self, Tone};
 
-/// Lists endpoints, or shows one when the query names it.
+/// Lists endpoints, or renders one endpoint when `id` is set.
 ///
 /// # Errors
 ///
@@ -55,15 +51,9 @@ pub(super) async fn page(cx: &Cx) -> Result<Page, PageError> {
         .then(|| ui::button("Add endpoint", &cx.action_href("endpoint-create")));
     let table = ui::table(
         "Endpoints",
-        &[
-            "Address",
-            "Status",
-            "Answered by",
-            "Who can connect",
-            "Used by",
-        ],
+        &["Endpoint", "Status", "Ingress", "Network policy", "Used by"],
         &rows,
-        ui::empty("No endpoints yet", add.clone()),
+        ui::empty("No endpoints", add.clone()),
     );
     Ok(Page::new(
         "Endpoints",
@@ -75,7 +65,7 @@ pub(super) async fn page(cx: &Cx) -> Result<Page, PageError> {
     ))
 }
 
-/// Renders what the last check of an endpoint found.
+/// Renders the latest observed health of an endpoint.
 pub(super) fn health(endpoint: &pb::Endpoint) -> Html {
     let observed = endpoint.observed.clone().unwrap_or_default();
     let outdated = observed.observed_generation > 0
@@ -83,26 +73,26 @@ pub(super) fn health(endpoint: &pb::Endpoint) -> Html {
     html! {
         (observed_badge(&observed))
         @if !observed.error.is_empty() { small { (observed.error) } }
-        @else if outdated { small { "The current version hasn't been checked yet" } }
+        @else if outdated { small { "Current generation unchecked" } }
     }
 }
 
 fn observed_badge(observed: &pb::EndpointObservedState) -> Html {
     match observed.state.as_str() {
-        "healthy" | "observed" => ui::badge(Tone::Good, "Working"),
-        "degraded" => ui::badge(Tone::Warn, "Partly working"),
-        "failed" => ui::badge(Tone::Bad, "Not working"),
-        "probing" => ui::badge(Tone::Busy, "Being checked"),
-        _ => ui::badge(Tone::Quiet, "Not checked yet"),
+        "healthy" | "observed" => ui::badge(Tone::Good, "Ready"),
+        "degraded" => ui::badge(Tone::Warn, "Degraded"),
+        "failed" => ui::badge(Tone::Bad, "Failed"),
+        "probing" => ui::badge(Tone::Busy, "Checking"),
+        _ => ui::badge(Tone::Quiet, "Unchecked"),
     }
 }
 
-/// Says what answers at an endpoint.
+/// Returns a concise label for an endpoint's ingress mode.
 fn ingress_label(kind: i32) -> &'static str {
     match pb::EndpointIngressKind::try_from(kind) {
-        Ok(pb::EndpointIngressKind::Hub) => "This Hub",
-        Ok(pb::EndpointIngressKind::External) => "A CDN or storage service",
-        Ok(pb::EndpointIngressKind::Layer7) => "A proxy that routes by path",
+        Ok(pb::EndpointIngressKind::Hub) => "Hub",
+        Ok(pb::EndpointIngressKind::External) => "CDN / storage",
+        Ok(pb::EndpointIngressKind::Layer7) => "Layer-7 proxy",
         _ => "Unknown",
     }
 }
@@ -116,7 +106,6 @@ async fn detail(cx: &Cx, id: &str) -> Result<Page, PageError> {
     let desired = endpoint.desired.clone().unwrap_or_default();
     let observed = endpoint.observed.clone().unwrap_or_default();
 
-    // Only the owner may read the version history of a shared endpoint.
     let mut generations = match endpoint_generations(cx, id).await {
         Ok(generations) => generations,
         Err(RpcError::NotFound(_) | RpcError::PermissionDenied(_)) => Vec::new(),
@@ -154,7 +143,7 @@ async fn detail(cx: &Cx, id: &str) -> Result<Page, PageError> {
         &endpoint.resource_version,
         (endpoint.created_at, endpoint.updated_at),
         vec![(
-            "Address fingerprint",
+            "Identity digest",
             ui::hash(&endpoint.endpoint_identity_digest),
         )],
     )
@@ -162,68 +151,67 @@ async fn detail(cx: &Cx, id: &str) -> Result<Page, PageError> {
 
     let prepare = (manageable && cx.allows("endpoint.grant")).then(|| {
         ui::button_secondary(
-            "Change how it's served",
+            "Edit serving",
             &cx.action_href_with("endpoint-stage", &[("id", id)]),
         )
     });
-    let add_gateway = (cx.allows("gateway.manage") && can_serve_storage(desired.ingress_kind))
-        .then(|| {
-            ui::button_secondary(
-                "Add gateway",
-                &cx.action_href_with("gateway-create", &[("endpoint", id)]),
-            )
-        });
+    let supports_gateways = can_serve_storage(desired.ingress_kind);
+    let add_gateway = (cx.allows("gateway.manage") && supports_gateways).then(|| {
+        ui::button_secondary(
+            "Add gateway",
+            &cx.action_href_with("gateway-create", &[("endpoint", id)]),
+        )
+    });
     let policy = &endpoint.network_policy_id;
     let body = html! {
         (shared_note(&estate, &endpoint.owner_scope_key, Kind::Endpoint))
         @if endpoint.scheme == "http" {
-            (ui::note(Tone::Warn, "Not encrypted", html! { p { "Anyone on the network path can read or change what is sent here." } }))
+            (ui::note(Tone::Warn, "Unencrypted HTTP", html! { p { "Traffic is not encrypted in transit." } }))
         }
         (diagram(&estate, endpoint))
         (ui::section_with(
-            "How it's served",
+            "Serving",
             html! { @if let Some(prepare) = prepare { (prepare) } },
             html! {
                 (serving_facts(&desired))
                 (ui::facts(&[
-                    ("Who can connect", html! {
+                    ("Network policy", html! {
                         @if estate.policy(policy).is_some() { a href=(detail_href(cx, Kind::Policy, policy)) { (estate.policy_name(policy)) } }
                         @else { (estate.policy_name(policy)) }
-                        small { "Rules version " (desired.boundary_revision) }
+                        small { "v" (desired.boundary_revision) }
                     }),
                 ]))
             },
         ))
         (ui::section("Last check", ui::facts(&[
             ("Status", health(endpoint)),
-            ("Something answers", yes_no(observed.listener_observed)),
-            ("The certificate works", if endpoint.scheme == "https" { yes_no(observed.tls_observed) } else { html! { "Not used" } }),
-            ("Version checked", html! { @if observed.observed_generation > 0 { (observed.observed_generation) " of " (endpoint.desired_generation) } @else { "None yet" } }),
-            ("When", if observed.observed_generation > 0 { ui::time(observed.observed_at) } else { html! { "Never" } }),
+            ("Listener", yes_no(observed.listener_observed)),
+            ("TLS", if endpoint.scheme == "https" { yes_no(observed.tls_observed) } else { html! { span.dim { "None" } } }),
+            ("Generation", html! { @if observed.observed_generation > 0 { "v" (observed.observed_generation) " / v" (endpoint.desired_generation) } @else { span.dim { "Unchecked" } } }),
+            ("Observed", if observed.observed_generation > 0 { ui::time(observed.observed_at) } else { html! { span.dim { "Never" } } }),
         ])))
         @if !version_rows.is_empty() {
             (ui::section(
-                "Versions",
-                ui::table("Versions", &["Version", "Status", "Settings", "Shared with", "Actions"], &version_rows, html! {}),
+                "Generations",
+                ui::table("Generations", &["Generation", "Status", "Settings", "Shared", ""], &version_rows, html! {}),
             ))
         }
-        (ui::section_with(
-            "Gateways",
-            html! { @if let Some(add) = add_gateway { (add) } },
-            ui::table("Gateways", &["Address", "Storage", "Status"], &gateway_rows, html! {
-                p.dim {
-                    @if can_serve_storage(desired.ingress_kind) { "No gateway uses this endpoint." }
-                    @else { "The Hub answers here and serves files itself, so gateways aren't needed." }
-                }
-            }),
-        ))
+        @if supports_gateways || !gateway_rows.is_empty() {
+            (ui::section_with(
+                "Gateways",
+                html! { @if let Some(add) = add_gateway { (add) } },
+                ui::table("Gateways", &["Gateway", "Storage", "Status"], &gateway_rows, html! {
+                    p.dim { "No gateways." }
+                }),
+            ))
+        }
         (grants)
         (technical)
     };
     Ok(Page::new(address, body)
         .lead(format!(
-            "Answered by {}. Used by: {}.",
-            lower_first(ingress_label(desired.ingress_kind)),
+            "{} · {}",
+            ingress_label(desired.ingress_kind),
             used_by(endpoint),
         ))
         .action_if(
@@ -235,24 +223,13 @@ async fn detail(cx: &Cx, id: &str) -> Result<Page, PageError> {
         ))
 }
 
-/// Says what relies on an endpoint, leaving out the endpoint's own claim.
 fn used_by(endpoint: &pb::Endpoint) -> String {
     let mut impacts = pins::live(&endpoint.grants);
     impacts.retain(|impact| impact.target_stable_id != endpoint.stable_id);
     pins::summary(&impacts)
 }
 
-fn lower_first(text: &str) -> String {
-    let mut characters = text.chars();
-    characters.next().map_or_else(String::new, |first| {
-        first.to_lowercase().chain(characters).collect()
-    })
-}
-
-/// Returns whether a gateway may use an endpoint served this way.
-///
-/// When the Hub answers, it serves files itself and there is nothing for a
-/// gateway to bypass.
+/// Returns whether a gateway can attach to an endpoint with `ingress`.
 pub(super) fn can_serve_storage(ingress: i32) -> bool {
     matches!(
         pb::EndpointIngressKind::try_from(ingress),
@@ -262,9 +239,9 @@ pub(super) fn can_serve_storage(ingress: i32) -> bool {
 
 fn yes_no(value: bool) -> Html {
     if value {
-        ui::badge(Tone::Good, "Yes")
+        ui::badge(Tone::Good, "Verified")
     } else {
-        ui::badge(Tone::Quiet, "Not seen yet")
+        ui::badge(Tone::Quiet, "Unobserved")
     }
 }
 
@@ -278,24 +255,13 @@ fn diagram(estate: &Estate, endpoint: &pb::Endpoint) -> Html {
         .observed
         .as_ref()
         .map_or("", |observed| observed.state.as_str());
-    let gateway = estate.gateways.iter().find(|gateway| {
+    let Some(gateway) = estate.gateways.iter().find(|gateway| {
         gateway
             .desired
             .as_ref()
             .is_some_and(|spec| spec.endpoint_id == endpoint.stable_id)
-    });
-    let serves_storage = endpoint
-        .desired
-        .as_ref()
-        .is_some_and(|desired| can_serve_storage(desired.ingress_kind));
-    // Without a gateway in play, a half-empty drawing would suggest that
-    // something is missing.
-    let Some(gateway) = gateway else {
-        return html! {
-            @if serves_storage {
-                p.dim { "Next, add a gateway to connect this address to storage." }
-            }
-        };
+    }) else {
+        return html! {};
     };
 
     let storage = gateway
@@ -328,14 +294,14 @@ fn serving_facts(spec: &pb::EndpointRevisionSpec) -> Html {
     let tls = spec.tls.clone().unwrap_or_default();
     let identity = probe::parse(&spec.probe_configuration_ref);
     ui::facts(&[
-        ("Answered by", html! { (ingress_label(spec.ingress_kind)) }),
+        ("Ingress", html! { (ingress_label(spec.ingress_kind)) }),
         (
             "Certificate",
             html! {
-                @if spec.tls.is_none() { "None. This address isn't encrypted" }
+                @if spec.tls.is_none() { span.dim { "None" } }
                 @else {
                     (or_unset(&tls.provider)) small { code { (tls.certificate_ref) } }
-                    @if tls.require_client_certificate { small { "Clients must present a certificate too" } }
+                    @if tls.require_client_certificate { small { "mTLS required" } }
                 }
             },
         ),
@@ -344,11 +310,11 @@ fn serving_facts(spec: &pb::EndpointRevisionSpec) -> Html {
             html! { code { (spec.listener_configuration_ref) } },
         ),
         (
-            "Proves its identity with",
+            "Probe signing",
             match identity {
                 Some(identity) => html! {
                     (probe::signer_label(&identity.provider)) small { code { (identity.signer_secret_ref) } }
-                    small { "Public key " (ui::hash(&identity.public_key)) }
+                    small { (ui::hash(&identity.public_key)) }
                 },
                 None => or_unset(&spec.probe_configuration_ref),
             },
@@ -362,22 +328,22 @@ fn version_row(cx: &Cx, generation: &pb::EndpointGeneration, manageable: bool) -
     let number = generation.generation.to_string();
     let consumers = grants::explicit(&generation.grants).count();
     vec![
-        html! { (number) small { (ui::time(generation.created_at)) } },
+        html! { "v" (number) small { (ui::time(generation.created_at)) } },
         html! {
-            @if generation.selected { (ui::badge(Tone::Good, "In use")) } @else { (ui::badge(Tone::Quiet, "Not in use")) }
-            @if observed.observed_generation > 0 { small { "Last check: " (ui::humanize(&observed.state)) } }
+            @if generation.selected { (ui::badge(Tone::Good, "Active")) } @else { (ui::badge(Tone::Quiet, "Inactive")) }
+            @if observed.observed_generation > 0 { small { (ui::humanize(&observed.state)) } }
         },
         html! {
-            details { summary { "Show settings" }
+            details { summary { "Settings" }
                 (serving_facts(&spec))
-                p.dim { "Rules version " (spec.boundary_revision) ". Fingerprint " (ui::hash(&generation.content_digest)) }
+                p.dim { "Network policy v" (spec.boundary_revision) " · " (ui::hash(&generation.content_digest)) }
             }
         },
-        html! { @if consumers == 0 { "Only you" } @else { (consumers) " others" } },
+        html! { @if consumers == 0 { span.dim { "None" } } @else { (consumers) } },
         html! {
             @if manageable && !generation.selected {
                 a href=(cx.action_href_with("endpoint-activate", &[("id", &generation.endpoint_id), ("version", &number)])) {
-                    "Use this version" span.sr-only { " (" (number) ")" }
+                    "Activate"
                 }
             }
         },
@@ -408,7 +374,7 @@ mod tests {
             ..Default::default()
         })
         .into_string();
-        assert!(html.contains("Working"));
-        assert!(html.contains("been checked yet"));
+        assert!(html.contains("Ready"));
+        assert!(html.contains("unchecked"));
     }
 }

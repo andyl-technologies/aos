@@ -377,9 +377,8 @@ fn page(
             " " button type="submit" { "Search" }
         }
         @if !is_searchable {
-            p.dim {
-                @if query.is_empty() { "Search packages, registries, caches, and organizations by name." }
-                @else { "Type at least " (MIN_QUERY_CHARS) " characters." }
+            @if !query.is_empty() {
+                p.dim { "Enter at least " (MIN_QUERY_CHARS) " characters." }
             }
         } @else if hits.is_empty() {
             (nothing_found(query, session))
@@ -421,7 +420,7 @@ fn result_group(kind: Kind, hits: &[Hit]) -> Html {
                     }
                 }
                 @if group.len() >= PAGE_LIMIT_PER_KIND {
-                    p.dim { "Showing the closest " (PAGE_LIMIT_PER_KIND) ". Add more letters to narrow the search." }
+                    p.dim { "Showing top " (PAGE_LIMIT_PER_KIND) " results. Add more characters to narrow." }
                 }
             }
         }

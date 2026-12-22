@@ -46,7 +46,7 @@ pub(crate) fn sign_in_button(label: &str, next: Option<&str>) -> Html {
 fn status_and_script() -> Html {
     html! {
         p.passkey-status role="alert" data-passkey-status {}
-        noscript { p.hint { "Passkeys need JavaScript, which is turned off in this browser." } }
+        noscript { p.hint { "Passkeys require JavaScript." } }
         script src=(format!("/_assets/passkey.js?v={}", crate::web::assets::asset_version())) defer {}
     }
 }
@@ -76,25 +76,32 @@ pub(crate) fn page(options: &PasskeyPage<'_>, started: Instant) -> String {
         .collect();
 
     let body = html! {
-        p.back { a href="/-/account" { "← Your account" } }
-        h1 { "Passkeys" }
-        p.lead {
-            "A passkey signs you in with your fingerprint, face, or device PIN. "
-            "Unlike a password, it can't be guessed, reused, or typed into a fake site."
+        p.back { a href="/-/account" { "← Account" } }
+        @if options.allowed {
+            div.passkey data-passkey="register" data-csrf=(options.csrf) {
+                div.page-head {
+                    h1 { "Passkeys" }
+                    div.page-actions {
+                        input.input type="text" maxlength=(MAX_LABEL_CHARS) placeholder="Label (optional)"
+                            aria-label="Passkey name" autocomplete="off" data-passkey-label;
+                        button.primary type="button" data-passkey-run hidden { "Add passkey" }
+                    }
+                }
+                (status_and_script())
+            }
+        } @else {
+            div.page-head { h1 { "Passkeys" } }
+            (ui::note(ui::Tone::Quiet, "Passkeys disabled by organization SSO.", html! {}))
         }
         @if let Some(notice) = options.notice { (ui::note(ui::Tone::Good, notice, html! {})) }
         @if let Some(error) = options.error { (alert(error)) }
 
         (ui::table(
-            "Your passkeys",
+            "Passkeys",
             &["Name", "Added", "Last used", "Actions"],
             &rows,
-            ui::empty(
-                "No passkeys yet",
-                None,
-            ),
+            ui::empty("No passkeys", None),
         ))
-        (add_section(options))
     };
     document(
         "Passkeys",
@@ -128,41 +135,12 @@ fn row_actions(credential: &WebauthnCredentialRecord, csrf: &str) -> Html {
                 form method="post" action="/-/account/passkeys/remove" {
                     (csrf_field(csrf))
                     (hidden("id", &id))
-                    p.hint {
-                        "This passkey stops working here at once and can't be restored. "
-                        "Your device may still list it until you delete it there too."
-                    }
-                    button.danger type="submit" { "Remove " (name) }
+                    p.hint { "Stops working immediately. Delete it from your device separately." }
+                    button.danger type="submit" aria-label=(format!("Confirm removing {name}")) { "Remove" }
                 }
             }
         }
     }
-}
-
-fn add_section(options: &PasskeyPage<'_>) -> Html {
-    if !options.allowed {
-        return ui::section(
-            "Add a passkey",
-            html! {
-                p { "Your organization requires its own sign-in, so passkeys can't be used with this account." }
-            },
-        );
-    }
-    ui::section(
-        "Add a passkey",
-        html! {
-            div.passkey data-passkey="register" data-csrf=(options.csrf) {
-                label.field-row {
-                    span.label { "Name " span.optional { "Optional" } }
-                    input type="text" maxlength=(MAX_LABEL_CHARS) placeholder="Work laptop"
-                        autocomplete="off" data-passkey-label aria-describedby="passkey-name-hint";
-                }
-                p.hint id="passkey-name-hint" { "Helps you tell your passkeys apart later." }
-                button.primary type="button" data-passkey-run hidden { "Add a passkey" }
-                (status_and_script())
-            }
-        },
-    )
 }
 
 #[cfg(test)]

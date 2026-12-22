@@ -1,18 +1,18 @@
-//! Cache overview: readiness, usage, and how to use the cache from Nix.
+//! Cache overview: setup status, usage, client configuration, and settings.
 
 use aos_hub_api as pb;
 use maud::{Html, html};
 
 use super::super::Page;
-use super::settings::{compression_label, visibility_about, visibility_label};
+use super::settings::{compression_label, visibility_label};
 use super::shared::{bytes, client_url, count, integrations, topology, usage};
 use crate::service::RpcError;
 use crate::web::console::manage::cx::Cx;
 use crate::web::console::manage::problem::PageError;
 use crate::web::console::manage::ui::{self, Tone};
-use crate::web::console::manage::viz::{self, Task};
+use crate::web::console::manage::viz;
 
-/// Renders cache health, usage, client setup, and settings.
+/// Renders cache setup banner, usage, client configuration, and settings.
 pub(super) async fn page(cx: &Cx) -> Result<Page, PageError> {
     let cache = cx.cache().await?;
     let topology = topology(cx).await?;
@@ -22,44 +22,44 @@ pub(super) async fn page(cx: &Cx) -> Result<Page, PageError> {
 
     let url = topology.as_ref().and_then(client_url).map(str::to_string);
     let can_configure = cx.allows("registry.configure");
-    let change = |key: &str, label: &str| {
-        html! { @if can_configure { (ui::button_secondary(label, &cx.action_href(key))) } }
-    };
-
-    let tasks = setup_tasks(cx, &cache, url.is_some(), public_key.is_some(), &connected);
-    let unfinished = tasks.iter().any(|task| !task.done);
+    let incomplete = incomplete_steps(cx, &cache, url.is_some(), public_key.is_some(), &connected);
     let running = topology
         .as_ref()
         .map_or(0, |topology| topology.active_operations.len());
 
+    let settings_actions = html! {
+        @if can_configure {
+            (ui::button_secondary("Rename", &cx.action_href("cache-details")))
+            (ui::button_secondary("Change visibility", &cx.action_href("cache-visibility")))
+            (ui::button_secondary("Edit client", &cx.action_href("cache-client")))
+        }
+    };
+
     let body = html! {
-        @if unfinished && can_configure {
-            (ui::section("Finish setting up", viz::checklist(&tasks)))
+        @if !incomplete.is_empty() && can_configure {
+            (setup_banner(&incomplete))
         }
         @if running > 0 {
-            (ui::note(Tone::Busy, "Work is in progress", html! {
-                p { (count(running as u64, "operation")) " running on this cache. "
-                    a href=(cx.page_href("operations")) { "Follow progress" } }
+            (ui::note(Tone::Busy, "Operations running", html! {
+                p { (count(running as u64, "operation")) " active. "
+                    a href=(cx.page_href("operations")) { "View operations" } }
             }))
         }
         (ui::section("Usage", limits.render(cx, &cache)))
-        (ui::section("Use this cache",
-            client_setup(cx, &cache, url.as_deref(), public_key.as_deref(), topology.is_some())))
-        (ui::section_with("Visibility",
-            change("cache-visibility", "Change visibility"), ui::facts(&[
-                ("Visible to", html! { strong { (visibility_label(&cache.visibility)) } " " span.dim { (visibility_about(&cache.visibility)) } }),
-            ])))
-        (ui::section_with("Client behavior",
-            change("cache-client", "Edit"), ui::facts(&[
-                ("Priority", html! { (cache.nix_priority) " " span.dim { (priority_about(cache.nix_priority)) } }),
-                ("Bulk lookups", html! { @if cache.want_mass_query { "Allowed" } @else { "Discouraged" } }),
-                ("Compression", html! { (compression_label(&cache.compression)) }),
-            ])))
-        (ui::section_with("Details", change("cache-details", "Rename"), ui::facts(&[
-            ("Name", html! { (cache.name) }),
-            ("Address name", html! { code { (cache.slug) } }),
+        @if let Some(url) = url.as_deref() {
+            (ui::section("Client setup", client_setup(cx, &cache, url, public_key.as_deref())))
+        } @else if !can_configure || incomplete.is_empty() {
+            (missing_route_prompt(cx, topology.is_some()))
+        }
+        (ui::section_with("Settings", settings_actions, ui::facts(&[
+            ("Slug", html! { code { (cache.slug) } }),
+            ("Display name", html! { (cache.name) }),
+            ("Visibility", html! { (visibility_label(&cache.visibility)) }),
+            ("Priority", html! { (cache.nix_priority) }),
+            ("Mass queries", html! { @if cache.want_mass_query { "Enabled" } @else { "Disabled" } }),
+            ("Compression", html! { (compression_label(&cache.compression)) }),
             ("Created", ui::time(cache.created_at)),
-            ("Settings changed", ui::time(cache.updated_at)),
+            ("Updated", ui::time(cache.updated_at)),
         ])))
     };
 
@@ -68,57 +68,73 @@ pub(super) async fn page(cx: &Cx) -> Result<Page, PageError> {
     } else {
         cache.name.clone()
     };
-    Ok(Page::new(title, body).action(ui::button_secondary(
-        "View cache",
-        &format!("/{}", cache.slug),
-    )))
+    let page = Page::new(title, body)
+        .action_if(
+            url.is_none() && topology.is_some() && can_configure,
+            ui::button("Add route", &cx.page_href("delivery")),
+        )
+        .action(ui::button_secondary(
+            "View cache",
+            &format!("/{}", cache.slug),
+        ));
+    Ok(page)
 }
 
-/// Compares the default Nix cache priority with this cache's.
-fn priority_about(priority: u32) -> &'static str {
-    match priority {
-        0..40 => "Asked before cache.nixos.org, which uses 40.",
-        40 => "The same as cache.nixos.org.",
-        _ => "Asked after cache.nixos.org, which uses 40.",
-    }
-}
-
-fn setup_tasks(
+fn incomplete_steps(
     cx: &Cx,
     cache: &pb::BinaryCache,
     has_url: bool,
     has_key: bool,
     connected: &[pb::CacheIntegration],
-) -> Vec<Task> {
-    let link = |label: &str, href: String| Some((label.to_string(), href));
-    vec![
-        Task {
-            title: "Choose where files are stored".into(),
-            about: "A cache needs at least one storage location before it can accept files.".into(),
-            done: cache.placement_count > 0,
-            action: link("Open storage", cx.page_href("placements")),
+) -> Vec<(&'static str, String)> {
+    let mut steps = Vec::new();
+    if cache.placement_count == 0 {
+        steps.push(("Add storage", cx.page_href("placements")));
+    }
+    if !has_url {
+        steps.push(("Add route", cx.page_href("delivery")));
+    }
+    if !has_key {
+        steps.push(("Add signing key", cx.page_href("signing")));
+    }
+    if connected.is_empty() {
+        steps.push(("Connect registry", cx.action_href("cache-connect")));
+    }
+    steps
+}
+
+fn setup_banner(steps: &[(&'static str, String)]) -> Html {
+    ui::note(
+        Tone::Warn,
+        "Setup incomplete",
+        html! {
+            p {
+                "Remaining: "
+                @for (index, (label, href)) in steps.iter().enumerate() {
+                    @if index > 0 { " · " }
+                    a href=(href) { (label) }
+                }
+            }
         },
-        Task {
-            title: "Give it an address".into(),
-            about: "Clients download from a delivery address. Uploads need one too.".into(),
-            done: has_url,
-            action: link("Open delivery", cx.page_href("delivery")),
-        },
-        Task {
-            title: "Sign what it serves".into(),
-            about: "Nix refuses unsigned files by default, so clients need a key to check.".into(),
-            done: has_key,
-            action: link("Open signing keys", cx.page_href("signing")),
-        },
-        Task {
-            title: "Connect a registry".into(),
-            about:
-                "Decides which registry's clients use this cache, and which releases it must keep."
-                    .into(),
-            done: !connected.is_empty(),
-            action: link("Connect", cx.action_href("cache-connect")),
-        },
-    ]
+    )
+}
+
+fn missing_route_prompt(cx: &Cx, delivery_visible: bool) -> Html {
+    if delivery_visible {
+        ui::note(
+            Tone::Quiet,
+            "No route configured",
+            html! {
+                p { a href=(cx.page_href("delivery")) { "Add route" } " to serve Nix clients." }
+            },
+        )
+    } else {
+        ui::note(
+            Tone::Quiet,
+            "No route available",
+            html! { p { "Ask an administrator for the cache URL." } },
+        )
+    }
 }
 
 /// Reads the key clients should trust, in `name:base64` form.
@@ -136,48 +152,24 @@ async fn public_key(cx: &Cx, cache: &pb::BinaryCache) -> Result<Option<String>, 
     }))
 }
 
-fn client_setup(
-    cx: &Cx,
-    cache: &pb::BinaryCache,
-    url: Option<&str>,
-    public_key: Option<&str>,
-    delivery_visible: bool,
-) -> Html {
-    let Some(url) = url else {
-        return if delivery_visible {
-            ui::empty(
-                "This cache has no address yet",
-                Some(ui::button_secondary(
-                    "Open delivery",
-                    &cx.page_href("delivery"),
-                )),
-            )
-        } else {
-            html! { p.dim { "You don't have permission to see this cache's address. Ask an administrator for it." } }
-        };
-    };
-
+fn client_setup(cx: &Cx, cache: &pb::BinaryCache, url: &str, public_key: Option<&str>) -> Html {
     html! {
-        h3 { "Download" }
-        p { "Add these lines to " code { "/etc/nix/nix.conf" } " on each machine." }
+        h3 { "nix.conf" }
         (ui::copyable(&format!("extra-substituters = {url}")))
         @if let Some(key) = public_key {
             (ui::copyable(&format!("extra-trusted-public-keys = {key}")))
-            p.dim { "The key lets Nix prove that a download came from this cache and wasn't altered." }
         } @else {
-            (ui::note(Tone::Warn, "Nothing signs this cache's files", html! {
-                p { "Nix rejects unsigned downloads unless a machine is told to skip the check. "
-                    a href=(cx.page_href("signing")) { "Assign a signing key" } "." }
+            (ui::note(Tone::Warn, "Unsigned cache", html! {
+                p { "Nix rejects unsigned paths without a trusted key. "
+                    a href=(cx.page_href("signing")) { "Add signing key" } }
             }))
         }
         @if cache.visibility != "public" {
-            p { "Downloads need a token, because this cache isn't open to everyone. "
-                @if cx.allows("tokens.self") { a href=(cx.page_href("tokens")) { "Create one" } "." } }
+            p.dim { "Requires a token. "
+                @if cx.allows("tokens.self") { a href=(cx.page_href("tokens")) { "Create token" } } }
         }
-        h3 { "Upload" }
-        p { "Push a build and everything it needs from the command line or CI." }
-        (ui::copyable(&format!("aos cache push --to {url} <store-path-or-package>")))
-        p { "Or " a href=(cx.page_href("objects")) { "upload from this browser" } "." }
+        h3 { "Push" }
+        (ui::copyable(&format!("aos cache push --to {url} <store-path>")))
     }
 }
 
@@ -242,44 +234,63 @@ impl Limits {
                 .soft_max_objects
                 .is_some_and(|limit| cache.object_count > limit);
 
+        let mut rows = vec![
+            ("Stored", html! { (stored) }),
+            (
+                "Objects",
+                html! { a href=(cx.page_href("objects")) { (objects) } },
+            ),
+            (
+                "Storage",
+                html! { a href=(cx.page_href("placements")) { (count(cache.placement_count, "replica")) } },
+            ),
+            (
+                "Retained",
+                html! { a href=(cx.page_href("retention")) { (count(cache.retention_root_count, "object")) } },
+            ),
+        ];
+        if let Some(quota) = &self.organization {
+            let org_storage = quota.max_bytes.map_or_else(
+                || format!("{} (no limit)", bytes(quota.used_bytes)),
+                |max| usage(&bytes(quota.used_bytes), &bytes(max), quota.used_bytes, max),
+            );
+            rows.push(("Org storage", html! { (org_storage) }));
+            if let Some(max) = quota.max_objects {
+                rows.push((
+                    "Org objects",
+                    html! { (usage(&quota.used_objects.to_string(), &max.to_string(), quota.used_objects, max)) },
+                ));
+            }
+        }
+
         html! {
-            (ui::facts(&[
-                ("Stored", html! { (stored) }),
-                ("Objects", html! { a href=(cx.page_href("objects")) { (objects) } }),
-                ("Storage locations", html! { a href=(cx.page_href("placements")) { (cache.placement_count) } }),
-                ("Kept by rules and pins", html! { a href=(cx.page_href("retention")) { (count(cache.retention_root_count, "object")) } }),
-            ]))
+            (ui::facts(&rows))
             @if over {
-                (ui::note(Tone::Warn, "This cache is over its size target", html! {
-                    p { "Uploads still work. " a href=(cx.page_href("gc")) { "Clean up unused objects" }
-                        " or raise the target in the cleanup settings." }
+                (ui::note(Tone::Warn, "Over size target", html! {
+                    p { a href=(cx.page_href("gc")) { "Preview cleanup" }
+                        " or raise target in cleanup settings." }
                 }))
             }
-            @if let Some(quota) = &self.organization { (quota.render(cache)) }
+            @if let Some(quota) = &self.organization {
+                @if let Some(max) = quota.max_bytes {
+                    (quota.proportion(cache, max))
+                }
+            }
         }
     }
 }
 
 impl OrganizationQuota {
-    fn render(&self, cache: &pb::BinaryCache) -> Html {
+    fn proportion(&self, cache: &pb::BinaryCache, max: u64) -> Html {
         let elsewhere = self.used_bytes.saturating_sub(cache.used_bytes);
-        let available = |max: u64| max.saturating_sub(self.used_bytes);
+        let available = max.saturating_sub(self.used_bytes);
         html! {
-            h3 { "Organization limit" }
-            @if let Some(max) = self.max_bytes {
-                (viz::proportion("Organization storage", &[
-                    (viz::Share::Keep, "This cache", cache.used_bytes, bytes(cache.used_bytes)),
-                    (viz::Share::Hold, "Everything else", elsewhere, bytes(elsewhere)),
-                    (viz::Share::Free, "Available", available(max), bytes(available(max))),
-                ]))
-                p { "The organization uses " (usage(&bytes(self.used_bytes), &bytes(max), self.used_bytes, max))
-                    ". Uploads are refused at the limit." }
-            } @else {
-                p { "The organization uses " (bytes(self.used_bytes)) " and has no storage limit." }
-            }
-            @if let Some(max) = self.max_objects {
-                p { "Objects: " (usage(&self.used_objects.to_string(), &max.to_string(), self.used_objects, max)) "." }
-            }
+            (viz::proportion("Organization storage", &[
+                (viz::Share::Keep, "This cache", cache.used_bytes, bytes(cache.used_bytes)),
+                (viz::Share::Hold, "Other resources", elsewhere, bytes(elsewhere)),
+                (viz::Share::Free, "Available", available, bytes(available)),
+            ]))
+            p.dim { "Uploads stop at organization limit." }
         }
     }
 }

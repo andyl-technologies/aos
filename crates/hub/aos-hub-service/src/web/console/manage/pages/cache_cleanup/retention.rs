@@ -1,14 +1,15 @@
-//! Keep rules per registry: overview, editing, removal, and refresh.
+//! Retention rules per registry: overview, editing, removal, and refresh.
 //!
-//! Saving a rule only records it. A refresh then works out which objects it
-//! covers, and cleanup honours that result. Pages here therefore refresh right
-//! after saving, and say so plainly when a rule isn't protecting anything yet.
+//! Saving a rule records it, then refreshes it immediately so cleanup honours
+//! the updated set of protected objects.
 
 use aos_hub_api as pb;
 use maud::{Html, html};
 
 use super::super::Page;
-use super::super::cache::shared::{FULL_PAGE, registries, removed_rules, started};
+use super::super::cache::shared::{
+    FULL_PAGE, registries, registry_choices, removed_rules, started,
+};
 use super::rules::{
     self, DEFAULT_GRACE, Inventory, describe, describe_grace, from_values, recommended,
 };
@@ -18,7 +19,7 @@ use crate::web::console::manage::action::{
     Action, Change, Confirmed, Meta, Receipt, Review, Risk, confirm,
 };
 use crate::web::console::manage::cx::{Cx, collect};
-use crate::web::console::manage::form::{Errors, Field, Form};
+use crate::web::console::manage::form::{Errors, Field, Form, Step};
 use crate::web::console::manage::problem::{ActionError, PageError, Problem, sentence};
 use crate::web::console::manage::ui::{self, Tone};
 use crate::web::console::manage::values::Values;
@@ -26,10 +27,7 @@ use crate::web::console::manage::values::Values;
 /// Permission for every change on this page.
 pub(super) const MANAGE: &str = "cache.retention.manage";
 
-/// Most registries offered on the page for a new rule.
-const OFFERED: usize = 200;
-
-/// Renders keep rules and pins.
+/// Renders retention rules and pins.
 pub(super) async fn page(cx: &Cx) -> Result<Page, PageError> {
     let subscriptions = subscriptions(cx).await?;
     let can_manage = cx.allows(MANAGE);
@@ -42,29 +40,28 @@ pub(super) async fn page(cx: &Cx) -> Result<Page, PageError> {
         .iter()
         .filter(|subscription| subscription.refresh_state != "fresh")
         .count();
-    let refresh = html! {
+    let actions = html! {
         @if can_manage && !subscriptions.is_empty() {
             (ui::button_secondary("Refresh all", &cx.action_href("retention-refresh-all")))
+            (ui::button("Add rule", &cx.action_href("retention-rule")))
         }
     };
-    let none = ui::empty("No keep rules yet", None);
+    let none = ui::empty(
+        "No retention rules",
+        can_manage.then(|| ui::button("Add rule", &cx.action_href("retention-rule"))),
+    );
 
     let body = html! {
         @if stale > 0 {
-            (ui::note(Tone::Warn, "Some rules aren't up to date", html! {
-                p { "Cleanup still uses the last result of these rules, so newer releases may not be protected yet. Refresh them before cleaning up." }
+            (ui::note(Tone::Warn, "Stale retention rules", html! {
+                p { "Cleanup uses the last refresh. Refresh rules before running cleanup." }
             }))
         }
-        (ui::section_with("Keep rules", refresh,
-            ui::table("Keep rules", &["Registry", "Keeps", "Extra time", "Status", ""], &rows, none)))
-        @if can_manage { (new_rule(cx, &subscriptions).await?) }
+        (ui::section_with("Retention rules", actions,
+            ui::table("Retention rules", &["Registry", "Retains", "Grace period", "Status", ""], &rows, none)))
         (pins::section(cx).await?)
-        (ui::note(Tone::Quiet, "Keeping isn't copying", html! {
-            p { "A rule protects objects that are already stored here. It doesn't download missing ones. See "
-                a href=(cx.page_href("integrations")) { "integrations" } " for what each registry still lacks." }
-        }))
     };
-    Ok(Page::new("What to keep", body))
+    Ok(Page::new("Retention", body))
 }
 
 async fn rule_row(
@@ -86,7 +83,7 @@ async fn rule_row(
         html! { a href=(format!("/{registry}")) { (registry) } },
         html! {
             ul { @for part in describe(&selector) { li { (part) } } }
-            @if let Some(summary) = summary { span.dim { "Now: " (summary) } }
+            @if let Some(summary) = summary { span.dim { (summary) } }
         },
         html! { (describe_grace(desired.removal_grace_seconds)) },
         refresh_status(subscription),
@@ -98,58 +95,19 @@ async fn rule_row(
     ]
 }
 
-/// Tells whether cleanup already honours a rule.
+/// Reports whether cleanup currently honours a rule.
 fn refresh_status(subscription: &pb::RetentionSubscription) -> Html {
     let never_worked_out = subscription.current_refresh_id.is_empty();
     match subscription.refresh_state.as_str() {
-        "fresh" => ui::badge(Tone::Good, "Up to date"),
+        "fresh" => ui::badge(Tone::Good, "Active"),
         "refreshing" => ui::badge(Tone::Busy, "Refreshing"),
-        "failed" => ui::badge(Tone::Bad, "Refresh failed"),
-        _ if never_worked_out => ui::badge(Tone::Warn, "Not protecting yet"),
-        _ => ui::badge(Tone::Warn, "Needs a refresh"),
+        "failed" => ui::badge(Tone::Bad, "Failed"),
+        _ if never_worked_out => ui::badge(Tone::Warn, "Pending refresh"),
+        _ => ui::badge(Tone::Warn, "Stale"),
     }
 }
 
-/// Offers a rule for each registry that doesn't have one.
-async fn new_rule(cx: &Cx, subscriptions: &[pb::RetentionSubscription]) -> Result<Html, PageError> {
-    let has_rule = |slug: &str| {
-        subscriptions
-            .iter()
-            .any(|subscription| subscription.registry_id == slug)
-    };
-    let rows: Vec<Vec<Html>> = registries(cx)
-        .await?
-        .iter()
-        .filter(|registry| !has_rule(&registry.slug))
-        .take(OFFERED)
-        .map(|registry| {
-            let href = cx.action_href_with("retention-rule", &[("registry", &registry.slug)]);
-            vec![
-                html! { (registry.slug) },
-                html! { (registry.name) },
-                html! { a href=(href) { "Add a rule" } },
-            ]
-        })
-        .collect();
-    if rows.is_empty() {
-        return Ok(html! {});
-    }
-    Ok(ui::section(
-        "Add a keep rule",
-        ui::filterable(
-            "registries",
-            rows.len(),
-            ui::table(
-                "Registries without a keep rule",
-                &["Registry", "Name", ""],
-                &rows,
-                html! {},
-            ),
-        ),
-    ))
-}
-
-/// Lists every keep rule of this cache.
+/// Lists every retention rule of this cache.
 ///
 /// # Errors
 ///
@@ -244,7 +202,7 @@ pub(in super::super) async fn plan_rule(
         .await
 }
 
-/// Works out which objects a rule covers now, so that cleanup honours it.
+/// Refreshes which objects a rule protects so cleanup honours it.
 ///
 /// # Errors
 ///
@@ -252,7 +210,7 @@ pub(in super::super) async fn plan_rule(
 pub(in super::super) async fn refresh(cx: &Cx, registry: &str, key: &str) -> Result<(), RpcError> {
     let subscription = find(cx, registry)
         .await?
-        .ok_or_else(|| RpcError::NotFound("keep rule".into()))?;
+        .ok_or_else(|| RpcError::NotFound("retention rule".into()))?;
     if subscription.refresh_state == "fresh" {
         return Ok(());
     }
@@ -272,7 +230,8 @@ pub(in super::super) async fn refresh(cx: &Cx, registry: &str, key: &str) -> Res
     started(response, REFRESH_ADVICE).map(|_| ())
 }
 
-const REFRESH_ADVICE: &str = "The rule couldn't be worked out from the registry's releases. Check that the registry's catalog is up to date and that every release the rule names was published completely, then refresh again.";
+const REFRESH_ADVICE: &str =
+    "Refresh failed. Verify the registry catalog and release publications, then retry.";
 
 async fn plan_refresh(
     cx: &Cx,
@@ -297,7 +256,7 @@ fn review_of(response: pb::TopologyPlanResponse, summary: String) -> Result<Revi
     Ok(review)
 }
 
-/// Adds or changes a registry's keep rule.
+/// Adds or changes a registry's retention rule.
 pub(super) struct EditRule;
 
 #[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
@@ -314,8 +273,41 @@ impl Action for EditRule {
     async fn form(&self, cx: &Cx, values: &Values) -> Result<Form, PageError> {
         let registry = values.get("registry");
         if registry.is_empty() {
-            return Err(PageError::NotFound);
+            let existing_rules = subscriptions(cx).await?;
+            let available: Vec<_> = registries(cx)
+                .await?
+                .into_iter()
+                .filter(|candidate| {
+                    !existing_rules
+                        .iter()
+                        .any(|rule| rule.registry_id == candidate.slug)
+                })
+                .collect();
+            if available.is_empty() {
+                return Ok(Form::new("Add retention rule", cx.page_href("retention"))
+                    .submit("Check again")
+                    .step(
+                        Step::new("")
+                            .aside(ui::note(
+                                Tone::Quiet,
+                                "No eligible registries",
+                                html! { p { "Every accessible registry already has a retention rule." } },
+                            ))
+                            .field(Field::hidden("blocked", "none")),
+                    ));
+            }
+            let choices = registry_choices(&available, cx.org_slug().unwrap_or_default());
+            let desired = recommended();
+            let inventory = Inventory::default();
+            let mut form = Form::new("Add retention rule", cx.page_href("retention"))
+                .submit("Review rule")
+                .field(Field::select("registry", "Registry", choices).required());
+            for field in rules::fields(&desired, &inventory) {
+                form = form.field(field);
+            }
+            return Ok(form);
         }
+
         let current = find(cx, registry).await?;
         let inventory = Inventory::load(cx, registry).await?;
         let desired = current
@@ -324,22 +316,23 @@ impl Action for EditRule {
             .unwrap_or_else(recommended);
 
         let title = if current.is_some() {
-            "Edit keep rule"
+            "Edit retention rule"
         } else {
-            "Add keep rule"
+            "Add retention rule"
         };
-        let mut form = Form::new(title, cx.page_href("retention")).submit("Preview the effect");
-        for (index, step) in rules::steps(&desired, &inventory).into_iter().enumerate() {
-            form = form.step(if index == 0 {
-                step.field(Field::hidden("registry", registry))
-            } else {
-                step
-            });
+        let mut form = Form::new(title, cx.page_href("retention"))
+            .submit("Review rule")
+            .field(Field::hidden("registry", registry));
+        for field in rules::fields(&desired, &inventory) {
+            form = form.field(field);
         }
         Ok(form)
     }
 
     async fn check(&self, _cx: &Cx, values: &Values) -> Result<Errors, PageError> {
+        if values.get("blocked") == "none" {
+            return Ok(Errors::new());
+        }
         Ok(match from_values(values) {
             Ok(_) => Errors::new(),
             Err((field, message)) => Errors::from([(field.to_string(), message)]),
@@ -348,21 +341,26 @@ impl Action for EditRule {
 
     async fn plan(&self, cx: &Cx, values: &Values, key: &str) -> Result<Review, ActionError> {
         let registry = values.get("registry");
+        if registry.is_empty() {
+            return Ok(Review::direct("add a retention rule.")
+                .blocker("No eligible registries without a retention rule."));
+        }
         let desired =
             from_values(values).map_err(|(field, message)| ActionError::field(field, message))?;
         let current = find(cx, registry).await?;
         let before = current.as_ref().and_then(|current| current.desired.clone());
         if before.as_ref() == Some(&desired) {
-            return Err(ActionError::field(
-                "catalog",
-                "The rule is the same as before. Change something to continue.",
-            ));
+            return Err(ActionError::field("catalog", "No changes to save."));
         }
 
         let inventory = Inventory::load(cx, registry).await?;
         let response = plan_rule(cx, registry, desired.clone(), current.as_ref(), key).await?;
         let selector = desired.selector.clone().unwrap_or_default();
-        let summary = format!("change what this cache keeps for {registry}.");
+        let summary = if before.is_some() {
+            format!("update retention rule for {registry}.")
+        } else {
+            format!("add retention rule for {registry}.")
+        };
         let text = |spec: &pb::RetentionSubscriptionSpec| {
             describe(&spec.selector.clone().unwrap_or_default()).join("; ")
         };
@@ -373,38 +371,34 @@ impl Action for EditRule {
         let review = if let Some(before) = before {
             review
                 .changes([
-                    Change::update("Keeps", text(&before), text(&desired)),
+                    Change::update("Retains", text(&before), text(&desired)),
                     Change::update(
-                        "Extra time",
+                        "Grace period",
                         describe_grace(before.removal_grace_seconds),
                         describe_grace(desired.removal_grace_seconds),
                     ),
                 ])
                 .consequence(format!(
-                    "Objects the old rule covered and the new one doesn't stay protected for: {}. After that, a cleanup may remove them.",
+                    "Unmatched objects remain protected for {}.",
                     describe_grace(desired.removal_grace_seconds)
                 ))
         } else {
             review
-                .change(Change::add("Keeps", text(&desired)))
+                .change(Change::add("Retains", text(&desired)))
                 .change(Change::add(
-                    "Extra time",
+                    "Grace period",
                     describe_grace(desired.removal_grace_seconds),
                 ))
         };
         let review = if desired.removal_grace_seconds < 3_600 {
             review.warning(format!(
-                "With so little extra time, an object can be deleted while a machine is still downloading it. {} is a safer choice.",
+                "Grace period under 1 hour risks deleting in-flight downloads. {} recommended.",
                 ui::duration(DEFAULT_GRACE)
             ))
         } else {
             review
         };
-        Ok(review
-            .consequence(
-                "Saving also refreshes the rule, so it starts protecting objects right away.",
-            )
-            .consequence("Nothing is deleted now. Cleanup is a separate step with its own review."))
+        Ok(review.consequence("Refreshes rule immediately on save."))
     }
 
     async fn apply(
@@ -420,31 +414,31 @@ impl Action for EditRule {
         let key = format!("{}-refresh", confirmed.idempotency_key);
         let next = cx.page_href("retention");
         Ok(match refresh(cx, registry, &key).await {
-            Ok(()) => Receipt::done("Keep rule saved and up to date", next),
-            Err(error) => Receipt::done("Keep rule saved, but not active yet", next)
+            Ok(()) => Receipt::done("Retention rule saved", next),
+            Err(error) => Receipt::done("Rule saved; refresh failed", next)
                 .page(refresh_problem(&error))
                 .link(
-                    "Try refreshing again",
+                    "Retry refresh",
                     cx.action_href_with("retention-refresh", &[("registry", registry)]),
                 ),
         })
     }
 }
 
-/// Explains a rule that was saved but couldn't be worked out.
+/// Reports a rule that was saved but failed to refresh.
 pub(in super::super) fn refresh_problem(error: &RpcError) -> Html {
     let problem = Problem::from_rpc(error);
     ui::note(
         Tone::Warn,
-        "The rule is saved, but it doesn't protect anything new yet",
+        "Rule saved; refresh failed",
         html! {
             p { (sentence(problem.detail.as_deref().unwrap_or(&problem.title))) }
-            p { "Don't clean up this cache until a refresh succeeds." }
+            p { "Do not run cleanup until refresh succeeds." }
         },
     )
 }
 
-/// Removes a registry's keep rule.
+/// Removes a registry's retention rule.
 pub(super) struct RemoveRule;
 
 #[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
@@ -460,8 +454,10 @@ impl Action for RemoveRule {
 
     async fn form(&self, cx: &Cx, values: &Values) -> Result<Form, PageError> {
         let subscription = existing(cx, values).await?;
-        Ok(Form::new("Remove keep rule", cx.page_href("retention"))
-            .field(Field::hidden("registry", subscription.registry_id)))
+        Ok(
+            Form::new("Remove retention rule", cx.page_href("retention"))
+                .field(Field::hidden("registry", subscription.registry_id)),
+        )
     }
 
     async fn plan(&self, cx: &Cx, values: &Values, key: &str) -> Result<Review, ActionError> {
@@ -482,23 +478,22 @@ impl Action for RemoveRule {
         let grace = desired.removal_grace_seconds;
         let afterwards = if grace > 0 {
             format!(
-                "Its objects stay protected for {} more. After that, a cleanup may remove them.",
+                "Objects remain protected for {}, then become eligible for cleanup.",
                 ui::duration(grace)
             )
         } else {
-            "The next cleanup may remove its objects.".to_string()
+            "Objects become eligible on next cleanup.".to_string()
         };
         Ok(
-            review_of(response, format!("stop keeping releases of {registry}."))?
+            review_of(response, format!("remove retention rule for {registry}."))?
                 .change(Change::remove(
-                    "Keeps",
+                    "Retains",
                     describe(&desired.selector.unwrap_or_default()).join("; "),
                 ))
                 .warning(format!(
-                    "Clients of {registry} may have to build from source once these objects are gone."
+                    "Clients of {registry} may fall back to source builds after objects are deleted."
                 ))
                 .consequence(afterwards)
-                .consequence("Objects that a pin or another registry's rule covers aren't affected.")
                 .confirm("Remove rule"),
         )
     }
@@ -513,13 +508,13 @@ impl Action for RemoveRule {
             .delete_retention_subscription(cx.auth(), confirm!(confirmed, ApplyCachePlanRequest))
             .await?;
         Ok(Receipt::done(
-            "Keep rule removed",
+            "Retention rule removed",
             cx.page_href("retention"),
         ))
     }
 }
 
-/// Works out again which objects one rule covers.
+/// Refreshes which objects one rule protects.
 pub(super) struct RefreshRule;
 
 #[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
@@ -535,8 +530,10 @@ impl Action for RefreshRule {
 
     async fn form(&self, cx: &Cx, values: &Values) -> Result<Form, PageError> {
         let subscription = existing(cx, values).await?;
-        Ok(Form::new("Refresh keep rule", cx.page_href("retention"))
-            .field(Field::hidden("registry", subscription.registry_id)))
+        Ok(
+            Form::new("Refresh retention rule", cx.page_href("retention"))
+                .field(Field::hidden("registry", subscription.registry_id)),
+        )
     }
 
     async fn plan(&self, cx: &Cx, values: &Values, key: &str) -> Result<Review, ActionError> {
@@ -550,14 +547,10 @@ impl Action for RefreshRule {
         let response = plan_refresh(cx, &subscription, key).await?;
         Ok(review_of(
             response,
-            format!(
-                "work out again which objects the rule for {} covers.",
-                subscription.registry_id
-            ),
+            format!("refresh retention rule for {}.", subscription.registry_id),
         )?
         .illustration(inventory.preview(&selector))
-        .consequence("New releases become protected. Objects the rule no longer covers keep their extra time first.")
-        .consequence("Nothing is deleted.")
+        .consequence("Protects new releases; unmatched objects enter grace period.")
         .confirm("Refresh rule"))
     }
 
@@ -576,13 +569,13 @@ impl Action for RefreshRule {
             .await?;
         started(response, REFRESH_ADVICE)?;
         Ok(Receipt::done(
-            "Keep rule refreshed",
+            "Retention rule refreshed",
             cx.page_href("retention"),
         ))
     }
 }
 
-/// Refreshes every rule of the cache.
+/// Refreshes every retention rule of the cache.
 pub(super) struct RefreshAll;
 
 #[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
@@ -598,7 +591,7 @@ impl Action for RefreshAll {
 
     async fn form(&self, cx: &Cx, _values: &Values) -> Result<Form, PageError> {
         Ok(
-            Form::new("Refresh all keep rules", cx.page_href("retention"))
+            Form::new("Refresh retention rules", cx.page_href("retention"))
                 .field(Field::hidden("cache", cx.cache_slug()?)),
         )
     }
@@ -619,15 +612,12 @@ impl Action for RefreshAll {
             .into_iter()
             .map(|subscription| subscription.registry_id)
             .collect();
-        Ok(review_of(
-            response,
-            "work out again what every keep rule covers.".to_string(),
-        )?
-        .illustration(html! {
-            section.review-section { h2 { "Rules to refresh" } ul { @for name in &names { li { (name) } } } }
-        })
-        .consequence("Nothing is deleted. New releases become protected.")
-        .confirm("Refresh all"))
+        Ok(review_of(response, "refresh all retention rules.".to_string())?
+            .illustration(html! {
+                section.review-section { h2 { "Rules" } ul { @for name in &names { li { (name) } } } }
+            })
+            .consequence("Protects new releases; unmatched objects enter grace period.")
+            .confirm("Refresh all"))
     }
 
     async fn apply(
@@ -642,10 +632,10 @@ impl Action for RefreshAll {
             .await?;
         started(
             response,
-            "At least one rule couldn't be worked out. The list shows which ones aren't up to date; refresh those one at a time to see why.",
+            "One or more rules failed to refresh. Refresh stale rules individually for details.",
         )?;
         Ok(Receipt::done(
-            "All keep rules refreshed",
+            "Retention rules refreshed",
             cx.page_href("retention"),
         ))
     }

@@ -11,7 +11,7 @@ use crate::web::console::manage::action::{
     Action, Change, Confirmed, Meta, Receipt, Review, Risk, confirm,
 };
 use crate::web::console::manage::cx::{Cx, PAGE_SIZE, collect};
-use crate::web::console::manage::form::{Errors, Field, Form};
+use crate::web::console::manage::form::{Errors, Field, Form, Step};
 use crate::web::console::manage::problem::{ActionError, PageError};
 use crate::web::console::manage::ui::{self, Tone};
 use crate::web::console::manage::values::Values;
@@ -53,22 +53,18 @@ pub(super) async fn page(cx: &Cx) -> Result<Page, PageError> {
                 html! { (account.name) },
                 html! { (ui::time(account.created_at)) },
                 html! {
-                    a href=(cx.action_href_with("member-add", &[("kind", "service_account"), ("account", &reference), ("scope", &organization_key)])) {
-                        "Give a role" span.sr-only { " to " (account.name) }
-                    }
+                    a href=(cx.action_href_with("member-add", &[("kind", "service_account"), ("account", &reference), ("scope", &organization_key)]))
+                        aria-label=(format!("Grant role to {}", account.name)) { "Grant role" }
                     " "
-                    a href=(cx.action_href_with("token-create", &[("owner", &owner)])) {
-                        "Create token" span.sr-only { " for " (account.name) }
-                    }
+                    a href=(cx.action_href_with("token-create", &[("owner", &owner)]))
+                        aria-label=(format!("Create token for {}", account.name)) { "Create token" }
                     @if can_edit {
                         " "
-                        a href=(cx.action_href_with("service-account-rename", &[("name", &account.name)])) {
-                            "Rename" span.sr-only { " " (account.name) }
-                        }
+                        a href=(cx.action_href_with("service-account-rename", &[("name", &account.name)]))
+                            aria-label=(format!("Rename {}", account.name)) { "Rename" }
                         " "
-                        a href=(cx.action_href_with("service-account-delete", &[("name", &account.name)])) {
-                            "Delete" span.sr-only { " " (account.name) }
-                        }
+                        a href=(cx.action_href_with("service-account-delete", &[("name", &account.name)]))
+                            aria-label=(format!("Delete {}", account.name)) { "Delete" }
                     }
                 },
             ]
@@ -78,7 +74,7 @@ pub(super) async fn page(cx: &Cx) -> Result<Page, PageError> {
         "Service accounts",
         &["Name", "Created", "Actions"],
         &rows,
-        ui::empty("No service accounts yet", can_edit.then(|| create.clone())),
+        ui::empty("No service accounts", can_edit.then(|| create.clone())),
     );
 
     let body = html! {
@@ -86,8 +82,8 @@ pub(super) async fn page(cx: &Cx) -> Result<Page, PageError> {
             "People",
             html! {
                 p {
-                    a href=(cx.page_href("members")) { "Manage members and invitations" }
-                    @if can_edit { " · " a href=(cx.page_href("sso")) { "Set up single sign-on" } }
+                    a href=(cx.page_href("members")) { "Members & invitations" }
+                    @if can_edit { " · " a href=(cx.page_href("sso")) { "Single sign-on" } }
                 }
             },
         ))
@@ -95,12 +91,9 @@ pub(super) async fn page(cx: &Cx) -> Result<Page, PageError> {
             "Service accounts",
             ui::filterable("service accounts", rows.len(), table),
         ))
-        (ui::section(
-            "What each role can do",
-            roles::reference(),
-        ))
+        (roles::reference())
     };
-    Ok(Page::new("Identity and access", body).action_if(can_edit && !rows.is_empty(), create))
+    Ok(Page::new("Identity & access", body).action_if(can_edit && !rows.is_empty(), create))
 }
 
 fn reference(account: &pb::ServiceAccount) -> String {
@@ -110,11 +103,11 @@ fn reference(account: &pb::ServiceAccount) -> String {
 /// Explains what is wrong with a service-account name.
 fn name_problem(name: &str) -> Option<&'static str> {
     if name.len() > 64 {
-        return Some("Shorten this to 64 characters.");
+        return Some("Max 64 characters.");
     }
     let allowed = |byte: u8| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.');
     (!name.bytes().all(allowed))
-        .then_some("Use letters, numbers, hyphens, underscores, and periods. No spaces.")
+        .then_some("Use letters, numbers, hyphens, underscores, or periods.")
 }
 
 async fn check_name(cx: &Cx, name: &str, unchanged: &str) -> Result<Option<String>, PageError> {
@@ -125,7 +118,7 @@ async fn check_name(cx: &Cx, name: &str, unchanged: &str) -> Result<Option<Strin
         return Ok(Some(problem.to_string()));
     }
     if name == unchanged {
-        return Ok(Some("This is already its name.".to_string()));
+        return Ok(Some("Name unchanged.".to_string()));
     }
     Ok(service_accounts(cx)
         .await?
@@ -135,7 +128,7 @@ async fn check_name(cx: &Cx, name: &str, unchanged: &str) -> Result<Option<Strin
 }
 
 fn taken_message(name: &str) -> String {
-    format!("There's already a service account called {name}. Choose another name.")
+    format!("Service account {name} already exists.")
 }
 
 async fn load(cx: &Cx, name: &str) -> Result<pb::ServiceAccount, PageError> {
@@ -162,11 +155,11 @@ impl Action for CreateServiceAccount {
 
     async fn form(&self, cx: &Cx, _values: &Values) -> Result<Form, PageError> {
         Ok(
-            Form::new("Create a service account", cx.page_href("identity"))
+            Form::new("Create service account", cx.page_href("identity"))
                 .field(
                     Field::text("name", "Name")
-                        .hint("Say what uses it, such as “release-pipeline”.")
-                        .help("Use one account per pipeline or system. Then you can see what each one did, and cut one off without affecting the others.")
+                        .hint("Letters, numbers, hyphens, underscores, periods. Max 64 chars.")
+                        .help("Use one service account per pipeline for isolated audit trails and revocation.")
                         .placeholder("release-pipeline")
                         .required(),
                 )
@@ -198,7 +191,7 @@ impl Action for CreateServiceAccount {
             .await
             .map_err(|error| taken(error, "name", taken_message(name)))?;
         Ok(
-            Review::planned(response, format!("create the service account {name}."))?
+            Review::planned(response, format!("create service account {name}."))?
                 .change(Change::add("Name", name))
                 .confirm("Create service account"),
         )
@@ -219,23 +212,23 @@ impl Action for CreateServiceAccount {
             Receipt::done("Service account created", cx.page_href("identity"))
                 .page(ui::note(
                     Tone::Quiet,
-                    "Two steps left",
+                    "Next steps",
                     html! {
                         ol {
-                            li { "Give " (name) " a role, so it's allowed to do something." }
-                            li { "Create a token for it, and store that in your automation." }
+                            li { "Grant a role to " (name) "." }
+                            li { "Create a token for CI." }
                         }
                     },
                 ))
                 .link(
-                    "Give it a role",
+                    "Grant role",
                     cx.action_href_with(
                         "member-add",
                         &[("kind", "service_account"), ("account", &reference)],
                     ),
                 )
                 .link(
-                    "Create a token",
+                    "Create token",
                     cx.action_href_with(
                         "token-create",
                         &[("owner", &format!("service_account:{reference}"))],
@@ -298,10 +291,10 @@ impl Action for RenameServiceAccount {
             .await
             .map_err(|error| taken(error, "new_name", taken_message(new_name)))?;
         Ok(
-            Review::planned(response, format!("rename the service account {name}."))?
+            Review::planned(response, format!("rename service account {name}."))?
                 .changes([Change::update("Name", name, new_name)])
-                .consequence("Its roles and tokens stay as they are.")
-                .consequence("Scripts that refer to it by name need the new one.")
+                .consequence("Existing roles and tokens remain valid.")
+                .consequence("Update scripts referencing the old name.")
                 .confirm("Rename service account"),
         )
     }
@@ -339,20 +332,27 @@ impl Action for DeleteServiceAccount {
     async fn form(&self, cx: &Cx, values: &Values) -> Result<Form, PageError> {
         let account = load(cx, values.get("name")).await?;
         Ok(
-            Form::new("Delete a service account", cx.page_href("identity"))
-                .field(Field::hidden("name", account.name))
-                .field(Field::hidden("version", account.resource_version)),
+            Form::new("Delete service account", cx.page_href("identity")).step(
+                Step::new("")
+                    .aside(ui::facts(&[
+                        ("Service account", html! { (account.name) }),
+                        ("Organization", html! { (account.org_slug) }),
+                    ]))
+                    .field(Field::hidden("name", account.name))
+                    .field(Field::hidden("version", account.resource_version)),
+            ),
         )
     }
 
     async fn plan(&self, cx: &Cx, values: &Values, key: &str) -> Result<Review, ActionError> {
         let name = values.get("name");
+        let org = cx.org_slug()?;
         let response = cx
             .svc
             .plan_delete_service_account(
                 cx.auth(),
                 pb::PlanDeleteServiceAccountRequest {
-                    org_slug: cx.org_slug()?.to_string(),
+                    org_slug: org.to_string(),
                     name: name.to_string(),
                     expected_resource_version: values.get("version").to_string(),
                     idempotency_key: key.to_string(),
@@ -360,10 +360,10 @@ impl Action for DeleteServiceAccount {
             )
             .await?;
         Ok(
-            Review::planned(response, format!("delete the service account {name}."))?
-                .change(Change::remove("Service account", name))
-                .consequence("Its tokens stop working immediately, along with any automation that uses them.")
-                .consequence("Its roles are removed. A new account with the same name starts with none.")
+            Review::planned(response, format!("delete service account {org}/{name}."))?
+                .change(Change::remove("Service account", format!("{org}/{name}")))
+                .consequence("Revokes all tokens immediately.")
+                .consequence("Removes all role grants.")
                 .confirm("Delete service account"),
         )
     }

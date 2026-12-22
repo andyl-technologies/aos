@@ -42,7 +42,6 @@
 
 mod atomic;
 mod lock;
-mod platform;
 pub mod private;
 pub mod read;
 #[cfg(feature = "sqlite")]
@@ -50,15 +49,13 @@ pub mod sqlite;
 pub mod tree;
 
 pub use atomic::{
-    AtomicWriteOptions, Durability, FsError, Ownership, OverwritePolicy, StagedFile,
+    AtomicWriteOptions, Durability, FsError, OverwritePolicy, Ownership, StagedFile,
     atomic_symlink, atomic_symlink_at, open_regular_nofollow, open_regular_nofollow_at,
     publish_dir_noreplace, publish_dir_noreplace_at, read_bounded, sync_directory, sync_parent,
     write_atomic, write_atomic_at, write_new, write_new_at,
 };
 pub use lock::{FileLock, LockMode};
-pub use private::{
-    CustodyPolicy, open_private_dir, open_private_parent, verify_private_regular,
-};
+pub use private::{CustodyPolicy, open_private_dir, open_private_parent, verify_private_regular};
 pub use read::{
     OpenRegularOptions, RegularReadOptions, open_regular, open_regular_at, read_regular,
     read_regular_at, read_regular_optional, read_regular_to_string,

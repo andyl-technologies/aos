@@ -36,42 +36,34 @@ pub(crate) fn email_link(link: &EmailLink<'_>, started: Instant) -> String {
         .email
         .as_deref()
         .filter(|current| !current.eq_ignore_ascii_case(link.email));
+    let title = if link.creates_account {
+        "Create account"
+    } else {
+        "Confirm sign-in"
+    };
     let body = html! {
-        h1 { "Continue signing in" }
-        p.lead {
-            @if link.creates_account { "Create an account and sign in as " } @else { "Sign in as " }
-            strong { (link.email) } "?"
-        }
+        h1 { (title) }
+        p.lead { strong { (link.email) } }
         @if let Some(place) = link.next.and_then(describe) {
-            p { "You'll go to " strong { (place) } "." }
+            p { "Destination: " strong { (place) } }
         }
         @if let Some(current) = replaces {
             (ui::note(
                 ui::Tone::Warn,
-                &format!("This browser is signed in as {current}"),
-                html! { p { "Continuing switches it to " (link.email) "." } },
+                &format!("Signed in as {current}"),
+                html! { p { "Continuing switches this browser to " (link.email) "." } },
             ))
         }
         form method="post" action="/auth/magic" data-swap-form {
             (hidden("token", link.token))
             (next_field(link.next))
             div.actions {
-                button.primary type="submit" autofocus { "Continue signing in" }
+                button.primary type="submit" autofocus { "Continue" }
                 (ui::button_secondary("Cancel", "/"))
             }
         }
-        p.hint {
-            "Didn't ask to sign in, or don't recognize this address? Close this page. "
-            "Nothing happens until you continue."
-        }
     };
-    document(
-        "Continue signing in",
-        Width::Focused,
-        &link.session,
-        started,
-        body,
-    )
+    document(title, Width::Focused, &link.session, started, body)
 }
 
 /// Ways to confirm an identity, limited to what this account can use.
@@ -97,15 +89,12 @@ pub(crate) struct Identity<'a> {
 pub(crate) fn identity(options: &Identity<'_>, started: Instant) -> String {
     let next = Some(options.return_to);
     let body = html! {
-        h1 { "Confirm it's you" }
-        p.lead {
-            "This change needs a sign-in from the last 15 minutes. "
-            "You'll come back to where you were. If you were changing something, repeat that step."
-        }
+        h1 { "Confirm identity" }
+        p.lead { "Requires authentication within the last 15 minutes." }
         @if let Some(error) = options.error { (alert(error)) }
 
         @if let Some(start) = options.required_sso {
-            div.actions { (ui::button("Continue to your organization's sign-in", start)) }
+            div.actions { (ui::button("Continue with SSO", start)) }
         } @else {
             @if options.password {
                 form method="post" action="/-/reauth" {
@@ -115,7 +104,7 @@ pub(crate) fn identity(options: &Identity<'_>, started: Instant) -> String {
                     input.visually-hidden type="email" value=(options.email) autocomplete="username"
                         readonly tabindex="-1" aria-hidden="true";
                     label.field-row {
-                        span.label { "Password for " (options.email) }
+                        span.label { "Password" }
                         input type="password" name="password" required maxlength="1024"
                             autocomplete="current-password" autofocus;
                     }
@@ -123,26 +112,24 @@ pub(crate) fn identity(options: &Identity<'_>, started: Instant) -> String {
                 }
                 p.divider { span { "or" } }
             }
-            @if options.passkey { (sign_in_button("Confirm with a passkey", next)) }
+            @if options.passkey { (sign_in_button("Use passkey", next)) }
             form method="post" action="/login" {
                 (hidden("email", options.email))
                 (hidden("mode", "magic"))
                 (next_field(next))
                 div.actions {
-                    button.secondary type="submit" { "Email a link to " (options.email) }
+                    button.secondary type="submit" { "Send email link" }
                 }
             }
             p.hint {
-                "Do you sign in through your organization? "
                 a href=(with_query("/login", &[("email", Some(options.email)), ("next", next)])) {
-                    "Sign in that way again"
+                    "Use organization SSO"
                 }
-                "."
             }
         }
     };
     document(
-        "Confirm it's you",
+        "Confirm identity",
         Width::Focused,
         &SessionIndicator::signed_in(options.email),
         started,
@@ -153,19 +140,19 @@ pub(crate) fn identity(options: &Identity<'_>, started: Instant) -> String {
 /// Renders the sign-out confirmation.
 pub(crate) fn sign_out(email: &str, csrf: &str, next: Option<&str>, started: Instant) -> String {
     let body = html! {
-        h1 { "Sign out?" }
-        p.lead { "This browser is signed in as " strong { (email) } "." }
+        h1 { "Sign out" }
+        p.lead { strong { (email) } }
         form method="post" action="/logout" {
             (csrf_field(csrf))
             (next_field(next))
             div.actions {
                 button.primary type="submit" autofocus { "Sign out" }
-                (ui::button_secondary("Stay signed in", next.unwrap_or("/")))
+                (ui::button_secondary("Cancel", next.unwrap_or("/")))
             }
         }
         p.hint {
-            "Other browsers stay signed in. To end those too, "
-            a href="/-/account#sessions" { "sign out everywhere" }
+            "Other browsers stay signed in. "
+            a href="/-/account#sessions" { "Sign out everywhere" }
             "."
         }
     };
@@ -199,10 +186,10 @@ mod tests {
     fn email_links_are_finished_by_a_form_and_warn_before_switching_accounts() {
         let same = link(SessionIndicator::signed_in("A@example.test"));
         assert!(same.contains("method=\"post\" action=\"/auth/magic\""));
-        assert!(!same.contains("This browser is signed in as"));
+        assert!(!same.contains("Signed in as"));
 
         let other = link(SessionIndicator::signed_in("b@example.test"));
-        assert!(other.contains("This browser is signed in as b@example.test"));
+        assert!(other.contains("Signed in as b@example.test"));
     }
 
     #[test]

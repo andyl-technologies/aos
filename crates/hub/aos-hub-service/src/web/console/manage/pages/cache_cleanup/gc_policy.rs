@@ -1,4 +1,4 @@
-//! When unused objects may go, and how deletions are carried out.
+//! Cleanup grace period, targets, and deletion execution settings.
 
 use aos_hub_api as pb;
 use maud::{Html, html};
@@ -12,24 +12,29 @@ use crate::web::console::manage::action::{
     Action, Change, Confirmed, Meta, Receipt, Review, Risk, confirm,
 };
 use crate::web::console::manage::cx::Cx;
-use crate::web::console::manage::form::{Choice, Errors, Field, Form, Rule, Step};
+use crate::web::console::manage::form::{Errors, Field, Form, Rule, Step};
 use crate::web::console::manage::problem::{ActionError, PageError};
-use crate::web::console::manage::ui;
+use crate::web::console::manage::ui::{self, Tone};
 use crate::web::console::manage::values::Values;
 
-/// Shortest waiting time that raises no caution.
+/// Shortest grace period that raises no caution.
 const SAFE_WAIT: i64 = 86_400;
 
-/// Says plainly what a saved schedule does today.
-const SCHEDULE_NOTE: &str = "The Hub records this schedule but doesn't start cleanups by itself yet. Run them from this page.";
+/// Static limitation notice for manual-only cleanup execution.
+const MANUAL_ONLY_NOTE: &str = "Scheduled runs are not active yet; run cleanup manually here.";
 
-/// Renders the current cleanup settings.
-pub(super) fn section(cx: &Cx, policy: &pb::CacheGcPolicy, cache: &pb::BinaryCache) -> Html {
+/// Renders the merged cleanup status and policy summary.
+pub(super) fn summary(
+    cx: &Cx,
+    policy: &pb::CacheGcPolicy,
+    cache: &pb::BinaryCache,
+    first: bool,
+) -> Html {
     let edit = html! {
-        @if cx.allows(MANAGE) { (ui::button_secondary("Edit", &cx.action_href("gc-policy"))) }
+        @if cx.allows(MANAGE) { (ui::button_secondary("Edit settings", &cx.action_href("gc-policy"))) }
     };
     let size = policy.soft_max_bytes.map_or_else(
-        || "No target".to_string(),
+        || "None".to_string(),
         |limit| {
             usage(
                 &bytes(cache.used_bytes),
@@ -40,7 +45,7 @@ pub(super) fn section(cx: &Cx, policy: &pb::CacheGcPolicy, cache: &pb::BinaryCac
         },
     );
     let objects = policy.soft_max_objects.map_or_else(
-        || "No target".to_string(),
+        || "None".to_string(),
         |limit| {
             usage(
                 &cache.object_count.to_string(),
@@ -50,38 +55,43 @@ pub(super) fn section(cx: &Cx, policy: &pb::CacheGcPolicy, cache: &pb::BinaryCac
             )
         },
     );
+    let deletion = if first {
+        ui::badge(Tone::Warn, "Dry-run only")
+    } else {
+        ui::badge(Tone::Good, "Enabled")
+    };
     ui::section_with(
-        "Cleanup settings",
+        "Cleanup",
         edit,
         html! {
             (ui::facts(&[
-                ("Unused objects wait", html! { (describe_grace(policy.unreferenced_grace_seconds)) }),
+                ("Stored", html! { (bytes(cache.used_bytes)) " (" (count(cache.object_count, "object")) ")" }),
+                ("Deletion", deletion),
+                ("Grace period", html! { (describe_grace(policy.unreferenced_grace_seconds)) }),
                 ("Size target", html! { (size) }),
                 ("Object target", html! { (objects) }),
-                ("Schedule", html! { (schedule(policy)) }),
+                ("Schedule", ui::badge(Tone::Quiet, "Manual only")),
             ]))
-            @if !policy.schedule.is_empty() { p.dim { (SCHEDULE_NOTE) } }
+            @if first {
+                (ui::note(Tone::Quiet, "First run safeguard", html! {
+                    p { "First run is dry-run only; approve it to enable deletion on the next preview." }
+                }))
+            }
+            p.dim { (MANUAL_ONLY_NOTE) }
             details.technical {
-                summary { "How deletions are carried out" }
+                summary { "Deletion execution" }
                 (ui::facts(&[
-                    ("At the same time", html! { (count(policy.deletion_concurrency.into(), "deletion")) }),
-                    ("Tries per file", html! { (policy.retry_max_attempts) }),
-                    ("Wait between tries", html! { (ui::duration(policy.retry_initial_seconds)) ", growing to " (ui::duration(policy.retry_max_seconds)) }),
-                    ("Deletion records kept", html! { (describe_grace(policy.tombstone_retention_seconds)) }),
+                    ("Concurrency", html! { (policy.deletion_concurrency) }),
+                    ("Max retries", html! { (policy.retry_max_attempts) }),
+                    ("Retry backoff", html! { (ui::duration(policy.retry_initial_seconds)) " to " (ui::duration(policy.retry_max_seconds)) }),
+                    ("Deletion records", html! { (describe_grace(policy.tombstone_retention_seconds)) }),
                 ]))
             }
         },
     )
 }
 
-fn schedule(policy: &pb::CacheGcPolicy) -> String {
-    policy.schedule.parse().map_or_else(
-        |_| "Only when someone runs it".to_string(),
-        |seconds| format!("Every {}", ui::duration(seconds).trim_start_matches("1 ")),
-    )
-}
-
-/// Changes the cleanup settings.
+/// Changes cleanup settings.
 pub(super) struct EditPolicy;
 
 #[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
@@ -97,88 +107,74 @@ impl Action for EditPolicy {
 
     async fn form(&self, cx: &Cx, _values: &Values) -> Result<Form, PageError> {
         let (policy, _) = state(cx).await?;
-        let interval = policy.schedule.parse::<i64>().unwrap_or_default();
         let limit = |limit: Option<u64>| {
             limit
                 .and_then(|limit| i64::try_from(limit).ok())
                 .unwrap_or_default()
         };
-        let starts = vec![
-            Choice::new("manual", "Only when someone runs it")
-                .about("Recommended. Someone always checks the list first."),
-            Choice::new("regular", "On a schedule").about(SCHEDULE_NOTE),
-        ];
 
-        Ok(Form::new("Cleanup settings", cx.page_href("gc"))
-            .step(
-                Step::new("When objects may go")
-                    .field(or_zero(
-                        Field::duration("wait", "How long must an object be unused?")
-                            .hint("A week or more is a safe choice.")
-                            .help("Builds are often unused only briefly, for example between an upload and the release that includes it. Waiting protects them.")
-                            .required(),
-                        policy.unreferenced_grace_seconds,
-                    ))
-                    .field(
-                        Field::cards("start", "When should cleanups start?", starts)
-                            .value(if interval > 0 { "regular" } else { "manual" })
-                            .required(),
-                    )
-                    .field(
-                        Field::duration("interval", "How often?")
-                            .base_units(if interval > 0 { interval } else { 7 * 86_400 })
-                            .required()
-                            .when("start", &["regular"]),
-                    ),
-            )
-            .step(
-                Step::new("Targets")
-                    .field(
-                        Field::size("max_bytes", "Size target")
-                            .base_units(limit(policy.soft_max_bytes))
-                            .hint("The overview warns you when the cache grows past this.")
-                            .help("While the cache is over a target, a cleanup is only offered when it would bring the cache back under it. If too much is kept for that, the preview says so."),
-                    )
-                    .field(
-                        Field::text("max_objects", "Object target")
-                            .value(policy.soft_max_objects.map(|limit| limit.to_string()).unwrap_or_default())
-                            .rule(Rule::Range(0, i64::MAX)),
-                    ),
-            )
-            .step(
-                Step::new("How deletions run")
-                    .field(
-                        Field::text("concurrency", "Deletions at the same time")
-                            .hint("Lower this if your storage provider limits requests.")
-                            .value(policy.deletion_concurrency.to_string())
-                            .rule(Rule::Range(1, 1_000))
-                            .required(),
-                    )
-                    .field(
-                        Field::text("attempts", "Tries per file")
-                            .hint("After this many failures, a deletion waits for someone to look at it.")
-                            .value(policy.retry_max_attempts.to_string())
-                            .rule(Rule::Range(1, 1_000))
-                            .required(),
-                    )
-                    .field(
-                        Field::duration("retry_first", "Wait before the first retry")
-                            .base_units(policy.retry_initial_seconds)
-                            .required(),
-                    )
-                    .field(
-                        Field::duration("retry_longest", "Longest wait between retries")
-                            .hint("Each wait is longer than the last, up to this.")
-                            .base_units(policy.retry_max_seconds)
-                            .required(),
-                    )
-                    .field(or_zero(
-                        Field::duration("records", "Keep deletion records for")
-                            .hint("Records explain later why an object is gone.")
-                            .required(),
-                        policy.tombstone_retention_seconds,
-                    )),
-            ))
+        Ok(Form::new("Cleanup settings", cx.page_href("gc")).step(
+            Step::new("")
+                .aside(ui::note(
+                    Tone::Quiet,
+                    "Schedule: Manual only",
+                    html! { p { (MANUAL_ONLY_NOTE) } },
+                ))
+                .field(or_zero(
+                    Field::duration("wait", "Grace period")
+                        .hint("Wait time after an object becomes unreferenced. 0 = immediate.")
+                        .help("Protects recently uploaded builds before a release references them.")
+                        .required(),
+                    policy.unreferenced_grace_seconds,
+                ))
+                .field(
+                    Field::size("max_bytes", "Size target")
+                        .base_units(limit(policy.soft_max_bytes))
+                        .hint("Soft limit; warns on overview when exceeded.")
+                        .help("When exceeded, cleanup only runs if deletion brings usage below target."),
+                )
+                .field(
+                    Field::text("max_objects", "Object target")
+                        .value(
+                            policy
+                                .soft_max_objects
+                                .map(|limit| limit.to_string())
+                                .unwrap_or_default(),
+                        )
+                        .rule(Rule::Range(0, i64::MAX)),
+                )
+                .field(
+                    Field::text("concurrency", "Concurrency")
+                        .hint("Parallel deletions. Lower if storage rate-limits.")
+                        .value(policy.deletion_concurrency.to_string())
+                        .rule(Rule::Range(1, 1_000))
+                        .required(),
+                )
+                .field(
+                    Field::text("attempts", "Max retries")
+                        .hint("Failed deletions pause for manual action after this limit.")
+                        .value(policy.retry_max_attempts.to_string())
+                        .rule(Rule::Range(1, 1_000))
+                        .required(),
+                )
+                .field(
+                    Field::duration("retry_first", "Initial backoff")
+                        .base_units(policy.retry_initial_seconds)
+                        .required(),
+                )
+                .field(
+                    Field::duration("retry_longest", "Max backoff")
+                        .hint("Upper bound for exponential retry delay.")
+                        .base_units(policy.retry_max_seconds)
+                        .required(),
+                )
+                .field(or_zero(
+                    Field::duration("records", "Deletion records")
+                        .hint("Tombstone retention duration. 0 = none.")
+                        .required(),
+                    policy.tombstone_retention_seconds,
+                )),
+        ))
     }
 
     async fn check(&self, _cx: &Cx, values: &Values) -> Result<Errors, PageError> {
@@ -194,11 +190,8 @@ impl Action for EditPolicy {
         {
             errors.insert(
                 "retry_longest".into(),
-                "This must be at least as long as the first wait.".into(),
+                "Must be at least the initial backoff.".into(),
             );
-        }
-        if values.get("start") == "regular" && values.quantity("interval") == Some(0) {
-            errors.insert("interval".into(), "Enter at least 1.".into());
         }
         Ok(errors)
     }
@@ -208,10 +201,7 @@ impl Action for EditPolicy {
         let desired = from_values(values, &current)?;
         let changes = differences(&current, &desired);
         if changes.iter().all(Option::is_none) {
-            return Err(ActionError::field(
-                "wait",
-                "Nothing is different yet. Change a setting to continue.",
-            ));
+            return Err(ActionError::field("wait", "No changes to save."));
         }
 
         let request = pb::PlanSetCacheGcPolicyRequest {
@@ -222,7 +212,6 @@ impl Action for EditPolicy {
                 "unreferenced_grace_seconds",
                 "soft_max_bytes",
                 "soft_max_objects",
-                "schedule",
                 "deletion_concurrency",
                 "retry_initial_seconds",
                 "retry_max_seconds",
@@ -235,22 +224,18 @@ impl Action for EditPolicy {
         };
         let response = cx.svc.plan_set_cache_gc_policy(cx.auth(), request).await?;
 
-        let mut review = Review::planned(response, "change when unused objects may be deleted.")?;
+        let mut review = Review::planned(response, "update cleanup settings.")?;
         review.warnings.clear();
         let mut review = review
             .changes(changes)
-            .consequence("Nothing is deleted now. The new settings apply to the next preview.")
-            .consequence("Any preview that's still waiting for confirmation must be made again.")
+            .consequence("Applies to next preview; pending previews must be re-run.")
             .confirm("Save settings");
         if desired.unreferenced_grace_seconds < SAFE_WAIT
             && desired.unreferenced_grace_seconds < current.unreferenced_grace_seconds
         {
             review = review.warning(
-                "With such a short wait, a cleanup can delete a build that was uploaded for a release that isn't published yet.",
+                "Short grace period risks deleting builds uploaded before release publication.",
             );
-        }
-        if !desired.schedule.is_empty() && current.schedule != desired.schedule {
-            review = review.warning(SCHEDULE_NOTE);
         }
         Ok(review)
     }
@@ -284,13 +269,13 @@ fn from_values(
     let length = |name: &'static str| {
         values
             .quantity(name)
-            .ok_or_else(|| ActionError::field(name, "Enter a whole number."))
+            .ok_or_else(|| ActionError::field(name, "Enter an integer."))
     };
     let amount = |name: &'static str| {
         values
             .integer(name)
             .and_then(|amount| u32::try_from(amount).ok())
-            .ok_or_else(|| ActionError::field(name, "Enter a whole number of 1 or more."))
+            .ok_or_else(|| ActionError::field(name, "Enter an integer of 1 or more."))
     };
     let limit = |amount: Option<i64>| amount.and_then(|amount| u64::try_from(amount).ok());
 
@@ -298,11 +283,7 @@ fn from_values(
         unreferenced_grace_seconds: length("wait")?,
         soft_max_bytes: limit(values.quantity("max_bytes")),
         soft_max_objects: limit(values.integer("max_objects")),
-        schedule: if values.get("start") == "regular" {
-            length("interval")?.to_string()
-        } else {
-            String::new()
-        },
+        schedule: current.schedule.clone(),
         deletion_concurrency: amount("concurrency")?,
         retry_initial_seconds: length("retry_first")?,
         retry_max_seconds: length("retry_longest")?,
@@ -314,33 +295,32 @@ fn from_values(
 }
 
 fn differences(before: &pb::CacheGcPolicy, after: &pb::CacheGcPolicy) -> Vec<Option<Change>> {
-    let size = |limit: Option<u64>| limit.map_or_else(|| "No target".to_string(), bytes);
+    let size = |limit: Option<u64>| limit.map_or_else(|| "None".to_string(), bytes);
     let objects = |limit: Option<u64>| {
-        limit.map_or_else(|| "No target".to_string(), |limit| count(limit, "object"))
+        limit.map_or_else(|| "None".to_string(), |limit| count(limit, "object"))
     };
     let change = |label: &str, value: &dyn Fn(&pb::CacheGcPolicy) -> String| {
         Change::update(label, value(before), value(after))
     };
     vec![
-        change("Unused objects wait", &|policy| {
+        change("Grace period", &|policy| {
             describe_grace(policy.unreferenced_grace_seconds)
         }),
-        change("Schedule", &schedule),
         change("Size target", &|policy| size(policy.soft_max_bytes)),
         change("Object target", &|policy| objects(policy.soft_max_objects)),
-        change("Deletions at the same time", &|policy| {
+        change("Concurrency", &|policy| {
             policy.deletion_concurrency.to_string()
         }),
-        change("Tries per file", &|policy| {
+        change("Max retries", &|policy| {
             policy.retry_max_attempts.to_string()
         }),
-        change("Wait before the first retry", &|policy| {
+        change("Initial backoff", &|policy| {
             ui::duration(policy.retry_initial_seconds)
         }),
-        change("Longest wait between retries", &|policy| {
+        change("Max backoff", &|policy| {
             ui::duration(policy.retry_max_seconds)
         }),
-        change("Deletion records kept", &|policy| {
+        change("Deletion records", &|policy| {
             describe_grace(policy.tombstone_retention_seconds)
         }),
     ]
@@ -350,7 +330,7 @@ fn differences(before: &pb::CacheGcPolicy, after: &pb::CacheGcPolicy) -> Vec<Opt
 mod tests {
     use super::*;
 
-    const DRAFT: &[u8] = b"wait=7&wait__unit=86400&start=manual&interval=7&interval__unit=86400&max_bytes=&max_objects=&concurrency=4&attempts=5&retry_first=30&retry_first__unit=1&retry_longest=1&retry_longest__unit=3600&records=0&records__unit=86400";
+    const DRAFT: &[u8] = b"wait=7&wait__unit=86400&max_bytes=&max_objects=&concurrency=4&attempts=5&retry_first=30&retry_first__unit=1&retry_longest=1&retry_longest__unit=3600&records=0&records__unit=86400";
 
     #[test]
     fn a_draft_becomes_a_complete_policy() {

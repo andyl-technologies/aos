@@ -1,17 +1,15 @@
-//! Rules for the parts of an address people type.
+//! Validation and normalization for route path prefixes and hostnames.
 
 use super::super::placements::surface::Topology;
 use crate::web::console::manage::form::Errors;
 
-/// Turns a typed folder into the form the service stores: empty for the top
-/// level, or rooted without a trailing slash.
-///
-/// Slashes around the folder are accepted either way, because nobody should
-/// have to remember which ones the service wants.
+/// Normalizes a path prefix to the service format: empty for root, or leading
+/// slash with no trailing slash.
 ///
 /// # Errors
 ///
-/// Returns a correction for a folder that can't be part of an address.
+/// Returns an error when the input contains a scheme, invalid characters, or
+/// dot/empty path segments.
 pub(super) fn normalize_folder(typed: &str) -> Result<String, String> {
     let folder = typed.trim().trim_matches('/');
     if folder.is_empty() {
@@ -21,31 +19,25 @@ pub(super) fn normalize_folder(typed: &str) -> Result<String, String> {
         character.is_ascii_alphanumeric() || "-._~!$&'()*+,;=:@%/".contains(character)
     };
     if folder.contains("://") {
-        return Err(
-            "Enter only the part after the hostname, like /packages, not the whole address.".into(),
-        );
+        return Err("Enter only the path prefix (e.g. /packages), not a full URL.".into());
     }
     if folder.contains(['?', '#']) || !folder.chars().all(sendable) {
-        return Err(
-            "Use letters, numbers, hyphens, and slashes only, like /packages/stable.".into(),
-        );
+        return Err("Use letters, numbers, hyphens, and slashes (e.g. /packages/stable).".into());
     }
     if folder
         .split('/')
         .any(|segment| matches!(segment, "" | "." | ".."))
     {
-        return Err("Separate folder names with single slashes, like /packages/stable.".into());
+        return Err("Use single slashes without dot segments (e.g. /packages/stable).".into());
     }
     Ok(format!("/{folder}"))
 }
 
-/// Reports a folder that can't be used, or an address that already exists.
-///
-/// `address` is the complete result, when enough is known to tell.
+/// Validates a path prefix and rejects duplicate route URLs.
 pub(super) fn check_folder(
     field: &str,
     typed: &str,
-    address: Option<&str>,
+    url: Option<&str>,
     topology: &Topology,
     errors: &mut Errors,
 ) {
@@ -53,29 +45,29 @@ pub(super) fn check_folder(
         errors.insert(field.into(), message);
         return;
     }
-    let taken = address.is_some_and(|address| {
+    let taken = url.is_some_and(|url| {
         topology
             .routes
             .iter()
-            .any(|route| same_address(&route.canonical_rendered_url, address))
+            .any(|route| same_address(&route.canonical_rendered_url, url))
     });
     if taken {
         errors.insert(
             field.into(),
             format!(
-                "{} already has this address. Change that one under Delivery, or use a different folder here.",
+                "Route already exists for {}. Choose another path prefix or edit the existing route.",
                 topology.surface.slug
             ),
         );
     }
 }
 
-/// Compares addresses the way clients would see them.
+/// Compares route URLs ignoring trailing slashes.
 fn same_address(left: &str, right: &str) -> bool {
     left.trim_end_matches('/') == right.trim_end_matches('/')
 }
 
-/// Normalizes a hostname for comparison.
+/// Normalizes a hostname for case-insensitive comparison.
 pub(super) fn normalize_hostname(typed: &str) -> String {
     typed.trim().trim_end_matches('.').to_ascii_lowercase()
 }

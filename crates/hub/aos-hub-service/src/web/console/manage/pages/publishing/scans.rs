@@ -45,7 +45,7 @@ pub(super) async fn list(cx: &Cx) -> Result<Html, PageError> {
         .iter()
         .map(|scan| {
             vec![
-                html! { a href=(cx.here_with(&[("scan", &scan.scan_id)])) { "Scan from " (ui::time(scan.created_at)) } },
+                html! { a href=(cx.here_with(&[("scan", &scan.scan_id)])) { (ui::time(scan.created_at)) } },
                 html! { (check_names(&scan.profiles)) },
                 html! { (ui::status(&scan.state)) },
                 html! { (outcome(scan)) },
@@ -59,13 +59,14 @@ pub(super) async fn list(cx: &Cx) -> Result<Html, PageError> {
     let first = (!newest).then(|| cx.here_with(&[("view", "scans")]));
     let table = ui::table(
         "Scans",
-        &["Scan", "Checks", "Status", "Found", "Started by", "Actions"],
+        &[
+            "Started", "Checks", "Status", "Findings", "Trigger", "Actions",
+        ],
         &rows,
         ui::empty(
-            "No scans yet",
-            cx.allows("assessment.schedule.manage").then(|| {
-                ui::button_secondary("Set up a schedule", &cx.action_href("schedule-save"))
-            }),
+            "No scans",
+            cx.allows("assessment.schedule.manage")
+                .then(|| ui::button_secondary("Add schedule", &cx.action_href("schedule-save"))),
         ),
     );
     Ok(html! {
@@ -82,15 +83,15 @@ pub(super) async fn detail(cx: &Cx, id: &str) -> Result<Page, PageError> {
         (ui::facts(&[
             ("Status", ui::status(&scan.state)),
             ("Checks", html! { (check_names(&scan.profiles)) }),
-            ("Started by", html! { (requester(&actors, &scan.requested_by)) }),
+            ("Trigger", html! { (requester(&actors, &scan.requested_by)) }),
             ("Requested", ui::time(scan.created_at)),
             ("Started", ui::time(scan.started_at)),
             ("Finished", ui::time(scan.completed_at)),
         ]))
         @if !scan.error_summary.is_empty() {
-            (ui::note(Tone::Bad, "The scan failed", html! {
+            (ui::note(Tone::Bad, "Scan failed", html! {
                 p { (sentence(&scan.error_summary)) }
-                p { "Earlier results are still shown. Try again in a few minutes." }
+                p { "Previous results remain active." }
             }))
         }
     };
@@ -100,7 +101,7 @@ pub(super) async fn detail(cx: &Cx, id: &str) -> Result<Page, PageError> {
         html! {}
     };
     Ok(Page::new(
-        "Scan results",
+        "Scan",
         html! {
             p { a href=(assessments::view_href(cx, "scans")) { "All scans" } }
             (ui::section("Scan", ui::live("scan-status", is_active(&scan), status)))
@@ -118,7 +119,7 @@ fn outcome(scan: &pb::AssessmentScan) -> Html {
         (count(scan.summary_vulnerabilities.into(), "vulnerability", "vulnerabilities")) ", "
         (count(scan.summary_updates.into(), "update", "updates"))
         @if scan.summary_coverage_gaps > 0 {
-            small { (count(scan.summary_coverage_gaps.into(), "package", "packages")) " not fully checked" }
+            small { (count(scan.summary_coverage_gaps.into(), "gap", "gaps")) }
         }
     }
 }
@@ -128,14 +129,14 @@ fn controls(cx: &Cx, scan: &pb::AssessmentScan) -> Html {
     html! {
         @if cx.allows("assessment.scan") {
             @if is_active(scan) { a href=(cx.action_href_with("scan-cancel", &target)) { "Cancel" } }
-            @else if is_retryable(scan) { a href=(cx.action_href_with("scan-retry", &target)) { "Try again" } }
+            @else if is_retryable(scan) { a href=(cx.action_href_with("scan-retry", &target)) { "Retry" } }
         }
     }
 }
 
 fn requester<'a>(actors: &'a Actors, requested_by: &'a str) -> &'a str {
     if requested_by.is_empty() {
-        "The schedule"
+        "Schedule"
     } else {
         actors.name(requested_by)
     }
@@ -195,10 +196,10 @@ impl Action for RequestScan {
             .iter()
             .map(|(value, _, _)| (*value).to_string())
             .collect();
-        Ok(Form::new("Scan packages", cx.page_href("assessments"))
-            .submit("Start scan")
+        Ok(Form::new("Run scan", cx.page_href("assessments"))
+            .submit("Run scan")
             .field(
-                Field::checks("checks", "What should it check?", check_choices())
+                Field::checks("checks", "Checks", check_choices())
                     .selected(all)
                     .required(),
             ))
@@ -220,17 +221,14 @@ impl Action for RequestScan {
             .await
             .map_err(|error| match error {
                 RpcError::FailedPrecondition(message) if message.contains("inventory") => {
-                    ActionError::field(
-                        "checks",
-                        "There's nothing to scan yet. Publish a release first.",
-                    )
+                    ActionError::field("checks", "No package inventory. Publish a release first.")
                 }
                 other => other.into(),
             })?;
         Ok(
-            Review::planned(response, "scan every package in this registry.")?
+            Review::planned(response, "scan packages in this registry.")?
                 .change(Change::add("Checks", check_names(&checks)))
-                .confirm("Start scan"),
+                .confirm("Run scan"),
         )
     }
 
@@ -266,18 +264,18 @@ impl Action for CancelScan {
 
     async fn form(&self, cx: &Cx, values: &Values) -> Result<Form, PageError> {
         let scan = load(cx, values.get("scan")).await?;
-        Ok(Form::new("Cancel this scan?", scan_href(cx, &scan.scan_id))
+        Ok(Form::new("Cancel scan", scan_href(cx, &scan.scan_id))
             .field(Field::hidden("scan", scan.scan_id))
             .submit("Cancel scan"))
     }
 
     async fn plan(&self, cx: &Cx, values: &Values, _key: &str) -> Result<Review, ActionError> {
         let scan = load(cx, values.get("scan")).await?;
-        let review = Review::direct("cancel this scan.").confirm("Cancel scan");
+        let review = Review::direct("cancel scan.").confirm("Cancel scan");
         Ok(if is_active(&scan) {
             review
         } else {
-            review.blocker("This scan has already finished.")
+            review.blocker("Scan already finished.")
         })
     }
 
@@ -319,22 +317,18 @@ impl Action for RetryScan {
 
     async fn form(&self, cx: &Cx, values: &Values) -> Result<Form, PageError> {
         let scan = load(cx, values.get("scan")).await?;
-        Ok(
-            Form::new("Try this scan again?", scan_href(cx, &scan.scan_id))
-                .field(Field::hidden("scan", scan.scan_id))
-                .submit("Try again"),
-        )
+        Ok(Form::new("Retry scan", scan_href(cx, &scan.scan_id))
+            .field(Field::hidden("scan", scan.scan_id))
+            .submit("Retry"))
     }
 
     async fn plan(&self, cx: &Cx, values: &Values, _key: &str) -> Result<Review, ActionError> {
         let scan = load(cx, values.get("scan")).await?;
-        let review = Review::direct("run this scan again.").confirm("Try again");
+        let review = Review::direct("retry scan.").confirm("Retry");
         Ok(if is_retryable(&scan) {
             review
         } else {
-            review.blocker(
-                "Only scans that failed or were cancelled can be repeated. Start a new scan instead.",
-            )
+            review.blocker("Only failed or cancelled scans can be retried.")
         })
     }
 

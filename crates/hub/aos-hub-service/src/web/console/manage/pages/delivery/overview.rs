@@ -1,5 +1,4 @@
-//! Every address of a registry or cache, and which ones clients are told to
-//! use.
+//! Delivery routes for a registry or binary cache.
 
 use aos_hub_api as pb;
 use aos_hub_ui::delivery_setup_access;
@@ -8,7 +7,7 @@ use maud::{Html, html};
 use super::super::Page;
 use super::super::placements::surface::{Topology, is_enabled};
 use super::describe::{
-    AUDIENCES, Audience, Health, audiences, health, labels, route_path, served, source,
+    AUDIENCES, Health, audience_label, audiences, health, labels, served, source,
 };
 use super::infra::Infrastructure;
 use super::{access, setups};
@@ -36,63 +35,45 @@ pub(super) async fn page(cx: &Cx) -> Result<Page, PageError> {
     let body = html! {
         (setups::section(cx, &topology).await)
         (ui::live("delivery-state", checking, html! {
-            (published(cx, &topology, &infrastructure))
-            (all_addresses(cx, &topology, &infrastructure))
+            (unhealthy_published(cx, &topology))
+            (routes_section(cx, &topology, &infrastructure))
         }))
         @if !topology.routes.is_empty() { (request_check(cx, &topology).await) }
         (missing_access(cx))
     };
     Ok(Page::new(cx.route.page.label, body)
-        .lead(format!(
-            "The addresses people and programs download {} from.",
-            topology.surface.slug
-        ))
         .action_if(
             manages,
-            ui::button("Set up an address", &cx.action_href("address-setup")),
+            ui::button("Add route", &cx.action_href("address-setup")),
+        )
+        .action_if(
+            manages,
+            ui::button_secondary("Manual route", &cx.action_href("address-add")),
         ))
 }
 
-/// Shows the published address for each kind of download.
-fn published(cx: &Cx, topology: &Topology, infrastructure: &Infrastructure) -> Html {
+/// Surfaces alerts when any published route is not ready.
+fn unhealthy_published(cx: &Cx, topology: &Topology) -> Html {
     if topology.routes.is_empty() {
         return html! {};
     }
-    // Containers have no published address: clients find them through the
-    // registry itself.
     let kinds: Vec<_> = audiences(topology.surface.is_cache, false).collect();
-    let main = kinds
-        .iter()
-        .find_map(|audience| published_route(topology, audience.key));
     let unhealthy: Vec<_> = kinds
         .iter()
         .filter_map(|audience| Some((audience, published_route(topology, audience.key)?)))
         .map(|(audience, route)| (audience, route, health(route)))
         .filter(|(_, _, health)| matches!(health.tone, Tone::Bad | Tone::Warn | Tone::Quiet))
         .collect();
-    let rows: Vec<_> = kinds
-        .iter()
-        .map(|audience| published_row(cx, topology, audience))
-        .collect();
-
     html! {
         @for (audience, route, health) in &unhealthy {
-            (ui::note(Tone::Bad, &format!("{} may fail to download", audience.label), html! {
+            (ui::note(Tone::Bad, &format!("{} route {}", audience.label, health.label.to_lowercase()), html! {
                 p {
-                    "Clients are told to use " code { (route.canonical_rendered_url) } ", which is " (health.label.to_lowercase()) ". This affects "
-                    (topology.surface.people()) ". "
+                    code { (route.canonical_rendered_url) } " is " (health.label.to_lowercase()) ". "
                     @if !health.error.is_empty() { (sentence(&health.error)) " " }
-                    a href=(address_href(cx, route)) { "Look into it" }
+                    a href=(address_href(cx, route)) { "Inspect route" }
                 }
             }))
         }
-        (ui::section(
-            "Published addresses",
-            html! {
-                (ui::table("Published addresses", &["For", "Address", "Status", ""], &rows, html! {}))
-                @if let Some(route) = main { (route_path(topology, infrastructure, route)) }
-            },
-        ))
     }
 }
 
@@ -104,39 +85,7 @@ fn published_route<'a>(topology: &'a Topology, audience: &str) -> Option<&'a pb:
         .and_then(|advertisement| topology.route(&advertisement.route_id))
 }
 
-fn published_row(cx: &Cx, topology: &Topology, audience: &Audience) -> Vec<Html> {
-    let route = published_route(topology, audience.key);
-    let able = topology.routes.iter().any(|route| {
-        is_enabled(route)
-            && served(
-                route
-                    .spec
-                    .as_ref()
-                    .and_then(|spec| spec.capabilities.as_ref()),
-            )
-            .contains(&audience.key)
-    });
-    let change = cx.action_href_with("address-publish", &[("audience", audience.key)]);
-    vec![
-        html! { (audience.label) small { (audience.about) } },
-        html! {
-            @match route {
-                Some(route) => (ui::copyable(&route.canonical_rendered_url)),
-                None => span.dim { "Not published" },
-            }
-        },
-        html! { @if let Some(route) = route { (health_cell(&health(route))) } },
-        html! {
-            @if cx.allows("route.manage") && able {
-                a href=(change) aria-label=(format!("Change the address for {}", audience.label.to_lowercase())) {
-                    @if route.is_some() { "Change" } @else { "Choose" }
-                }
-            }
-        },
-    ]
-}
-
-/// Links to the page of one address.
+/// Links to one route's detail page.
 pub(super) fn address_href(cx: &Cx, route: &pb::Route) -> String {
     crate::web::console::manage::cx::with_query(
         &cx.page_href("delivery"),
@@ -144,7 +93,7 @@ pub(super) fn address_href(cx: &Cx, route: &pb::Route) -> String {
     )
 }
 
-/// Renders an address's health with the reported problem.
+/// Renders a route's status badge and any error detail.
 pub(super) fn health_cell(health: &Health) -> Html {
     html! {
         (ui::badge(health.tone, health.label))
@@ -152,8 +101,20 @@ pub(super) fn health_cell(health: &Health) -> Html {
     }
 }
 
-fn all_addresses(cx: &Cx, topology: &Topology, infrastructure: &Infrastructure) -> Html {
+/// Renders the unified Routes table with Published-for badges.
+fn routes_section(cx: &Cx, topology: &Topology, infrastructure: &Infrastructure) -> Html {
     let manages = cx.allows("route.manage");
+    let has_publishable = topology.routes.iter().any(|route| {
+        is_enabled(route)
+            && !served(
+                route
+                    .spec
+                    .as_ref()
+                    .and_then(|spec| spec.capabilities.as_ref()),
+            )
+            .iter()
+            .all(|key| *key == "oci")
+    });
     let rows: Vec<_> = topology
         .routes
         .iter()
@@ -166,41 +127,43 @@ fn all_addresses(cx: &Cx, topology: &Topology, infrastructure: &Infrastructure) 
                     small { (source(route)) }
                 },
                 health_cell(&health(route)),
+                html! { (labels(&served(spec.and_then(|spec| spec.capabilities.as_ref())))) },
                 html! {
-                    (labels(&served(spec.and_then(|spec| spec.capabilities.as_ref()))))
-                    @if !published.is_empty() { small { "Published for " (labels(&published).to_lowercase()) } }
+                    @if published.is_empty() {
+                        span.dim { "None" }
+                    } @else {
+                        @for audience in &published {
+                            (ui::badge(Tone::Good, audience_label(audience))) " "
+                        }
+                    }
                 },
-                html! { (access::describe(spec.and_then(|spec| spec.access_policy.as_ref()), Some(infrastructure))) },
+                html! {
+                    (access::describe(
+                        spec.and_then(|spec| spec.access_policy.as_ref()),
+                        Some(infrastructure),
+                        topology.surface.public,
+                    ))
+                },
             ]
         })
         .collect();
-    let working = topology
-        .routes
-        .iter()
-        .filter(|route| health(route).tone == Tone::Good)
-        .count();
-    let about = if rows.is_empty() {
-        String::new()
-    } else {
-        format!("{working} of {} working.", rows.len())
-    };
     let empty = ui::empty(
-        "People can't download from an address of your own yet",
-        manages.then(|| ui::button("Set up an address", &cx.action_href("address-setup"))),
+        "No routes",
+        manages.then(|| ui::button("Add route", &cx.action_href("address-setup"))),
     );
     ui::section_with(
-        "All addresses",
+        "Routes",
         html! {
-            @if manages {
-                (ui::button_secondary("Add one by hand", &cx.action_href("address-add")))
+            @if manages && has_publishable {
+                (ui::button_secondary("Publish route", &cx.action_href("address-publish")))
             }
         },
         ui::filterable(
-            "addresses",
+            "routes",
             rows.len(),
             ui::table(
-                "Addresses",
-                &["Address", "Status", "Serves", "Who can download"],
+                "Routes",
+                &["Route", "Status", "Serves", "Published for", "Access"],
                 &rows,
                 empty,
             ),
@@ -208,35 +171,35 @@ fn all_addresses(cx: &Cx, topology: &Topology, infrastructure: &Infrastructure) 
     )
 }
 
-/// Explains which address would answer a request, without sending it.
+/// Collapsed diagnostic lookup for matching a URL to a route.
 async fn request_check(cx: &Cx, topology: &Topology) -> Html {
     let wanted = cx.query.get("check");
     let kind = cx.query.get("for");
     let kinds = AUDIENCES
         .iter()
         .filter(|audience| !topology.surface.is_cache || !matches!(audience.key, "git" | "oci"));
-    ui::section(
-        "Check a download link",
-        html! {
+    html! {
+        details.panel open[!wanted.is_empty()] {
+            summary { "Check route" }
             form.action-form method="get" {
                 div.field {
-                    label.field-label for="check" { "Link" }
+                    label.field-label for="check" { "URL" }
                     input.input id="check" name="check" type="url" value=(wanted) placeholder="https://…" required autocomplete="off" spellcheck="false";
                 }
                 div.field {
-                    label.field-label for="check-for" { "What is it for?" }
+                    label.field-label for="check-for" { "Audience" }
                     select.input id="check-for" name="for" {
                         @for audience in kinds { option value=(audience.key) selected[audience.key == kind] { (audience.label) } }
                     }
                 }
-                button.button.secondary type="submit" { "Check link" }
+                button.button.secondary type="submit" { "Check route" }
             }
             @if !wanted.is_empty() { (check_result(cx, topology, wanted, kind).await) }
-        },
-    )
+        }
+    }
 }
 
-async fn check_result(cx: &Cx, topology: &Topology, link: &str, kind: &str) -> Html {
+async fn check_result(cx: &Cx, topology: &Topology, url: &str, kind: &str) -> Html {
     let kind = if kind.is_empty() { "nix_cache" } else { kind };
     let result = cx
         .svc
@@ -244,7 +207,7 @@ async fn check_result(cx: &Cx, topology: &Topology, link: &str, kind: &str) -> H
             cx.auth(),
             pb::ExplainSurfaceRequestRequest {
                 surface: Some(topology.surface.reference()),
-                url: link.to_string(),
+                url: url.to_string(),
                 machine_path: String::new(),
                 access_class: kind.to_string(),
             },
@@ -256,11 +219,11 @@ async fn check_result(cx: &Cx, topology: &Topology, link: &str, kind: &str) -> H
             let selected = topology.route(&answer.selected_route_id);
             html! {
                 @match selected {
-                    Some(route) => (ui::note(Tone::Good, "An address handles this link", html! {
-                        p { a href=(address_href(cx, route)) { (route.canonical_rendered_url) } ". " (source(route)) "." }
+                    Some(route) => (ui::note(Tone::Good, "Matched route", html! {
+                        p { a href=(address_href(cx, route)) { (route.canonical_rendered_url) } " · " (source(route)) }
                     })),
-                    None => (ui::note(Tone::Bad, "No address handles this link", html! {
-                        (rejections(topology, link))
+                    None => (ui::note(Tone::Bad, "No matching route", html! {
+                        (rejections(topology, url))
                     })),
                 }
                 (decisions(&answer.decisions, &answer.rejection_reasons))
@@ -269,9 +232,9 @@ async fn check_result(cx: &Cx, topology: &Topology, link: &str, kind: &str) -> H
     }
 }
 
-/// Says why each address on the same hostname doesn't match a link.
-fn rejections(topology: &Topology, link: &str) -> Html {
-    let host = super::describe::host_of(link);
+/// Explains why routes on the same hostname did not match.
+fn rejections(topology: &Topology, url: &str) -> Html {
+    let host = super::describe::host_of(url);
     let candidates: Vec<_> = topology
         .routes
         .iter()
@@ -279,20 +242,19 @@ fn rejections(topology: &Topology, link: &str) -> Html {
         .collect();
     html! {
         @if candidates.is_empty() {
-            p { "None of the addresses above use the hostname " code { (host) } ". Check the link for typing mistakes." }
+            p { "No route uses hostname " code { (host) } "." }
         } @else {
             ul { @for route in candidates {
                 li {
-                    code { (route.canonical_rendered_url) } " is " (health(route).label.to_lowercase())
-                    ", and serves " (labels(&served(route.spec.as_ref().and_then(|spec| spec.capabilities.as_ref()))).to_lowercase()) "."
+                    code { (route.canonical_rendered_url) } " — " (health(route).label)
+                    ", serves " (labels(&served(route.spec.as_ref().and_then(|spec| spec.capabilities.as_ref())))) "."
                 }
             } }
-            p { "The link has to start with one of these addresses, and the address has to work and serve what you're after." }
         }
     }
 }
 
-/// Lists the service's own reasoning for people who need every detail.
+/// Lists service routing decisions inside a technical disclosure.
 pub(super) fn decisions(decisions: &[String], rejections: &[String]) -> Html {
     html! {
         @if !decisions.is_empty() || !rejections.is_empty() {
@@ -304,7 +266,7 @@ pub(super) fn decisions(decisions: &[String], rejections: &[String]) -> Html {
     }
 }
 
-/// Shows a failed lookup in place, keeping the rest of the page.
+/// Renders a failed lookup inline without replacing the page.
 pub(super) fn explain_problem(problem: &Problem) -> Html {
     ui::note(
         Tone::Bad,
@@ -313,16 +275,16 @@ pub(super) fn explain_problem(problem: &Problem) -> Html {
     )
 }
 
-/// Says which access is missing before someone looks for a hidden option.
+/// Notes missing permissions that restrict route creation options.
 fn missing_access(cx: &Cx) -> Html {
     let access = delivery_setup_access(cx.permissions());
     html! {
         @if cx.allows("route.manage") && !access.can_start() {
             p.dim {
-                "You can set up addresses on this Hub. To use a CDN or storage provider, you also need permission to manage gateways and to view storage bindings and endpoints. A new hostname also needs permission to manage endpoints and domains, and to view networks."
+                "Provider routes require gateway.manage, binding.read, and endpoint.read. New hostnames also require endpoint.manage, domain.manage, and network_policy.read."
             }
         } @else if !cx.allows("route.manage") {
-            p.dim { "You can look but not change anything here. Setting up addresses needs permission to manage routes." }
+            p.dim { "Read-only. Requires route.manage to change routes." }
         }
     }
 }

@@ -38,13 +38,14 @@ pub(super) async fn page(cx: &Cx) -> Result<Page, PageError> {
         (ui::section("Stored objects", html! {
             (search_form(query))
             (results(cx, query, &found))
+            p.dim { "Index refreshes every 15 minutes; Nix can fetch immediately once .nar and .narinfo upload." }
         }))
-        @if let Some(uploader) = &uploader { (uploader.panel) }
-        (ui::note(Tone::Quiet, "Objects can't be edited or deleted one at a time", html! {
-            p { "A stored build never changes, and others may depend on it. To remove what nobody needs, decide "
-                a href=(cx.page_href("retention")) { "what to keep" } ", then "
-                a href=(cx.page_href("gc")) { "clean up the rest" } "." }
-        }))
+        @if let Some(uploader) = &uploader {
+            details {
+                summary { "Upload objects" }
+                (uploader.panel)
+            }
+        }
     };
     let page = Page::new("Objects", body);
     Ok(match uploader {
@@ -89,14 +90,11 @@ fn results(cx: &Cx, query: &str, found: &pb::SearchCacheResponse) -> Html {
         .collect();
 
     let empty = if query.is_empty() {
-        ui::empty(
-            "Nothing is stored yet",
-            Some(ui::button_secondary("See how to push", &cx.route.base_path)),
-        )
+        ui::empty("No objects", None)
     } else {
         ui::empty(
-            "No object matches",
-            Some(ui::button_secondary("Show all objects", &cx.here_with(&[]))),
+            "No matching objects",
+            Some(ui::button_secondary("Clear filter", &cx.here_with(&[]))),
         )
     };
 
@@ -104,7 +102,7 @@ fn results(cx: &Cx, query: &str, found: &pb::SearchCacheResponse) -> Html {
     let first = paging.then(|| link(cx, query, ""));
     let next = (!found.next_page_token.is_empty()).then(|| link(cx, query, &found.next_page_token));
     html! {
-        (ui::table("Stored objects", &["Object", "Download size", "Needs", "Added"], &rows, empty))
+        (ui::table("Stored objects", &["Object", "Size", "References", "Added"], &rows, empty))
         (ui::pager(first.as_deref(), next.as_deref()))
     }
 }
@@ -120,7 +118,7 @@ fn link(cx: &Cx, query: &str, page: &str) -> String {
 async fn details(cx: &Cx, selected: &str) -> Result<Page, PageError> {
     let hash = search_text(selected);
     let Some(object) = find_object(cx, &hash).await? else {
-        return Ok(missing(cx, selected));
+        return Ok(missing(cx));
     };
 
     let slug = cx.cache_slug()?.to_string();
@@ -139,7 +137,7 @@ async fn details(cx: &Cx, selected: &str) -> Result<Page, PageError> {
 
     let pin = html! {
         @if cx.allows("cache.retention.manage") {
-            (ui::button_secondary("Pin it", &cx.action_href_with("pin-add", &[("object", &hash)])))
+            (ui::button_secondary("Pin object", &cx.action_href_with("pin-add", &[("object", &hash)])))
         }
     };
     let body = html! {
@@ -149,21 +147,21 @@ async fn details(cx: &Cx, selected: &str) -> Result<Page, PageError> {
             ("Unpacked size", html! { (bytes(object.nar_size)) }),
             ("Compression", html! { (super::settings::compression_label(&object.compression)) }),
             ("Added", ui::time(object.uploaded_at)),
-            ("Signed", html! { @if object.signature.is_empty() { (ui::badge(Tone::Warn, "Not signed")) } @else { (ui::badge(Tone::Good, "Signed")) } }),
+            ("Signature", html! { @if object.signature.is_empty() { (ui::badge(Tone::Warn, "Unsigned")) } @else { (ui::badge(Tone::Good, "Signed")) } }),
         ])))
-        (ui::section_with("Why it's kept", pin,
+        (ui::section_with("Retention", pin,
             kept(cx, &retention, &pins, connected)))
-        (ui::section("What it needs", needs(cx, &object, &closure)))
+        (ui::section("References", needs(cx, &object, &closure)))
         (technical(&object))
     };
     Ok(Page::new(display_name(&object).to_string(), body)
         .action(ui::button_secondary("All objects", &cx.here_with(&[]))))
 }
 
-fn missing(cx: &Cx, selected: &str) -> Page {
+fn missing(cx: &Cx) -> Page {
     let body = ui::empty(
-        "This cache doesn't hold that object",
-        Some(ui::button_secondary("Show all objects", &cx.here_with(&[]))),
+        "Object not found",
+        Some(ui::button_secondary("All objects", &cx.here_with(&[]))),
     );
     Page::new("Object not found", body)
 }
@@ -193,10 +191,10 @@ fn kept(
 ) -> Html {
     if retention.reasons.is_empty() {
         return html! {
-            p { "No keep rule or pin names this object directly. It stays only while another kept object needs it; otherwise the next cleanup may remove it." }
+            p { "Not directly retained. Stays only while referenced by another retained object." }
             @if connected == 0 {
-                p { "No registry is connected, so no release protects anything here. "
-                    a href=(cx.action_href("cache-connect")) { "Connect a registry" } "." }
+                p { "No connected registries. "
+                    a href=(cx.action_href("cache-connect")) { "Connect registry" } }
             }
         };
     }
@@ -208,7 +206,7 @@ fn kept(
     html! {
         ul { @for sentence in &sentences { li { (sentence) } } }
         @for pin in pins {
-            p { "Pin note: " q { (pin.reason) }
+            p { "Pin: " q { (pin.reason) }
                 @if let Some(lease) = &pin.current_lease { " · expires " (ui::time(lease.expires_at)) }
                 " · " a href=(cx.page_href("retention")) { "Manage pins" } }
         }
@@ -235,25 +233,25 @@ fn needs(cx: &Cx, object: &pb::CacheObject, closure: &pb::CacheClosureResponse) 
         .map(|node| {
             vec![
                 html! { @if node.present { (object_link(cx, &node.store_hash, &node.store_name)) } @else { code { (node.store_hash) } } },
-                html! { @if direct(&node.store_hash) { "Directly" } @else { "Through another object" } },
-                html! { @if node.present { (bytes(node.file_size)) } @else { (ui::badge(Tone::Warn, "Not in this cache")) } },
+                html! { @if direct(&node.store_hash) { "Direct" } @else { "Transitive" } },
+                html! { @if node.present { (bytes(node.file_size)) } @else { (ui::badge(Tone::Warn, "Missing")) } },
             ]
         })
         .collect();
 
     html! {
-        p { (count(others.len() as u64, "other object")) ", " strong { (bytes(closure.total_size)) } " in total with this one." }
+        p { (count(others.len() as u64, "reference")) " · " strong { (bytes(closure.total_size)) } " closure total" }
         @if absent > 0 {
-            (ui::note(Tone::Warn, "Some of these aren't stored here", html! {
-                p { (count(absent as u64, "object")) " must come from another cache, or the machine builds them from source." }
+            (ui::note(Tone::Warn, "Missing references", html! {
+                p { (count(absent as u64, "object")) " absent; clients fetch elsewhere or build from source." }
             }))
         }
         (ui::filterable("objects", rows.len(), ui::table(
-            "Objects it needs", &["Object", "Needed", "Download size"], &rows,
-            html! { p.dim { "It doesn't need anything else." } },
+            "References", &["Object", "Link", "Size"], &rows,
+            html! { p.dim { "No references." } },
         )))
         @if others.len() > CLOSURE_ROWS {
-            p.dim { "Showing the first " (CLOSURE_ROWS) " of " (others.len()) ". Open an object to follow its own list." }
+            p.dim { "Showing first " (CLOSURE_ROWS) " of " (others.len()) "." }
         }
     }
 }
@@ -261,17 +259,17 @@ fn needs(cx: &Cx, object: &pb::CacheObject, closure: &pb::CacheClosureResponse) 
 fn technical(object: &pb::CacheObject) -> Html {
     let text = |value: &str| {
         let value = value.to_string();
-        html! { @if value.is_empty() { span.dim { "Not recorded" } } @else { code { (value) } } }
+        html! { @if value.is_empty() { span.dim { "None" } } @else { code { (value) } } }
     };
     html! {
         details.technical {
             summary { "Technical details" }
             (ui::facts(&[
                 ("Store hash", ui::hash(&object.store_hash)),
-                ("Archive hash", ui::hash(&object.nar_hash)),
+                ("NAR hash", ui::hash(&object.nar_hash)),
                 ("File hash", ui::hash(&object.file_hash)),
-                ("File address", text(&object.nar_url)),
-                ("Built by", text(&object.deriver)),
+                ("NAR URL", text(&object.nar_url)),
+                ("Deriver", text(&object.deriver)),
                 ("Content address", text(&object.content_address)),
                 ("Signature", text(&object.signature)),
             ]))

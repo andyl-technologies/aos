@@ -225,8 +225,9 @@ pub fn open_private_dir(path: &Path, policy: CustodyPolicy) -> Result<OwnedFd, F
                         return Err(io_err("creating private directory component", error));
                     }
                 }
-                let fd = openat(&current, *segment, dir_flags, Mode::empty())
-                    .map_err(|error| io_err("opening created private directory component", error))?;
+                let fd = openat(&current, *segment, dir_flags, Mode::empty()).map_err(|error| {
+                    io_err("opening created private directory component", error)
+                })?;
                 fsync(&current)
                     .map_err(|error| io_err("syncing parent directory after creation", error))?;
                 fd
@@ -243,7 +244,8 @@ pub fn open_private_dir(path: &Path, policy: CustodyPolicy) -> Result<OwnedFd, F
 
     inspect_or_enforce_leaf(&current, path, euid, policy)?;
     if created_leaf {
-        fsync(&current).map_err(|error| io_err("syncing newly created private directory", error))?;
+        fsync(&current)
+            .map_err(|error| io_err("syncing newly created private directory", error))?;
     }
 
     Ok(current)
@@ -299,14 +301,19 @@ pub fn verify_private_regular(
     fd: &impl AsFd,
     require_single_link: bool,
 ) -> Result<Metadata, FsError> {
-    let cloned = fd.as_fd().try_clone_to_owned().map_err(|source| FsError::Io {
-        operation: "duplicating file descriptor for metadata inspection",
-        source,
-    })?;
-    let metadata = File::from(cloned).metadata().map_err(|source| FsError::Io {
-        operation: "statting opened file descriptor",
-        source,
-    })?;
+    let cloned = fd
+        .as_fd()
+        .try_clone_to_owned()
+        .map_err(|source| FsError::Io {
+            operation: "duplicating file descriptor for metadata inspection",
+            source,
+        })?;
+    let metadata = File::from(cloned)
+        .metadata()
+        .map_err(|source| FsError::Io {
+            operation: "statting opened file descriptor",
+            source,
+        })?;
     verify_private_regular_metadata(&metadata, "<fd>", require_single_link)?;
     Ok(metadata)
 }
@@ -509,11 +516,12 @@ mod tests {
     fn open_private_dir_rejects_dotdot_and_relative_when_required() {
         let dir = TempDir::new().unwrap();
         let traversal = dir.path().join("child/../leaf");
-        let err = open_private_dir(&traversal, CustodyPolicy::system_or_user_private()).unwrap_err();
+        let err =
+            open_private_dir(&traversal, CustodyPolicy::system_or_user_private()).unwrap_err();
         assert!(matches!(err, FsError::UnsafeCustody { .. }));
 
-        let err = open_private_dir(Path::new("relative/dir"), CustodyPolicy::user_private())
-            .unwrap_err();
+        let err =
+            open_private_dir(Path::new("relative/dir"), CustodyPolicy::user_private()).unwrap_err();
         assert!(matches!(err, FsError::UnsafeCustody { .. }));
     }
 
@@ -553,8 +561,8 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let leaf = dir.path().join("nested/private");
 
-        let fd = open_private_dir(&leaf, CustodyPolicy::user_private().create_missing(true))
-            .unwrap();
+        let fd =
+            open_private_dir(&leaf, CustodyPolicy::user_private().create_missing(true)).unwrap();
         let stat = fstat(&fd).unwrap();
         assert_eq!(stat.st_mode & 0o7777, 0o700);
         assert_eq!(
@@ -573,8 +581,8 @@ mod tests {
         let err = open_private_dir(&leaf, CustodyPolicy::user_private()).unwrap_err();
         assert!(matches!(err, FsError::UnsafeCustody { .. }));
 
-        let fd = open_private_dir(&leaf, CustodyPolicy::user_private().enforce_leaf_mode(true))
-            .unwrap();
+        let fd =
+            open_private_dir(&leaf, CustodyPolicy::user_private().enforce_leaf_mode(true)).unwrap();
         assert_eq!(fstat(&fd).unwrap().st_mode & 0o7777, 0o700);
     }
 

@@ -37,32 +37,22 @@ pub(super) async fn page(cx: &Cx) -> Result<Page, PageError> {
         .iter()
         .map(|commit| commit_row(cx, commit, &current))
         .collect();
-    let configure = cx.allows("registry.configure");
     Ok(Page::new(
         "Configuration history",
         html! {
             (comparison_form(cx, &response.commits, &current))
-            (ui::table("Versions", &["Version", "Author", "When", "Compare"], &rows, ui::empty(
-                "No configuration yet",
+            (ui::table("Versions", &["Commit", "Author", "Date", "Diff"], &rows, ui::empty(
+                "No configuration commits",
                 None,
             )))
             (ui::pager(first.as_deref(), next.as_deref()))
-            @if !rows.is_empty() {
-                (ui::note(Tone::Quiet, "Going back to an earlier version", html! {
-                    p { "Signed history is never rewritten. To undo a change, compare the versions, then make the opposite change. It becomes a new version on top."
-                        @if configure {
-                            " Start with " a href=(cx.action_href("details")) { "registry details" } " or " a href=(cx.page_href("caches")) { "binary caches" } "."
-                        }
-                    }
-                }))
-            }
         },
     ))
 }
 
 fn commit_row(cx: &Cx, commit: &pb::GitCommit, current: &str) -> Vec<Html> {
     let mut lines = commit.message.trim().lines();
-    let title = lines.next().unwrap_or("No description").to_string();
+    let title = lines.next().unwrap_or("No message").to_string();
     let details = lines.collect::<Vec<_>>().join("\n");
     let parent = commit.parents.first().map_or("", String::as_str);
     vec![
@@ -77,7 +67,7 @@ fn commit_row(cx: &Cx, commit: &pb::GitCommit, current: &str) -> Vec<Html> {
         html! { (commit.author) },
         html! { (ui::time(commit.when)) },
         html! {
-            a href=(cx.here_with(&[("from", parent), ("to", &commit.oid)])) { "What changed" span.sr-only { " in " (short(&commit.oid)) } }
+            a href=(cx.here_with(&[("from", parent), ("to", &commit.oid)])) { "Diff" }
             @if !commit.change_id.is_empty() && cx.allows("audit.read") {
                 small { a href=(super::changes::change_href(cx, &commit.change_id)) { "Change request" } }
             }
@@ -106,10 +96,10 @@ fn comparison_form(cx: &Cx, commits: &[pb::GitCommit], current: &str) -> Html {
     let previous = commits.get(1).map_or("", |commit| commit.oid.as_str());
     html! {
         details.technical {
-            summary { "Compare any two versions" }
+            summary { "Compare commits" }
             form.action-form method="get" action=(cx.here_with(&[])) {
-                (selector("from", "Earlier version", previous))
-                (selector("to", "Later version", current))
+                (selector("from", "From", previous))
+                (selector("to", "To", current))
                 div.form-actions { button.button.secondary type="submit" { "Compare" } }
             }
         }
@@ -133,25 +123,24 @@ async fn comparison(cx: &Cx) -> Result<Page, PageError> {
     let version = |oid: &str, missing: &'static str| {
         html! { @if oid.is_empty() { (missing) } @else { (ui::hash(oid)) } }
     };
-    Ok(Page::new("What changed", html! {
-        p { a href=(cx.here_with(&[])) { "All versions" } }
-        (ui::facts(&[
-            ("Before", version(from, "Nothing, this was the first version")),
-            ("After", version(to, "The live version")),
-        ]))
-        @if response.diff.trim().is_empty() {
-            (ui::empty(
-                "The settings are the same",
-                None,
-            ))
-        } @else {
-            p.dim { "Lines that start with + were added, and lines that start with - were removed." }
-            (diff(&response.diff))
-        }
-    })
+    Ok(Page::new(
+        "Configuration diff",
+        html! {
+            p { a href=(cx.here_with(&[])) { "All commits" } }
+            (ui::facts(&[
+                ("From", version(from, "Initial")),
+                ("To", version(to, "Live")),
+            ]))
+            @if response.diff.trim().is_empty() {
+                (ui::empty("No differences", None))
+            } @else {
+                (diff(&response.diff))
+            }
+        },
+    )
     .action_if(
         !from.is_empty() && !to.is_empty(),
-        ui::button_secondary("Swap versions", &cx.here_with(&[("from", to), ("to", from)])),
+        ui::button_secondary("Swap", &cx.here_with(&[("from", to), ("to", from)])),
     ))
 }
 

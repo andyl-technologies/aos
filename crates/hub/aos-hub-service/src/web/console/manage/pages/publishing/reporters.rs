@@ -19,8 +19,7 @@ use crate::web::console::manage::problem::{ActionError, PageError, sentence};
 use crate::web::console::manage::ui::{self, Tone};
 use crate::web::console::manage::values::Values;
 
-const DEPLOYMENT_ADVICE: &str =
-    "Use letters, numbers, periods, hyphens, and underscores, up to 128 characters.";
+const DEPLOYMENT_ADVICE: &str = "1–128 chars: letters, numbers, ., -, _.";
 
 /// Shows the reporter form and the lookup for a deployment's latest report.
 pub(super) async fn view(cx: &Cx) -> Result<Html, PageError> {
@@ -33,7 +32,7 @@ pub(super) async fn view(cx: &Cx) -> Result<Html, PageError> {
     Ok(html! {
         (ui::section_with(
             "Deployment reporters",
-            html! { @if cx.allows("registry.configure") { (ui::button_secondary("Set a reporter", &cx.action_href("reporter-set"))) } },
+            html! { @if cx.allows("registry.configure") { (ui::button_secondary("Set reporter", &cx.action_href("reporter-set"))) } },
             html! { @if let Some(reporter) = reporter { (reporter_facts(cx, deployment, reporter.as_ref())) } },
         ))
         (ui::section("Latest report", html! {
@@ -41,7 +40,7 @@ pub(super) async fn view(cx: &Cx) -> Result<Html, PageError> {
                 (lookup_form(cx).await?)
                 @if !deployment.is_empty() && !cx.query.get("package").is_empty() { (report(cx, deployment).await?) }
             } @else {
-                p.dim { "Reading reports needs access to the audit log. Ask an administrator." }
+                p.dim { "Requires audit.read permission." }
             }
         }))
     })
@@ -53,16 +52,16 @@ fn reporter_facts(
     reporter: Option<&AbilityDeploymentReporterRecord>,
 ) -> Html {
     let Some(reporter) = reporter else {
-        return html! { p { "No reporter has been set for " strong { (deployment) } "." } };
+        return html! { p.dim { "No reporter configured for " strong { (deployment) } "." } };
     };
     html! {
         (ui::facts(&[
             ("Deployment", html! { (deployment) }),
             ("Reporter", html! { (reporter.principal_ref) }),
-            ("Status", if reporter.active { ui::badge(Tone::Good, "Allowed") } else { ui::badge(Tone::Quiet, "Turned off") }),
-            ("Reports received", html! { (reporter.current_sequence) }),
+            ("Status", if reporter.active { ui::badge(Tone::Good, "Active") } else { ui::badge(Tone::Quiet, "Disabled") }),
+            ("Reports", html! { (reporter.current_sequence) }),
         ]))
-        p { a href=(cx.action_href_with("reporter-set", &[("deployment", deployment)])) { "Change this reporter" } }
+        p { a href=(cx.action_href_with("reporter-set", &[("deployment", deployment)])) { "Edit reporter" } }
     }
 }
 
@@ -86,7 +85,7 @@ async fn lookup_form(cx: &Cx) -> Result<Html, PageError> {
             "x86_64-linux",
             cx.query.get("platform"),
         ),
-        ("commit", "Registry version", "", commit.as_str()),
+        ("commit", "Commit", "", commit.as_str()),
     ];
     Ok(html! {
         form.action-form method="get" {
@@ -97,7 +96,7 @@ async fn lookup_form(cx: &Cx) -> Result<Html, PageError> {
                     input.input id=(format!("lookup-{name}")) name=(name) value=(value) placeholder=(placeholder) required;
                 }
             }
-            div.form-actions { button.button.secondary type="submit" { "Look up report" } }
+            div.form-actions { button.button.secondary type="submit" { "Look up" } }
         }
     })
 }
@@ -120,12 +119,12 @@ async fn report(cx: &Cx, deployment: &str) -> Result<Html, PageError> {
     let report = match result {
         Ok(report) => report,
         Err(RpcError::NotFound(_)) => {
-            return Ok(ui::empty("No current report", None));
+            return Ok(ui::empty("No report", None));
         }
         Err(RpcError::InvalidArgument(message)) => {
             return Ok(ui::note(
                 Tone::Bad,
-                "Check what you entered",
+                "Invalid query",
                 html! { p { (sentence(&message)) } },
             ));
         }
@@ -133,9 +132,9 @@ async fn report(cx: &Cx, deployment: &str) -> Result<Html, PageError> {
     };
     Ok(html! {
         (ui::facts(&[
-            ("Reported by", html! { (report.authority) }),
+            ("Authority", html! { (report.authority) }),
             ("Received", ui::time(report.received_at)),
-            ("Valid until", ui::time(report.expires_at)),
+            ("Expires", ui::time(report.expires_at)),
         ]))
         pre tabindex="0" { code { (pretty(&report.canonical_json)) } }
     })
@@ -208,53 +207,49 @@ impl Action for SetReporter {
             },
         );
         let kinds = vec![
-            Choice::new("service_account", "A service account")
-                .about("Best for automation. It keeps working when someone leaves."),
-            Choice::new("user", "A person").about("Useful while trying things out."),
+            Choice::new("service_account", "Service account")
+                .about("Recommended for CI; survives member offboarding."),
+            Choice::new("user", "Member"),
         ];
-        Ok(Form::new(
-            "Set a deployment reporter",
-            assessments::view_href(cx, "deployments"),
+        Ok(
+            Form::new("Set reporter", assessments::view_href(cx, "deployments"))
+                .field(
+                    Field::text("deployment", "Deployment")
+                        .placeholder("production")
+                        .hint(DEPLOYMENT_ADVICE)
+                        .value(deployment)
+                        .required(),
+                )
+                .field(Field::switch("enabled", "Enabled").on(enabled))
+                .field(
+                    Field::cards("kind", "Account type", kinds)
+                        .value(&kind)
+                        .required()
+                        .when("enabled", &["on"]),
+                )
+                .field(
+                    Field::combobox("account", "Service account")
+                        .placeholder("org/account")
+                        .value(if kind == "service_account" {
+                            reference.clone()
+                        } else {
+                            String::new()
+                        })
+                        .required()
+                        .when("kind", &["service_account"]),
+                )
+                .field(
+                    Field::combobox("person", "Member")
+                        .placeholder("user@example.com")
+                        .value(if kind == "user" {
+                            reference
+                        } else {
+                            String::new()
+                        })
+                        .required()
+                        .when("kind", &["user"]),
+                ),
         )
-        .field(
-            Field::text("deployment", "Deployment")
-                .hint("The name the reporting tool uses, such as production or lab-3.")
-                .value(deployment)
-                .required(),
-        )
-        .field(
-            Field::switch("enabled", "Accept reports for this deployment")
-                .hint("Turn it off to stop trusting the current reporter.")
-                .on(enabled),
-        )
-        .field(
-            Field::cards("kind", "Who reports?", kinds)
-                .value(&kind)
-                .required()
-                .when("enabled", &["on"]),
-        )
-        .field(
-            Field::combobox("account", "Service account")
-                .hint("Start typing to see accounts in this organization.")
-                .value(if kind == "service_account" {
-                    reference.clone()
-                } else {
-                    String::new()
-                })
-                .required()
-                .when("kind", &["service_account"]),
-        )
-        .field(
-            Field::combobox("person", "Person")
-                .hint("The email address they sign in with.")
-                .value(if kind == "user" {
-                    reference
-                } else {
-                    String::new()
-                })
-                .required()
-                .when("kind", &["user"]),
-        ))
     }
 
     async fn suggest(
@@ -296,10 +291,7 @@ impl Action for SetReporter {
             && !values.get("account").is_empty()
             && !values.get("account").contains('/')
         {
-            errors.insert(
-                "account".into(),
-                "Include the organization, like acme/deploy-bot.".into(),
-            );
+            errors.insert("account".into(), "Use <org>/<account> format.".into());
         }
         Ok(errors)
     }
@@ -321,10 +313,7 @@ impl Action for SetReporter {
         } else {
             // The service turns off exactly the reporter that is enrolled.
             let reporter = current.as_ref().filter(|it| it.active).ok_or_else(|| {
-                ActionError::field(
-                    "enabled",
-                    "This deployment has no reporter, so there's nothing to turn off.",
-                )
+                ActionError::field("enabled", "No active reporter for this deployment.")
             })?;
             (
                 reporter.principal_kind.clone(),
@@ -336,10 +325,7 @@ impl Action for SetReporter {
                 && reporter.principal_kind == kind
                 && reporter.principal_ref == reference
         }) {
-            return Err(ActionError::field(
-                "deployment",
-                "This is already how it's set up. Change something to continue.",
-            ));
+            return Err(ActionError::field("deployment", "No changes."));
         }
 
         let response = cx
@@ -361,18 +347,18 @@ impl Action for SetReporter {
             .await?;
         let before = current
             .filter(|reporter| reporter.active)
-            .map_or_else(|| "Nobody".to_string(), |reporter| reporter.principal_ref);
+            .map_or_else(|| "None".to_string(), |reporter| reporter.principal_ref);
         let after = if enabled {
             reference
         } else {
-            "Nobody".to_string()
+            "None".to_string()
         };
         let mut review = Review::planned(
             response,
-            format!("change who reports for the deployment “{deployment}”."),
+            format!("update reporter for deployment \"{deployment}\"."),
         )?
         .changes([Change::update("Reporter", before, after)])
-        .consequence("The deployment's last report is discarded. Package pages show live state again after the next report.")
+        .consequence("Clears last report until next submission.")
         .confirm("Save reporter");
         review.warnings.clear();
         Ok(review)

@@ -1,6 +1,7 @@
-//! Turns gateways on and off.
+//! Enables and disables gateways.
 
 use aos_hub_api as pb;
+use maud::html;
 
 use super::super::estate::{Estate, Kind, detail_href};
 use super::is_ready;
@@ -9,11 +10,12 @@ use crate::web::console::manage::action::{
     Action, Change, Confirmed, Meta, Receipt, Review, Risk, confirm,
 };
 use crate::web::console::manage::cx::Cx;
-use crate::web::console::manage::form::{Field, Form};
+use crate::web::console::manage::form::{Field, Form, Step};
 use crate::web::console::manage::problem::{ActionError, PageError};
+use crate::web::console::manage::ui;
 use crate::web::console::manage::values::Values;
 
-/// Turns a gateway on (`true`) or off (`false`).
+/// Enables (`true`) or disables (`false`) a gateway.
 pub(in super::super) struct SwitchGateway(pub(in super::super) bool);
 
 async fn load(cx: &Cx, id: &str) -> Result<(pb::Gateway, String), PageError> {
@@ -49,26 +51,32 @@ impl Action for SwitchGateway {
     async fn form(&self, cx: &Cx, values: &Values) -> Result<Form, PageError> {
         let id = values.get("id");
         let (_, address) = load(cx, id).await?;
-        let verb = if self.0 { "on" } else { "off" };
-        Ok(Form::new(
-            format!("Turn {verb} {address}"),
-            detail_href(cx, Kind::Gateway, id),
-        )
-        .field(Field::hidden("id", id)))
+        let title = if self.0 {
+            "Enable gateway"
+        } else {
+            "Disable gateway"
+        };
+        Ok(Form::new(title, detail_href(cx, Kind::Gateway, id)).step(
+            Step::default()
+                .aside(ui::facts(&[("Gateway", html! { code { (address) } })]))
+                .field(Field::hidden("id", id)),
+        ))
     }
 
     async fn plan(&self, cx: &Cx, values: &Values, key: &str) -> Result<Review, ActionError> {
         let id = values.get("id");
         let (gateway, address) = load(cx, id).await?;
-        let verb = if self.0 { "on" } else { "off" };
-        let summary = format!("turn {verb} the gateway {address}.");
+        let verb = if self.0 { "enable" } else { "disable" };
+        let summary = format!("{verb} gateway {address}.");
         if gateway.enabled == self.0 {
-            return Ok(Review::direct(summary).blocker(format!("This gateway is already {verb}.")));
+            return Ok(Review::direct(summary).blocker(format!(
+                "Gateway is already {}.",
+                if self.0 { "active" } else { "disabled" }
+            )));
         }
         if self.0 && !is_ready(&gateway) {
-            return Ok(Review::direct(summary).blocker(
-                "The Hub hasn't confirmed the latest settings yet. Try again when the gateway shows as ready.",
-            ));
+            return Ok(Review::direct(summary)
+                .blocker("Latest generation is not reconciled yet. Retry when status is Ready."));
         }
 
         let request = pb::PlanDeleteTopologyResourceRequest {
@@ -85,20 +93,17 @@ impl Action for SwitchGateway {
         let review = Review::planned(response, summary)?;
         if self.0 {
             return Ok(review
-                .changes([Change::update("Status", "Off", "On")])
-                .consequence("Clients can download from storage through this address.")
-                .confirm("Turn on"));
+                .changes([Change::update("Status", "Disabled", "Active")])
+                .consequence("Begins serving direct downloads from storage.")
+                .confirm("Enable gateway"));
         }
 
         let review = review
-            .changes([Change::update("Status", "On", "Off")])
-            .consequence("Downloads through this address stop. No files are deleted, and you can turn it on again.")
-            .confirm("Turn off");
+            .changes([Change::update("Status", "Active", "Disabled")])
+            .consequence("Stops downloads through this gateway; stored objects remain untouched.")
+            .confirm("Disable gateway");
         Ok(urls.iter().fold(review, |review, url| {
-            review.warning(format!(
-                "Downloads from {} stop working.",
-                url.canonical_url
-            ))
+            review.warning(format!("Route {} stops working.", url.canonical_url))
         }))
     }
 
@@ -116,9 +121,9 @@ impl Action for SwitchGateway {
         }
         Ok(Receipt::done(
             if self.0 {
-                "Gateway turned on"
+                "Gateway enabled."
             } else {
-                "Gateway turned off"
+                "Gateway disabled."
             },
             detail_href(cx, Kind::Gateway, values.get("id")),
         ))

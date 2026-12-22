@@ -15,7 +15,7 @@ use crate::web::console::manage::permissions::{PERMISSIONS, label};
 use crate::web::console::manage::ui::{self, Tone};
 
 /// Explains a code that cannot be approved.
-pub(crate) const INVALID_CODE: &str = "That code is unknown, already used, or expired.";
+pub(crate) const INVALID_CODE: &str = "Code unknown, used, or expired.";
 
 /// A pending request, with its permissions split by what approval would grant.
 #[derive(Clone, Debug)]
@@ -53,24 +53,20 @@ pub(crate) fn enter_code(
     started: Instant,
 ) -> String {
     let body = html! {
-        h1 { "Approve a command-line sign-in" }
-        p.lead { "Enter the code shown in your terminal." }
+        h1 { "Approve CLI sign-in" }
         @if let Some(problem) = problem {
             (alert(problem))
-            p { "Codes last " (ui::duration(DEVICE_CODE_TTL_SECS)) " and work once. Run the sign-in command again to get a new one." }
+            p.hint { "Codes expire after " (ui::duration(DEVICE_CODE_TTL_SECS)) ". Re-run login to get a new code." }
         }
         form method="get" action="/activate" {
             label.field-row {
-                span.label { "Code" }
+                span.label { "Device code" }
                 input.code type="text" name="user_code" value=(code) required maxlength="32" placeholder="ABCD-EFGH"
                     autocomplete="off" autocapitalize="characters" spellcheck="false" autofocus;
             }
             div.actions { button.primary type="submit" { "Continue" } }
         }
-        p.hint {
-            "Didn't start this? Don't enter a code that someone sent you. "
-            "It would sign them in as you."
-        }
+        p.hint { "Only enter codes you generated. Never approve codes sent by others." }
     };
     page(email, started, body)
 }
@@ -79,7 +75,7 @@ pub(crate) fn enter_code(
 pub(crate) fn review(email: &str, csrf: &str, request: &Request<'_>, started: Instant) -> String {
     let place = request
         .scope
-        .map_or_else(|| "This whole Hub".to_string(), str::to_string);
+        .map_or_else(|| "Instance".to_string(), str::to_string);
     let decide = |children: Html| {
         html! {
             form method="post" action="/activate" data-swap-form {
@@ -91,36 +87,31 @@ pub(crate) fn review(email: &str, csrf: &str, request: &Request<'_>, started: In
     };
 
     let body = html! {
-        h1 { "Let the command line sign in as you?" }
-        p.lead {
-            "Someone using the AOS command line asked to use your account. "
-            strong { "Approve only if you just started this" }
-            " and your terminal shows the code below."
-        }
+        h1 { "Approve CLI sign-in" }
+        p.lead { "Confirm this code matches your terminal." }
         p.device-code { span.visually-hidden { "Code: " } (request.user_code) }
         (ui::facts(&[
-            ("Who is asking", html! { "The AOS command line (" code { "aos" } " or " code { "apr" } "), on the computer showing this code" }),
-            ("Signs in as", html! { (email) }),
-            ("Where", html! { (place) }),
-            ("What it can do", abilities(request)),
-            ("For how long", html! {
-                "Up to " (ui::duration(REFRESH_TOKEN_ABSOLUTE_TTL_SECS)) ". Ends sooner if unused for "
-                (ui::duration(REFRESH_TOKEN_IDLE_TTL_SECS)) "."
+            ("Client", html! { "AOS CLI (" code { "aos" } " / " code { "apr" } ")" }),
+            ("Account", html! { (email) }),
+            ("Scope", html! { (place) }),
+            ("Permissions", abilities(request)),
+            ("Lifetime", html! {
+                "Max " (ui::duration(REFRESH_TOKEN_ABSOLUTE_TTL_SECS)) "; expires after "
+                (ui::duration(REFRESH_TOKEN_IDLE_TTL_SECS)) " idle."
             }),
-            ("How to undo it", html! {
-                "Run " code { "aos hub logout" } " on that computer, or revoke “Command-line sign-in” under Tokens in "
-                a href="/-/account#tokens" { "your account" } "."
+            ("Revoke", html! {
+                code { "aos hub logout" } " or " a href="/-/account#tokens" { "Account tokens" }
             }),
         ]))
         @if request.granted.is_empty() {
-            (ui::note(Tone::Warn, "There is nothing to approve", html! {
-                p { "Your account has none of the requested access here. Ask an administrator for access, or sign in with a different account." }
+            (ui::note(Tone::Warn, "No grantable permissions", html! {
+                p { "Your account lacks the requested permissions at this scope." }
             }))
             (decide(html! { button.secondary type="submit" name="decision" value="deny" { "Deny" } }))
         } @else {
             @if request.granted.iter().any(|verb| verb == "iam.admin") {
-                (ui::note(Tone::Warn, "This is full administrative access", html! {
-                    p { "It includes managing people and deleting things. For automation, create a token with only the access it needs." }
+                (ui::note(Tone::Warn, "Full administrative access", html! {
+                    p { "Includes member management and deletion. Use a scoped token for CI." }
                 }))
             }
             (decide(html! {
@@ -135,14 +126,14 @@ pub(crate) fn review(email: &str, csrf: &str, request: &Request<'_>, started: In
 /// Lists permissions under the headings people see when they create tokens.
 fn abilities(request: &Request<'_>) -> Html {
     if request.granted.is_empty() {
-        return html! { "Nothing" };
+        return html! { "None" };
     }
     let grouped = grouped(request.granted);
     html! {
         details.disclosure open[request.granted.len() <= 8] {
             summary {
                 (request.granted.len())
-                @if request.granted.len() == 1 { " kind of access" } @else { " kinds of access" }
+                @if request.granted.len() == 1 { " permission" } @else { " permissions" }
             }
             @for (group, labels) in &grouped {
                 p.ability-group { strong { (group) } }
@@ -151,8 +142,8 @@ fn abilities(request: &Request<'_>) -> Html {
         }
         @if !request.withheld.is_empty() {
             details.disclosure {
-                summary { (request.withheld.len()) " more requested, but not given" }
-                p.hint { "You don't have this access yourself, so approving leaves it out." }
+                summary { (request.withheld.len()) " withheld" }
+                p.hint { "Omitted because your account does not hold these permissions." }
                 ul { @for verb in request.withheld { li { (label(verb)) } } }
             }
         }
@@ -180,10 +171,8 @@ fn grouped(verbs: &[String]) -> Vec<(&'static str, Vec<&'static str>)> {
 pub(crate) fn approved(email: &str, started: Instant) -> String {
     let body = html! {
         h1 { "Approved" }
-        p.lead { "Return to your terminal. It finishes signing in within a few seconds, and you can close this page." }
-        (ui::note(Tone::Quiet, "Changed your mind, or didn't start this?", html! {
-            p { "Revoke “Command-line sign-in” under Tokens in " a href="/-/account#tokens" { "your account" } "." }
-        }))
+        p.lead { "Return to your terminal. You can close this tab." }
+        p.hint { "Revoke anytime under " a href="/-/account#tokens" { "Account tokens" } "." }
     };
     page(email, started, body)
 }
@@ -192,19 +181,15 @@ pub(crate) fn approved(email: &str, started: Instant) -> String {
 pub(crate) fn denied(email: &str, started: Instant) -> String {
     let body = html! {
         h1 { "Denied" }
-        p.lead { "The command line was not signed in." }
-        p {
-            "If you didn't start this request, someone may be trying to use your account. "
-            "Denying it was the right choice, and nothing else is needed."
-        }
-        div.actions { (ui::button_secondary("Go to your account", "/-/account")) }
+        p.lead { "CLI sign-in rejected." }
+        div.actions { (ui::button_secondary("Account", "/-/account")) }
     };
     page(email, started, body)
 }
 
 fn page(email: &str, started: Instant, body: Html) -> String {
     document(
-        "Approve a command-line sign-in",
+        "Approve CLI sign-in",
         Width::Focused,
         &SessionIndicator::signed_in(email),
         started,
@@ -247,19 +232,19 @@ mod tests {
         let html = render(&["read", "publish"], &["iam.admin"]);
 
         for text in [
-            "The AOS command line",
+            "AOS CLI",
             "Publish releases and cache objects",
-            "Up to 90 days",
-            "unused for 30 days",
+            "Max 90 days",
+            "30 days idle",
             "aos hub logout",
-            "1 more requested, but not given",
+            "1 withheld",
             "value=\"approve\"",
             "value=\"deny\"",
         ] {
             assert!(html.contains(text), "missing {text}: {html}");
         }
-        assert!(!html.contains("full administrative access"));
-        assert!(render(&["iam.admin"], &[]).contains("full administrative access"));
+        assert!(!html.contains("Full administrative access"));
+        assert!(render(&["iam.admin"], &[]).contains("Full administrative access"));
     }
 
     #[test]

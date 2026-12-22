@@ -1,5 +1,4 @@
-//! One stored copy: its state, the addresses that depend on it, and what can
-//! be done with it.
+//! Detail page for one replica.
 
 use aos_hub_api as pb;
 use maud::{Html, html};
@@ -13,11 +12,11 @@ use crate::web::console::manage::cx::Cx;
 use crate::web::console::manage::problem::PageError;
 use crate::web::console::manage::ui::{self, Tone};
 
-/// Renders one copy.
+/// Renders one replica.
 ///
 /// # Errors
 ///
-/// Returns not-found for an unknown copy, or the service failure.
+/// Returns not-found for an unknown replica, or the service failure.
 pub(super) async fn page(cx: &Cx, name: &str) -> Result<Page, PageError> {
     let topology = Topology::load(cx).await?;
     let copy = topology.placement(name).ok_or(PageError::NotFound)?;
@@ -26,7 +25,7 @@ pub(super) async fn page(cx: &Cx, name: &str) -> Result<Page, PageError> {
     let busy = state.tone == Tone::Busy;
 
     let body = html! {
-        p { a href=(cx.here_with(&[])) { "All storage" } }
+        p { a href=(cx.here_with(&[])) { "Replicas" } }
         (ui::live("copy-state", busy, html! {
             (ui::note(state.tone, state.label, html! { p { (state.meaning) } }))
             (facts(&topology, copy))
@@ -37,15 +36,15 @@ pub(super) async fn page(cx: &Cx, name: &str) -> Result<Page, PageError> {
     };
     Ok(Page::new(name, body)
         .lead(format!(
-            "{} of {} in {}.",
+            "{} · {} · {}",
             role(&topology, copy),
             topology.surface.slug,
-            copy.binding_name
+            location(copy)
         ))
         .action_if(
             cx.allows("placement.manage") && desired_state(copy) != "draining",
             ui::button_secondary(
-                "Change settings",
+                "Edit replica",
                 &cx.action_href_with("placement-edit", &[("copy", name)]),
             ),
         ))
@@ -58,9 +57,9 @@ fn facts(topology: &Topology, copy: &pb::Placement) -> Html {
         .as_ref()
         .is_some_and(|status| status.promotion_pending);
     let holds = match kind(copy) {
-        "shard" => "Part of the content",
-        "archive" => "Everything, for safekeeping only",
-        _ => "Everything",
+        "shard" => "Shard",
+        "archive" => "Archive",
+        _ => "Complete",
     };
     let checked = copy
         .observation
@@ -72,11 +71,11 @@ fn facts(topology: &Topology, copy: &pb::Placement) -> Html {
         .is_some_and(|spec| spec.desired_read_enabled);
 
     ui::facts(&[
-        ("Stored in", html! { (location(copy)) }),
+        ("Storage", html! { (location(copy)) }),
         ("Health", health_badge(copy)),
         ("Last checked", ui::time(checked)),
         (
-            "Holds",
+            "Type",
             html! {
                 (holds)
                 @if let Some(range) = copy.spec.as_ref().and_then(|spec| spec.hash_range.as_ref()) {
@@ -87,34 +86,31 @@ fn facts(topology: &Topology, copy: &pb::Placement) -> Html {
         (
             "Uploads",
             html! {
-                @if switching_on { "Taking over as the main copy" }
-                @else if writer { "Accepts all uploads" }
-                @else { "None. Another copy takes them, if any does." }
+                @if switching_on { "Promoting to primary" }
+                @else if writer { "Primary (accepting uploads)" }
+                @else { span.dim { "Disabled" } }
             },
         ),
         (
             "Downloads",
             html! {
-                @if serves_downloads(copy) { "Yes, with priority " (read_order(copy)) " (lower goes first)" }
-                @else if requested_reads { "Turned on, but waiting until the copy is ready" }
-                @else { "Turned off" }
+                @if serves_downloads(copy) { "Active (priority " (read_order(copy)) ")" }
+                @else if requested_reads { "Enabled (waiting for Ready)" }
+                @else { span.dim { "Disabled" } }
             },
         ),
-        ("Added", ui::time(copy.created_at)),
+        ("Created", ui::time(copy.created_at)),
     ])
 }
 
-/// Describes a hash range as a share, since the numbers mean little alone.
+/// Formats a hash range as percentage and slot bounds.
 pub(super) fn share_of(range: &pb::HashRangeV1) -> String {
     let width = range.end.saturating_sub(range.start);
     let percent = f64::from(width) * 100.0 / 65_536.0;
     if percent > 0.0 && percent < 1.0 {
-        format!("less than 1% of it, slots {} to {}", range.start, range.end)
+        format!("<1%, slots {}–{}", range.start, range.end)
     } else {
-        format!(
-            "about {percent:.0}% of it, slots {} to {}",
-            range.start, range.end
-        )
+        format!("{percent:.0}%, slots {}–{}", range.start, range.end)
     }
 }
 
@@ -123,14 +119,14 @@ fn dependents(cx: &Cx, topology: &Topology, name: &str, addresses: &[String]) ->
         return html! {};
     }
     ui::section(
-        "Addresses that use this copy",
+        "Routes",
         html! {
             @if addresses.is_empty() {
-                p.dim { "None. No download address depends on this copy." }
+                p.dim { "No routes reference this replica." }
             } @else {
                 @if is_last_reader(topology, name) {
-                    (ui::note(Tone::Warn, "This is the only copy that serves downloads", html! {
-                        p { "Add another copy so downloads keep working if this storage has problems." }
+                    (ui::note(Tone::Warn, "Single serving replica", html! {
+                        p { "No failover replica exists if this storage fails." }
                     }))
                 }
                 ul { @for address in addresses { li { code { (address) } } } }
@@ -140,7 +136,6 @@ fn dependents(cx: &Cx, topology: &Topology, name: &str, addresses: &[String]) ->
     )
 }
 
-/// One change that applies to a copy, or why it doesn't apply yet.
 struct Offer {
     label: &'static str,
     about: &'static str,
@@ -166,7 +161,6 @@ impl Offer {
     }
 }
 
-/// Lists the changes that make sense for a copy in its current state.
 fn offers(cx: &Cx, topology: &Topology, copy: &pb::Placement, used: bool) -> Vec<Offer> {
     let state = desired_state(copy);
     let draining = state == "draining";
@@ -176,92 +170,85 @@ fn offers(cx: &Cx, topology: &Topology, copy: &pb::Placement, used: bool) -> Vec
 
     if cx.allows("placement.manage") {
         offers.push(Offer::new(
-            "Check its contents",
+            "Scan contents",
             "placement-scan",
-            "Lists what's stored and compares it with what should be there. Nothing is changed.",
+            "Reconcile stored objects against inventory.",
         ));
         if !writer && !draining {
-            let no_source =
-                "No other copy is complete and working, so there's nothing to copy from.";
+            let no_source = "Blocked: no other complete, ready replica.";
             offers.push(
                 Offer::new(
-                    "Copy content to it",
+                    "Replicate",
                     "placement-copy",
-                    "Brings this copy up to date from another one.",
+                    "Copy missing objects from a complete replica.",
                 )
                 .unless(!copyable, no_source)
-                .unless(state == "offline", "Turn the copy on first."),
+                .unless(state == "offline", "Blocked: replica is offline."),
             );
             offers.push(
                 Offer::new(
-                    "Repair it",
+                    "Repair",
                     "placement-repair",
-                    "Replaces missing or damaged files using a healthy copy.",
+                    "Replace missing or corrupt objects from a healthy replica.",
                 )
                 .unless(!copyable, no_source)
-                .unless(state == "offline", "Turn the copy on first."),
+                .unless(state == "offline", "Blocked: replica is offline."),
             );
             offers.push(
                 Offer::new(
-                    "Make it the main copy",
+                    "Set primary",
                     "placement-promote",
-                    "Sends all new uploads here.",
+                    "Make this replica the primary write target.",
                 )
                 .unless(
                     kind(copy) != "complete",
-                    "Only a full copy can take uploads.",
+                    "Blocked: must be a complete replica.",
                 )
                 .unless(
                     !super::surface::is_complete_and_ready(copy),
-                    "It must be up to date first. Copy content to it, or check its contents.",
+                    "Blocked: replica must be Ready and complete.",
                 ),
             );
             offers.push(
                 Offer::new(
-                    "Retire it",
+                    "Retire",
                     "placement-retire",
-                    "Stops using it for downloads, as the first step to removing it.",
+                    "Drain downloads prior to removal.",
                 )
-                .unless(
-                    state == "offline",
-                    "It's already turned off, so you can remove it.",
-                )
-                .unless(
-                    used,
-                    "A download address still uses it. Change that address first.",
-                ),
+                .unless(state == "offline", "Already offline; remove directly.")
+                .unless(used, "Blocked: referenced by an active route."),
             );
         }
         if draining {
             offers.push(Offer::new(
-                "Keep using it",
+                "Restore",
                 "placement-unretire",
-                "Undoes retiring and returns it to service.",
+                "Cancel drain and return replica to active service.",
             ));
         }
         offers.push(
             Offer::new(
-                "Remove it",
+                "Remove",
                 "placement-remove",
-                "The Hub forgets this copy. The files stay in your storage.",
+                "Unregister replica from Hub; leaves bucket files intact.",
             )
             .unless(
                 writer,
-                "It's the main copy. Make another copy the main one first.",
+                "Blocked: active primary. Promote another replica first.",
             )
-            .unless(state == "active", "Retire it or turn it off first."),
+            .unless(state == "active", "Blocked: retire or disable first."),
         );
     }
     if topology.surface.is_cache && cx.allows("cache.gc.execute") {
         offers.push(
             Offer::new(
-                "Delete its files",
+                "Delete files",
                 "placement-delete-files",
-                "Permanently deletes this copy's files from storage.",
+                "Permanently delete all objects in this replica from storage.",
             )
             .unless(
                 writer,
-                "It's the main copy. Make another copy the main one first.",
+                "Blocked: active primary. Promote another replica first.",
             ),
         );
     }
@@ -279,7 +266,7 @@ fn offers_section(cx: &Cx, topology: &Topology, copy: &pb::Placement, used: bool
                 },
                 html! {
                     (offer.about)
-                    @if let Some(reason) = offer.unavailable { small { "Not available yet. " (reason) } }
+                    @if let Some(reason) = offer.unavailable { small { (reason) } }
                 },
             ]
         })
@@ -288,13 +275,8 @@ fn offers_section(cx: &Cx, topology: &Topology, copy: &pb::Placement, used: bool
         return html! {};
     }
     ui::section(
-        "What you can do",
-        ui::table(
-            "Changes for this copy",
-            &["Change", "What it does"],
-            &rows,
-            html! {},
-        ),
+        "Actions",
+        ui::table("Replica actions", &["Action", "Effect"], &rows, html! {}),
     )
 }
 
@@ -309,15 +291,15 @@ fn technical(copy: &pb::Placement) -> Html {
             summary { "Technical details" }
             (ui::facts(&[
                 ("Kind", html! { (ui::humanize(&spec.kind)) }),
-                ("Requested state", html! { (ui::humanize(&spec.desired_state)) }),
-                ("Observed state", html! { (ui::humanize(&observation.state)) ", " (observation.completeness) }),
-                ("Needs safe overwrite checks", html! { @if spec.requires_conditional_writes { "Yes" } @else { "No" } }),
-                ("Upload settings version", html! { (spec.write_spec_version) }),
+                ("Desired state", html! { (ui::humanize(&spec.desired_state)) }),
+                ("Observed", html! { (ui::humanize(&observation.state)) " · " (observation.completeness) }),
+                ("Conditional writes", html! { @if spec.requires_conditional_writes { "Required" } @else { "No" } }),
+                ("Write spec version", html! { (spec.write_spec_version) }),
                 ("Observation version", html! { (observation.observation_version) }),
-                ("Published release data", or_none(&observation.mutable_publication_id)),
-                ("Release data on its way", or_none(&observation.pending_publication_id)),
+                ("Published snapshot", or_none(&observation.mutable_publication_id)),
+                ("Pending snapshot", or_none(&observation.pending_publication_id)),
                 ("Version", html! { (copy.resource_version) }),
-                ("Last changed", ui::time(copy.updated_at)),
+                ("Updated", ui::time(copy.updated_at)),
             ]))
         }
     }
@@ -333,8 +315,8 @@ mod tests {
             start: 0,
             end: 32_768,
         };
-        assert_eq!(share_of(&half), "about 50% of it, slots 0 to 32768");
+        assert_eq!(share_of(&half), "50%, slots 0–32768");
         let sliver = pb::HashRangeV1 { start: 5, end: 6 };
-        assert!(share_of(&sliver).starts_with("less than 1%"));
+        assert!(share_of(&sliver).starts_with("<1%"));
     }
 }

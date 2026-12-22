@@ -24,14 +24,10 @@ const VIEWS: &[(&str, &str)] = &[
 pub(super) const CHECKS: &[(&str, &str, &str)] = &[
     (
         "vulnerabilities",
-        "Known vulnerabilities",
-        "Compares package versions with public security advisories.",
+        "Vulnerabilities",
+        "Match package versions against security advisories.",
     ),
-    (
-        "updates",
-        "Available updates",
-        "Looks for newer versions from the original authors.",
-    ),
+    ("updates", "Updates", "Check upstream for newer versions."),
 ];
 
 /// Shows the selected view.
@@ -48,14 +44,12 @@ pub(super) async fn page(cx: &Cx) -> Result<Page, PageError> {
         "deployments" => reporters::view(cx).await?,
         _ => packages(cx).await?,
     };
-    Ok(Page::new(
-        "Package assessments",
-        html! { (tabs(cx, "view", VIEWS)) (content) },
+    Ok(
+        Page::new("Assessments", html! { (tabs(cx, "view", VIEWS)) (content) }).action_if(
+            cx.allows("assessment.scan"),
+            ui::button("Run scan", &cx.action_href("scan-start")),
+        ),
     )
-    .action_if(
-        cx.allows("assessment.scan"),
-        ui::button("Scan now", &cx.action_href("scan-start")),
-    ))
 }
 
 /// Returns the link to one view of the page.
@@ -125,31 +119,22 @@ async fn packages(cx: &Cx) -> Result<Html, PageError> {
         .contains("page")
         .then(|| cx.here_with(&[("check", check)]));
 
-    let (title, about) = if response.inventory_revision == 0 {
-        (
-            "There's nothing to check yet",
-            "Publish a release first. The Hub reads the list of packages and where they come from out of it.",
-        )
+    let title = if response.inventory_revision == 0 {
+        "No releases published"
     } else if check.is_empty() {
-        (
-            "No scan has finished yet",
-            "Run a scan to see vulnerabilities and updates for every package.",
-        )
+        "No completed scans"
     } else {
-        (
-            "No results for this check",
-            "Run a scan that includes it, or look at all checks.",
-        )
+        "No matching results"
     };
     Ok(html! {
         (ui::section("Latest results", html! {
             nav.local-nav aria-label="Filter by check" {
-                a href=(cx.here_with(&[])) aria-current=[check.is_empty().then_some("page")] { "All checks" }
+                a href=(cx.here_with(&[])) aria-current=[check.is_empty().then_some("page")] { "All" }
                 @for (value, label, _) in CHECKS {
                     a href=(cx.here_with(&[("check", value)])) aria-current=[(*value == check).then_some("page")] { (label) }
                 }
             }
-            (ui::table("Latest results", &["Package", "Check", "Result", "Confidence", "Checked"], &rows, ui::empty(title, None)))
+            (ui::table("Latest results", &["Package", "Check", "Result", "Coverage", "Checked"], &rows, ui::empty(title, None)))
             (ui::pager(first.as_deref(), next.as_deref()))
         }))
     })
@@ -158,12 +143,12 @@ async fn packages(cx: &Cx) -> Result<Html, PageError> {
 fn result(head: &pb::AssessmentHead) -> Html {
     if head.profile == "updates" {
         return html! {
-            @if head.update_count == 0 { (ui::badge(Tone::Good, "Up to date")) }
+            @if head.update_count == 0 { (ui::badge(Tone::Good, "Current")) }
             @else { (ui::badge(Tone::Busy, &count(head.update_count.into(), "update", "updates"))) }
         };
     }
     html! {
-        @if head.vulnerability_count == 0 { (ui::badge(Tone::Good, "None known")) }
+        @if head.vulnerability_count == 0 { (ui::badge(Tone::Good, "None")) }
         @else {
             (severity(&head.highest_severity))
             small { (count(head.vulnerability_count.into(), "vulnerability", "vulnerabilities")) }
@@ -183,7 +168,7 @@ pub(super) fn severity(level: &str) -> Html {
         "high" => "High",
         "medium" => "Medium",
         "low" => "Low",
-        _ => "Severity unknown",
+        _ => "Unknown",
     };
     ui::badge(tone, label)
 }
@@ -191,32 +176,16 @@ pub(super) fn severity(level: &str) -> Html {
 /// Says how far a result can be relied on.
 fn coverage(state: &str, expires_at: i64, now: i64) -> Html {
     if expires_at > 0 && expires_at <= now {
-        return html! { (ui::badge(Tone::Warn, "Out of date")) small { "Scan again for current results." } };
+        return ui::badge(Tone::Warn, "Stale");
     }
-    let (tone, label, about) = match state {
-        "complete" => (Tone::Good, "Complete", ""),
-        "partial" => (
-            Tone::Warn,
-            "Partial",
-            "Some components couldn't be matched to a known source.",
-        ),
-        "stale" => (
-            Tone::Warn,
-            "Based on older data",
-            "The advisory data was out of date.",
-        ),
-        "failed" => (
-            Tone::Bad,
-            "Incomplete",
-            "A data source didn't answer. Scan again later.",
-        ),
-        _ => (
-            Tone::Quiet,
-            "Not checked",
-            "The package doesn't say where its parts come from.",
-        ),
+    let (tone, label) = match state {
+        "complete" => (Tone::Good, "Complete"),
+        "partial" => (Tone::Warn, "Partial"),
+        "stale" => (Tone::Warn, "Stale"),
+        "failed" => (Tone::Bad, "Failed"),
+        _ => (Tone::Quiet, "Unchecked"),
     };
-    html! { (ui::badge(tone, label)) @if !about.is_empty() { small { (about) } } }
+    ui::badge(tone, label)
 }
 
 /// Renders everything one scan found, optionally for a single package.
@@ -258,18 +227,18 @@ pub(super) async fn findings(cx: &Cx, scan_id: &str, package: &str) -> Result<Ht
 
     Ok(html! {
         (ui::section("Summary", ui::facts(&[
-            ("Packages checked", html! { (report.subjects_total) }),
-            ("Vulnerabilities to act on", html! { (report.unresolved_vulnerabilities) }),
-            ("Risks already accepted", html! { (report.dispositioned_vulnerabilities) }),
-            ("Packages with updates", html! { (report.subjects_with_updates) }),
-            ("Packages not fully checked", html! { (report.coverage_gaps) }),
-            ("Report fingerprint", ui::hash(&report.assessment_digest)),
+            ("Packages", html! { (report.subjects_total) }),
+            ("Unresolved CVEs", html! { (report.unresolved_vulnerabilities) }),
+            ("Accepted risks", html! { (report.dispositioned_vulnerabilities) }),
+            ("Updates", html! { (report.subjects_with_updates) }),
+            ("Coverage gaps", html! { (report.coverage_gaps) }),
+            ("Digest", ui::hash(&report.assessment_digest)),
         ])))
         @if !package.is_empty() {
-            p { "Showing only " strong { (package) } ". " a href=(cx.here_with(&[("scan", scan_id)])) { "Show every package" } }
+            p { "Filtered to " strong { (package) } ". " a href=(cx.here_with(&[("scan", scan_id)])) { "Show all" } }
         }
         @if subjects.is_empty() {
-            (ui::empty("No packages in this report", None))
+            (ui::empty("No packages", None))
         }
         @for subject in subjects.iter().skip(start).take(page_size) {
             (subject_section(cx, subject, now))
@@ -303,14 +272,14 @@ fn subject_section(cx: &Cx, subject: &pb::AssessmentSubjectResult, now: i64) -> 
     ui::section(
         &title,
         html! {
-            @if vulnerabilities.is_empty() && updates.is_empty() { p { "Nothing to act on." } }
-            (ui::table("Vulnerabilities", &["Vulnerability", "Severity", "Component", "Fixed in", "Decision"], &vulnerabilities, html! {}))
-            (ui::table("Updates", &["Component", "Current", "Newest", "Source"], &updates, html! {}))
+            @if vulnerabilities.is_empty() && updates.is_empty() { p.dim { "No findings." } }
+            (ui::table("Vulnerabilities", &["Advisory", "Severity", "Component", "Fixed in", "Decision"], &vulnerabilities, html! {}))
+            (ui::table("Updates", &["Component", "Current", "Latest", "Source"], &updates, html! {}))
             details.technical {
-                summary { "How thoroughly it was checked" }
+                summary { "Coverage" }
                 ul { @for item in &subject.coverage { li {
                     (check_name(&item.profile)) ": " (coverage(&item.state, 0, now)) " "
-                    (item.components_evaluated) " of " (count(item.components_total.into(), "component", "components"))
+                    (item.components_evaluated) " / " (count(item.components_total.into(), "component", "components"))
                     @if !item.reasons.is_empty() { ul { @for reason in &item.reasons { li { (sentence(reason)) } } } }
                 } } }
             }
@@ -336,18 +305,18 @@ fn vulnerability_row(
         html! {
             @if let Some(url) = reference { a href=(url) rel="noopener noreferrer" { (finding.advisory_id) } } @else { (finding.advisory_id) }
             small { (finding.summary) }
-            @if !finding.aliases.is_empty() { small { "Also known as " (finding.aliases.join(", ")) } }
+            @if !finding.aliases.is_empty() { small { (finding.aliases.join(", ")) } }
         },
         html! {
             (severity(&finding.severity))
             @if finding.cvss_tenths > 0 { small { "CVSS " (finding.cvss_tenths / 10) "." (finding.cvss_tenths % 10) } }
-            @if finding.known_exploited { " " (ui::badge(Tone::Bad, "Used in real attacks")) }
+            @if finding.known_exploited { " " (ui::badge(Tone::Bad, "Exploited")) }
         },
         html! { (finding.component_name) },
-        html! { @if finding.fixed_version.is_empty() { span.dim { "No fix yet" } } @else { (finding.fixed_version) } },
+        html! { @if finding.fixed_version.is_empty() { span.dim { "Unfixed" } } @else { (finding.fixed_version) } },
         html! {
             @if !finding.disposition_decision.is_empty() { (decisions::label(&finding.disposition_decision)) }
-            @else if cx.allows("assessment.disposition.review") { a href=(decide) { "Accept risk" span.sr-only { " of " (finding.advisory_id) } } }
+            @else if cx.allows("assessment.disposition.review") { a href=(decide) { "Decide" } }
             @else { span.dim { "None" } }
         },
     ]

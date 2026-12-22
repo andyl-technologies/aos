@@ -10,11 +10,10 @@ use crate::web::console::manage::action::{
     Action, Change, Confirmed, Meta, Receipt, Review, Risk, confirm,
 };
 use crate::web::console::manage::cx::{Cx, with_query};
-use crate::web::console::manage::form::{Field, Form};
+use crate::web::console::manage::form::{Field, Form, Step};
 use crate::web::console::manage::problem::{ActionError, PageError};
 use crate::web::console::manage::ui::{self, Tone};
 use crate::web::console::manage::values::Values;
-use crate::web::console::manage::viz::{Task, checklist};
 
 /// Loads the identity provider, or `None` when single sign-on is not set up.
 pub(super) async fn provider(cx: &Cx) -> Result<Option<pb::IdentityProvider>, PageError> {
@@ -43,28 +42,23 @@ pub(super) async fn page(cx: &Cx) -> Result<Page, PageError> {
     let body = html! {
         @match &provider {
             None => {
-                (ui::section("Set up single sign-on", checklist(&[
-                    Task {
-                        title: "Connect your identity provider".into(),
-                        about: "You need permission to add an application there.".into(),
-                        done: false,
-                        action: Some(("Start".into(), configure)),
-                    },
-                    domain_task(cx, verified),
-                ])))
+                (ui::section(
+                    "Identity provider",
+                    ui::empty("No identity provider configured", None),
+                ))
             }
             Some(provider) => {
                 @if provider.enforce_sso && !verified {
-                    (ui::note(Tone::Warn, "Single sign-on is required, but nobody is affected yet", html! {
-                        p { "The Hub recognizes your team by their email domain. Verify at least one below." }
+                    (ui::note(Tone::Warn, "SSO required with no verified domains", html! {
+                        p { "Verify an email domain below to enforce SSO." }
                     }))
                 }
                 (ui::section_with("Identity provider", html! {
                     (ui::button_secondary("Edit", &configure))
-                    (ui::button_danger("Turn off", &cx.action_href("sso-remove")))
+                    (ui::button_danger("Disable", &cx.action_href("sso-remove")))
                 }, facts(provider)))
                 (ui::section(
-                    "Try it",
+                    "SSO login URL",
                     ui::copyable(&with_query(
                         &format!("{}/auth/oidc/start", cx.deps.external_url.trim_end_matches('/')),
                         &[("org", cx.org_slug()?)],
@@ -74,46 +68,34 @@ pub(super) async fn page(cx: &Cx) -> Result<Page, PageError> {
             }
         }
         (email_domains::section(cx, &domains))
-        (ui::section("Redirect address",
-            ui::copyable(&redirect_uri(cx))))
+        (ui::section("Redirect URI", ui::copyable(&redirect_uri(cx))))
     };
-    Ok(Page::new("Single sign-on", body))
-}
-
-fn domain_task(cx: &Cx, verified: bool) -> Task {
-    Task {
-        title: "Verify your email domain".into(),
-        about: "The Hub uses it to recognize your team when they sign in.".into(),
-        done: verified,
-        action: (!verified).then(|| ("Add domain".into(), cx.action_href("email-domain-claim"))),
-    }
+    let page = Page::new("Single sign-on", body);
+    Ok(page.action_if(provider.is_none(), ui::button("Configure SSO", &configure)))
 }
 
 fn facts(provider: &pb::IdentityProvider) -> maud::Html {
     ui::facts(&[
         (
-            "Requirement",
+            "Enforcement",
             html! {
-                @if provider.enforce_sso { (ui::badge(Tone::Good, "Required")) " " span.dim { "People at your verified domains must use it. Owners can still sign in another way." } }
-                @else { (ui::badge(Tone::Quiet, "Optional")) " " span.dim { "People can also use another way to sign in." } }
+                @if provider.enforce_sso { (ui::badge(Tone::Good, "Required")) }
+                @else { (ui::badge(Tone::Quiet, "Optional")) }
             },
         ),
-        ("Issuer", html! { (provider.issuer) }),
+        ("Issuer URL", html! { (provider.issuer) }),
         ("Client ID", html! { code { (provider.client_id) } }),
         (
             "Client secret",
-            html! { @if provider.client_secret_configured { "Stored, and never shown" } @else { "None" } },
+            html! { @if provider.client_secret_configured { "Configured" } @else { "None" } },
         ),
         (
-            "New people",
-            html! {
-                @if provider.allow_jit { "Get an account when they first sign in" }
-                @else { "Must already have an account" }
-            },
+            "Auto-create accounts",
+            html! { @if provider.allow_jit { "Enabled" } @else { "Disabled" } },
         ),
         (
-            "Role after signing in",
-            html! { (roles::label(&provider.default_role)) ", unless a group below says otherwise" },
+            "Default role",
+            html! { (roles::label(&provider.default_role)) },
         ),
     ])
 }
@@ -123,22 +105,19 @@ fn group_roles(provider: &pb::IdentityProvider) -> maud::Html {
         .iter()
         .map(|(group, role)| vec![html! { (group) }, html! { (roles::label(role)) }])
         .collect();
-    let about = if provider.groups_claim.is_empty() {
-        "Groups aren't used. Everyone gets the default role.".to_string()
-    } else {
-        format!(
-            "Read from the “{}” claim at every sign-in. If someone is in several groups, the most powerful role wins.",
-            provider.groups_claim
-        )
-    };
     ui::section(
-        "Roles from groups",
-        ui::table(
-            "Roles from groups",
-            &["Group", "Role"],
-            &rows,
-            html! { p.dim { "No groups are mapped." } },
-        ),
+        "Group role mapping",
+        html! {
+            @if !provider.groups_claim.is_empty() {
+                p.dim { "Claim: " code { (provider.groups_claim) } }
+            }
+            (ui::table(
+                "Group role mapping",
+                &["Group", "Role"],
+                &rows,
+                html! { p.dim { "No groups mapped." } },
+            ))
+        },
     )
 }
 
@@ -158,8 +137,14 @@ impl Action for RemoveSso {
 
     async fn form(&self, cx: &Cx, _values: &Values) -> Result<Form, PageError> {
         let provider = provider(cx).await?.ok_or(PageError::NotFound)?;
-        Ok(Form::new("Turn off single sign-on", cx.page_href("sso"))
-            .field(Field::hidden("version", provider.resource_version)))
+        Ok(Form::new("Disable SSO", cx.page_href("sso")).step(
+            Step::new("")
+                .aside(ui::facts(&[
+                    ("Issuer URL", html! { (provider.issuer) }),
+                    ("Organization", html! { (cx.org_slug()?) }),
+                ]))
+                .field(Field::hidden("version", provider.resource_version)),
+        ))
     }
 
     async fn plan(&self, cx: &Cx, values: &Values, key: &str) -> Result<Review, ActionError> {
@@ -175,16 +160,13 @@ impl Action for RemoveSso {
                 },
             )
             .await?;
-        let mut review = Review::planned(response, "turn off single sign-on.")?
-            .change(Change::remove("Identity provider", &provider.issuer))
-            .consequence("People keep their accounts and roles.")
-            .consequence("Your verified email domains stay, ready for another provider.")
-            .consequence("The stored client secret is deleted. You need it again to reconnect.")
-            .confirm("Turn off single sign-on");
+        let mut review = Review::planned(response, "disable single sign-on.")?
+            .change(Change::remove("Issuer URL", &provider.issuer))
+            .consequence("Existing accounts, roles, and verified domains remain.")
+            .consequence("Deletes the stored client secret.")
+            .confirm("Disable SSO");
         review.warnings.clear();
-        Ok(review.warning(
-            "People who only ever signed in this way need another one, such as a sign-in link sent to their email address.",
-        ))
+        Ok(review.warning("SSO-only users must sign in via email link or another method."))
     }
 
     async fn apply(
@@ -199,9 +181,6 @@ impl Action for RemoveSso {
                 confirm!(confirmed, ApplyTopologyPlanRequest),
             )
             .await?;
-        Ok(Receipt::done(
-            "Single sign-on turned off",
-            cx.page_href("sso"),
-        ))
+        Ok(Receipt::done("SSO disabled", cx.page_href("sso")))
     }
 }

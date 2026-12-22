@@ -24,37 +24,32 @@ pub fn cache_home(
     session: &SessionIndicator,
 ) -> String {
     let slug = &cache.slug;
+    let object_noun = if usage.object_count == 1 {
+        "object"
+    } else {
+        "objects"
+    };
     let body = html! {
         h1 { "Cache " (cache.name) }
-        p.lede { "A binary cache holds prebuilt packages, so machines download them instead of building them." }
 
-        h2 { "Use this cache" }
-        p { "Add this to " code { "nix.conf" } " on each machine that should use it:" }
+        h2 { "nix.conf" }
         (command("Nix configuration", &nix_configuration(cache_url, pubkey)))
-        @if pubkey.is_some() {
-            p.dim { "The key lets Nix check that this cache signed what you download." }
-        } @else {
-            p.dim { "This cache does not sign its packages, so Nix accepts only packages that carry a signature you already trust." }
+        @if pubkey.is_none() {
+            p.dim { "Unsigned cache: Nix accepts only paths carrying another trusted signature." }
         }
 
         h2 { "Contents" }
-        p { (human_size(stored_size(usage.used_bytes))) " across " (usage.object_count) " objects" }
+        p { (human_size(stored_size(usage.used_bytes))) " across " (usage.object_count) " " (object_noun) }
         p { a href=(format!("/{slug}/-/objects")) { "Browse objects →" } }
         (ui::facts(&[
-            ("Who can use it", html! { (ui::humanize(&cache.visibility)) }),
-            ("Priority", html! { (cache.priority) span.dim { " · Nix tries lower numbers first" } }),
+            ("Visibility", html! { (ui::humanize(&cache.visibility)) }),
+            ("Priority", html! { (cache.priority) }),
             ("Compression", html! { (cache.compression) }),
             ("Signed", html! { (if pubkey.is_some() { "Yes" } else { "No" }) }),
-            ("Mass queries", html! {
-                (if cache.want_mass_query { "Allowed" } else { "Not allowed" })
-                span.dim { " · whether Nix may ask about many packages at once" }
-            }),
-            ("Cleanup", html! {
-                (if policy.is_some() { "Follows a cleanup policy" } else { "Nothing is removed because of age" })
-                span.dim {
-                    " · " (subscription_count) " registry subscriptions and " (root_count)
-                    " manual pins protect packages"
-                }
+            ("Mass queries", html! { (if cache.want_mass_query { "Allowed" } else { "Disabled" }) }),
+            ("Retention", html! {
+                (subscription_count) " rules · " (root_count) " pins"
+                @if policy.is_some() { " · cleanup policy" }
             }),
         ]))
     };
@@ -184,16 +179,15 @@ pub fn cache_object(
         h1 { (object.store_name) }
         (ui::facts(&facts))
         h2 { "Direct references" }
-        p.dim { "Other store paths this one needs at run time." }
         @if object.references.is_empty() {
-            p { "None. This object stands alone." }
+            p.dim { "None." }
         } @else {
             ul.deps { @for reference in &object.references {
                 li { a href=(format!("/{slug}/-/objects/{reference}")) { code { (reference) } } }
             } }
         }
         p {
-            a href=(format!("/{slug}/-/closure/{}", urlencode(&object.store_hash))) { "Everything it needs, directly or not →" }
+            a href=(format!("/{slug}/-/closure/{}", urlencode(&object.store_hash))) { "View full closure →" }
         }
     };
     document(
@@ -222,10 +216,12 @@ pub fn cache_closure(
     let missing = nodes.iter().filter(|node| !node.present).count();
     let body = html! {
         h1 { "Closure of " (hash(root_hash)) }
-        p.lede { "The object and everything it needs to run." }
-        p { (nodes.len()) " paths · " (human_size(stored_size(total_size))) " to download" }
+        p { (nodes.len()) " paths · " (human_size(stored_size(total_size))) " download" }
         @if missing > 0 {
-            p.warn { (missing) " of them are not in this cache. Machines must get those elsewhere." }
+            p.warn {
+                (missing) " " (if missing == 1 { "path" } else { "paths" })
+                " missing from this cache."
+            }
         }
         div.table-scroll role="region" aria-label="Closure" tabindex="0" {
             table {

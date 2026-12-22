@@ -38,10 +38,6 @@ pub fn channels_index(
     let body = html! {
         (registry_nav_at_release(slug, "channels", None))
         h1 { "Channels" }
-        p.lede {
-            "A machine follows a channel to receive updates without choosing versions. "
-            "New releases reach a channel's machines gradually, so a bad one can be stopped early."
-        }
         @if channels.is_empty() {
             (ui::empty(
                 "No channels are published yet",
@@ -161,7 +157,6 @@ fn channel_facts(
             div.channel-fact {
                 span { "Minimum allowed release" }
                 strong { (release_link(slug, floor)) }
-                small.dim { "Machines refuse to go below this" }
             }
             div.channel-fact {
                 span { "Buckets assigned" }
@@ -203,11 +198,7 @@ fn rollout_sentence(channel: &ChannelSummary, assigned: usize) -> String {
 fn bucket_lookup(slug: &str, channel: &ChannelSummary, query: Option<&str>) -> Html {
     html! {
         section.bucket-lookup {
-            h2 { "Which release does my host get?" }
-            p {
-                "Each machine that follows a channel belongs to one of 256 buckets, and stays in it. "
-                "Its bucket decides when each release reaches it."
-            }
+            h2 { "Host bucket lookup" }
             form.bucket-form method="get" {
                 label {
                     "Bucket "
@@ -217,9 +208,8 @@ fn bucket_lookup(slug: &str, channel: &ChannelSummary, query: Option<&str>) -> H
                 " " button { "Look up release" }
             }
             p.dim.bucket-help #bucket-help {
-                "On the machine, open this registry's file in " code { "registries.d" }
-                " and look for " code { "bucket" } " under " code { "[registry.state]" }
-                ". Enter 0 to 255, or 0x00 to 0xFF."
+                "Read " code { "bucket" } " under " code { "[registry.state]" }
+                " in " code { "registries.d" } " (0–255 or 0x00–0xFF)."
             }
             @if let Some(raw) = query { (lookup_result(slug, channel, raw)) }
         }
@@ -230,7 +220,7 @@ fn lookup_result(slug: &str, channel: &ChannelSummary, raw: &str) -> Html {
     let Some(bucket) = parse_bucket(raw) else {
         return html! {
             p.bad role="alert" {
-                "\"" (raw) "\" is an unrecognized bucket. Enter a number from 0 to 255, or 0x00 to 0xFF."
+                "\"" (raw) "\" is an unrecognized bucket. Enter 0–255 or 0x00–0xFF."
             }
         };
     };
@@ -248,7 +238,7 @@ fn lookup_result(slug: &str, channel: &ChannelSummary, raw: &str) -> Html {
     }
 }
 
-/// Renders all buckets in order, colored by release.
+/// Renders all buckets in order, colored by release, collapsed by default.
 fn bucket_map(channel: &ChannelSummary, hit: Option<u8>) -> Html {
     // Colors follow the rollout bar's order, so the bar's labels are the legend.
     let color: BTreeMap<&str, usize> = rollout_shares(channel)
@@ -258,9 +248,8 @@ fn bucket_map(channel: &ChannelSummary, hit: Option<u8>) -> Html {
         .collect();
 
     html! {
-        section.bucket-map {
-            h2 { "Bucket map" }
-            p.dim { "Each square is a bucket, colored by release as in the rollout above. Point at one for details." }
+        details.bucket-map open[hit.is_some()] {
+            summary { "Show 256-bucket map" }
             div.partition-grid role="img" aria-label="256 rollout buckets coloured by release" {
                 @for bucket in 0..BUCKETS {
                     @let release = assignment(channel, bucket);
@@ -272,7 +261,6 @@ fn bucket_map(channel: &ChannelSummary, hit: Option<u8>) -> Html {
                         title=(format!("bucket 0x{bucket:02X} ({bucket}) → {}", release.unwrap_or("unassigned"))) {}
                 }
             }
-            p.dim { "Rows run left to right from bucket 0x00 to 0xFF." }
         }
     }
 }

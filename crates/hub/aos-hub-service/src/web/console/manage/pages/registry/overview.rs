@@ -24,49 +24,54 @@ pub(super) async fn page(cx: &Cx) -> Result<Page, PageError> {
     };
     let never_published = registry.last_indexed_commit.is_empty();
     let organization = cx.org_slug()?;
-    let addresses = addresses(cx, &registry).await?;
+    let routes = routes(cx, &registry).await?;
     let details = details::section(cx, &registry).await;
 
     let body = html! {
         @if registry.index_state == "failed" {
-            (ui::note(Tone::Bad, "The latest publication couldn't be read", html! {
+            (ui::note(Tone::Bad, "Catalog index failed", html! {
                 p { (sentence(&registry.index_error)) }
-                p { "Visitors still see the last version that worked. Publishing a corrected release fixes this." }
+                p { "Serving last valid release. Publish a new release to recover." }
             }))
         } @else if never_published {
-            (ui::note(Tone::Busy, "Nothing has been published yet", html! {
-                p { "Create a token that can publish, then publish your first release from the command line or CI." }
+            (ui::note(Tone::Busy, "No releases published", html! {
+                p { "Create a publishing token and publish via CLI or CI." }
                 @if cx.allows("tokens.self") {
-                    p { a href=(cx.action_href_with("token-create", &[("access", "publish")])) { "Create a publishing token" } }
+                    p { a href=(cx.action_href_with("token-create", &[("access", "publish")])) { "Create token" } }
                 }
             }))
         }
         (ui::section("Status", ui::facts(&[
-            ("Catalog", ui::status(if never_published { "awaiting first release" } else { &registry.index_state })),
-            ("Last updated", ui::time(registry.indexed_at)),
-            ("Published version", ui::hash(&registry.last_indexed_commit)),
-            ("Belongs to", html! { a href=(format!("/-/org/{organization}")) { (organization) } }),
+            ("Catalog", if never_published { ui::badge(Tone::Quiet, "Unreleased") } else { ui::status(&registry.index_state) }),
+            ("Updated", ui::time(registry.indexed_at)),
+            ("Commit", ui::hash(&registry.last_indexed_commit)),
+            ("Organization", html! { a href=(format!("/-/org/{organization}")) { (organization) } }),
         ])))
-        (addresses)
-        @if !never_published { (explore(cx, &registry)) }
+        (routes)
         (details)
         (ui::section_with("Visibility",
             change("visibility", "Change visibility"), ui::facts(&[
-                ("Visible to", html! { strong { (visibility_label(&registry.visibility)) } " " span.dim { (visibility_about(&registry.visibility)) } }),
+                ("Visibility", html! { strong { (visibility_label(&registry.visibility)) } }),
             ])))
         (ui::section_with("Trusted signing keys",
-            change("trust", "Edit keys"), html! {
+            html! {
+                (ui::button_secondary("Signing keys", &cx.page_href("signing")))
+                " "
+                (change("trust", "Edit keys"))
+            }, html! {
                 @if registry.trust_keys.is_empty() {
-                    p.dim { "No keys are pinned." }
+                    p.dim { "None" }
                 } @else {
                     @for key in &registry.trust_keys { (ui::copyable(key)) }
                 }
             }))
-        (ui::section_with("Search engines and AI",
+        (ui::section_with("Search engines & AI",
             change("crawling", "Edit"), ui::facts(&[
                 ("Crawling", html! { (crawl_label(&registry.crawl_policy)) }),
-                ("llms.txt", html! { @if registry.llms_txt_body.trim().is_empty() { "Written automatically from the catalog" } @else { "Custom text" } " "
-                    @if registry.visibility == "public" { a href=(format!("/{}/llms.txt", registry.slug)) { "View" } } }),
+                ("llms.txt", html! {
+                    @if registry.llms_txt_body.trim().is_empty() { "Auto" } @else { "Custom" } " "
+                    @if registry.visibility == "public" { a href=(format!("/{}/llms.txt", registry.slug)) { "View" } }
+                }),
             ])))
     };
 
@@ -83,8 +88,8 @@ pub(super) async fn page(cx: &Cx) -> Result<Page, PageError> {
         )))
 }
 
-/// Shows the addresses machines can use, as currently confirmed by delivery.
-async fn addresses(cx: &Cx, registry: &pb::Registry) -> Result<Html, PageError> {
+/// Shows active delivery routes confirmed for this registry.
+async fn routes(cx: &Cx, registry: &pb::Registry) -> Result<Html, PageError> {
     if !cx.allows("route.read") {
         return Ok(html! {});
     }
@@ -105,83 +110,46 @@ async fn addresses(cx: &Cx, registry: &pb::Registry) -> Result<Html, PageError> 
         .filter(|route| route.spec.as_ref().is_some_and(|spec| spec.enabled))
         .filter(|route| !route.canonical_rendered_url.is_empty())
         .collect();
-    let settings = ui::button_secondary("Delivery settings", &cx.page_href("delivery"));
+    let settings = ui::button_secondary("Delivery", &cx.page_href("delivery"));
     Ok(ui::section_with(
-        "Addresses",
+        "Routes",
         settings,
         html! {
             @if routes.is_empty() {
-                p.dim { "No public address is set up yet, so only the Hub itself serves this registry." }
+                p.dim { "No external routes configured. Served directly by Hub." }
             }
             @for route in routes {
                 (ui::copyable(&route.canonical_rendered_url))
                 @let state = route.observation.as_ref().map_or("pending", |observed| observed.state.as_str());
-                @if ui::Tone::of(state) != Tone::Good { p { (ui::status(state)) " This address may not work yet." } }
+                @if ui::Tone::of(state) != Tone::Good { p { (ui::status(state)) } }
             }
         },
     ))
 }
 
-/// Links to what visitors can browse and what maintainers look after.
-fn explore(cx: &Cx, registry: &pb::Registry) -> Html {
-    let public = |page: &str| format!("/{}/-/{page}", registry.slug);
-    let caches = registry.consumer_cache_stack.len();
-    ui::section(
-        "Contents",
-        ui::facts(&[
-            (
-                "Browse",
-                html! {
-                    a href=(public("packages")) { "Packages" } ", "
-                    a href=(public("releases")) { "Releases" } ", "
-                    a href=(public("channels")) { "Channels" } ", "
-                    a href=(public("images")) { "Images" } ", "
-                    a href=(public("docs")) { "Documentation" }
-                },
-            ),
-            (
-                "Binary caches",
-                html! {
-                    a href=(cx.page_href("caches")) {
-                        @match caches {
-                            0 => { "None, machines build from source" }
-                            1 => { "1 cache" }
-                            _ => { (caches) " caches" }
-                        }
-                    }
-                },
-            ),
-            (
-                "Containers",
-                html! { a href=(cx.page_href("containers")) { "Repositories and tags" } },
-            ),
-        ]),
-    )
-}
-
 fn visibility_label(visibility: &str) -> &str {
     match visibility {
-        "public" => "Everyone",
-        "internal" => "Organization members",
-        "private" => "People you choose",
+        "public" => "Public",
+        "internal" => "Organization",
+        "private" => "Private",
         other => other,
     }
 }
 
 fn visibility_about(visibility: &str) -> &'static str {
     match visibility {
-        "public" => "Anyone can browse and download, without signing in.",
-        "internal" => "Every member of the organization can browse and download.",
-        "private" => "Only people and tokens given access to this registry can see that it exists.",
+        "public" => "Anyone can browse and download without signing in.",
+        "internal" => "Organization members can browse and download.",
+        "private" => "Restricted to explicitly granted members and tokens.",
         _ => "",
     }
 }
 
 fn crawl_label(policy: &str) -> &str {
     match policy {
-        "allow_all" => "Allow everything",
-        "allow_no_ai" => "Allow search engines, block AI crawlers",
-        "deny_all" => "Block all crawlers",
+        "allow_all" => "Allow all",
+        "allow_no_ai" => "Block AI",
+        "deny_all" => "Deny all",
         other => other,
     }
 }
@@ -235,7 +203,7 @@ impl Action for ChangeVisibility {
             .to_vec();
         Ok(
             Form::new("Change visibility", cx.route.base_path.clone()).field(
-                Field::cards("visibility", "Who can see this registry?", choices)
+                Field::cards("visibility", "Visibility", choices)
                     .value(registry.visibility)
                     .required(),
             ),
@@ -248,7 +216,7 @@ impl Action for ChangeVisibility {
         if chosen == registry.visibility {
             return Err(ActionError::field(
                 "visibility",
-                "This is already the current setting. Choose another to make a change.",
+                "Already set to this visibility. Choose another option.",
             ));
         }
         let response = plan_update(cx, &registry, key, &["visibility"], |request| {
@@ -256,9 +224,9 @@ impl Action for ChangeVisibility {
         })
         .await?;
 
-        let review = Review::planned(response, format!("change who can see {}.", registry.slug))?
+        let review = Review::planned(response, format!("change visibility of {}.", registry.slug))?
             .changes([Change::update(
-                "Visible to",
+                "Visibility",
                 visibility_label(&registry.visibility),
                 visibility_label(chosen),
             )])
@@ -271,11 +239,11 @@ impl Action for ChangeVisibility {
         Ok(if rank(chosen) > rank(&registry.visibility) {
             review
                 .consequence(visibility_about(chosen))
-                .consequence("Content people have already downloaded can't be taken back if you change this later.")
+                .consequence("Public releases cannot be recalled once downloaded.")
         } else {
             review
                 .consequence(visibility_about(chosen))
-                .consequence("Machines that download without a token will stop receiving updates. Give them a token first.")
+                .consequence("Unauthenticated clients lose access. Issue tokens first.")
         })
     }
 
@@ -306,22 +274,25 @@ impl Action for ChangeCrawling {
     async fn form(&self, cx: &Cx, _values: &Values) -> Result<Form, PageError> {
         let registry = cx.registry().await?;
         let policies = vec![
-            Choice::new("allow_all", crawl_label("allow_all")).about(
-                "Best for reach. Your packages can appear in search results and AI answers.",
-            ),
+            Choice::new("allow_all", crawl_label("allow_all"))
+                .about("Permit search engines and AI crawlers."),
             Choice::new("allow_no_ai", crawl_label("allow_no_ai"))
-                .about("Appear in search results, but ask AI companies not to collect your pages."),
+                .about("Permit search engines; disallow AI crawlers."),
             Choice::new("deny_all", crawl_label("deny_all"))
-                .about("Ask every automated visitor to stay away."),
+                .about("Disallow all automated crawlers."),
         ];
         let custom = !registry.llms_txt_body.trim().is_empty();
-        Ok(Form::new("Search engines and AI", cx.route.base_path.clone())
+        Ok(Form::new("Search engines & AI", cx.route.base_path.clone())
             .submit("Save")
-            .field(Field::cards("policy", "Which crawlers are welcome?", policies).value(registry.crawl_policy).required())
             .field(
-                Field::switch("custom", "Write my own llms.txt")
-                    .hint("Off: the Hub writes one from your catalog and keeps it current.")
-                    .help("llms.txt is a short plain-text guide that tells language models what this registry contains.")
+                Field::cards("policy", "Crawler policy", policies)
+                    .hint("Advisory only (robots.txt). To restrict access, change Visibility.")
+                    .value(registry.crawl_policy)
+                    .required(),
+            )
+            .field(
+                Field::switch("custom", "Custom llms.txt")
+                    .hint("Off generates from catalog automatically.")
                     .on(custom),
             )
             .field(
@@ -353,13 +324,13 @@ impl Action for ChangeCrawling {
         .await?;
         let text = |body: &str| {
             if body.trim().is_empty() {
-                "Automatic"
+                "Auto"
             } else {
-                "Custom text"
+                "Custom"
             }
         };
         Ok(
-            Review::planned(response, "change what automated visitors may read.")?.changes([
+            Review::planned(response, "update crawler policy and llms.txt.")?.changes([
                 Change::update(
                     "Crawling",
                     crawl_label(&registry.crawl_policy),
@@ -396,14 +367,14 @@ impl Action for ChangeTrust {
 
     async fn form(&self, cx: &Cx, _values: &Values) -> Result<Form, PageError> {
         let registry = cx.registry().await?;
-        Ok(Form::new("Edit trusted signing keys", cx.route.base_path.clone())
-            .field(
-                Field::code("keys", "Public keys", 6)
-                    .hint("One per line, as name:Ed25519:base64-public-key.")
-                    .help("These are public keys, so they're safe to paste. When rotating, add the new key first, publish with it, and only then remove the old one.")
-                    .placeholder("release-2026:Ed25519:…")
+        Ok(
+            Form::new("Edit trusted keys", cx.route.base_path.clone()).field(
+                Field::code("keys", "Trusted keys", 6)
+                    .hint("Rotation order: add new key, publish with it, then remove old key.")
+                    .placeholder("name:Ed25519:base64-public-key")
                     .value(registry.trust_keys.join("\n")),
-            ))
+            ),
+        )
     }
 
     async fn check(&self, _cx: &Cx, values: &Values) -> Result<Errors, PageError> {
@@ -412,12 +383,9 @@ impl Action for ChangeTrust {
             let named = aos_registry_format::sshsig::trusted_key_ed25519(&line)
                 .is_ok_and(|(name, _)| !name.is_empty());
             let message = if !named {
-                format!(
-                    "Key {} isn't in the form name:Ed25519:base64-public-key.",
-                    index + 1
-                )
+                format!("Line {}: expected <name>:Ed25519:<base64>.", index + 1)
             } else if !seen.insert(line) {
-                format!("Key {} is listed twice.", index + 1)
+                format!("Line {}: duplicate key.", index + 1)
             } else {
                 continue;
             };
@@ -441,10 +409,7 @@ impl Action for ChangeTrust {
             .cloned()
             .collect();
         if added.is_empty() && removed.is_empty() {
-            return Err(ActionError::field(
-                "keys",
-                "Nothing has changed yet. Add or remove a key to continue.",
-            ));
+            return Err(ActionError::field("keys", "No keys added or removed."));
         }
         let response = plan_update(cx, &registry, key, &["trust_keys"], |request| {
             request.trust_keys.clone_from(&desired);
@@ -453,22 +418,21 @@ impl Action for ChangeTrust {
 
         let mut review = Review::planned(
             response,
-            format!("change which keys {} trusts.", registry.slug),
+            format!("update trusted signing keys for {}.", registry.slug),
         )?
         .confirm("Update keys");
         for key in &added {
-            review = review.change(Change::add("Trust", key.as_str()));
+            review = review.change(Change::add("Add key", key.as_str()));
         }
         for key in &removed {
-            review = review.change(Change::remove("Stop trusting", key.as_str()));
+            review = review.change(Change::remove("Remove key", key.as_str()));
         }
         if !removed.is_empty() {
-            review = review
-                .warning("releases signed only with a removed key will no longer be accepted");
+            review = review.warning("Releases signed only by removed keys will be rejected.");
         }
         if desired.is_empty() {
-            review = review
-                .warning("with no keys left, the Hub can't verify releases against a pinned key");
+            review =
+                review.warning("No pinned keys remain; release signature verification disabled.");
         }
         Ok(review)
     }

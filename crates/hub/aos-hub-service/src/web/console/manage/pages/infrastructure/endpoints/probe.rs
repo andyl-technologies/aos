@@ -1,9 +1,4 @@
-//! The key an endpoint uses to prove which endpoint it is.
-//!
-//! When the Hub checks an address, whatever answers signs the Hub's question.
-//! The Hub stores the public half of that key and where the private half is
-//! kept, so that a stranger answering on the address is never mistaken for
-//! the endpoint.
+//! Endpoint probe signing identity fields and validation.
 
 use aos_hub_db::db::EndpointProbeSigningIdentity;
 use maud::{Html, html};
@@ -13,31 +8,29 @@ use crate::web::console::manage::problem::ActionError;
 use crate::web::console::manage::ui;
 use crate::web::console::manage::values::Values;
 
-/// Prints both halves of a new key in the encoding the Hub expects.
 const GENERATE: &str = "openssl genpkey -algorithm ed25519 -out endpoint-key.pem
 openssl pkey -in endpoint-key.pem -pubout -outform DER | tail -c 32 | openssl base64 | tr '+/' '-_' | tr -d '='";
 
-/// Prints the private half for the signer's configuration.
 const SEED: &str = "openssl pkey -in endpoint-key.pem -outform DER | tail -c 32 | openssl base64 | tr '+/' '-_' | tr -d '='";
 
-/// Reads a stored identity; a malformed one is treated as absent.
+/// Parses a stored probe signing identity JSON string.
 pub(super) fn parse(configuration: &str) -> Option<EndpointProbeSigningIdentity> {
     serde_json::from_str(configuration).ok()
 }
 
-/// Builds the step that asks for the key.
+/// Builds the probe signing step.
 pub(super) fn step(current: Option<&EndpointProbeSigningIdentity>) -> Step {
     let provider = current.map_or("external", |identity| identity.provider.as_str());
     let reference = current.map_or("", |identity| identity.signer_secret_ref.as_str());
     let public_key = current.map_or("", |identity| identity.public_key.as_str());
-    Step::new("Proof of identity")
+    Step::new("Probe signing")
         .aside(html! {
             @if current.is_none() { (instructions()) }
-            @else { details { summary { "How to make a new key" } (instructions()) } }
+            @else { details { summary { "Generate keypair" } (instructions()) } }
         })
         .field(
             Field::text("public_key", "Public key")
-                .hint("The 43 characters that the second command prints. It isn't secret.")
+                .hint("43-char base64url Ed25519 public key.")
                 .placeholder("11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo")
                 .value(public_key)
                 .required(),
@@ -45,19 +38,19 @@ pub(super) fn step(current: Option<&EndpointProbeSigningIdentity>) -> Step {
         .field(
             Field::select(
                 "signer",
-                "Where is the private key kept?",
+                "Key store",
                 vec![
-                    Choice::new("external", "With the CDN, proxy, or service that answers"),
-                    Choice::new("native_file", "In a file on the Hub's server"),
-                    Choice::new("worker_secret", "In a Cloudflare secret, for a Hub on Cloudflare"),
+                    Choice::new("external", "External CDN / proxy"),
+                    Choice::new("native_file", "Hub host file"),
+                    Choice::new("worker_secret", "Cloudflare Worker secret"),
                 ],
             )
             .value(provider)
             .required(),
         )
         .field(
-            Field::text("signer_ref", "Name of the private key")
-                .hint("How the signer refers to the key, so you can find it again. Never paste the key itself.")
+            Field::text("signer_ref", "Key reference")
+                .hint("Reference name only—never paste private keys.")
                 .placeholder("packages-endpoint-key-1")
                 .value(reference)
                 .required()
@@ -67,31 +60,31 @@ pub(super) fn step(current: Option<&EndpointProbeSigningIdentity>) -> Step {
 
 fn instructions() -> Html {
     html! {
-        p { "Make a key once per endpoint, on a computer with OpenSSL 1.1.1 or later. The openssl that comes with macOS can't do this, so install OpenSSL there first. The second command prints the public key:" }
+        p { "Requires OpenSSL 1.1.1+ (not macOS LibreSSL). Generate keypair and print public key:" }
         (ui::copyable(GENERATE))
-        p { "Give the private half to whatever answers on the address. If that needs it in short form, print it with:" }
+        p { "Print raw private seed:" }
         (ui::copyable(SEED))
     }
 }
 
-/// Turns the answers into the exact text the service stores.
+/// Serializes validated probe signing inputs to canonical JSON.
 ///
 /// # Errors
 ///
-/// Returns the field to correct.
+/// Returns field errors for invalid public keys or pasted private keys.
 pub(super) fn configuration(values: &Values) -> Result<String, ActionError> {
     let public_key = values.get("public_key").trim_end_matches('=');
     aos_crypto::ed25519::parse_verifying_key_base64url(public_key).map_err(|_| {
         ActionError::field(
             "public_key",
-            "This isn't an Ed25519 public key in the expected form. Copy the 43 characters that the second command prints.",
+            "Invalid Ed25519 public key. Expected 43 base64url characters.",
         )
     })?;
     let reference = values.get("signer_ref");
     if reference.contains("PRIVATE KEY") {
         return Err(ActionError::field(
             "signer_ref",
-            "This is the private key itself. Enter only the name it's kept under.",
+            "Enter a reference name only—never paste private keys.",
         ));
     }
     serde_json::to_string(&EndpointProbeSigningIdentity {
@@ -99,15 +92,15 @@ pub(super) fn configuration(values: &Values) -> Result<String, ActionError> {
         signer_secret_ref: reference.to_string(),
         public_key: public_key.to_string(),
     })
-    .map_err(|_| ActionError::field("public_key", "The key couldn't be saved. Try again."))
+    .map_err(|_| ActionError::field("public_key", "Failed to serialize probe signing config."))
 }
 
-/// Names where the private key is kept.
+/// Returns a concise label for a probe signing key store.
 pub(super) fn signer_label(provider: &str) -> &'static str {
     match provider {
-        "native_file" => "A file on the Hub's server",
-        "worker_secret" => "A Cloudflare secret",
-        _ => "The service that answers",
+        "native_file" => "Hub host file",
+        "worker_secret" => "Cloudflare Worker secret",
+        _ => "External signer",
     }
 }
 

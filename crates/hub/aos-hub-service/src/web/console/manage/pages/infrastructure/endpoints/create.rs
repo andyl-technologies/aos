@@ -1,4 +1,4 @@
-//! Adds an endpoint step by step.
+//! Creates an endpoint and its initial generation.
 
 use std::net::IpAddr;
 
@@ -18,7 +18,7 @@ use crate::web::console::manage::problem::{ActionError, PageError};
 use crate::web::console::manage::ui;
 use crate::web::console::manage::values::Values;
 
-/// Adds an endpoint and its first version.
+/// Creates an endpoint.
 pub(in super::super) struct AddEndpoint;
 
 #[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
@@ -56,15 +56,13 @@ impl Action for AddEndpoint {
             .map(|policy| policy.stable_id.clone())
             .unwrap_or_default();
 
-        let mut address = Step::new("Address").field(
+        let mut address = Step::new("Endpoint").field(
             Field::cards(
                 "host",
-                "What do clients connect to?",
+                "Host type",
                 vec![
-                    Choice::new("domain", "A hostname")
-                        .about("Recommended. People can read it, and you can move servers without changing it."),
-                    Choice::new("ip", "An IP address")
-                        .about("For private networks without DNS."),
+                    Choice::new("domain", "Hostname"),
+                    Choice::new("ip", "IP address").about("Private networks without DNS."),
                 ],
             )
             .value(if has_domains { "domain" } else { "" })
@@ -77,17 +75,15 @@ impl Action for AddEndpoint {
                     .when("host", &["domain"]),
             );
         } else {
-            // Without this, choosing a hostname would lead nowhere.
             address = address.aside(ui::note(
                 ui::Tone::Warn,
-                "You don't have a domain yet",
-                maud::html! { p { "To use a hostname, " a href=(cx.action_href("domain-add")) { "add a domain" } " first. You can continue here with an IP address." } },
+                "No domains",
+                maud::html! { p { a href=(cx.action_href("domain-add")) { "Add domain" } " to use a hostname, or continue with an IP address." } },
             ));
         }
         let address = address
             .field(
                 Field::text("ip", "IP address")
-                    .hint("The address of the server or load balancer that answers.")
                     .placeholder("10.0.12.4")
                     .required()
                     .when("host", &["ip"]),
@@ -95,36 +91,33 @@ impl Action for AddEndpoint {
             .field(
                 Field::cards(
                     "scheme",
-                    "Is the connection encrypted?",
+                    "Protocol",
                     vec![
-                        Choice::new("https", "Yes, HTTPS").about("Recommended for everything."),
-                        Choice::new("http", "No, HTTP").about(
-                            "Only for public files, or inside a network that already encrypts traffic.",
-                        ),
+                        Choice::new("https", "HTTPS"),
+                        Choice::new("http", "HTTP")
+                            .about("Unencrypted; use only inside an encrypted network policy."),
                     ],
                 )
                 .value("https")
                 .required(),
             );
 
-        let mut serving = Step::new("Who and how");
+        let mut serving = Step::new("Access");
         if public.is_empty() {
-            // The built-in public policy belongs to the operators, and an
-            // organization sees it only after they share it.
             serving = serving.aside(ui::note(
                 ui::Tone::Quiet,
-                "Want to serve everyone on the internet?",
-                maud::html! { p { "The people who run this Hub first have to share the network policy Public internet with your organization. Ask them if it isn't listed." } },
+                "Public internet policy not shared",
+                maud::html! { p { "Ask an instance admin to share the Public internet network policy for public endpoints." } },
             ));
         }
 
-        Ok(Form::new("Add an endpoint", cx.page_href("endpoints"))
+        Ok(Form::new("Add endpoint", cx.page_href("endpoints"))
             .step(address)
             .step(
                 serving
                     .field(
-                        Field::select("policy", "Who can connect?", policies)
-                            .hint("Only network policies that are in effect are listed.")
+                        Field::select("policy", "Network policy", policies)
+                            .hint("Active network policies only.")
                             .value(public)
                             .required(),
                     )
@@ -137,7 +130,7 @@ impl Action for AddEndpoint {
                     .fold(Step::new("Advanced"), Step::field)
                     .field(
                         Field::text("port", "Port")
-                            .hint("Leave blank for the standard one: 443 for HTTPS, 80 for HTTP.")
+                            .hint("Blank = 443 (HTTPS) / 80 (HTTP).")
                             .rule(Rule::Range(1, 65_535)),
                     )
                     .field(id_field(Kind::Endpoint)),
@@ -170,7 +163,7 @@ impl Action for AddEndpoint {
                 if existing.is_some() {
                     errors.insert(
                         host_field(values).to_string(),
-                        "You already have an endpoint at this address.".to_string(),
+                        "Endpoint already exists at this host, protocol, and port.".to_string(),
                     );
                 }
             }
@@ -184,9 +177,7 @@ impl Action for AddEndpoint {
         let policy = estate
             .policy(values.get("policy"))
             .filter(|policy| policy.default_revision > 0)
-            .ok_or_else(|| {
-                ActionError::field("policy", "Choose a network policy that is in effect.")
-            })?;
+            .ok_or_else(|| ActionError::field("policy", "Select an active network policy."))?;
         let scheme = values.get("scheme").to_string();
         let effective_port = port(values);
         let name = host_name(&estate, &host);
@@ -218,27 +209,22 @@ impl Action for AddEndpoint {
             )
             .await?;
 
-        let mut review = Review::planned(response, format!("add the endpoint {address}."))?
-            .change(Change::add("Address", &address))
-            .change(Change::add("Who can connect", policy_name(policy)))
-            .change(Change::add(
-                "Answered by",
-                ingress_label(revision.ingress_kind),
-            ))
+        let mut review = Review::planned(response, format!("add endpoint {address}."))?
+            .change(Change::add("Endpoint", &address))
+            .change(Change::add("Network policy", policy_name(policy)))
+            .change(Change::add("Ingress", ingress_label(revision.ingress_kind)))
             .changes([revision
                 .tls
                 .as_ref()
                 .map(|tls| Change::add("Certificate", describe_tls(tls)))])
-            .consequence("The address, port, and network policy can't be changed later.")
-            .consequence("The Hub doesn't set up servers or DNS. Whatever answers at this address has to be running already, or be set up by you.")
+            .consequence("Host, port, and network policy are immutable after creation.")
+            .consequence("Hub does not provision servers or DNS.")
             .confirm("Add endpoint");
         plain_warnings(&mut review.warnings);
         Ok(if can_serve_storage(revision.ingress_kind) {
-            review.consequence("Next, add a gateway to connect this address to storage.")
+            review.consequence("Add a gateway next to attach storage.")
         } else {
-            review.consequence(
-                "Next, choose this endpoint in the delivery settings of a registry or cache.",
-            )
+            review
         })
     }
 
@@ -255,13 +241,13 @@ impl Action for AddEndpoint {
             .endpoint
             .unwrap_or_default();
         Ok(Receipt::done(
-            "Endpoint added",
+            "Endpoint added.",
             detail_href(cx, Kind::Endpoint, &endpoint.stable_id),
         ))
     }
 }
 
-/// Asks what answers at the address.
+/// Ingress kind card selector.
 pub(super) fn ingress_field(current: i32) -> Field {
     let value = match pb::EndpointIngressKind::try_from(current) {
         Ok(pb::EndpointIngressKind::External) => "external",
@@ -270,50 +256,42 @@ pub(super) fn ingress_field(current: i32) -> Field {
     };
     Field::cards(
         "ingress",
-        "What answers at this address?",
+        "Ingress",
         vec![
-            Choice::new("hub", "This Hub").about(
-                "Recommended to start. The Hub serves the files and can check who is asking.",
-            ),
-            Choice::new("external", "A CDN or storage service").about(
-                "Clients download without going through the Hub. Fastest for public files. Needs a gateway.",
-            ),
-            Choice::new("layer7", "A proxy that routes by path").about(
-                "Your own proxy sends some paths to the Hub and others straight to storage.",
-            ),
+            Choice::new("hub", "Hub").about("Hub serves requests and enforces access policy."),
+            Choice::new("external", "CDN / storage").about("Bypasses Hub; requires a gateway."),
+            Choice::new("layer7", "Layer-7 proxy")
+                .about("Routes paths between Hub and storage gateways."),
         ],
     )
     .value(value)
     .required()
 }
 
-/// Asks for the settings that normally follow from other answers.
-///
-/// Fields start from `current` when changing an existing endpoint.
+/// Listener and TLS override fields.
 pub(super) fn advanced_fields(current: Option<&pb::EndpointRevisionSpec>) -> Vec<Field> {
     let tls = current
         .and_then(|spec| spec.tls.clone())
         .unwrap_or_default();
     vec![
-        Field::text("listener", "Listener")
-            .hint("What answers at the address, by the name your team uses. Leave blank to use the domain.")
-            .help("This is a label for the listener in your load balancer, CDN, or server. The Hub records it so that others can find the right one.")
+        Field::text("listener", "Listener ref")
+            .hint("Blank defaults to domain ID.")
             .value(current.map_or("", |spec| spec.listener_configuration_ref.as_str()))
             .rule(Rule::MaxLength(512)),
-        Field::text("tls_provider", "Who provides the certificate?")
-            .hint("A short lowercase name. Leave blank to follow the domain's certificate settings. Used only with HTTPS.")
+        Field::text("tls_provider", "TLS provider")
+            .hint("HTTPS only. Blank inherits domain certificate.")
             .value(tls.provider),
-        Field::text("tls_ref", "Where is the certificate kept?")
-            .hint("A name or location your team recognizes. Leave blank to follow the domain. Used only with HTTPS.")
+        Field::text("tls_ref", "Certificate ref")
+            .hint("HTTPS only. Blank inherits domain certificate.")
             .value(tls.certificate_ref)
             .rule(Rule::MaxLength(512)),
-        Field::switch("client_certificate", "Clients must present a certificate too")
-            .hint("Also called mutual TLS. Most package tools need extra setup for this. Used only with HTTPS.")
+        Field::switch("client_certificate", "Require client certs")
+            .hint("HTTPS only; enforces mTLS.")
             .on(tls.require_client_certificate),
     ]
 }
 
-/// Explains an unusable certificate provider name.
+/// Validates TLS provider token characters for HTTPS endpoints.
 pub(super) fn tls_problem(values: &Values, scheme: &str) -> Option<&'static str> {
     let provider = values.get("tls_provider");
     let valid = provider.len() <= 64
@@ -321,17 +299,14 @@ pub(super) fn tls_problem(values: &Values, scheme: &str) -> Option<&'static str>
             byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'-' | b'_')
         });
     (scheme == "https" && !valid)
-        .then_some("Use lowercase letters, numbers, hyphens, or underscores.")
+        .then_some("Use lowercase ASCII letters, digits, hyphens, or underscores.")
 }
 
-/// Builds the versioned part of an endpoint from the answers.
-///
-/// `fallback` labels the listener and certificate when there is no domain to
-/// take them from.
+/// Builds an endpoint generation spec from submitted fields.
 ///
 /// # Errors
 ///
-/// Returns the field to correct.
+/// Returns field errors for invalid probe signing inputs.
 pub(super) fn revision(
     values: &Values,
     scheme: &str,
@@ -373,17 +348,17 @@ pub(super) fn revision(
     })
 }
 
-/// Describes certificate settings in one line.
+/// Formats TLS configuration concisely.
 pub(super) fn describe_tls(tls: &pb::TlsConfiguration) -> String {
     let client = if tls.require_client_certificate {
-        ", and clients need one too"
+        " (mTLS)"
     } else {
         ""
     };
     if tls.provider == "external" {
-        format!("Managed by you, kept at {}{client}", tls.certificate_ref)
+        format!("External: {}{client}", tls.certificate_ref)
     } else {
-        format!("{} from {}{client}", tls.certificate_ref, tls.provider)
+        format!("{} ({}){client}", tls.certificate_ref, tls.provider)
     }
 }
 
@@ -418,17 +393,14 @@ fn host(estate: &Estate, values: &Values) -> Result<pb::EndpointHost, ActionErro
                 } else {
                     "domain"
                 };
-                ActionError::field(field, "Add or choose a domain first.")
+                ActionError::field(field, "Select or add a domain first.")
             })?;
             Host::DomainId(domain.stable_id.clone())
         }
         "ip" => {
             let typed = values.get("ip").trim_matches(['[', ']']);
             let address: IpAddr = typed.parse().map_err(|_| {
-                ActionError::field(
-                    "ip",
-                    "Enter an IP address like 10.0.12.4 or 2001:db8::4, without a port.",
-                )
+                ActionError::field("ip", "Invalid IP address (omit port, e.g. 10.0.12.4).")
             })?;
             let public = estate
                 .policy(values.get("policy"))
@@ -436,23 +408,20 @@ fn host(estate: &Estate, values: &Values) -> Result<pb::EndpointHost, ActionErro
             if public && !aos_hub_model::url_guard::is_global_ip(address) {
                 return Err(ActionError::field(
                     "ip",
-                    "This address only works inside a private network. Choose the network policy for that network in the next step, or enter a public address.",
+                    "Private IP requires a non-public network policy.",
                 ));
             }
             match address {
                 IpAddr::V4(address) => Host::Ipv4(address.octets().to_vec()),
                 IpAddr::V6(address) => {
                     if let Some(plain) = address.to_ipv4_mapped() {
-                        return Err(ActionError::field(
-                            "ip",
-                            format!("Enter this address in its IPv4 form, {plain}."),
-                        ));
+                        return Err(ActionError::field("ip", format!("Use IPv4 form: {plain}.")));
                     }
                     Host::Ipv6(address.octets().to_vec())
                 }
             }
         }
-        _ => return Err(ActionError::field("host", "Choose an option.")),
+        _ => return Err(ActionError::field("host", "Select a host type.")),
     };
     Ok(pb::EndpointHost { host: Some(host) })
 }
@@ -462,7 +431,6 @@ fn host_name(estate: &Estate, host: &pb::EndpointHost) -> String {
         host: Some(host.clone()),
         ..Default::default()
     });
-    // Without a scheme, the shared formatter yields "://host:0".
     address
         .trim_start_matches("://")
         .trim_end_matches(":0")
@@ -499,16 +467,13 @@ mod tests {
         };
         let spec = revision(&values("ingress=external"), "https", 2, Some(&domain), "x").unwrap();
         assert_eq!(spec.listener_configuration_ref, "domain-1");
-        assert_eq!(
-            describe_tls(spec.tls.as_ref().unwrap()),
-            "domain-1 from acme"
-        );
+        assert_eq!(describe_tls(spec.tls.as_ref().unwrap()), "domain-1 (acme)");
 
         let chosen = values("ingress=hub&tls_provider=cdn&tls_ref=cert-9&client_certificate=on");
         let spec = revision(&chosen, "https", 2, Some(&domain), "x").unwrap();
         assert_eq!(
             describe_tls(spec.tls.as_ref().unwrap()),
-            "cert-9 from cdn, and clients need one too"
+            "cert-9 (cdn) (mTLS)"
         );
         assert!(
             revision(&chosen, "http", 2, None, "x")

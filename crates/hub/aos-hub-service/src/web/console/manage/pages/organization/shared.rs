@@ -11,26 +11,22 @@ use crate::web::console::manage::form::{Choice, Field};
 use crate::web::console::manage::problem::ActionError;
 use crate::web::console::manage::ui;
 
-/// Who can see a registry or cache: value, label, and explanation.
+/// Who can see a registry or cache: value, label, and tradeoff.
 const VISIBILITIES: &[(&str, &str, &str)] = &[
-    (
-        "private",
-        "People you choose",
-        "Only people and tokens you give access to can see that it exists. You can open it up later.",
-    ),
+    ("private", "Private", "Granted members and tokens only."),
     (
         "internal",
-        "Organization members",
-        "Everyone in this organization can browse and download.",
+        "Organization",
+        "All organization members can browse and download.",
     ),
     (
         "public",
-        "Everyone",
-        "Anyone on the internet can browse and download, without signing in.",
+        "Public",
+        "Anyone can browse and download without signing in.",
     ),
 ];
 
-/// Names a visibility the way people think about it.
+/// Returns the canonical label for a visibility value.
 pub(in super::super) fn visibility_label(visibility: &str) -> &str {
     VISIBILITIES
         .iter()
@@ -38,15 +34,20 @@ pub(in super::super) fn visibility_label(visibility: &str) -> &str {
         .map_or(visibility, |(_, label, _)| label)
 }
 
-/// Builds the visibility question, defaulting to the most restrictive answer.
+/// Builds the visibility selector, defaulting to private.
 pub(super) fn visibility_field(noun: &str) -> Field {
     let choices = VISIBILITIES
         .iter()
         .map(|(value, label, about)| Choice::new(*value, *label).about(*about))
         .collect();
-    Field::cards("visibility", format!("Who can use this {noun}?"), choices)
+    let field = Field::cards("visibility", "Visibility", choices)
         .value("private")
-        .required()
+        .required();
+    match noun {
+        "registry" => field.hint("Public releases cannot be recalled once downloaded."),
+        "cache" => field.hint("Cached builds may contain private source or config."),
+        _ => field,
+    }
 }
 
 /// Lists every project of the organization, parents before children.
@@ -156,13 +157,13 @@ pub(in super::super) fn segment_problem(name: &str) -> Option<&'static str> {
         byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'-' | b'_' | b'.')
     };
     if name.is_empty() {
-        return Some("Enter a name.");
+        return Some("Enter a slug.");
     }
     if name == "new" || matches!(name, "." | ".." | "-") {
-        return Some("The Hub uses this name for its own pages. Choose another.");
+        return Some("Reserved by the Hub. Choose another slug.");
     }
     if name.len() > 63 {
-        return Some("Shorten this to 63 characters.");
+        return Some("Maximum 63 characters.");
     }
     if !name.bytes().all(allowed) {
         return Some("Use lowercase letters, numbers, hyphens, underscores, or periods.");
@@ -191,25 +192,10 @@ pub(in super::super) fn counted(count: usize, one: &str, many: &str) -> String {
     format!("{count} {}", if count == 1 { one } else { many })
 }
 
-/// Builds the entry page of a creation, which explains it before it starts.
-///
-/// These addresses are bookmarkable and read-only. The form itself is served
-/// as a guided change.
-pub(in super::super) fn start_page(
-    title: &str,
-    lead: &str,
-    needs: &[&str],
-    action: &str,
-    href: &str,
-) -> Page {
-    let body: Html = ui::section(
-        "Before you start",
-        html! {
-            ul { @for need in needs { li { (need) } } }
-            (ui::button(action, href))
-        },
-    );
-    Page::new(title, body).lead(lead)
+/// Builds the bookmarkable entry page for a create action.
+pub(in super::super) fn start_page(title: &str, action: &str, href: &str) -> Page {
+    let body: Html = html! { p { (ui::button(action, href)) } };
+    Page::new(title, body)
 }
 
 #[cfg(test)]
@@ -244,7 +230,9 @@ mod tests {
 
     #[test]
     fn unknown_visibility_is_shown_rather_than_hidden() {
-        assert_eq!(visibility_label("public"), "Everyone");
+        assert_eq!(visibility_label("private"), "Private");
+        assert_eq!(visibility_label("internal"), "Organization");
+        assert_eq!(visibility_label("public"), "Public");
         assert_eq!(visibility_label("future"), "future");
     }
 }

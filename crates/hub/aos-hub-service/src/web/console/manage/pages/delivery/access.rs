@@ -1,7 +1,7 @@
-//! Who may download from an address.
+//! Access policy fields and descriptions for delivery routes.
 //!
-//! One set of fields covers every way to limit access. Which ones apply
-//! depends on who sends the bytes, so [`AccessForm`] says which to offer.
+//! One field set covers all route access modes; [`AccessForm`] selects which
+//! modes apply to the current delivery type.
 
 use aos_hub_api as pb;
 
@@ -12,45 +12,45 @@ use crate::web::console::manage::values::Values;
 
 use pb::delivery_access_policy::Policy;
 
-/// Proof a provider can check: field name, wire kind, label, and explanation.
+/// Provider-checked verification mechanisms: field name, wire kind, label, hint.
 const PROOFS: [(&str, &str, &str, &str); 4] = [
     (
         "proof_token",
         "bearer-token",
-        "Secret for access tokens",
-        "Clients send a token in the Authorization header.",
+        "Bearer token refs",
+        "Authorization header bearer tokens.",
     ),
     (
         "proof_cookie",
         "signed-cookie",
-        "Secret for signed cookies",
-        "Browsers send a cookie that the provider can verify.",
+        "Signed cookie refs",
+        "Provider-verified signed cookies.",
     ),
     (
         "proof_header",
         "signed-header",
-        "Secret for a signed header",
-        "Clients send a header that the provider can verify.",
+        "Signed header refs",
+        "Provider-verified signed headers.",
     ),
     (
         "proof_certificate",
         "mtls",
-        "Secret for client certificates",
-        "Clients identify themselves with a certificate.",
+        "mTLS CA refs",
+        "Client certificate verification authorities.",
     ),
 ];
 
-/// Ways to limit access that a form offers.
+/// Controls which route access options a form offers.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct AccessForm {
-    /// Offer sign-in, which only the Hub can check.
+    /// Offer Hub authentication (only available for Hub-served routes).
     pub(super) sign_in: bool,
-    /// Whether the content itself is public.
+    /// Whether the underlying registry or cache is public.
     pub(super) public: bool,
 }
 
 impl AccessForm {
-    /// Adds the access fields to a step.
+    /// Appends access policy fields to `step`.
     pub(super) fn add(
         self,
         step: Step,
@@ -60,13 +60,9 @@ impl AccessForm {
         let policy = current.and_then(|current| current.policy.as_ref());
         let selected = policy.map_or_else(|| self.suggested(), kind);
         let step = step.field(
-            Field::cards(
-                "access",
-                "Who can download from this address?",
-                self.kinds(),
-            )
-            .value(selected)
-            .required(),
+            Field::cards("access", "Access policy", self.kinds())
+                .value(selected)
+                .required(),
         );
         let step = self.sign_in_fields(step, policy);
         let step = provider_fields(step, policy);
@@ -82,26 +78,27 @@ impl AccessForm {
     }
 
     fn kinds(self) -> Vec<Choice> {
-        let mut kinds = vec![Choice::new("public", "Anyone").about(if self.public {
-            "Recommended, because the content is public."
+        let mut kinds = vec![Choice::new("public", "Public").about(if self.public {
+            "Unauthenticated access."
         } else {
-            "Not possible while the content is private."
+            "Unavailable while visibility is private."
         })];
         if self.sign_in {
             kinds.push(
-                Choice::new("sign_in", "People with access in the Hub").about(if self.public {
-                    "The Hub asks for an access token, even though the content is public."
+                Choice::new("sign_in", "Authenticated").about(if self.public {
+                    "Requires Hub token even though visibility is public."
                 } else {
-                    "Recommended, because the content is private. The Hub checks each person's access token."
+                    "Hub validates access tokens."
                 }),
             );
         }
-        kinds.push(Choice::new("provider", "Whoever the CDN or provider lets in").about(
-            "The provider checks each request with its own rules. You have to set those up there.",
-        ));
         kinds.push(
-            Choice::new("network", "People on a private network")
-                .about("Only requests from inside a network you choose are answered."),
+            Choice::new("provider", "Provider auth")
+                .about("CDN or storage provider enforces access rules."),
+        );
+        kinds.push(
+            Choice::new("network", "Network policy")
+                .about("Restricted to a non-public network policy."),
         );
         kinds
     }
@@ -115,27 +112,22 @@ impl AccessForm {
             _ => pb::HubAuthPolicy::default(),
         };
         step.field(
-            Field::code("people", "Limit to these people or services", 3)
-                .hint(
-                    "One per line. Leave this empty to let in everyone who has access in the Hub.",
-                )
+            Field::code("people", "Allowed principals", 3)
+                .hint("One per line. Blank allows all authorized principals.")
                 .value(current.principals.join("\n"))
                 .when("access", &["sign_in"]),
         )
         .field(
-            Field::code("clients", "Limit to these kinds of clients", 2)
-                .hint("One per line. Leave this empty to allow all clients.")
+            Field::code("clients", "Allowed clients", 2)
+                .hint("One per line. Blank allows all clients.")
                 .value(current.client_classes.join("\n"))
                 .when("access", &["sign_in"]),
         )
         .field(
-            Field::switch(
-                "anonymous_metadata",
-                "Show names and versions without signing in",
-            )
-            .hint("Files still need an access token.")
-            .on(current.allow_anonymous_metadata)
-            .when("access", &["sign_in"]),
+            Field::switch("anonymous_metadata", "Anonymous metadata")
+                .hint("Files still require an access token.")
+                .on(current.allow_anonymous_metadata)
+                .when("access", &["sign_in"]),
         )
     }
 }
@@ -148,23 +140,26 @@ fn provider_fields(mut step: Step, policy: Option<&Policy>) -> Step {
     step = step
         .field(
             Field::text("provider", "Provider")
-                .hint("The service that checks requests.")
                 .placeholder("cloudflare-access")
                 .value(&current.provider_kind)
                 .required()
                 .when("access", &["provider"]),
         )
         .field(
-            Field::text("provider_rule", "Name or ID of the provider's rule")
-                .hint("As shown in the provider's own settings.")
+            Field::text("provider_rule", "Provider rule")
+                .hint("Rule name or ID in the provider.")
                 .value(&current.resource_id)
                 .required()
                 .when("access", &["provider"]),
         )
         .field(
-            Field::text("provider_version", "Version of that rule")
-                .hint("Change this whenever you change the rule, so that the Hub checks the address again.")
-                .value(if current.revision.is_empty() { "1" } else { &current.revision })
+            Field::text("provider_version", "Rule version")
+                .hint("Bump after rule changes to re-verify route.")
+                .value(if current.revision.is_empty() {
+                    "1"
+                } else {
+                    &current.revision
+                })
                 .required()
                 .when("access", &["provider"]),
         );
@@ -181,13 +176,15 @@ fn provider_fields(mut step: Step, policy: Option<&Policy>) -> Step {
             .value(secrets)
             .when("access", &["provider"]);
         if field == PROOFS[0].0 {
-            input = input.help("Enter the name of the secret in your secret store, never the secret itself. Fill in at least one of these four. Separate several names with commas.");
+            input = input.help(
+                "Secret store reference only—never paste secrets. At least one mechanism required; comma-separated.",
+            );
         }
         step = step.field(input);
     }
     step.field(
-        Field::code("provider_clients", "Limit to these kinds of clients", 2)
-            .hint("One per line. Leave this empty to allow all clients.")
+        Field::code("provider_clients", "Allowed clients", 2)
+            .hint("One per line. Blank allows all clients.")
             .value(current.client_classes.join("\n"))
             .when("access", &["provider"]),
     )
@@ -207,15 +204,15 @@ fn network_field(step: Step, infrastructure: &Infrastructure, policy: Option<&Po
         })
         .collect();
     step.field(
-        Field::select("private_network", "Private network", choices)
-            .hint("If the list is empty, an administrator has to add or share a private network first.")
+        Field::select("private_network", "Network policy", choices)
+            .hint("Requires an active non-public network policy.")
             .value(current)
             .required()
             .when("access", &["network"]),
     )
 }
 
-/// Returns the form value for a policy.
+/// Returns the form value for an access policy.
 fn kind(policy: &Policy) -> &'static str {
     match policy {
         Policy::Public(_) => "public",
@@ -225,46 +222,55 @@ fn kind(policy: &Policy) -> &'static str {
     }
 }
 
-/// Says in a few words who a policy lets in.
+/// Summarizes an access policy, resolving an omitted policy to the surface's
+/// effective default (`Public` or `Authenticated`).
 pub(super) fn describe(
     policy: Option<&pb::DeliveryAccessPolicy>,
     infrastructure: Option<&Infrastructure>,
+    public_default: bool,
 ) -> String {
     match policy.and_then(|policy| policy.policy.as_ref()) {
-        Some(Policy::Public(_)) => "Anyone".to_string(),
+        Some(Policy::Public(_)) => "Public".to_string(),
         Some(Policy::HubAuth(policy)) => {
             let mut text = if policy.principals.is_empty() {
-                "People with access in the Hub".to_string()
+                "Authenticated".to_string()
             } else {
-                format!("Only {}", policy.principals.join(", "))
+                format!("Authenticated ({})", policy.principals.join(", "))
             };
             if !policy.client_classes.is_empty() {
-                text.push_str(&format!(" using {}", policy.client_classes.join(", ")));
+                text.push_str(&format!("; clients: {}", policy.client_classes.join(", ")));
             }
             if policy.allow_anonymous_metadata {
-                text.push_str(". Names and versions are visible to anyone");
+                text.push_str("; anonymous metadata");
             }
             text
         }
         Some(Policy::ExternalProvider(policy)) => format!(
-            "Whoever {} lets in (rule {}, version {})",
+            "Provider: {} ({} v{})",
             policy.provider_kind, policy.resource_id, policy.revision
         ),
         Some(Policy::PrivateNetwork(policy)) => infrastructure
             .and_then(|infrastructure| infrastructure.network(&policy.boundary_id))
             .map_or_else(
-                || "People on a private network".to_string(),
-                |network| format!("People on the network {}", network.name),
+                || "Network policy".to_string(),
+                |network| format!("Network: {}", network.name),
             ),
-        None => "Not recorded".to_string(),
+        None => {
+            if public_default {
+                "Public".to_string()
+            } else {
+                "Authenticated".to_string()
+            }
+        }
     }
 }
 
-/// Checks the relationships between access fields.
+/// Checks relationships between access policy fields.
 pub(super) fn check(values: &Values, form: AccessForm, errors: &mut Errors) {
     if values.get("access") == "public" && !form.public {
         errors.entry("access".into()).or_insert_with(|| {
-            "The content is private, so an address can't be open to anyone. Make the content public first, or choose who may download.".into()
+            "Public routes require public visibility. Change visibility or select another access policy."
+                .into()
         });
     }
     let has_proof = PROOFS
@@ -273,13 +279,12 @@ pub(super) fn check(values: &Values, form: AccessForm, errors: &mut Errors) {
     if values.get("access") == "provider" && !has_proof {
         errors.insert(
             PROOFS[0].0.into(),
-            "Name at least one secret, so the Hub can tell that the provider checked a request."
-                .into(),
+            "At least one verification secret reference is required.".into(),
         );
     }
 }
 
-/// Builds the policy from a draft.
+/// Builds a route access policy from submitted form values.
 pub(super) fn read(values: &Values, infrastructure: &Infrastructure) -> pb::DeliveryAccessPolicy {
     let policy = match values.get("access") {
         "sign_in" => Policy::HubAuth(pb::HubAuthPolicy {
@@ -382,5 +387,11 @@ mod tests {
             .map(|mechanism| mechanism.verification_secret_ref.as_str())
             .collect();
         assert_eq!(secrets, ["a", "b"]);
+    }
+
+    #[test]
+    fn omitted_policy_resolves_to_surface_default() {
+        assert_eq!(describe(None, None, true), "Public");
+        assert_eq!(describe(None, None, false), "Authenticated");
     }
 }

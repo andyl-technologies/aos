@@ -21,10 +21,18 @@ pub(in super::super) const NAME_LIMIT: usize = 120;
 /// Renders what the organization contains and what needs attention.
 pub(super) async fn page(cx: &Cx) -> Result<Page, PageError> {
     let organization = cx.organization().await?;
-    let registries = shared::registries(cx, &organization.slug).await?;
-    let caches = shared::caches(cx, &organization.authorization_scope_key).await?;
-    let projects = shared::projects(cx, &organization.slug).await?;
+    let (registries, caches, projects) = futures_util::future::join3(
+        shared::registries(cx, &organization.slug),
+        shared::caches(cx, &organization.authorization_scope_key),
+        shared::projects(cx, &organization.slug),
+    )
+    .await;
+    let (registries, caches, projects) = (registries?, caches?, projects?);
     let can_create = cx.allows("registry.configure");
+    let setup_incomplete = registries.is_empty()
+        || registries
+            .iter()
+            .any(|registry| registry.last_indexed_commit.is_empty());
     let failing: Vec<_> = registries
         .iter()
         .filter(|registry| registry.index_state == "failed")
@@ -36,27 +44,21 @@ pub(super) async fn page(cx: &Cx) -> Result<Page, PageError> {
         }
     };
     let body = html! {
-        @if registries.is_empty() && can_create {
-            (ui::note(Tone::Quiet, "Set up your first registry", html! {
-                p { "A registry is where you publish packages and releases. The checklist shows each step and remembers what's done." }
-                p { (ui::button("Start setup", &cx.page_href("setup"))) }
-            }))
-        }
         @for registry in &failing {
-            (ui::note(Tone::Bad, &format!("{} has a problem", registry.slug), html! {
+            (ui::note(Tone::Bad, &format!("{} index failed", registry.slug), html! {
                 p { (sentence(&registry.index_error)) }
-                p { a href=(shared::registry_href(&registry.slug, "overview")) { "Open the registry" } }
+                p { a href=(shared::registry_href(&registry.slug, "overview")) { "Open registry" } }
             }))
         }
-        (ui::section_with("About", rename, ui::facts(&[
-            ("Name", html! { (organization.display_name) }),
-            ("Address", html! { code { (organization.slug) } " " span.dim { "Permanent. It appears in every link and command." } }),
-            ("Created", ui::time(organization.created_at)),
-        ])))
         (ui::section("Contents", ui::facts(&[
             ("Registries", html! { a href=(cx.page_href("registries")) { (counted(registries.len(), "registry", "registries")) } }),
             ("Binary caches", html! { a href=(cx.page_href("caches")) { (counted(caches.len(), "cache", "caches")) } }),
             ("Projects", html! { a href=(cx.page_href("projects")) { (counted(projects.len(), "project", "projects")) } }),
+        ])))
+        (ui::section_with("About", rename, ui::facts(&[
+            ("Display name", html! { (organization.display_name) }),
+            ("Slug", html! { code { (organization.slug) } }),
+            ("Created", ui::time(organization.created_at)),
         ])))
     };
     let title = if organization.display_name.is_empty() {
@@ -64,10 +66,15 @@ pub(super) async fn page(cx: &Cx) -> Result<Page, PageError> {
     } else {
         organization.display_name
     };
-    Ok(Page::new(title, body).action_if(
-        can_create && !registries.is_empty(),
-        ui::button_secondary("Setup checklist", &cx.page_href("setup")),
-    ))
+    Ok(Page::new(title, body)
+        .action_if(
+            can_create && setup_incomplete,
+            ui::button_secondary("Setup", &cx.page_href("setup")),
+        )
+        .action_if(
+            can_create,
+            ui::button("Create registry", &cx.action_href("registry-create")),
+        ))
 }
 
 /// Changes the organization's display name.
@@ -86,17 +93,15 @@ impl Action for RenameOrganization {
 
     async fn form(&self, cx: &Cx, _values: &Values) -> Result<Form, PageError> {
         let organization = cx.organization().await?;
-        Ok(
-            Form::new("Rename the organization", cx.page_href("overview"))
-                .field(
-                    Field::text("display_name", "Name")
-                        .value(organization.display_name)
-                        .required()
-                        .rule(Rule::MaxLength(NAME_LIMIT)),
-                )
-                .field(Field::hidden("version", organization.resource_version))
-                .submit("Save name"),
-        )
+        Ok(Form::new("Rename organization", cx.page_href("overview"))
+            .field(
+                Field::text("display_name", "Display name")
+                    .value(organization.display_name)
+                    .required()
+                    .rule(Rule::MaxLength(NAME_LIMIT)),
+            )
+            .field(Field::hidden("version", organization.resource_version))
+            .submit("Save"))
     }
 
     async fn plan(&self, cx: &Cx, values: &Values, key: &str) -> Result<Review, ActionError> {
@@ -107,18 +112,23 @@ impl Action for RenameOrganization {
             .plan_update_organization(
                 cx.auth(),
                 pb::PlanUpdateOrganizationRequest {
-                    slug: organization.slug,
+                    slug: organization.slug.clone(),
                     display_name: name.to_string(),
                     expected_resource_version: values.get("version").to_string(),
                     idempotency_key: key.to_string(),
                 },
             )
             .await?;
-        Ok(
-            Review::planned(response, format!("rename the organization to “{name}”."))?
-                .changes([Change::update("Name", organization.display_name, name)])
-                .confirm("Save name"),
-        )
+        Ok(Review::planned(
+            response,
+            format!("rename {} to “{name}”.", organization.slug),
+        )?
+        .changes([Change::update(
+            "Display name",
+            organization.display_name,
+            name,
+        )])
+        .confirm("Save"))
     }
 
     async fn apply(

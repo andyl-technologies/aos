@@ -1,7 +1,4 @@
-//! What a setup can choose from, and what each answer leads to.
-//!
-//! The form, its live preview, its checks, and the review all ask [`Options`],
-//! so they can't disagree about the resulting address.
+//! Route setup options, URL preview calculation, and cross-field validation.
 
 use aos_hub_api as pb;
 use aos_hub_ui::{DeliverySetupAccess, delivery_public_path, delivery_setup_access};
@@ -20,31 +17,31 @@ use crate::web::console::manage::ui::Tone;
 use crate::web::console::manage::values::Values;
 use crate::web::console::manage::viz::{self, Stop, Task};
 
-/// The Hub serves an address on one of its own endpoints.
+/// Hub serves the route on an existing Hub endpoint.
 pub(super) const HUB: &str = "hub";
-/// A provider serves an address on an endpoint that exists.
+/// Provider serves the route on an existing external endpoint.
 pub(super) const PROVIDER: &str = "provider";
-/// A provider serves an address on a hostname that is new here.
+/// Provider serves the route on a new hostname.
 pub(super) const HOSTNAME: &str = "hostname";
 
-/// What the viewer can choose from.
+/// Available route setup choices for the current surface and caller.
 pub(super) struct Options {
-    /// Storage and existing addresses.
+    /// Storage and existing routes.
     pub(super) topology: Topology,
-    /// Endpoints, networks, and domains.
+    /// Endpoints, network policies, and domains.
     pub(super) infrastructure: Infrastructure,
-    /// What the viewer may set up.
+    /// Caller's delivery setup permissions.
     access: DeliverySetupAccess,
-    /// The organization's preferred endpoint; empty when none is set.
+    /// Organization default endpoint ID, if any.
     preferred_endpoint: String,
 }
 
 impl Options {
-    /// Loads everything the setup needs.
+    /// Loads topology, infrastructure, and permissions for route setup.
     ///
     /// # Errors
     ///
-    /// Returns the failure to load storage or infrastructure.
+    /// Returns failures loading storage or infrastructure.
     pub(super) async fn load(cx: &Cx) -> Result<Self, PageError> {
         let topology = Topology::load(cx).await?;
         let infrastructure = Infrastructure::load(cx, &topology.surface).await?;
@@ -56,13 +53,13 @@ impl Options {
         })
     }
 
-    /// Offers endpoints that suit who does the serving.
+    /// Offers endpoints supporting `delivery`.
     pub(super) fn endpoints(&self, delivery: Delivery) -> Vec<Choice> {
         self.infrastructure
             .endpoint_choices(&self.topology, Some(delivery))
     }
 
-    /// Returns the ways to serve an address that can work right now.
+    /// Returns delivery modes currently available.
     pub(super) fn ways(&self) -> Vec<&'static str> {
         if self.copies().is_empty() {
             return Vec::new();
@@ -84,17 +81,16 @@ impl Options {
         self.access.can_create_hostname_endpoint || self.access.can_create_managed_domain_endpoint
     }
 
-    /// Recommends what needs the least work and suits who may download.
+    /// Picks the default delivery mode based on visibility and ready endpoints.
     pub(super) fn recommended_way(&self) -> &'static str {
         let ways = self.ways();
-        let works = |delivery: Delivery| {
+        let ready = |delivery: Delivery| {
             self.infrastructure
                 .endpoints
                 .iter()
                 .any(|endpoint| delivery.suits(endpoint) && is_endpoint_ready(endpoint))
         };
-        // Only the Hub can check who may see private content by itself.
-        let order: &[&'static str] = if self.topology.surface.public && works(Delivery::Provider) {
+        let order: &[&'static str] = if self.topology.surface.public && ready(Delivery::Provider) {
             &[PROVIDER, HUB, HOSTNAME]
         } else {
             &[HUB, PROVIDER, HOSTNAME]
@@ -106,14 +102,13 @@ impl Options {
             .unwrap_or(HUB)
     }
 
-    /// Picks the endpoint to preselect: the organization's choice, then one
-    /// that works, then any.
+    /// Selects default endpoint for `delivery`.
     pub(super) fn recommended_endpoint(&self, delivery: Delivery) -> String {
         self.infrastructure
             .suggested_endpoint(delivery, &self.preferred_endpoint)
     }
 
-    /// Offers copies that can answer any request.
+    /// Offers complete, active replicas.
     pub(super) fn copies(&self) -> Vec<Choice> {
         copy_choices(
             &self.topology,
@@ -124,7 +119,7 @@ impl Options {
         )
     }
 
-    /// Picks the main copy, or else one that is known to be complete.
+    /// Selects primary replica, or first complete ready replica.
     pub(super) fn recommended_copy(&self) -> String {
         let copies = self.copies();
         self.topology
@@ -141,52 +136,53 @@ impl Options {
             .unwrap_or_default()
     }
 
-    /// Explains what's missing when no way to serve an address can work.
+    /// Renders prerequisite blockers when no delivery mode is available.
     pub(super) fn nothing_usable(&self, cx: &Cx) -> Html {
         let mut tasks = Vec::new();
         if self.copies().is_empty() {
             tasks.push(Task {
-                title: "Store the content somewhere".into(),
-                about: "An address serves a full, active copy, and there isn't one yet.".into(),
+                title: "Add active replica".into(),
+                about: "Requires at least one complete, active replica.".into(),
                 done: false,
-                action: Some(("Open storage".into(), cx.page_href("placements"))),
+                action: Some(("Open replicas".into(), cx.page_href("placements"))),
             });
         }
         if self.infrastructure.endpoints.is_empty() {
             tasks.push(Task {
-                title: "Get an endpoint".into(),
-                about: "An endpoint is a hostname that the Hub or a provider answers on. Add one, or ask an administrator to share one with you.".into(),
+                title: "Add endpoint".into(),
+                about: "No endpoints available in this scope.".into(),
                 done: false,
-                action: Some(("Open endpoints".into(), infrastructure_href(cx, "endpoints"))),
+                action: Some((
+                    "Open endpoints".into(),
+                    infrastructure_href(cx, "endpoints"),
+                )),
             });
         }
         if self.can_add_hostname() && self.infrastructure.networks.is_empty() {
             tasks.push(Task {
-                title: "Or get a network, to use a new hostname".into(),
-                about: "A network says who can connect to a hostname, such as the whole internet."
-                    .into(),
+                title: "Add network policy".into(),
+                about: "New hostnames require an active network policy.".into(),
                 done: false,
                 action: Some((
-                    "Open networks".into(),
+                    "Open network policies".into(),
                     infrastructure_href(cx, "network-policies"),
                 )),
             });
         }
         if !self.can_add_hostname() {
             tasks.push(Task {
-                title: "Or get more access, to use a new hostname".into(),
-                about: "That needs permission to manage gateways, endpoints, and domains, and to view networks and storage bindings.".into(),
+                title: "Missing permissions".into(),
+                about: "Requires gateway.manage, endpoint.manage, domain.manage, network_policy.read, and binding.read.".into(),
                 done: false,
                 action: None,
             });
         }
         html! {
-            p { "This needs a little preparation first." }
             (viz::checklist(&tasks))
         }
     }
 
-    /// Returns which ways to limit access apply here.
+    /// Returns access policy options for this surface.
     pub(super) fn access_form(&self) -> AccessForm {
         AccessForm {
             sign_in: true,
@@ -194,7 +190,7 @@ impl Options {
         }
     }
 
-    /// Suggests managed domains that aren't in use yet.
+    /// Suggests unused managed domains matching `query`.
     pub(super) fn suggested_hostnames(&self, query: &str) -> Vec<Suggestion> {
         let query = normalize_hostname(query);
         self.infrastructure
@@ -211,18 +207,12 @@ impl Options {
                 Suggestion {
                     value: domain.hostname.clone(),
                     label: domain.hostname.clone(),
-                    about: if verified {
-                        "Yours, verified"
-                    } else {
-                        "Yours, not verified yet"
-                    }
-                    .into(),
+                    about: if verified { "Verified" } else { "Unverified" }.into(),
                 }
             })
             .collect()
     }
 
-    /// Finds an endpoint that already answers on a hostname.
     fn endpoint_on(&self, hostname: &str) -> Option<&pb::Endpoint> {
         let wanted = format!("https://{}", normalize_hostname(hostname));
         self.infrastructure.endpoints.iter().find(|endpoint| {
@@ -233,7 +223,7 @@ impl Options {
         })
     }
 
-    /// Returns the existing endpoint a draft uses, if it uses one.
+    /// Returns the selected existing endpoint, if any.
     pub(super) fn chosen_endpoint(&self, values: &Values) -> Option<&pb::Endpoint> {
         let id = match values.get("via") {
             HUB => values.get("hub_endpoint"),
@@ -243,7 +233,7 @@ impl Options {
         self.infrastructure.endpoint(id)
     }
 
-    /// Works out the final address, as soon as the draft says enough.
+    /// Computes the resulting route URL from the draft.
     pub(super) fn address(&self, values: &Values) -> Option<String> {
         let origin = if values.get("via") == HOSTNAME {
             let hostname = normalize_hostname(values.get("hostname"));
@@ -266,13 +256,13 @@ impl Options {
         Some(format!("{origin}{path}"))
     }
 
-    /// Suggests a folder on the recommended endpoint that isn't taken yet.
+    /// Suggests an unused path prefix on the default Hub endpoint.
     pub(super) fn free_folder(&self) -> String {
         self.infrastructure
             .free_folder(&self.topology, &self.recommended_endpoint(Delivery::Hub))
     }
 
-    /// Fills in what the form suggests, so the first preview isn't empty.
+    /// Populates defaults on an unsubmitted draft for the live preview.
     pub(super) fn with_defaults(&self, values: &Values) -> Values {
         if values.submitted() {
             return values.clone();
@@ -296,19 +286,19 @@ impl Options {
         draft
     }
 
-    /// Checks answers against each other and against what exists.
+    /// Validates cross-field constraints.
     pub(super) fn errors(&self, values: &Values) -> Errors {
         let mut errors = Errors::new();
         let way = values.get("via");
         let serves = values.list("serves");
-        let address = self.address(values);
+        let url = self.address(values);
 
         if way == HUB {
             let container = serves.iter().any(|key| key == "oci");
             check_folder(
                 "folder",
                 values.get("folder"),
-                address.as_deref(),
+                url.as_deref(),
                 &self.topology,
                 &mut errors,
             );
@@ -317,22 +307,21 @@ impl Options {
             if container && has_folder {
                 errors.insert(
                     "folder".into(),
-                    "Container images only work without a folder. Leave this empty, or serve them from another address.".into(),
+                    "Containers require an empty path prefix.".into(),
                 );
             }
         } else {
             check_folder(
                 "prefix",
                 values.get("prefix"),
-                address.as_deref(),
+                url.as_deref(),
                 &self.topology,
                 &mut errors,
             );
             if serves.iter().any(|key| key == "oci") {
                 errors.insert(
                     "serves".into(),
-                    "Only the Hub can serve container images. Set up a separate address for them."
-                        .into(),
+                    "Containers require a Hub endpoint. Create a separate Hub route.".into(),
                 );
             }
             let official = values.list("official");
@@ -340,15 +329,15 @@ impl Options {
                 errors.insert(
                     "official".into(),
                     format!(
-                        "This address doesn't serve {}. Add it above, or clear it here.",
-                        audience_label(extra).to_lowercase()
+                        "Route does not serve {}. Enable it above or deselect it here.",
+                        audience_label(extra)
                     ),
                 );
             }
             if values.get("access") == "sign_in" {
                 errors.insert(
                     "access".into(),
-                    "The Hub can't check sign-ins when a provider serves the files. Let the provider check, or serve the address from the Hub.".into(),
+                    "Hub authentication requires a Hub endpoint. Use provider auth or a Hub endpoint.".into(),
                 );
             }
         }
@@ -364,32 +353,31 @@ impl Options {
         let hostname = values.get("hostname");
         if let Some(endpoint) = self.endpoint_on(hostname) {
             let advice = if Delivery::Provider.suits(endpoint) {
-                "This hostname is already set up. Go back and choose the provider that's already connected."
+                "Endpoint already exists. Select Existing provider endpoint instead."
             } else {
-                "The Hub already answers on this hostname. Choose a different one for your provider."
+                "Hostname already used by a Hub endpoint. Choose another hostname."
             };
             errors.insert("hostname".into(), advice.into());
         } else if !self.manages_domain(hostname) && !self.access.can_create_hostname_endpoint {
             errors.insert(
                 "hostname".into(),
-                "You can only use domains that are already listed. Choose one of the suggestions."
-                    .into(),
+                "Requires an existing managed domain. Choose from suggestions.".into(),
             );
         }
         if !is_public_key(values.get("signer_key")) {
             errors.insert(
                 "signer_key".into(),
-                "Enter the 43-character public key, without spaces or an = at the end.".into(),
+                "Enter a 43-character base64url Ed25519 public key (no trailing =).".into(),
             );
         }
     }
 
-    /// Returns whether a hostname is a domain the organization manages.
+    /// Returns whether `hostname` is already managed by this organization.
     pub(super) fn manages_domain(&self, hostname: &str) -> bool {
         self.domain(hostname).is_some()
     }
 
-    /// Finds the managed domain for a hostname.
+    /// Finds the managed domain for `hostname`.
     pub(super) fn domain(&self, hostname: &str) -> Option<&pb::Domain> {
         let hostname = normalize_hostname(hostname);
         self.infrastructure
@@ -398,41 +386,36 @@ impl Options {
             .find(|domain| normalize_hostname(&domain.hostname) == hostname)
     }
 
-    /// Draws the request path for a draft.
+    /// Draws the route path preview for the current draft.
     pub(super) fn path(&self, values: &Values) -> Html {
         let host = match values.get("via") {
             HOSTNAME => normalize_hostname(values.get("hostname")),
             _ => self
                 .address(values)
-                .map(|address| host_of(&address))
+                .map(|url| host_of(&url))
                 .unwrap_or_default(),
         };
         let mut stops = vec![
             if host.is_empty() {
-                Stop::missing("Request to")
+                Stop::missing("Endpoint")
             } else {
-                Stop::new("Request to", host, Tone::Good)
+                Stop::new("Endpoint", host, Tone::Good)
             },
             if values.get("via") == HUB {
                 hub_stop(pb::HubDeliveryKind::Proxy as i32, Tone::Good)
             } else {
-                Stop::new("Served by", "CDN or provider", Tone::Good)
+                Stop::new("Gateway", "CDN / provider", Tone::Good)
             },
         ];
         stops.extend(copy_stops(&self.topology, values.get("copy")));
-        viz::path("How a download will travel", &stops)
+        viz::path("Route path", &stops)
     }
 }
 
-/// Returns whether text is a usable Ed25519 public key.
 fn is_public_key(text: &str) -> bool {
     aos_crypto::ed25519::parse_verifying_key_base64url(text).is_ok()
 }
 
-/// Returns the endpoint the organization prefers for new addresses.
-///
-/// Reading it needs more access than using it, so a failure means no
-/// preference rather than an error.
 async fn preferred_endpoint(cx: &Cx) -> String {
     let Ok(slug) = cx.org_slug() else {
         return String::new();
@@ -492,7 +475,6 @@ mod tests {
             options.address(&hub).as_deref(),
             Some("https://hub.example.com/tools")
         );
-        // A provider address always ends with the copy's own folder.
         let provider = Values::from_body(b"via=provider&provider_endpoint=cdn&prefix=x&copy=main");
         assert_eq!(
             options.address(&provider).as_deref(),
@@ -525,7 +507,7 @@ mod tests {
         let errors = options.errors(&Values::from_body(
             b"via=hostname&hostname=cdn.example.com&copy=main&serves=git&official=git&access=public",
         ));
-        assert!(errors["hostname"].contains("already set up"));
+        assert!(errors["hostname"].contains("already exists"));
     }
 
     #[test]

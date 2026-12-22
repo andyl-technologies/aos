@@ -488,10 +488,11 @@ impl Field {
             }
         };
         let optional = !self.required && !matches!(self.control, Control::Switch);
+        let rules = self.client_rules();
 
         html! {
             @if grouped {
-                fieldset.field.field-group.invalid[!errors.get(self.name).is_none()] data-field=(self.name) data-when=[when] {
+                fieldset.field.field-group.invalid[!errors.get(self.name).is_none()] data-field=(self.name) data-when=[when] data-required[self.required] {
                     legend.field-label {
                         (self.label) @if optional { span.optional { "Optional" } } (help_button(&id, self.help.as_deref()))
                     }
@@ -499,7 +500,7 @@ impl Field {
                 }
             } @else {
                 div.field.field-switch[matches!(self.control, Control::Switch)].invalid[errors.contains_key(self.name)]
-                    data-field=(self.name) data-when=[when] {
+                    data-field=(self.name) data-when=[when] data-required[self.required] data-rules=[rules] {
                     div.field-label {
                         label for=(id) { (self.label) }
                         @if optional { span.optional { "Optional" } }
@@ -509,6 +510,26 @@ impl Field {
                 }
             }
         }
+    }
+
+    /// Serializes format rules so `hub.js` can validate locally before hitting the server.
+    fn client_rules(&self) -> Option<String> {
+        if self.rules.is_empty() {
+            return None;
+        }
+        let tokens: Vec<String> = self
+            .rules
+            .iter()
+            .map(|rule| match rule {
+                Rule::Slug => "slug".to_string(),
+                Rule::Email => "email".to_string(),
+                Rule::Hostname => "hostname".to_string(),
+                Rule::HttpsUrl => "https-url".to_string(),
+                Rule::Range(low, high) => format!("range:{low}:{high}"),
+                Rule::MaxLength(limit) => format!("max:{limit}"),
+            })
+            .collect();
+        Some(tokens.join(","))
     }
 
     fn render_quantity(

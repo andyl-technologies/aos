@@ -1,8 +1,4 @@
-//! Download rules: which copy answers a request, and what happens when it
-//! can't.
-//!
-//! The service calls these placement policies. Every change publishes a new
-//! immutable version, and addresses keep the version they were given.
+//! Routing policies: versioned replica selection and failover rules.
 
 use aos_hub_api as pb;
 use maud::{Html, html};
@@ -18,70 +14,39 @@ use pb::PolicyRetryCondition as Retry;
 use pb::placement_policy_revision_spec::Selector;
 use pb::route_target::Target;
 
-/// Failures after which the next copy may be tried: form value, wire value,
-/// label, and whether it's on by default.
+/// Retry conditions: form value, wire enum, label, default-on.
 pub(super) const RETRIES: &[(&str, Retry, &str, bool)] = &[
-    (
-        "connect",
-        Retry::ConnectFailure,
-        "The storage can't be reached",
-        true,
-    ),
+    ("connect", Retry::ConnectFailure, "Connection failure", true),
     (
         "timeout",
         Retry::TimeoutBeforeHeaders,
-        "The storage takes too long to answer",
+        "Header timeout",
         true,
     ),
-    (
-        "busy",
-        Retry::Origin429,
-        "The storage says it's too busy (429)",
-        false,
-    ),
-    (
-        "bad-gateway",
-        Retry::Origin502,
-        "The storage reports a bad gateway (502)",
-        true,
-    ),
-    (
-        "unavailable",
-        Retry::Origin503,
-        "The storage is unavailable (503)",
-        true,
-    ),
-    (
-        "gateway-timeout",
-        Retry::Origin504,
-        "The storage reports a gateway timeout (504)",
-        true,
-    ),
-    (
-        "missing",
-        Retry::PresenceMismatch,
-        "A file that should be there is missing",
-        false,
-    ),
+    ("busy", Retry::Origin429, "HTTP 429 (rate limited)", false),
+    ("bad-gateway", Retry::Origin502, "HTTP 502", true),
+    ("unavailable", Retry::Origin503, "HTTP 503", true),
+    ("gateway-timeout", Retry::Origin504, "HTTP 504", true),
+    ("missing", Retry::PresenceMismatch, "Missing object", false),
     (
         "damaged",
         Retry::VerifiedCorruption,
-        "A file turns out to be damaged",
+        "Corrupt object",
         false,
     ),
 ];
 
-/// Names a kind of rules.
+/// Returns the canonical name of a routing policy strategy.
 pub(super) fn kind_label(kind: &str) -> &'static str {
     match kind {
-        "ordered_failover" => "One after another",
-        "local_then_remote" => "Nearby first",
-        "hash_partition" => "Split over partial copies",
+        "ordered_failover" => "Ordered failover",
+        "local_then_remote" => "Local then remote",
+        "hash_partition" => "Hash partition",
         _ => "Custom",
     }
 }
 
-/// Lists the rules on the storage overview.
+/// Renders the routing policies table on the replicas overview.
 pub(super) fn section(cx: &Cx, topology: &Topology) -> Html {
     let manages = cx.allows("placement_policy.manage");
     let rows: Vec<_> = topology
@@ -93,11 +58,11 @@ pub(super) fn section(cx: &Cx, topology: &Topology) -> Html {
             vec![
                 html! { a href=(href) { (policy.name) } },
                 html! { (kind_label(&policy.kind)) },
-                html! { (policy.current_revision) },
+                html! { "v" (policy.current_revision) },
                 html! {
-                    @if !topology.sees_routes { span.dim { "Hidden from you" } }
-                    @else if uses == 0 { span.dim { "Not used yet" } }
-                    @else { (uses) @if uses == 1 { " address" } @else { " addresses" } }
+                    @if !topology.sees_routes { span.dim { "Hidden" } }
+                    @else if uses == 0 { span.dim { "None" } }
+                    @else { (uses) @if uses == 1 { " route" } @else { " routes" } }
                 },
                 ui::time(policy.updated_at),
             ]
@@ -105,21 +70,21 @@ pub(super) fn section(cx: &Cx, topology: &Topology) -> Html {
         .collect();
     let create = cx.action_href("rules-create");
     ui::section_with(
-        "Download rules",
-        html! { @if manages && !rows.is_empty() { (ui::button_secondary("Create rules", &create)) } },
+        "Routing policies",
+        html! { @if manages && !rows.is_empty() { (ui::button_secondary("Add policy", &create)) } },
         ui::table(
-            "Download rules",
-            &["Name", "How it chooses", "Version", "Used by", "Changed"],
+            "Routing policies",
+            &["Name", "Strategy", "Revision", "Routes", "Updated"],
             &rows,
             ui::empty(
-                "No download rules",
-                manages.then(|| ui::button_secondary("Create rules", &create)),
+                "No routing policies",
+                manages.then(|| ui::button_secondary("Add policy", &create)),
             ),
         ),
     )
 }
 
-/// Returns `(address, version)` for each address that uses the rules.
+/// Returns `(route_url, pinned_revision)` for routes targeting `policy`.
 pub(super) fn users_of(topology: &Topology, policy: &pb::PlacementPolicy) -> Vec<(String, i64)> {
     topology
         .routes
@@ -133,11 +98,11 @@ pub(super) fn users_of(topology: &Topology, policy: &pb::PlacementPolicy) -> Vec
         .collect()
 }
 
-/// Renders one set of rules with its versions and a way to try it out.
+/// Renders one routing policy, its revisions, and a collapsed test lookup.
 ///
 /// # Errors
 ///
-/// Returns not-found for unknown rules, or the service failure.
+/// Returns not-found for an unknown policy, or the service failure.
 pub(super) async fn page(cx: &Cx, id: &str) -> Result<Page, PageError> {
     let topology = Topology::load(cx).await?;
     let policy = topology
@@ -156,40 +121,39 @@ pub(super) async fn page(cx: &Cx, id: &str) -> Result<Page, PageError> {
         .collect();
 
     let body = html! {
-        p { a href=(cx.here_with(&[])) { "All storage" } }
+        p { a href=(cx.here_with(&[])) { "Replicas" } }
         @if !outdated.is_empty() {
-            (ui::note(Tone::Warn, "Some addresses still use an older version", html! {
-                p { "New versions don't take effect on their own. Open each address under "
-                    a href=(cx.page_href("delivery")) { "Delivery" } " and choose version " (policy.current_revision) "." }
-                ul { @for (address, version) in &outdated { li { code { (address) } " uses version " (version) } } }
+            (ui::note(Tone::Warn, "Routes pinned to older revisions", html! {
+                p { "Update each route under " a href=(cx.page_href("delivery")) { "Delivery" } " to use v" (policy.current_revision) "." }
+                ul { @for (address, version) in &outdated { li { code { (address) } " (v" (version) ")" } } }
             }))
         }
         @if let Some(spec) = current.and_then(|revision| revision.spec.as_ref()) {
-            (ui::section(&format!("Version {}, the current one", policy.current_revision), describe(spec)))
+            (ui::section(&format!("Revision v{}", policy.current_revision), describe(spec)))
         }
-        (ui::section("Used by", html! {
-            @if users.is_empty() { p.dim { "No address uses these rules yet. Choose them when you add or change an address under Delivery." } }
-            @else { ul { @for (address, version) in &users { li { code { (address) } " uses version " (version) } } } }
+        (ui::section("Routes", html! {
+            @if users.is_empty() { p.dim { "No routes use this policy." } }
+            @else { ul { @for (address, version) in &users { li { code { (address) } " (v" (version) ")" } } } }
         }))
         (trial(cx, &topology, policy, &revisions).await)
         (history(&revisions))
     };
     Ok(Page::new(policy.name.clone(), body)
         .lead(format!(
-            "Download rules for {}. {}.",
+            "{} · {}",
             topology.surface.slug,
             kind_label(&policy.kind)
         ))
         .action_if(
             cx.allows("placement_policy.manage"),
             ui::button(
-                "Change rules",
+                "Edit policy",
                 &cx.action_href_with("rules-change", &[("rules", id)]),
             ),
         ))
 }
 
-/// Says in order what a version does.
+/// Summarizes a revision's replica selection steps and retry conditions.
 pub(super) fn describe(spec: &pb::PlacementPolicyRevisionSpec) -> Html {
     let steps: Vec<String> = match &spec.selector {
         Some(Selector::OrderedFailover(policy)) => policy
@@ -197,11 +161,11 @@ pub(super) fn describe(spec: &pb::PlacementPolicyRevisionSpec) -> Html {
             .iter()
             .enumerate()
             .map(|(index, group)| {
-                let names = group.placement_names.join(" or ");
+                let names = group.placement_names.join(" / ");
                 if index == 0 {
-                    format!("Try {names} first.")
+                    format!("1. {names}")
                 } else {
-                    format!("If that fails, try {names}.")
+                    format!("{}. Fallback: {names}", index + 1)
                 }
             })
             .collect(),
@@ -213,22 +177,19 @@ pub(super) fn describe(spec: &pb::PlacementPolicyRevisionSpec) -> Html {
                     .filter(|group| group.access_class == class as i32)
                     .flat_map(|group| group.placement_names.clone())
                     .collect::<Vec<_>>()
-                    .join(", then ")
+                    .join(" → ")
             };
             let fallback = if policy.allow_remote_fallback {
-                "If no nearby copy works, people on the nearby network use the other copies too."
+                "Local fallback to remote: enabled."
             } else {
-                "If no nearby copy works, downloads from the nearby network fail."
+                "Local fallback to remote: disabled."
             };
             vec![
+                format!("Local: {}", members(pb::AccessClass::Local)),
                 format!(
-                    "People on the nearby network use {}.",
-                    members(pb::AccessClass::Local)
-                ),
-                format!(
-                    "Everyone else uses {}.",
+                    "Remote: {}",
                     match members(pb::AccessClass::Remote) {
-                        names if names.is_empty() => "no copy at all".to_string(),
+                        names if names.is_empty() => "none".to_string(),
                         names => names,
                     }
                 ),
@@ -245,13 +206,13 @@ pub(super) fn describe(spec: &pb::PlacementPolicyRevisionSpec) -> Html {
                         .as_ref()
                         .map(super::detail::share_of)
                         .unwrap_or_default();
-                    format!("{} serves {part}.", group.placement_names.join(", then "))
+                    format!("{} ({part})", group.placement_names.join(" → "))
                 })
                 .collect();
             if !policy.complete_fallback_placements.is_empty() {
                 steps.push(format!(
-                    "For anything else, or if that fails, use {}.",
-                    policy.complete_fallback_placements.join(", then ")
+                    "Fallback: {}",
+                    policy.complete_fallback_placements.join(" → ")
                 ));
             }
             steps
@@ -260,11 +221,11 @@ pub(super) fn describe(spec: &pb::PlacementPolicyRevisionSpec) -> Html {
     };
     html! {
         ol { @for step in &steps { li { (step) } } }
-        p { "The next copy is tried when: " (retry_labels(spec)) "." }
+        p { "Retry on: " (retry_labels(spec)) "." }
     }
 }
 
-/// Lists the failures that lead to another copy.
+/// Formats enabled retry conditions.
 pub(super) fn retry_labels(spec: &pb::PlacementPolicyRevisionSpec) -> String {
     let conditions = spec
         .failure_contract
@@ -274,16 +235,16 @@ pub(super) fn retry_labels(spec: &pb::PlacementPolicyRevisionSpec) -> String {
     let labels: Vec<_> = RETRIES
         .iter()
         .filter(|(_, wire, _, _)| conditions.contains(&(*wire as i32)))
-        .map(|(_, _, label, _)| label.to_lowercase())
+        .map(|(_, _, label, _)| *label)
         .collect();
     if labels.is_empty() {
-        "never. A failure is reported right away".to_string()
+        "none (fail fast)".to_string()
     } else {
-        labels.join("; ")
+        labels.join(", ")
     }
 }
 
-/// Shows which copies would answer a request, without making one.
+/// Collapsed diagnostic test for policy evaluation.
 async fn trial(
     cx: &Cx,
     topology: &Topology,
@@ -297,42 +258,42 @@ async fn trial(
         .integer("version")
         .unwrap_or(policy.current_revision);
     let nearby_matters = policy.kind == "local_then_remote";
-    ui::section(
-        "Try it out",
-        html! {
+    html! {
+        details.panel open[!file.is_empty()] {
+            summary { "Test policy" }
             form.action-form method="get" {
                 input type="hidden" name="rules" value=(policy.stable_id);
                 div.field {
-                    label.field-label for="trial-file" { "Path of a file" }
+                    label.field-label for="trial-file" { "Object path" }
                     input.input id="trial-file" name="file" value=(file) required autocomplete="off" spellcheck="false" autocapitalize="none";
                 }
                 div.field {
-                    label.field-label for="trial-version" { "Version" }
+                    label.field-label for="trial-version" { "Revision" }
                     select.input id="trial-version" name="version" {
                         @for revision in revisions {
                             option value=(revision.revision) selected[revision.revision == version] {
-                                "Version " (revision.revision)
-                                @if revision.revision == policy.current_revision { " (current)" }
+                                "v" (revision.revision)
+                                @if revision.revision == policy.current_revision { " (latest)" }
                             }
                         }
                     }
                 }
                 @if nearby_matters {
                     div.field {
-                        label.field-label for="trial-from" { "Where is the person?" }
+                        label.field-label for="trial-from" { "Client location" }
                         select.input id="trial-from" name="from" {
-                            option value="nearby" selected[near] { "On the nearby network" }
-                            option value="elsewhere" selected[!near] { "Anywhere else" }
+                            option value="nearby" selected[near] { "Local network" }
+                            option value="elsewhere" selected[!near] { "Remote" }
                         }
                     }
                 }
-                button.button.secondary type="submit" { "Show copies" }
+                button.button.secondary type="submit" { "Evaluate" }
             }
             @if !file.is_empty() {
                 (trial_result(cx, topology, policy, version, file, near).await)
             }
-        },
-    )
+        }
+    }
 }
 
 async fn trial_result(
@@ -365,15 +326,15 @@ async fn trial_result(
         Err(error) => lookup_problem(&error),
         Ok(answer) if answer.selected_placements.is_empty() => ui::note(
             Tone::Bad,
-            "No copy would answer",
-            html! { p { "These rules don't cover this file, so the download would fail. Its slot is " (answer.bucket) "." } },
+            "No matching replica",
+            html! { p { "Slot " (answer.bucket) " is uncovered by this revision." } },
         ),
         Ok(answer) => ui::note(
             Tone::Good,
-            &format!("{} answers", answer.selected_placements[0]),
+            &format!("Selected: {}", answer.selected_placements[0]),
             html! {
                 @if answer.selected_placements.len() > 1 {
-                    p { "If it can't: " (answer.selected_placements[1..].join(", then ")) "." }
+                    p { "Fallback: " (answer.selected_placements[1..].join(" → ")) }
                 }
                 details.technical { summary { "Technical details" }
                     ul { li { "Slot " (answer.bucket) } @for decision in &answer.decisions { li { (decision) } } }
@@ -388,7 +349,7 @@ fn history(revisions: &[pb::PlacementPolicyRevision]) -> Html {
         .iter()
         .map(|revision| {
             vec![
-                html! { "Version " (revision.revision) },
+                html! { "v" (revision.revision) },
                 html! { @if let Some(spec) = &revision.spec { (describe(spec)) } },
                 html! { (revision.created_by) },
                 ui::time(revision.created_at),
@@ -397,18 +358,12 @@ fn history(revisions: &[pb::PlacementPolicyRevision]) -> Html {
         })
         .collect();
     ui::section(
-        "Versions",
+        "Revisions",
         ui::table(
-            "Versions of these rules",
-            &[
-                "Version",
-                "What it does",
-                "Saved by",
-                "Saved",
-                "Fingerprint",
-            ],
+            "Policy revisions",
+            &["Revision", "Rules", "Author", "Saved", "Digest"],
             &rows,
-            ui::empty("No versions", None),
+            ui::empty("No revisions", None),
         ),
     )
 }
@@ -432,9 +387,9 @@ mod tests {
             failure_contract: None,
         };
         let text = describe(&spec).into_string();
-        assert!(text.contains("Try main first."));
-        assert!(text.contains("If that fails, try eu."));
-        assert!(text.contains("reported right away"));
+        assert!(text.contains("1. main"));
+        assert!(text.contains("2. Fallback: eu"));
+        assert!(text.contains("fail fast"));
     }
 
     #[test]

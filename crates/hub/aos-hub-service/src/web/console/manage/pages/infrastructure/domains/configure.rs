@@ -1,8 +1,9 @@
-//! Adds domains, points their DNS, chooses certificates, and checks them.
+//! Domain creation, DNS configuration, certificate configuration, and verification.
 
 use std::net::IpAddr;
 
 use aos_hub_api as pb;
+use maud::html;
 
 use super::super::common::plain_warnings;
 use super::super::estate::{Estate, Kind, detail_href};
@@ -12,7 +13,7 @@ use crate::web::console::manage::action::{
     Action, Change, Confirmed, Meta, Receipt, Review, Risk, confirm,
 };
 use crate::web::console::manage::cx::Cx;
-use crate::web::console::manage::form::{Choice, Errors, Field, Form, Rule};
+use crate::web::console::manage::form::{Choice, Errors, Field, Form, Rule, Step};
 use crate::web::console::manage::problem::{ActionError, PageError};
 use crate::web::console::manage::ui;
 use crate::web::console::manage::values::Values;
@@ -42,14 +43,13 @@ impl Action for AddDomain {
     }
 
     async fn form(&self, cx: &Cx, _values: &Values) -> Result<Form, PageError> {
-        Ok(Form::new("Add a domain", cx.page_href("domains"))
-            .field(
-                Field::text("hostname", "Hostname")
-                    .hint("Use a hostname under a domain you control. A new subdomain is safest, because an existing website keeps working.")
-                    .placeholder("packages.example.com")
-                    .required()
-                    .rule(Rule::Hostname),
-            ))
+        Ok(Form::new("Add domain", cx.page_href("domains")).field(
+            Field::text("hostname", "Hostname")
+                .hint("Immutable after creation.")
+                .placeholder("packages.example.com")
+                .required()
+                .rule(Rule::Hostname),
+        ))
     }
 
     async fn check(&self, cx: &Cx, values: &Values) -> Result<Errors, PageError> {
@@ -58,7 +58,7 @@ impl Action for AddDomain {
         else {
             errors.insert(
                 "hostname".to_string(),
-                "Enter a hostname, like packages.example.com.".to_string(),
+                "Invalid hostname (e.g. packages.example.com).".to_string(),
             );
             return Ok(errors);
         };
@@ -68,10 +68,7 @@ impl Action for AddDomain {
             .iter()
             .any(|domain| domain.hostname == hostname)
         {
-            errors.insert(
-                "hostname".to_string(),
-                "You already added this hostname.".to_string(),
-            );
+            errors.insert("hostname".to_string(), "Domain already exists.".to_string());
         }
         Ok(errors)
     }
@@ -79,7 +76,7 @@ impl Action for AddDomain {
     async fn plan(&self, cx: &Cx, values: &Values, key: &str) -> Result<Review, ActionError> {
         let hostname = aos_hub_db::db::canonical_delivery_hostname(values.get("hostname"))
             .map_err(|_| {
-                ActionError::field("hostname", "Enter a hostname, like packages.example.com.")
+                ActionError::field("hostname", "Invalid hostname (e.g. packages.example.com).")
             })?;
         let planned = cx
             .svc
@@ -97,16 +94,16 @@ impl Action for AddDomain {
             Err(RpcError::AlreadyExists(_)) => {
                 return Err(ActionError::field(
                     "hostname",
-                    "This hostname is already used on this Hub, possibly by another organization. Ask the Hub's operators if you think it's yours.",
+                    "Hostname already registered on this Hub.",
                 ));
             }
             planned => planned?,
         };
         Ok(
-            Review::planned(response, format!("add the domain {hostname}."))?
+            Review::planned(response, format!("add domain {hostname}."))?
                 .change(Change::add("Hostname", hostname))
-                .consequence("Nothing is served from it yet. Next, you point its DNS and choose a certificate.")
-                .consequence("You can't rename a domain. To use another hostname, add it separately.")
+                .consequence("Configure DNS, certificate, and an HTTPS:443 endpoint to verify.")
+                .consequence("Hostname is immutable; delete and re-add to change it.")
                 .confirm("Add domain"),
         )
     }
@@ -124,13 +121,13 @@ impl Action for AddDomain {
             .domain
             .unwrap_or_default();
         Ok(Receipt::done(
-            "Domain added. Next, point its DNS",
+            "Domain added.",
             detail_href(cx, Kind::Domain, &domain.stable_id),
         ))
     }
 }
 
-/// Says where a hostname leads and who maintains the record.
+/// Configures DNS target and management mode for a domain.
 pub(in super::super) struct ConfigureDns;
 
 #[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
@@ -163,8 +160,6 @@ impl Action for ConfigureDns {
         let target = match &current {
             Some(Configuration::External(external)) => external.expected_target.clone(),
             Some(Configuration::HubManaged(managed)) => managed.target.clone(),
-            // A hostname most often leads to this Hub, unless it is one
-            // already, which couldn't point at itself.
             None => hub_hostname(&cx.deps.external_url)
                 .filter(|hub| *hub != domain.hostname)
                 .unwrap_or_default(),
@@ -174,55 +169,51 @@ impl Action for ConfigureDns {
             _ => "external",
         };
 
-        Ok(Form::new(
-            format!("Point {}", domain.hostname),
-            detail_href(cx, Kind::Domain, id),
+        Ok(
+            Form::new("Configure DNS", detail_href(cx, Kind::Domain, id))
+                .field(Field::hidden("id", id))
+                .field(
+                    Field::cards(
+                        "mode",
+                        "DNS management",
+                        vec![
+                            Choice::new("external", "External")
+                                .about("Manage DNS record manually at your provider."),
+                            Choice::new("managed", "Hub controller")
+                                .about("Applied by an external DNS controller watching Hub state."),
+                        ],
+                    )
+                    .value(mode)
+                    .required(),
+                )
+                .field(
+                    Field::text("target", "Target")
+                        .hint("Destination hostname or IP address (no scheme).")
+                        .value(target)
+                        .required()
+                        .rule(Rule::MaxLength(253)),
+                )
+                .field(
+                    Field::text("provider", "Provider")
+                        .placeholder("cloudflare")
+                        .value(managed.provider)
+                        .required()
+                        .when("mode", &["managed"]),
+                )
+                .field(
+                    Field::text("zone", "Zone ID")
+                        .value(managed.zone_id)
+                        .required()
+                        .when("mode", &["managed"]),
+                )
+                .field(
+                    Field::duration("ttl", "TTL")
+                        .hint("30 seconds to 7 days.")
+                        .base_units(i64::from(managed.ttl_seconds))
+                        .required()
+                        .when("mode", &["managed"]),
+                ),
         )
-        .field(Field::hidden("id", id))
-        .field(
-            Field::cards(
-                "mode",
-                "Who creates the DNS record?",
-                vec![
-                    Choice::new("external", "I do, at my DNS provider")
-                        .about("Recommended. The next page shows the exact record to copy."),
-                    Choice::new("managed", "Automation connected to this Hub")
-                        .about("Only if your Hub's operator runs a DNS controller that applies records for you."),
-                ],
-            )
-            .value(mode)
-            .required(),
-        )
-        .field(
-            Field::text("target", "Where should it lead?")
-                .hint("The hostname or IP address of whatever answers: this Hub, a CDN, or a load balancer.")
-                .help("The Hub also uses this to check the record later. If you use a CDN, enter the hostname the CDN gives you.")
-                .value(target)
-                .required()
-                .rule(Rule::MaxLength(253)),
-        )
-        .field(
-            Field::text("provider", "DNS provider")
-                .hint("The name your operator gave the DNS controller, in lowercase.")
-                .placeholder("cloudflare")
-                .value(managed.provider)
-                .required()
-                .when("mode", &["managed"]),
-        )
-        .field(
-            Field::text("zone", "Zone ID")
-                .hint("How the DNS provider identifies the domain the record goes into. Cloudflare shows it on the domain's overview page.")
-                .value(managed.zone_id)
-                .required()
-                .when("mode", &["managed"]),
-        )
-        .field(
-            Field::duration("ttl", "Remember the record for")
-                .help("How long other computers keep using their copy of the record. Shorter makes later changes take effect faster.")
-                .base_units(i64::from(managed.ttl_seconds))
-                .required()
-                .when("mode", &["managed"]),
-        ))
     }
 
     async fn check(&self, cx: &Cx, values: &Values) -> Result<Errors, PageError> {
@@ -244,7 +235,7 @@ impl Action for ConfigureDns {
             .desired
             .as_ref()
             .and_then(|desired| desired.dns_configuration.as_ref());
-        let before = previous.map_or_else(|| "Not set up".to_string(), describe_dns);
+        let before = previous.map_or_else(|| "Unset".to_string(), describe_dns);
         let after = describe_dns(&configuration);
         let external = matches!(
             configuration.configuration,
@@ -263,14 +254,14 @@ impl Action for ConfigureDns {
             )
             .await?;
         let mut review =
-            Review::planned(response, format!("change where {} leads.", domain.hostname))?
-                .changes([Change::update("DNS record", before, after)])
-                .confirm("Save");
+            Review::planned(response, format!("configure DNS for {}.", domain.hostname))?
+                .changes([Change::update("DNS", before, after)])
+                .confirm("Save DNS");
         plain_warnings(&mut review.warnings);
         Ok(if external {
-            review.consequence("The Hub doesn't change your DNS. After this, create the record at your DNS provider.")
+            review.consequence("Hub does not mutate DNS; create the record at your provider.")
         } else {
-            review.consequence("The connected DNS automation has to apply the record. The Hub itself doesn't call your DNS provider.")
+            review.consequence("Records intent for your external DNS controller.")
         })
     }
 
@@ -287,7 +278,7 @@ impl Action for ConfigureDns {
             )
             .await?;
         Ok(Receipt::done(
-            "DNS settings saved",
+            "DNS saved.",
             detail_href(cx, Kind::Domain, values.get("id")),
         ))
     }
@@ -312,14 +303,14 @@ fn dns(hostname: &str, values: &Values) -> Result<pb::DnsConfiguration, ActionEr
         aos_hub_db::db::canonical_delivery_hostname(typed).map_err(|_| {
             ActionError::field(
                 "target",
-                "Enter a hostname like cdn.example.net or an IP address, without https://.",
+                "Invalid target. Enter a hostname or IP address without scheme.",
             )
         })?
     };
     if target == hostname {
         return Err(ActionError::field(
             "target",
-            "A hostname can't lead to itself. Enter what should answer for it.",
+            "Target cannot equal the domain's own hostname.",
         ));
     }
     if values.get("mode") != "managed" {
@@ -338,13 +329,11 @@ fn dns(hostname: &str, values: &Values) -> Result<pb::DnsConfiguration, ActionEr
         .quantity("ttl")
         .and_then(|seconds| u32::try_from(seconds).ok())
         .filter(|seconds| (30..=86_400 * 7).contains(seconds))
-        .ok_or_else(|| ActionError::field("ttl", "Choose between 30 seconds and 7 days."))?;
+        .ok_or_else(|| ActionError::field("ttl", "Must be between 30 seconds and 7 days."))?;
     Ok(pb::DnsConfiguration {
         configuration: Some(Configuration::HubManaged(pb::HubManagedDnsConfiguration {
             provider: provider.to_string(),
             zone_id: values.get("zone").to_string(),
-            // The only mode the Hub stores. The record type follows from the
-            // target.
             record_mode: "managed".to_string(),
             target,
             ttl_seconds,
@@ -352,9 +341,8 @@ fn dns(hostname: &str, values: &Values) -> Result<pb::DnsConfiguration, ActionEr
     })
 }
 
-const TOKEN_ADVICE: &str = "Use lowercase letters, numbers, hyphens, or underscores.";
+const TOKEN_ADVICE: &str = "Use lowercase ASCII letters, digits, hyphens, or underscores.";
 
-/// Returns whether the service accepts `value` as a provider name.
 fn is_token(value: &str) -> bool {
     !value.is_empty()
         && value.len() <= 64
@@ -368,23 +356,23 @@ fn describe_dns(configuration: &pb::DnsConfiguration) -> String {
 
     match &configuration.configuration {
         Some(Configuration::External(external)) => format!(
-            "{} record to {}, created by you",
+            "{} → {} (external)",
             record_type(&external.expected_target),
             external.expected_target
         ),
         Some(Configuration::HubManaged(managed)) => format!(
-            "{} record to {}, applied through {} in zone {}, remembered for {}",
+            "{} → {} ({}, zone {}, TTL {})",
             record_type(&managed.target),
             managed.target,
             managed.provider,
             managed.zone_id,
             ui::duration(i64::from(managed.ttl_seconds))
         ),
-        None => "Not set up".to_string(),
+        None => "Unset".to_string(),
     }
 }
 
-/// Chooses how a hostname gets its certificate.
+/// Configures TLS certificate provenance for a domain.
 pub(in super::super) struct ConfigureCertificate;
 
 #[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
@@ -407,8 +395,6 @@ impl Action for ConfigureCertificate {
         let current = desired
             .certificate_configuration
             .and_then(|configuration| configuration.configuration);
-        // The same automation that manages the DNS record usually answers the
-        // certificate authority's ownership question.
         let dns_provider = match desired
             .dns_configuration
             .and_then(|configuration| configuration.configuration)
@@ -432,49 +418,47 @@ impl Action for ConfigureCertificate {
             None => ("", "acme".to_string(), dns_provider, String::new()),
         };
 
-        Ok(Form::new(
-            format!("Certificate for {}", domain.hostname),
-            detail_href(cx, Kind::Domain, id),
+        Ok(
+            Form::new("Configure certificate", detail_href(cx, Kind::Domain, id))
+                .field(Field::hidden("id", id))
+                .field(
+                    Field::cards(
+                        "mode",
+                        "Certificate source",
+                        vec![
+                            Choice::new("external", "External")
+                                .about("Provisioned and renewed by your CDN, proxy, or team."),
+                            Choice::new("managed", "Hub controller")
+                                .about("Issued and renewed via DNS challenge controller."),
+                        ],
+                    )
+                    .value(mode)
+                    .required(),
+                )
+                .field(
+                    Field::text("reference", "Secret ref")
+                        .hint("Reference only—never paste certificates or private keys.")
+                        .placeholder("vault://certificates/packages/v1")
+                        .value(reference)
+                        .required()
+                        .rule(Rule::MaxLength(512))
+                        .when("mode", &["external"]),
+                )
+                .field(
+                    Field::text("issuer", "Issuer")
+                        .placeholder("acme")
+                        .value(issuer)
+                        .required()
+                        .when("mode", &["managed"]),
+                )
+                .field(
+                    Field::text("challenge", "DNS challenge")
+                        .placeholder("cloudflare")
+                        .value(challenge)
+                        .required()
+                        .when("mode", &["managed"]),
+                ),
         )
-        .field(Field::hidden("id", id))
-        .field(
-            Field::cards(
-                "mode",
-                "Where does the certificate come from?",
-                vec![
-                    Choice::new("external", "I manage it")
-                        .about("Your CDN, load balancer, or team obtains and renews the certificate."),
-                    Choice::new("managed", "Automation connected to this Hub")
-                        .about("A certificate controller your Hub's operator runs gets and renews it, using DNS to prove that you own the hostname."),
-                ],
-            )
-            .value(mode)
-            .required(),
-        )
-        .field(
-            Field::text("reference", "Where is the certificate kept?")
-                .hint("A name or address your team recognizes, such as a path in your secret manager or the CDN's certificate ID. Never paste the certificate or its key.")
-                .placeholder("vault://certificates/packages/v1")
-                .value(reference)
-                .required()
-                .rule(Rule::MaxLength(512))
-                .when("mode", &["external"]),
-        )
-        .field(
-            Field::text("issuer", "Issued by")
-                .hint("Your operator's name for the certificate authority. The usual one is acme, the protocol Let's Encrypt uses.")
-                .value(issuer)
-                .required()
-                .when("mode", &["managed"]),
-        )
-        .field(
-            Field::text("challenge", "Prove ownership through")
-                .hint("The DNS provider where the automation can add a temporary record.")
-                .placeholder("cloudflare")
-                .value(challenge)
-                .required()
-                .when("mode", &["managed"]),
-        ))
     }
 
     async fn check(&self, _cx: &Cx, values: &Values) -> Result<Errors, PageError> {
@@ -493,7 +477,7 @@ impl Action for ConfigureCertificate {
             .desired
             .as_ref()
             .and_then(|desired| desired.certificate_configuration.as_ref())
-            .map_or_else(|| "Not set up".to_string(), describe_certificate);
+            .map_or_else(|| "Unset".to_string(), describe_certificate);
         let after = describe_certificate(&configuration);
         let response = cx
             .svc
@@ -509,14 +493,13 @@ impl Action for ConfigureCertificate {
             .await?;
         let mut review = Review::planned(
             response,
-            format!("change the certificate settings of {}.", domain.hostname),
+            format!("configure certificate for {}.", domain.hostname),
         )?
         .changes([Change::update("Certificate", before, after)])
-        .confirm("Save");
+        .confirm("Save certificate");
         plain_warnings(&mut review.warnings);
-        Ok(review.consequence(
-            "This records where the certificate comes from. It doesn't install one or interrupt the current one.",
-        ))
+        Ok(review
+            .consequence("Records certificate metadata; does not deploy or rotate live certs."))
     }
 
     async fn apply(
@@ -532,7 +515,7 @@ impl Action for ConfigureCertificate {
             )
             .await?;
         Ok(Receipt::done(
-            "Certificate settings saved",
+            "Certificate saved.",
             detail_href(cx, Kind::Domain, values.get("id")),
         ))
     }
@@ -558,7 +541,7 @@ fn certificate(values: &Values) -> Result<pb::CertificateConfiguration, ActionEr
         if values.raw("reference").contains("-----BEGIN") {
             return Err(ActionError::field(
                 "reference",
-                "This is the certificate or key itself. Enter only where it's kept.",
+                "Reference only—never paste PEM certificates or private keys.",
             ));
         }
         Configuration::External(pb::ExternalCertificateConfiguration {
@@ -574,21 +557,20 @@ fn describe_certificate(configuration: &pb::CertificateConfiguration) -> String 
     use pb::certificate_configuration::Configuration;
 
     match &configuration.configuration {
-        Some(Configuration::HubManaged(managed)) => format!(
-            "Renewed automatically by {}, proving ownership through {}",
-            managed.issuer, managed.dns_challenge_provider
-        ),
-        Some(Configuration::External(external)) => {
+        Some(Configuration::HubManaged(managed)) => {
             format!(
-                "Managed by you, kept at {}",
-                external.certificate_secret_ref
+                "Managed ({}, DNS: {})",
+                managed.issuer, managed.dns_challenge_provider
             )
         }
-        None => "Not set up".to_string(),
+        Some(Configuration::External(external)) => {
+            format!("External ({})", external.certificate_secret_ref)
+        }
+        None => "Unset".to_string(),
     }
 }
 
-/// Checks DNS and the certificate from the outside.
+/// Triggers DNS and HTTPS verification for a domain.
 pub(in super::super) struct CheckDomain;
 
 #[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
@@ -605,18 +587,24 @@ impl Action for CheckDomain {
     async fn form(&self, cx: &Cx, values: &Values) -> Result<Form, PageError> {
         let id = values.get("id");
         let (_, domain) = owned_domain(cx, id).await?;
-        Ok(Form::new(
-            format!("Check {}", domain.hostname),
-            detail_href(cx, Kind::Domain, id),
+        Ok(
+            Form::new("Verify domain", detail_href(cx, Kind::Domain, id))
+                .step(
+                    Step::default()
+                        .aside(ui::facts(&[(
+                            "Domain",
+                            html! { code { (domain.hostname) } },
+                        )]))
+                        .field(Field::hidden("id", id)),
+                )
+                .submit("Verify"),
         )
-        .field(Field::hidden("id", id))
-        .submit("Check now"))
     }
 
     async fn plan(&self, cx: &Cx, values: &Values, key: &str) -> Result<Review, ActionError> {
         let id = values.get("id");
         let (estate, domain) = owned_domain(cx, id).await?;
-        let summary = format!("check {}.", domain.hostname);
+        let summary = format!("verify domain {}.", domain.hostname);
         if let Some(obstacle) = check_obstacle(&estate, &domain) {
             return Ok(Review::direct(summary).blocker(obstacle));
         }
@@ -631,7 +619,7 @@ impl Action for CheckDomain {
                 },
             )
             .await?;
-        let mut review = Review::planned(response, summary)?.confirm("Check now");
+        let mut review = Review::planned(response, summary)?.confirm("Verify");
         plain_warnings(&mut review.warnings);
         Ok(review)
     }
@@ -646,7 +634,7 @@ impl Action for CheckDomain {
             .verify_domain(cx.auth(), confirm!(confirmed, ApplyTopologyPlanRequest))
             .await?;
         Ok(Receipt::done(
-            "Check started",
+            "Verification started.",
             detail_href(cx, Kind::Domain, values.get("id")),
         ))
     }
@@ -672,7 +660,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             describe_dns(&configured),
-            "CNAME record to cdn.example.net, created by you"
+            "CNAME → cdn.example.net (external)"
         );
         assert_eq!(
             problem_field("mode=external&target=a.example.com"),

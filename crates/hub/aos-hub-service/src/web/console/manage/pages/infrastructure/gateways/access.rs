@@ -1,32 +1,30 @@
-//! Who may download through a gateway.
-//!
-//! A gateway bypasses the Hub, so the Hub can't check who is asking. Access is
-//! open, limited to a network, or checked by the service in front of storage.
+//! Gateway access policy fields and formatting.
 
 use aos_hub_api as pb;
+use maud::html;
 
 use super::super::boundaries::kind_label;
 use super::super::estate::Estate;
 use crate::web::console::manage::form::{Choice, Field, Rule, Step};
 use crate::web::console::manage::problem::ActionError;
+use crate::web::console::manage::ui::{self, Tone};
 use crate::web::console::manage::values::Values;
 
-/// Ways a client can prove itself: wire name, field name, and label.
 const MECHANISMS: &[(&str, &str, &str)] = &[
-    ("bearer-token", "bearer", "a token in the request"),
-    ("signed-cookie", "cookie", "a signed cookie"),
-    ("signed-header", "header", "a signed header"),
-    ("mtls", "mtls", "a client certificate"),
+    ("bearer-token", "bearer", "Bearer token refs"),
+    ("signed-cookie", "cookie", "Signed cookie refs"),
+    ("signed-header", "header", "Signed header refs"),
+    ("mtls", "mtls", "mTLS CA refs"),
 ];
 
-/// Splits a combined `ID#version` choice.
+/// Splits a combined `<id>#<version>` select value.
 pub(super) fn split_version(value: &str) -> Option<(&str, i64)> {
     let (id, version) = value.rsplit_once('#')?;
     let version = version.parse().ok().filter(|version| *version > 0)?;
     (!id.is_empty()).then_some((id, version))
 }
 
-/// Builds the step that asks who may download.
+/// Builds the gateway access policy step.
 pub(super) fn step(estate: &Estate, current: Option<&pb::DeliveryAccessPolicy>) -> Step {
     use pb::delivery_access_policy::Policy;
 
@@ -43,7 +41,6 @@ pub(super) fn step(estate: &Estate, current: Option<&pb::DeliveryAccessPolicy>) 
             mode = "provider";
             external = found.clone();
         }
-        // Gateways can't hold this one, so nothing is preselected.
         Some(Policy::HubAuth(_)) | None => {}
     }
 
@@ -60,47 +57,47 @@ pub(super) fn step(estate: &Estate, current: Option<&pb::DeliveryAccessPolicy>) 
             .about(kind_label(&policy.kind))
         })
         .collect();
-    // An earlier version of the rules stays valid until it's withdrawn, so
-    // editing something else must not silently replace it.
     if network.boundary_revision > 0
         && !networks.iter().any(|choice| choice.value == chosen_network)
     {
         networks.push(Choice::new(
             &chosen_network,
             format!(
-                "{}, version {} used now",
+                "{} (v{} pinned)",
                 estate.policy_name(&network.boundary_id),
                 network.boundary_revision
             ),
         ));
     }
 
-    let mut modes = vec![
-        Choice::new("public", "Anyone")
-            .about("Right for public downloads. Anyone who can reach the address can download."),
-    ];
+    let mut modes = vec![Choice::new("public", "Public").about("Unauthenticated access.")];
     if !networks.is_empty() {
         modes.push(
-            Choice::new("network", "Anyone on a private network")
-                .about("Being inside the network is enough, such as an office or VPN."),
+            Choice::new("network", "Network policy")
+                .about("Restricted to a non-public network policy."),
         );
     }
     modes.push(
-        Choice::new("provider", "People your CDN or proxy lets in").about(
-            "The service in front of storage checks each download, such as with signed links.",
-        ),
+        Choice::new("provider", "Provider auth")
+            .about("CDN or proxy enforces access before forwarding."),
     );
 
-    let step = Step::new("Who can download").field(
-        Field::cards("access", "Who can download?", modes)
-            .value(mode)
-            .required(),
-    );
+    let step = Step::new("Access")
+        .aside(ui::note(
+            Tone::Warn,
+            "Direct storage access",
+            html! { p { "Bypasses Hub authentication and permissions." } },
+        ))
+        .field(
+            Field::cards("access", "Access policy", modes)
+                .value(mode)
+                .required(),
+        );
     let step = if networks.is_empty() {
         step
     } else {
         step.field(
-            Field::select("network", "Private network", networks)
+            Field::select("network", "Network policy", networks)
                 .value(chosen_network)
                 .required()
                 .when("access", &["network"]),
@@ -108,59 +105,57 @@ pub(super) fn step(estate: &Estate, current: Option<&pb::DeliveryAccessPolicy>) 
     };
     let step = step
         .field(
-            Field::text("provider", "Which service checks access?")
-                .hint("A short name, like cloudflare-access or cloudfront.")
+            Field::text("provider", "Provider")
+                .placeholder("cloudflare-access")
                 .value(external.provider_kind)
                 .required()
                 .rule(Rule::MaxLength(128))
                 .when("access", &["provider"]),
         )
         .field(
-            Field::text("provider_resource", "ID of the rule there")
-                .hint("How that service identifies the application or rule that protects these files.")
+            Field::text("provider_resource", "Provider rule")
+                .hint("Rule or application ID in the provider.")
                 .value(external.resource_id)
                 .required()
                 .rule(Rule::MaxLength(512))
                 .when("access", &["provider"]),
         )
         .field(
-            Field::text("provider_revision", "Version of that rule")
-                .hint("Update this when the rule changes, so the Hub knows which one applies.")
+            Field::text("provider_revision", "Rule version")
+                .hint("Bump on rule change to re-verify gateway.")
                 .placeholder("v1")
                 .value(external.revision)
                 .required()
                 .rule(Rule::MaxLength(512))
                 .when("access", &["provider"]),
         );
-    let step = MECHANISMS
-        .iter()
-        .fold(step, |step, (kind, field, label)| {
-            let references: Vec<&str> = external
-                .client_mechanisms
-                .iter()
-                .filter(|mechanism| mechanism.kind == *kind)
-                .map(|mechanism| mechanism.verification_secret_ref.as_str())
-                .collect();
-            step.field(
-                Field::area(field, format!("Accept {label}"), 2)
-                    .hint("Where the key that checks it is kept in your secret manager, one per line. Leave blank if you don't use this. Never paste the key itself.")
-                    .value(references.join("\n"))
-                    .when("access", &["provider"]),
-            )
-        });
+    let step = MECHANISMS.iter().fold(step, |step, (kind, field, label)| {
+        let references: Vec<&str> = external
+            .client_mechanisms
+            .iter()
+            .filter(|mechanism| mechanism.kind == *kind)
+            .map(|mechanism| mechanism.verification_secret_ref.as_str())
+            .collect();
+        step.field(
+            Field::area(field, *label, 2)
+                .hint("Secret store references, one per line. Never paste secrets.")
+                .value(references.join("\n"))
+                .when("access", &["provider"]),
+        )
+    });
     step.field(
-        Field::area("classes", "Kinds of clients", 2)
-            .hint("Optional. One label per line for what may connect, like ci or browsers.")
+        Field::area("classes", "Allowed clients", 2)
+            .hint("One client class per line (e.g. ci, browsers).")
             .value(external.client_classes.join("\n"))
             .when("access", &["provider"]),
     )
 }
 
-/// Turns the answers into an access policy.
+/// Parses submitted gateway access fields into a [`pb::DeliveryAccessPolicy`].
 ///
 /// # Errors
 ///
-/// Returns the field to correct.
+/// Returns field errors for missing or invalid values.
 pub(super) fn policy(values: &Values) -> Result<pb::DeliveryAccessPolicy, ActionError> {
     use pb::delivery_access_policy::Policy;
 
@@ -168,14 +163,14 @@ pub(super) fn policy(values: &Values) -> Result<pb::DeliveryAccessPolicy, Action
         "public" => Policy::Public(true),
         "network" => {
             let (boundary_id, boundary_revision) = split_version(values.get("network"))
-                .ok_or_else(|| ActionError::field("network", "Choose a private network."))?;
+                .ok_or_else(|| ActionError::field("network", "Select a network policy."))?;
             Policy::PrivateNetwork(pb::PrivateNetworkPolicy {
                 boundary_id: boundary_id.to_string(),
                 boundary_revision,
             })
         }
         "provider" => Policy::ExternalProvider(provider(values)?),
-        _ => return Err(ActionError::field("access", "Choose an option.")),
+        _ => return Err(ActionError::field("access", "Select an access policy.")),
     };
     Ok(pb::DeliveryAccessPolicy {
         policy: Some(policy),
@@ -188,7 +183,7 @@ fn provider(values: &Values) -> Result<pb::ExternalProviderPolicy, ActionError> 
         if values.raw(field).contains("-----BEGIN") {
             return Err(ActionError::field(
                 field,
-                "This is the key itself. Enter only where it's kept.",
+                "Secret store reference only—never paste keys.",
             ));
         }
         client_mechanisms.extend(values.lines(field).into_iter().map(|reference| {
@@ -201,7 +196,7 @@ fn provider(values: &Values) -> Result<pb::ExternalProviderPolicy, ActionError> 
     if client_mechanisms.is_empty() {
         return Err(ActionError::field(
             MECHANISMS[0].1,
-            "Fill in at least one way for clients to prove who they are.",
+            "At least one verification secret reference is required.",
         ));
     }
     let mut client_classes = values.lines("classes");
@@ -216,15 +211,15 @@ fn provider(values: &Values) -> Result<pb::ExternalProviderPolicy, ActionError> 
     })
 }
 
-/// Describes an access policy in one or two sentences.
+/// Formats a gateway access policy concisely.
 pub(super) fn describe(estate: &Estate, policy: Option<&pb::DeliveryAccessPolicy>) -> String {
     use pb::delivery_access_policy::Policy;
 
     match policy.and_then(|policy| policy.policy.as_ref()) {
-        Some(Policy::Public(_)) => "Anyone".to_string(),
-        Some(Policy::HubAuth(_)) => "People the Hub lets in".to_string(),
+        Some(Policy::Public(_)) => "Public".to_string(),
+        Some(Policy::HubAuth(_)) => "Authenticated".to_string(),
         Some(Policy::PrivateNetwork(network)) => format!(
-            "Anyone on {} (rules version {})",
+            "Network: {} (v{})",
             estate.policy_name(&network.boundary_id),
             network.boundary_revision
         ),
@@ -233,27 +228,23 @@ pub(super) fn describe(estate: &Estate, policy: Option<&pb::DeliveryAccessPolicy
                 .client_mechanisms
                 .iter()
                 .map(|mechanism| {
-                    let label = MECHANISMS
-                        .iter()
-                        .find(|(kind, ..)| *kind == mechanism.kind)
-                        .map_or(mechanism.kind.as_str(), |(_, _, label)| label);
-                    format!("{label} (key at {})", mechanism.verification_secret_ref)
+                    format!("{} ({})", mechanism.kind, mechanism.verification_secret_ref)
                 })
                 .collect();
             let classes = if external.client_classes.is_empty() {
                 String::new()
             } else {
-                format!(" For {}.", external.client_classes.join(", "))
+                format!("; clients: {}", external.client_classes.join(", "))
             };
             format!(
-                "Whoever {} lets in through {} version {}, with {}.{classes}",
+                "Provider: {} ({} {}) [{}]{classes}",
                 external.provider_kind,
                 external.resource_id,
                 external.revision,
-                proofs.join(" or ")
+                proofs.join(", ")
             )
         }
-        None => "Not set".to_string(),
+        None => "Unset".to_string(),
     }
 }
 
@@ -282,17 +273,14 @@ mod tests {
         )
         .unwrap();
         let text = describe(&Estate::default(), Some(&found));
-        assert!(
-            text.contains("a signed cookie (key at vault://b)"),
-            "{text}"
-        );
-        assert!(text.contains("For apt, ci."), "{text}");
+        assert!(text.contains("signed-cookie (vault://b)"), "{text}");
+        assert!(text.contains("clients: apt, ci"), "{text}");
     }
 
     #[test]
     fn answers_for_other_choices_are_ignored() {
         let found = read("access=public&provider=cdn&network=x").unwrap();
-        assert_eq!(describe(&Estate::default(), Some(&found)), "Anyone");
+        assert_eq!(describe(&Estate::default(), Some(&found)), "Public");
         assert!(read("access=").is_err());
     }
 }

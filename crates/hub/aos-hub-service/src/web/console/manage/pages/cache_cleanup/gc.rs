@@ -1,4 +1,4 @@
-//! Cleanup state, the mandatory preview, and the first-cleanup safeguard.
+//! Cleanup state, mandatory preview, and first-run safeguard.
 //!
 //! ```text
 //! preview ──► first cleanup ever? ── yes ──► allow deletion ──► preview again
@@ -15,7 +15,7 @@ use maud::{Html, html};
 
 use super::super::Page;
 use super::super::cache::shared::{bytes, count, find_object, object_link};
-use super::{gc_jobs, gc_policy, rules};
+use super::{gc_jobs, gc_policy};
 use crate::service::RpcError;
 use crate::web::console::manage::action::{
     Action, Confirmed, Meta, Receipt, Review, Risk, confirm,
@@ -35,7 +35,7 @@ pub(super) const EXECUTE: &str = "cache.gc.execute";
 /// Most deletions listed by name in a preview; totals are always complete.
 const LISTED: usize = 100;
 
-/// Renders cleanup state and history, or one cleanup's progress.
+/// Renders cleanup summary and history, or one cleanup's progress.
 pub(super) async fn page(cx: &Cx) -> Result<Page, PageError> {
     let run = cx.query.get("run");
     if !run.is_empty() {
@@ -50,30 +50,12 @@ pub(super) async fn page(cx: &Cx) -> Result<Page, PageError> {
 
     let body = html! {
         (protection.warning(cx))
-        (ui::section("Cleanup", html! {
-            (ui::facts(&[
-                ("Stored now", html! { (bytes(cache.used_bytes)) " in " (count(cache.object_count, "object")) }),
-                ("Deletion", if first { ui::badge(Tone::Quiet, "Off until you approve the first preview") } else { ui::badge(Tone::Good, "Allowed after a preview") }),
-                ("Unused objects wait", html! { (rules::describe_grace(policy.unreferenced_grace_seconds)) }),
-            ]))
-            @if first {
-                p { "This cache has never been cleaned up. The first preview only shows what would go. After you approve it, a second preview lets you delete." }
-            }
-        }))
-        (gc_policy::section(cx, &policy, &cache))
+        (gc_policy::summary(cx, &policy, &cache, first))
         (history)
-        (ui::section("How an object is chosen", html! {
-            ol {
-                li { "Every object that a " a href=(cx.page_href("retention")) { "keep rule or pin" } " covers stays, with everything it needs." }
-                li { "Everything else is marked unused when a preview first notices it, and starts waiting." }
-                li { "Once an object has waited long enough, and no stored object still needs it, a preview lists it for deletion." }
-                li { "Only the list you confirm is deleted. If anything relevant changes first, you're asked to preview again." }
-            }
-        }))
     };
-    Ok(Page::new("Clean up", body).action_if(
+    Ok(Page::new("Cleanup", body).action_if(
         cx.allows(PREVIEW),
-        ui::button("Preview a cleanup", &cx.action_href("gc-run")),
+        ui::button("Preview cleanup", &cx.action_href("gc-run")),
     ))
 }
 
@@ -126,34 +108,34 @@ impl Protection {
     fn warning(&self, cx: &Cx) -> Html {
         html! {
             @if self.rules.is_empty() && !self.pins {
-                (ui::note(Tone::Warn, "Nothing in this cache is protected", html! {
-                    p { "There are no keep rules or pins, so a cleanup can remove everything. "
-                        a href=(cx.page_href("retention")) { "Choose what to keep first" } "." }
+                (ui::note(Tone::Warn, "No retention configured", html! {
+                    p { "No retention rules or pins. Cleanup will delete all objects after grace period. "
+                        a href=(cx.page_href("retention")) { "Add retention rule" } }
                 }))
             } @else if !self.outdated.is_empty() {
-                (ui::note(Tone::Warn, "Some keep rules aren't up to date", html! {
-                    p { "New releases of " (self.outdated.join(", ")) " may not be protected yet. "
-                        a href=(cx.page_href("retention")) { "Refresh them first" } "." }
+                (ui::note(Tone::Warn, "Stale retention rules", html! {
+                    p { "New releases in " (self.outdated.join(", ")) " may not be protected. "
+                        a href=(cx.page_href("retention")) { "Refresh rules" } }
                 }))
             }
         }
     }
 
-    /// Lists why the objects that stay do so.
+    /// Lists why retained objects remain.
     fn explain(&self, cx: &Cx, policy: &pb::CacheGcPolicy) -> Html {
         html! {
             section.review-section {
-                h2 { "What protects the rest" }
+                h2 { "Retained by" }
                 ul {
                     @if self.rules.is_empty() {
-                        li { "No keep rule. " a href=(cx.page_href("retention")) { "Add one" } " if a registry relies on this cache." }
+                        li { "No retention rules. " a href=(cx.page_href("retention")) { "Add rule" } }
                     } @else {
-                        li { "Keep rules for " (self.rules.join(", ")) "." }
+                        li { "Retention rules: " (self.rules.join(", ")) }
                     }
-                    @if self.pins { li { "Objects someone pinned." } }
-                    li { "Everything those objects need." }
+                    @if self.pins { li { "Manual pins" } }
+                    li { "Transitive references of retained objects" }
                     @if policy.unreferenced_grace_seconds > 0 {
-                        li { "Objects that became unused less than " (ui::duration(policy.unreferenced_grace_seconds)) " ago, and whatever they need." }
+                        li { "Unreferenced grace period (" (ui::duration(policy.unreferenced_grace_seconds)) ")" }
                     }
                 }
             }
@@ -164,10 +146,10 @@ impl Protection {
 /// Explains an empty preview, which often only means that a wait isn't over.
 fn nothing_to_delete(wait: i64) -> String {
     if wait <= 0 {
-        return "There's nothing to delete. Something still needs every object stored here.".into();
+        return "No eligible objects. All objects are retained or referenced.".into();
     }
     format!(
-        "There's nothing to delete. An object must be unused for {} before a cleanup may remove it, counted from the first preview that noticed it.",
+        "No eligible objects. Unreferenced objects wait {} from first preview.",
         ui::duration(wait)
     )
 }
@@ -189,12 +171,12 @@ async fn history(cx: &Cx) -> Result<Html, PageError> {
                 ui::status(&run.state),
                 html! { (count(run.tombstoned_objects, "object")) },
                 html! { (bytes(run.logical_bytes_reclaimed)) },
-                html! { @if run.error.is_empty() { span.dim { "None" } } @else { "Open to see" } },
+                html! { @if run.error.is_empty() { span.dim { "None" } } @else { "View" } },
             ]
         })
         .collect();
     let active = found.runs.iter().any(gc_jobs::is_active);
-    let empty = ui::empty("No cleanups yet", None);
+    let empty = ui::empty("No cleanups", None);
     let first = (!page.is_empty()).then(|| cx.here_with(&[]));
     let next = (!found.next_page_token.is_empty())
         .then(|| cx.here_with(&[("page", &found.next_page_token)]));
@@ -205,7 +187,7 @@ async fn history(cx: &Cx) -> Result<Html, PageError> {
         ui::section(
             "Cleanups",
             html! {
-                (ui::table("Cleanups", &["Started", "Status", "Removed", "Size", "Problems"], &rows, empty))
+                (ui::table("Cleanups", &["Started", "Status", "Deleted", "Reclaimed", "Errors"], &rows, empty))
                 (ui::pager(first.as_deref(), next.as_deref()))
             },
         ),
@@ -227,7 +209,7 @@ impl Action for CleanUp {
     }
 
     async fn form(&self, cx: &Cx, _values: &Values) -> Result<Form, PageError> {
-        Ok(Form::new("Clean up", cx.page_href("gc"))
+        Ok(Form::new("Preview cleanup", cx.page_href("gc"))
             .submit("Preview")
             .field(Field::hidden("cache", cx.cache_slug()?)))
     }
@@ -266,23 +248,22 @@ impl Action for CleanUp {
         });
         if first {
             return Ok(review.blocker(
-                "This cache has never been cleaned up, so deletion is still off. Check the list below, then allow deletion.",
+                "First run is dry-run only; approve it to enable deletion on the next preview.",
             ));
         }
         if preview.is_empty() {
             return Ok(review.blocker(nothing_to_delete(policy.unreferenced_grace_seconds)));
         }
         if !cx.allows(EXECUTE) {
-            return Ok(review.blocker(
-                "You can preview cleanups but not run them. Ask an administrator of this cache to run this one.",
-            ));
+            return Ok(review.blocker("Requires cleanup execution permission."));
         }
         Ok(review
-            .consequence("Machines that still want these builds will compile them from source, or download them elsewhere.")
-            .consequence("Deleted objects can't be restored. You can upload the same build again.")
-            .consequence("Deletion runs in the background, and you can follow it. Storage providers may take a while to show the freed space.")
-            .consequence("If someone uploads, pins, or releases something before you confirm, nothing is deleted and you'll be asked to preview again.")
-            .confirm("Delete these objects"))
+            .consequence(
+                "Clients needing deleted objects will build from source or fetch elsewhere.",
+            )
+            .consequence("Irreversible; objects must be re-uploaded to restore.")
+            .consequence("Runs asynchronously; storage providers may delay reclaiming space.")
+            .confirm("Delete objects"))
     }
 
     async fn apply(
@@ -309,29 +290,28 @@ impl Action for CleanUp {
     }
 }
 
-/// Links a first preview to the change that turns deletion on.
+/// Links a first preview to the change that enables deletion.
 fn approval(cx: &Cx, plan_id: &str) -> Html {
     html! {
         section.review-section {
-            h2 { "Does this list look right?" }
+            h2 { "Approve first run" }
             @if cx.allows(EXECUTE) {
-                p { "If it does, allow deletion. You'll then preview once more before anything is removed. If something here should stay, add a keep rule or pin instead." }
+                p { "Approve this dry-run to enable deletion on the next preview, or update retention first." }
                 p { (ui::button("Allow deletion", &cx.action_href_with("gc-allow", &[("plan", plan_id)]))) " "
-                    (ui::button_secondary("Change what to keep", &cx.page_href("retention"))) }
+                    (ui::button_secondary("Edit retention", &cx.page_href("retention"))) }
             } @else {
-                p { "Ask someone who may run cleanups to check it and allow deletion." }
+                p { "Requires cleanup execution permission to approve." }
             }
         }
     }
 }
 
-/// Explains why no list could be made.
+/// Explains why no preview could be generated.
 fn cannot_preview(cx: &Cx, message: &str) -> Review {
     let obstacle = Obstacle::from_message(message);
-    Review::direct("preview a cleanup.")
+    Review::direct("preview cleanup.")
         .blocker(obstacle.advice)
         .illustration(html! {
-            p { "Nothing was deleted." }
             p { (ui::button_secondary(obstacle.link, &cx.page_href(obstacle.page))) }
             // Database failures quote whole statements after the first line.
             details.technical { summary { "Technical details" } p { (message.lines().next().unwrap_or_default()) } }
@@ -355,37 +335,37 @@ impl Obstacle {
         let has = |text: &str| message.contains(text);
         if has("absent from the active cache inventory") {
             Self {
-                advice: "Something you asked to keep isn't stored here. Cleanup stops, because it can't tell what that object needs. Upload it, or remove the pin or rule that names it.",
-                link: "Review what to keep",
+                advice: "A retained root is missing from storage. Upload the object or remove the pin or rule.",
+                link: "Open retention",
                 page: "retention",
             }
         } else if has("deletion capability") {
             Self {
-                advice: "A storage location hasn't proven that it can delete safely. Its credentials must be able to delete a file only when it's still the version the Hub checked.",
-                link: "Check storage",
+                advice: "Storage lacks validated conditional-delete capability. Verify credentials and capability check.",
+                link: "Open storage",
                 page: "placements",
             }
         } else if has("strong ETag") || has("provider upload version") || has("inventory") {
             Self {
-                advice: "The Hub's record of what's in storage is incomplete. Scan the storage location again, then preview.",
+                advice: "Storage inventory is incomplete. Re-scan storage before previewing.",
                 link: "Open storage",
                 page: "placements",
             }
         } else if has("cache_gc_plan_build_assertions") {
             Self {
-                advice: "This cache is over its size target, and deleting every object that may go wouldn't be enough. Raise the target, shorten the waiting time, or keep less.",
-                link: "Review cleanup settings",
+                advice: "Deleting eligible objects cannot meet size target. Raise target, shorten grace period, or reduce retention.",
+                link: "Cleanup settings",
                 page: "gc",
             }
         } else if has("stale") || has("epoch") {
             Self {
-                advice: "Something in this cache changed while the preview was being made. Preview again.",
+                advice: "Cache state changed during preview. Preview again.",
                 link: "Back to cleanup",
                 page: "gc",
             }
         } else {
             Self {
-                advice: "The Hub couldn't work out a safe list, so it made none. The technical details below say why.",
+                advice: "Could not compute a safe deletion plan. See technical details below.",
                 link: "Back to cleanup",
                 page: "gc",
             }
@@ -476,27 +456,27 @@ impl Preview {
 
         Ok(html! {
             section.review-section {
-                h2 { "Before and after" }
+                h2 { "Summary" }
                 (viz::proportion("Storage", &[
-                    (Share::Keep, "Stays", kept, format!("{} in {}", bytes(kept), count(self.stored_objects.saturating_sub(deleted_objects), "object"))),
-                    (Share::Delete, "Goes", deleted, format!("{} in {}", bytes(deleted), count(deleted_objects, "object"))),
+                    (Share::Keep, "Retained", kept, format!("{} ({})", bytes(kept), count(self.stored_objects.saturating_sub(deleted_objects), "object"))),
+                    (Share::Delete, "Deleted", deleted, format!("{} ({})", bytes(deleted), count(deleted_objects, "object"))),
                 ]))
                 @if !self.plan.placement_actions.is_empty() {
-                    p.dim { (count(self.plan.placement_actions.len() as u64, "file")) " across every storage location." }
+                    p.dim { (count(self.plan.placement_actions.len() as u64, "file")) " across replicas." }
                 }
             }
             @if !self.is_empty() {
                 section.review-section {
-                    h2 { "What goes" }
+                    h2 { "Objects to delete" }
                     (ui::filterable("objects", rows.len(), ui::table("Objects to delete", &["Object", "Size"], &rows, html! {})))
-                    @if hidden > 0 { p.dim { "And " (count(hidden as u64, "more object")) ". The totals above include them." } }
+                    @if hidden > 0 { p.dim { "And " (count(hidden as u64, "more object")) " included in totals above." } }
                 }
             }
         })
     }
 }
 
-/// Turns deletion on after the first preview was checked.
+/// Enables deletion after reviewing the first preview.
 pub(super) struct AllowDeletion;
 
 #[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
@@ -521,10 +501,10 @@ impl Action for AllowDeletion {
     async fn plan(&self, cx: &Cx, values: &Values, key: &str) -> Result<Review, ActionError> {
         let (_, generation) = state(cx).await?;
         let preview = Preview::load(cx, values.get("plan")).await?;
-        let summary = "allow cleanups to delete objects from this cache.";
+        let summary = "enable cleanup deletion for this cache.";
         if !first_cleanup(&generation) {
             return Ok(Review::direct(summary)
-                .blocker("Deletion is already allowed. Preview a cleanup to continue."));
+                .blocker("Deletion already enabled. Preview cleanup to continue."));
         }
 
         let request = pb::PlanAcknowledgeCacheGcFirstSweepRequest {
@@ -541,11 +521,9 @@ impl Action for AllowDeletion {
         review.warnings.clear();
         Ok(review
             .illustration(preview.render(cx).await?)
-            .consequence("Nothing is deleted now. You'll preview once more, and confirm that list.")
-            .consequence("From then on, each cleanup still needs its own preview and confirmation.")
-            .consequence(
-                "This can't be turned off again. To protect objects, use keep rules and pins.",
-            )
+            .consequence("Deletes nothing now; requires a new preview to delete.")
+            .consequence("Each future cleanup still requires preview and confirmation.")
+            .consequence("Permanent; use retention rules and pins to protect objects.")
             .confirm("Allow deletion"))
     }
 
@@ -558,11 +536,9 @@ impl Action for AllowDeletion {
         cx.svc
             .acknowledge_cache_gc_first_sweep(cx.auth(), confirm!(confirmed, ApplyCachePlanRequest))
             .await?;
-        Ok(
-            Receipt::done("Deletion is allowed", cx.page_href("gc"))
-                .page(html! { p { "Nothing has been deleted. Preview again to get a list you can confirm." } })
-                .link("Preview a cleanup", cx.action_href("gc-run")),
-        )
+        Ok(Receipt::done("Deletion enabled", cx.page_href("gc"))
+            .page(html! { p { "Nothing deleted. Run a new preview to delete eligible objects." } })
+            .link("Preview cleanup", cx.action_href("gc-run")))
     }
 }
 

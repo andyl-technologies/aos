@@ -1,6 +1,7 @@
-//! Deletes infrastructure that nothing uses anymore.
+//! Deletes unused infrastructure resources.
 
 use aos_hub_api as pb;
+use maud::html;
 
 use super::common::plain_warnings;
 use super::estate::{Estate, Kind, detail_href};
@@ -9,16 +10,16 @@ use crate::web::console::manage::action::{
     Action, Change, Confirmed, Meta, Receipt, Review, Risk, confirm,
 };
 use crate::web::console::manage::cx::Cx;
-use crate::web::console::manage::form::{Field, Form};
+use crate::web::console::manage::form::{Field, Form, Step};
 use crate::web::console::manage::problem::{ActionError, PageError};
 use crate::web::console::manage::ui;
 use crate::web::console::manage::values::Values;
 
-/// Deletes one kind of resource.
+/// Deletes one kind of infrastructure resource.
 pub(super) struct Delete(pub(super) Kind);
 
 impl Delete {
-    /// Returns the action's key for a kind.
+    /// Returns the action key for `kind`.
     pub(super) fn key(kind: Kind) -> &'static str {
         match kind {
             Kind::Storage => "binding-delete",
@@ -30,7 +31,7 @@ impl Delete {
     }
 }
 
-/// Returns the permission needed to change a kind.
+/// Returns the manage permission for `kind`.
 pub(super) fn manage_permission(kind: Kind) -> &'static str {
     match kind {
         Kind::Storage => "binding.manage",
@@ -41,7 +42,6 @@ pub(super) fn manage_permission(kind: Kind) -> &'static str {
     }
 }
 
-/// Returns the owner and record version of a resource.
 fn record(estate: &Estate, kind: Kind, id: &str) -> Option<(String, String)> {
     match kind {
         Kind::Storage => estate
@@ -63,10 +63,6 @@ fn record(estate: &Estate, kind: Kind, id: &str) -> Option<(String, String)> {
     .map(|(owner, version)| (owner.clone(), version.clone()))
 }
 
-/// Finds what this page already knows would stop the deletion.
-///
-/// The service has the final word. Saying it here names the exact thing to
-/// change instead of a count.
 fn blockers(estate: &Estate, kind: Kind, id: &str) -> Vec<String> {
     let mut blockers = Vec::new();
     for gateway in &estate.gateways {
@@ -78,7 +74,7 @@ fn blockers(estate: &Estate, kind: Kind, id: &str) -> Vec<String> {
         };
         if uses {
             blockers.push(format!(
-                "The gateway {} uses it. Change or delete the gateway first.",
+                "Used by gateway {}. Edit or delete that gateway first.",
                 estate.gateway_address(gateway)
             ));
         }
@@ -94,18 +90,17 @@ fn blockers(estate: &Estate, kind: Kind, id: &str) -> Vec<String> {
         };
         if uses {
             blockers.push(format!(
-                "The endpoint {} uses it. Delete the endpoint first.",
+                "Used by endpoint {}. Delete that endpoint first.",
                 estate.endpoint_address(endpoint)
             ));
         }
     }
     if kind == Kind::Gateway && estate.gateway(id).is_some_and(|gateway| gateway.enabled) {
-        blockers.push("The gateway is on. Turn it off first.".to_string());
+        blockers.push("Gateway is active. Disable it first.".to_string());
     }
     blockers
 }
 
-/// Rewrites the service's reference counts as something to act on.
 fn reference_advice(message: &str) -> String {
     let counted = message
         .split_once("referenced by ")
@@ -114,11 +109,11 @@ fn reference_advice(message: &str) -> String {
         || message.to_string(),
         |counted| {
             let counted = counted
-                .replace("active consumer grants", "organizations it's shared with")
-                .replace("topology defaults", "default settings")
-                .replace("placements", "registry or cache copies stored in it")
-                .replace("active direct upload sessions", "uploads still running");
-            format!("It's still in use: {counted}. Move or remove these first.")
+                .replace("active consumer grants", "shared grants")
+                .replace("topology defaults", "scope defaults")
+                .replace("placements", "replicas")
+                .replace("active direct upload sessions", "active uploads");
+            format!("Still referenced by {counted}. Remove references first.")
         },
     )
 }
@@ -138,10 +133,19 @@ impl Action for Delete {
         let id = values.get("id");
         let estate = Estate::load(cx, Kind::ALL).await?;
         let name = estate.name(self.0, id).ok_or(PageError::NotFound)?;
-        Ok(
-            Form::new(format!("Delete {name}"), detail_href(cx, self.0, id))
-                .field(Field::hidden("id", id)),
+        let kind_label = ui::humanize(self.0.noun());
+        Ok(Form::new(
+            format!("Delete {}", self.0.noun()),
+            detail_href(cx, self.0, id),
         )
+        .step(
+            Step::default()
+                .aside(ui::facts(&[(
+                    kind_label.as_str(),
+                    html! { code { (name) } },
+                )]))
+                .field(Field::hidden("id", id)),
+        ))
     }
 
     async fn plan(&self, cx: &Cx, values: &Values, key: &str) -> Result<Review, ActionError> {
@@ -153,7 +157,7 @@ impl Action for Delete {
             return Err(PageError::NotFound.into());
         }
         let noun = self.0.noun();
-        let summary = format!("delete the {noun} {name}.");
+        let summary = format!("delete {noun} {name}.");
         let known = blockers(&estate, self.0, id);
         if !known.is_empty() {
             return Ok(known
@@ -175,8 +179,6 @@ impl Action for Delete {
         };
         let response = match planned {
             Ok(response) => response,
-            // Something this viewer can't see still depends on it. That is
-            // an obstacle to explain, not a failed request.
             Err(RpcError::FailedPrecondition(message)) => {
                 return Ok(Review::direct(summary).blocker(reference_advice(&message)));
             }
@@ -186,33 +188,27 @@ impl Action for Delete {
         let mut review = Review::planned(response, summary)?
             .change(Change::remove(ui::humanize(noun), &name))
             .confirm(format!("Delete {noun}"));
-        // The consequences below already say this in context.
         review
             .warnings
             .retain(|warning| !warning.contains("credential revisions are deleted"));
         plain_warnings(&mut review.warnings);
         let consequences: &[&str] = match self.0 {
             Kind::Storage => &[
-                "Your files stay where they are. The Hub only forgets how to reach them.",
-                "Its credential references are deleted too. The secrets themselves stay in your secret manager.",
-                "Its permanent ID can never be used again.",
+                "Bucket files and external secrets remain untouched.",
+                "Credential references are deleted; permanent ID cannot be reused.",
             ],
-            Kind::Domain => &[
-                "The DNS records at your DNS provider stay until you remove them there.",
-                "You can add the same hostname again later.",
-            ],
-            Kind::Policy => &["Every version of its rules is deleted."],
-            Kind::Endpoint => &[
-                "Nothing answers at this address on behalf of the Hub anymore.",
-                "The domain and network policy it used are kept.",
-            ],
-            Kind::Gateway => &["The storage and the endpoint it connected are kept."],
+            Kind::Domain => &["External DNS records stay until removed at your provider."],
+            Kind::Policy => &["Irreversible. All revisions are permanently deleted."],
+            Kind::Endpoint => {
+                &["Domain and network policy remain intact; permanent ID is never reusable."]
+            }
+            Kind::Gateway => &["Storage binding and endpoint remain intact."],
         };
         review = consequences
             .iter()
             .copied()
             .fold(review, Review::consequence);
-        Ok(review.consequence("This can't be undone."))
+        Ok(review)
     }
 
     async fn apply(
@@ -240,7 +236,7 @@ impl Action for Delete {
             }
         }
         Ok(Receipt::done(
-            format!("{} deleted", ui::humanize(self.0.noun())),
+            format!("{} deleted.", ui::humanize(self.0.noun())),
             cx.page_href(self.0.page()),
         ))
     }
@@ -275,7 +271,7 @@ mod tests {
     fn reference_counts_become_advice() {
         assert_eq!(
             reference_advice("binding is still referenced by 2 placements, 1 topology defaults"),
-            "It's still in use: 2 registry or cache copies stored in it, 1 default settings. Move or remove these first."
+            "Still referenced by 2 replicas, 1 scope defaults. Remove references first."
         );
         assert_eq!(reference_advice("version is stale"), "version is stale");
     }

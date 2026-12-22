@@ -1,8 +1,4 @@
-//! Loads the shared infrastructure a scope can use and names it for people.
-//!
-//! The service identifies resources by permanent IDs. Pages and forms show
-//! names, addresses, and organizations instead, so everything that renders a
-//! reference resolves it through an [`Estate`].
+//! Loads infrastructure visible to a scope and resolves readable names.
 
 use std::collections::BTreeMap;
 use std::net::{Ipv4Addr, Ipv6Addr};
@@ -15,23 +11,23 @@ use crate::web::console::manage::cx::{Cx, PAGE_SIZE, collect, with_query};
 use crate::web::console::manage::form::{Choice, slugify};
 use crate::web::console::manage::problem::PageError;
 
-/// A kind of shared infrastructure.
+/// Category of shared infrastructure.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum Kind {
-    /// A place to keep objects.
+    /// Storage binding.
     Storage,
-    /// A hostname.
+    /// Managed domain.
     Domain,
-    /// A set of rules about who can reach an address.
+    /// Network policy.
     Policy,
-    /// An address that clients connect to.
+    /// Client endpoint.
     Endpoint,
-    /// A direct path from an endpoint to storage.
+    /// Direct storage gateway.
     Gateway,
 }
 
 impl Kind {
-    /// Every kind, for pages that relate all of them.
+    /// All infrastructure kinds.
     pub(super) const ALL: &'static [Self] = &[
         Self::Storage,
         Self::Domain,
@@ -40,7 +36,7 @@ impl Kind {
         Self::Gateway,
     ];
 
-    /// Returns the noun used in the middle of a sentence.
+    /// Canonical singular noun.
     pub(super) fn noun(self) -> &'static str {
         match self {
             Self::Storage => "storage binding",
@@ -51,7 +47,6 @@ impl Kind {
         }
     }
 
-    /// Returns the permission needed to list this kind.
     fn read_permission(self) -> &'static str {
         match self {
             Self::Storage => "binding.read",
@@ -62,7 +57,7 @@ impl Kind {
         }
     }
 
-    /// Returns the key of the page that lists this kind.
+    /// Page key for this kind's list view.
     pub(super) fn page(self) -> &'static str {
         match self {
             Self::Storage => "storage",
@@ -74,10 +69,10 @@ impl Kind {
     }
 }
 
-/// Everything loaded for one page or form.
+/// Infrastructure inventory visible to one scope.
 #[derive(Default)]
 pub(super) struct Estate {
-    /// The scope that owns what is created here.
+    /// Scope key that owns newly created resources.
     pub(super) scope: String,
     pub(super) bindings: Vec<pb::Binding>,
     pub(super) domains: Vec<pb::Domain>,
@@ -87,22 +82,17 @@ pub(super) struct Estate {
 }
 
 impl Estate {
-    /// Loads the given kinds: those owned here and those shared with this scope.
-    ///
-    /// A kind the viewer may not list stays empty, so one missing permission
-    /// doesn't take down a page about something else.
+    /// Loads requested infrastructure kinds for the current scope.
     ///
     /// # Errors
     ///
-    /// Returns a failure to resolve the scope or list a permitted kind.
+    /// Returns failures resolving the scope or listing permitted kinds.
     pub(super) async fn load(cx: &Cx, kinds: &[Kind]) -> Result<Self, PageError> {
         let mut estate = Self {
             scope: cx.scope_key().await?,
             ..Self::default()
         };
         let readable = |kind: Kind| kinds.contains(&kind) && cx.allows(kind.read_permission());
-        // At the instance, shared bindings, policies, and endpoints would be
-        // everything it owns already, plus rows it can't manage.
         let include_granted = estate.scope != "instance";
         let scope = estate.scope.as_str();
 
@@ -185,7 +175,7 @@ impl Estate {
         Ok(estate)
     }
 
-    /// Returns whether this scope owns, and so may change, a resource.
+    /// Returns whether this scope owns `owner`.
     pub(super) fn owns(&self, owner: &str) -> bool {
         self.scope == owner
     }
@@ -219,19 +209,19 @@ impl Estate {
         self.gateways.iter().find(|gateway| gateway.stable_id == id)
     }
 
-    /// Returns the name of a binding, or its ID when it isn't visible here.
+    /// Returns a binding's name, or its ID if unavailable.
     pub(super) fn binding_name(&self, id: &str) -> String {
         self.binding(id)
             .map_or_else(|| id.to_string(), binding_name)
     }
 
-    /// Returns the name of a network policy, or its ID when it isn't visible.
+    /// Returns a network policy's name, or its ID if unavailable.
     pub(super) fn policy_name(&self, id: &str) -> String {
         self.policy(id)
             .map_or_else(|| id.to_string(), |policy| policy_name(policy))
     }
 
-    /// Returns the address clients use, such as `https://cdn.example.com`.
+    /// Formats an endpoint origin, such as `https://cdn.example.com`.
     pub(super) fn endpoint_address(&self, endpoint: &pb::Endpoint) -> String {
         use pb::endpoint_host::Host;
 
@@ -240,19 +230,19 @@ impl Estate {
                 .domain(id)
                 .map_or_else(|| id.clone(), |domain| domain.hostname.clone()),
             Some(Host::Ipv4(bytes)) => <[u8; 4]>::try_from(bytes.as_slice()).map_or_else(
-                |_| "Unknown address".to_string(),
+                |_| "Unknown host".to_string(),
                 |octets| Ipv4Addr::from(octets).to_string(),
             ),
             Some(Host::Ipv6(bytes)) => <[u8; 16]>::try_from(bytes.as_slice()).map_or_else(
-                |_| "Unknown address".to_string(),
+                |_| "Unknown host".to_string(),
                 |octets| format!("[{}]", Ipv6Addr::from(octets)),
             ),
-            None => "Unknown address".to_string(),
+            None => "Unknown host".to_string(),
         };
         origin(&endpoint.scheme, &host, endpoint.effective_port)
     }
 
-    /// Returns the address of an endpoint by ID, or the ID when it isn't visible.
+    /// Formats an endpoint origin by ID, or returns the ID if unavailable.
     pub(super) fn address_of(&self, endpoint_id: &str) -> String {
         self.endpoint(endpoint_id).map_or_else(
             || endpoint_id.to_string(),
@@ -260,7 +250,7 @@ impl Estate {
         )
     }
 
-    /// Returns the full address a gateway answers on.
+    /// Formats a gateway's full URL.
     pub(super) fn gateway_address(&self, gateway: &pb::Gateway) -> String {
         let spec = gateway.desired.clone().unwrap_or_default();
         format!(
@@ -270,7 +260,7 @@ impl Estate {
         )
     }
 
-    /// Returns the name shown for any resource, or nothing when it isn't visible.
+    /// Returns the display name of any visible resource.
     pub(super) fn name(&self, kind: Kind, id: &str) -> Option<String> {
         match kind {
             Kind::Storage => self.binding(id).map(binding_name),
@@ -285,7 +275,7 @@ impl Estate {
         }
     }
 
-    /// Returns the storage choices a new resource may use.
+    /// Builds storage binding select choices.
     pub(super) fn binding_choices(&self) -> Vec<Choice> {
         self.bindings
             .iter()
@@ -293,7 +283,7 @@ impl Estate {
                 let shared = if self.owns(&binding.owner_scope_key) {
                     ""
                 } else {
-                    ", shared with you"
+                    " · Shared"
                 };
                 Choice::new(&binding.stable_id, binding_name(binding))
                     .about(format!("{}{shared}", provider_label(binding)))
@@ -312,7 +302,7 @@ pub(super) fn binding_name(binding: &pb::Binding) -> String {
         .unwrap_or_else(|| binding.stable_id.clone())
 }
 
-/// Returns a network policy's name, spelling out the built-in public one.
+/// Returns a network policy's display name.
 pub(super) fn policy_name(policy: &pb::NetworkPolicy) -> String {
     if policy.kind == "public" {
         "Public internet".to_string()
@@ -321,7 +311,7 @@ pub(super) fn policy_name(policy: &pb::NetworkPolicy) -> String {
     }
 }
 
-/// Names the storage service behind a binding.
+/// Returns a concise storage provider label.
 pub(super) fn provider_label(binding: &pb::Binding) -> &'static str {
     use pb::binding_spec::Provider;
 
@@ -330,22 +320,22 @@ pub(super) fn provider_label(binding: &pb::Binding) -> &'static str {
         .as_ref()
         .and_then(|spec| spec.provider.as_ref())
     {
-        Some(Provider::LocalFilesystem(_)) => "Folder on the Hub's server",
+        Some(Provider::LocalFilesystem(_)) => "Local filesystem",
         Some(Provider::S3(provider)) => {
             let host = provider.endpoint.as_ref().map(endpoint_host);
             if host.is_some_and(|host| host.contains(".amazonaws.com")) {
                 "Amazon S3"
             } else {
-                "S3-compatible storage"
+                "S3-compatible"
             }
         }
         Some(Provider::R2(_)) => "Cloudflare R2",
-        Some(Provider::DeploymentR2(_)) => "The Hub's built-in bucket",
-        None => "Unknown storage",
+        Some(Provider::DeploymentR2(_)) => "Built-in R2",
+        None => "Unknown",
     }
 }
 
-/// Returns the host part of a storage address.
+/// Extracts the host portion of a storage endpoint.
 pub(super) fn endpoint_host(endpoint: &pb::StorageEndpoint) -> String {
     use pb::storage_endpoint::Host;
 
@@ -361,7 +351,7 @@ pub(super) fn endpoint_host(endpoint: &pb::StorageEndpoint) -> String {
     }
 }
 
-/// Builds an origin, leaving out the port when it is the scheme's default.
+/// Formats an origin URL, omitting the default port.
 pub(super) fn origin(scheme: &str, host: &str, port: u32) -> String {
     let implied = matches!((scheme, port), ("https", 443) | ("http", 80));
     if implied {
@@ -371,17 +361,13 @@ pub(super) fn origin(scheme: &str, host: &str, port: u32) -> String {
     }
 }
 
-/// Returns the link to a resource's own view.
+/// Links to a resource's detail view.
 pub(super) fn detail_href(cx: &Cx, kind: Kind, id: &str) -> String {
     with_query(&cx.page_href(kind.page()), &[("id", id)])
 }
 
-/// Builds a permanent ID for something new.
-///
-/// The ID is derived from the change's idempotency key, because planning the
-/// same change again must send the same ID.
+/// Generates a deterministic permanent ID from `key` unless `chosen` is set.
 pub(super) fn new_id(kind: Kind, name: &str, chosen: Option<String>, key: &str) -> String {
-    // The service allows 64 bytes; the prefix, separators, and hash use 19.
     const NAME_LIMIT: usize = 40;
 
     if let Some(chosen) = chosen {
@@ -399,30 +385,29 @@ pub(super) fn new_id(kind: Kind, name: &str, chosen: Option<String>, key: &str) 
     format!("{prefix}:{}-{suffix}", slug.trim_matches(['-', '.', '_']))
 }
 
-/// Explains why a chosen permanent ID can't be used, if it can't.
+/// Validates a user-supplied permanent ID.
 pub(super) fn id_problem(id: &str) -> Option<&'static str> {
     let allowed =
         |byte: u8| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b':' | b'.');
     if id.is_empty() || (id.len() <= 64 && id.bytes().all(allowed)) {
         None
     } else {
-        Some("Use up to 64 letters, numbers, hyphens, underscores, colons, or periods.")
+        Some("Use up to 64 ASCII letters, digits, hyphens, underscores, colons, or periods.")
     }
 }
 
-/// Names organizations and projects by their permanent scope keys.
+/// Resolves organization and project scope keys to readable labels.
 pub(super) struct Directory {
     own: String,
     names: BTreeMap<String, String>,
 }
 
 impl Directory {
-    /// Loads the organizations the viewer can see, and the projects needed to
-    /// name `keys`.
+    /// Loads names for scope keys referenced on the current page.
     ///
     /// # Errors
     ///
-    /// Returns a failure to list organizations or projects.
+    /// Returns failures listing organizations or projects.
     pub(super) async fn load(cx: &Cx, own: &str, keys: &[String]) -> Result<Self, PageError> {
         let mut names = BTreeMap::new();
         let foreign = |key: &&String| key.as_str() != own && key.as_str() != "instance";
@@ -431,15 +416,13 @@ impl Directory {
                 let name = organization_label(&organization);
                 names.insert(organization.authorization_scope_key.clone(), name.clone());
 
-                // Projects cost one request per organization, so stop as soon
-                // as every key has a name.
                 let unnamed =
                     |key: &String| key.starts_with("project:") && !names.contains_key(key);
                 if keys.iter().any(unnamed) {
                     for project in projects(cx, &organization.slug).await? {
                         names.insert(
                             project.authorization_scope_key.clone(),
-                            format!("{} in {name}", project_label(&project)),
+                            format!("{}/{name}", project_label(&project)),
                         );
                     }
                 }
@@ -451,28 +434,28 @@ impl Directory {
         })
     }
 
-    /// Returns a readable name for a scope key.
+    /// Returns a readable label for a scope key.
     pub(super) fn name(&self, key: &str) -> String {
         if key == self.own && key != "instance" {
             return "This organization".to_string();
         }
         if key == "instance" {
-            return "The Hub itself".to_string();
+            return "Instance".to_string();
         }
         self.names.get(key).cloned().unwrap_or_else(|| {
             let kind = match key.split_once(':') {
-                Some(("org", _)) => "An organization",
-                Some(("project", _)) => "A project",
-                Some(("registry", _)) => "A registry",
-                Some(("cache", _)) => "A cache",
-                _ => "Something",
+                Some(("org", _)) => "Organization",
+                Some(("project", _)) => "Project",
+                Some(("registry", _)) => "Registry",
+                Some(("cache", _)) => "Cache",
+                _ => "Scope",
             };
-            format!("{kind} you can't see")
+            format!("{kind} (hidden)")
         })
     }
 }
 
-/// Lists the organizations the viewer can see.
+/// Lists organizations visible to the caller.
 ///
 /// # Errors
 ///
@@ -493,7 +476,7 @@ pub(super) async fn organizations(cx: &Cx) -> Result<Vec<pb::Organization>, RpcE
     .await
 }
 
-/// Lists an organization's projects.
+/// Lists projects in `organization`.
 ///
 /// # Errors
 ///
@@ -515,7 +498,7 @@ pub(super) async fn projects(cx: &Cx, organization: &str) -> Result<Vec<pb::Proj
     .await
 }
 
-/// Returns an organization's display name, or its URL name without one.
+/// Returns an organization's display name, falling back to its slug.
 pub(super) fn organization_label(organization: &pb::Organization) -> String {
     if organization.display_name.is_empty() {
         organization.slug.clone()
@@ -524,7 +507,7 @@ pub(super) fn organization_label(organization: &pb::Organization) -> String {
     }
 }
 
-/// Returns a project's display name, or its path without one.
+/// Returns a project's display name, falling back to its path.
 pub(super) fn project_label(project: &pb::Project) -> String {
     if project.name.is_empty() {
         project.path.clone()
@@ -592,9 +575,6 @@ mod tests {
         let by_address = endpoint(pb::endpoint_host::Host::Ipv6(vec![0; 16]));
         assert_eq!(estate.endpoint_address(&by_address), "https://[::]");
         let malformed = endpoint(pb::endpoint_host::Host::Ipv4(vec![1]));
-        assert_eq!(
-            estate.endpoint_address(&malformed),
-            "https://Unknown address"
-        );
+        assert_eq!(estate.endpoint_address(&malformed), "https://Unknown host");
     }
 }

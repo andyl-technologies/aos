@@ -20,9 +20,9 @@ use crate::web::console::manage::values::Values;
 /// Filter values and their labels.
 const OWNERS: &[(&str, &str)] = &[
     ("", "All"),
-    ("manual", "Movable"),
-    ("release", "Releases"),
-    ("channel", "Channels"),
+    ("manual", "Manual"),
+    ("release", "Release"),
+    ("channel", "Channel"),
 ];
 
 /// Lists a repository's tags.
@@ -69,9 +69,9 @@ pub(super) async fn list(cx: &Cx, repository: &str) -> Result<Html, PageError> {
         .collect();
     let filtered = !owner.is_empty() || !find.is_empty();
     let empty = if filtered {
-        ui::empty("No tags match", None)
+        ui::empty("No matching tags", None)
     } else {
-        ui::empty("No tags yet", None)
+        ui::empty("No tags", None)
     };
     Ok(html! {
         nav.local-nav aria-label="Filter tags" {
@@ -83,11 +83,11 @@ pub(super) async fn list(cx: &Cx, repository: &str) -> Result<Html, PageError> {
         form.filter method="get" {
             input type="hidden" name="repository" value=(repository);
             input type="hidden" name="owner" value=(owner);
-            label for="tag-find" { span.sr-only { "Find tags by the start of their name" } }
-            input.input id="tag-find" type="search" name="find" value=(find) placeholder="Name starts with";
-            " " button.button.secondary type="submit" { "Find" }
+            label for="tag-find" { span.sr-only { "Filter tags" } }
+            input.input id="tag-find" type="search" name="find" value=(find) placeholder="Filter by prefix";
+            " " button.button.secondary type="submit" { "Filter" }
         }
-        (ui::table("Tags", &["Tag", "Image", "Managed by", "Updated", "Actions"], &rows, empty))
+        (ui::table("Tags", &["Tag", "Digest", "Owner", "Updated", "Actions"], &rows, empty))
         (ui::pager(first.as_deref(), next.as_deref()))
     })
 }
@@ -97,14 +97,14 @@ fn managed_by(tag: &pb::ContainerTag) -> Html {
     let slug = tag.registry.as_str();
     match tag.ownership_kind.as_str() {
         "release" => html! {
-            (ui::badge(Tone::Good, "Protected")) " "
-            a href=(format!("/{slug}/-/releases/{}", tag.release)) { "Release " (tag.release) }
+            (ui::badge(Tone::Good, "Release")) " "
+            a href=(format!("/{slug}/-/releases/{}", tag.release)) { (tag.release) }
         },
         "channel" => html! {
-            (ui::badge(Tone::Good, "Protected")) " "
-            a href=(format!("/{slug}/-/channels")) { "Channel " (tag.channel) }
+            (ui::badge(Tone::Good, "Channel")) " "
+            a href=(format!("/{slug}/-/channels")) { (tag.channel) }
         },
-        _ => ui::badge(Tone::Quiet, "People"),
+        _ => ui::badge(Tone::Quiet, "Manual"),
     }
 }
 
@@ -120,8 +120,8 @@ fn controls(cx: &Cx, tag: &pb::ContainerTag) -> Html {
         ("tag", tag.tag.as_str()),
     ];
     html! {
-        a href=(cx.action_href_with("container-tag-set", &target)) { "Move" span.sr-only { " " (tag.tag) } } " "
-        a href=(cx.action_href_with("container-tag-delete", &target)) { "Delete" span.sr-only { " " (tag.tag) } }
+        a href=(cx.action_href_with("container-tag-set", &target)) { "Move" } " "
+        a href=(cx.action_href_with("container-tag-delete", &target)) { "Delete" }
     }
 }
 
@@ -180,8 +180,8 @@ pub(super) async fn history(cx: &Cx, repository: &str, tag: &str) -> Result<Html
         })
         .collect();
     Ok(html! {
-        (ui::table("Tag history", &["Tag", "What happened", "Pointed to", "Now points to", "By", "When"], &rows,
-            html! { p.dim { "Nothing has been recorded yet." } }))
+        (ui::table("Tag history", &["Tag", "Action", "Previous", "Current", "Actor", "Date"], &rows,
+            html! { p.dim { "No tag history." } }))
         (ui::pager(first.as_deref(), next.as_deref()))
     })
 }
@@ -194,21 +194,21 @@ pub(super) async fn page(cx: &Cx) -> Result<Page, PageError> {
         .await?
         .ok_or(PageError::NotFound)?;
     let body = html! {
-        p { a href=(repository_href(cx, name)) { "All tags in " (name) } }
+        p { a href=(repository_href(cx, name)) { (name) } }
         (ui::facts(&[
-            ("Image", html! { a href=(image_href(cx, name, &tag.digest, &tag.release)) { "Look inside" } " " (ui::hash(&tag.digest)) }),
-            ("Managed by", managed_by(&tag)),
+            ("Digest", html! { a href=(image_href(cx, name, &tag.digest, &tag.release)) { "Inspect" } " " (ui::hash(&tag.digest)) }),
+            ("Owner", managed_by(&tag)),
             ("Created", ui::time(tag.created_at)),
-            ("Moved", ui::time(tag.updated_at)),
+            ("Updated", ui::time(tag.updated_at)),
         ]))
         @if tag.ownership_kind != "manual" {
-            (ui::note(Tone::Quiet, "This tag is protected", html! {
-                p { "It's part of a signed release or channel, so it can't be moved or deleted here. It changes when you publish a release or move the channel." }
+            (ui::note(Tone::Quiet, "Protected tag", html! {
+                p { "Managed by a signed release or channel; update via release or channel." }
             }))
         }
-        (ui::section("Pull this tag", pull_commands(&repository.distribution_reference, Some(&tag.tag), None)))
-        (ui::section("Pull this exact image", pull_commands(&repository.distribution_reference, None, Some(&tag.digest))))
-        (ui::section("What a machine gets", resolver(cx, &tag).await?))
+        (ui::section("Pull by tag", pull_commands(&repository.distribution_reference, Some(&tag.tag), None)))
+        (ui::section("Pull by digest", pull_commands(&repository.distribution_reference, None, Some(&tag.digest))))
+        (ui::section("Platform resolution", resolver(cx, &tag).await?))
         (ui::section("History", history(cx, name, &tag.tag).await?))
     };
     let target = [("repository", name), ("tag", tag.tag.as_str())];
@@ -242,25 +242,25 @@ async fn resolver(cx: &Cx, tag: &pb::ContainerTag) -> Result<Html, PageError> {
             input type="hidden" name="repository" value=(tag.repository);
             input type="hidden" name="tag" value=(tag.tag);
             div.field {
-                label.field-label for="resolve-arch" { "Processor" }
+                label.field-label for="resolve-arch" { "Architecture" }
                 input.input id="resolve-arch" name="arch" value=(architecture) placeholder="amd64" list="resolve-arch-list" required;
                 datalist id="resolve-arch-list" { option value="amd64" {} option value="arm64" {} option value="riscv64" {} }
             }
             details.technical {
                 summary { "More options" }
-                @for (name, label, value) in [
-                    ("os", "Operating system", system),
-                    ("variant", "Processor variant", query.get("variant")),
-                    ("osversion", "Operating system version", query.get("osversion")),
-                    ("osfeatures", "Required system features, separated by commas", query.get("osfeatures")),
+                @for (name, label, value, placeholder) in [
+                    ("os", "OS", system, "linux"),
+                    ("variant", "Variant", query.get("variant"), "v8"),
+                    ("osversion", "OS version", query.get("osversion"), ""),
+                    ("osfeatures", "OS features", query.get("osfeatures"), "comma-separated"),
                 ] {
                     div.field {
                         label.field-label for=(format!("resolve-{name}")) { (label) }
-                        input.input id=(format!("resolve-{name}")) name=(name) value=(value);
+                        input.input id=(format!("resolve-{name}")) name=(name) value=(value) placeholder=[(!placeholder.is_empty()).then_some(placeholder)];
                     }
                 }
             }
-            div.form-actions { button.button.secondary type="submit" { "Check" } }
+            div.form-actions { button.button.secondary type="submit" { "Resolve" } }
         }
     };
     if architecture.is_empty() {
@@ -297,21 +297,21 @@ async fn resolver(cx: &Cx, tag: &pb::ContainerTag) -> Result<Html, PageError> {
                 .unwrap_or_default();
             ui::note(
                 Tone::Good,
-                "There's an image for this machine",
+                "Matched platform",
                 html! {
-                    p { a href=(image_href(cx, &tag.repository, &digest, "")) { "Look inside" } " " (ui::hash(&digest)) }
+                    p { a href=(image_href(cx, &tag.repository, &digest, "")) { "Inspect" } " " (ui::hash(&digest)) }
                 },
             )
         }
         Err(RpcError::NotFound(_)) => ui::note(
             Tone::Warn,
-            "No image for this machine",
-            html! { p { "Pulling this tag there would fail. Publish an image for that processor and system first." } },
+            "No matching platform",
+            html! { p { "No manifest matches this platform; pulls will fail." } },
         ),
         Err(RpcError::InvalidArgument(message) | RpcError::FailedPrecondition(message)) => {
             ui::note(
                 Tone::Bad,
-                "The Hub couldn't choose an image",
+                "Resolution failed",
                 html! { p { (sentence(&message)) } },
             )
         }
@@ -342,7 +342,7 @@ async fn load(cx: &Cx, repository: &str, tag: &str) -> Result<Option<pb::Contain
 
 fn protected_message(tag: &pb::ContainerTag) -> String {
     format!(
-        "{} belongs to a signed release or channel, so it can't be moved or deleted by itself.",
+        "{} is managed by a signed release or channel and cannot be modified directly.",
         tag.tag
     )
 }
@@ -367,24 +367,19 @@ impl Action for SetTag {
             .repository;
         let prefilled = values.get("tag").to_string();
         let moving = !prefilled.is_empty() && load(cx, &repository, &prefilled).await?.is_some();
-        let title = if moving {
-            format!("Move {repository}:{prefilled}")
-        } else {
-            format!("Add a tag to {repository}")
-        };
+        let title = if moving { "Move tag" } else { "Add tag" };
         Ok(Form::new(title, repository_href(cx, &repository))
             .field(Field::hidden("repository", repository))
             .field(
                 Field::text("tag", "Tag")
-                    .hint("Letters, numbers, periods, hyphens, and underscores. If the tag exists, it moves.")
+                    .hint("Max 128 chars; overwrites existing manual tag.")
                     .placeholder("stable")
                     .value(prefilled)
                     .required(),
             )
             .field(
-                Field::combobox("image", "Image it should point to")
-                    .hint("Choose an image by one of its tags, or paste a digest.")
-                    .help("A digest identifies the exact contents of an image. It starts with sha256: and never changes.")
+                Field::combobox("image", "Target digest")
+                    .hint("Select an existing tag or paste sha256: digest.")
                     .required(),
             ))
     }
@@ -435,25 +430,21 @@ impl Action for SetTag {
         let tag = values.get("tag");
         if !tag.is_empty() {
             if Tag::parse(tag).is_err() {
-                errors.insert("tag".into(), "Use up to 128 letters, numbers, periods, hyphens, and underscores. Start with a letter, number, or underscore.".into());
+                errors.insert(
+                    "tag".into(),
+                    "Max 128 chars; start with letter, number, or _. Allowed: . - _.".into(),
+                );
             } else if let Some(current) = load(cx, repository, tag).await?
                 && current.ownership_kind != "manual"
             {
-                errors.insert(
-                    "tag".into(),
-                    format!("{} Choose another name.", protected_message(&current)),
-                );
+                errors.insert("tag".into(), protected_message(&current));
             }
         }
 
         let image = values.get("image");
         if !image.is_empty() {
             if Sha256Digest::parse(image).is_err() {
-                errors.insert(
-                    "image".into(),
-                    "Choose an image from the list, or paste a digest that starts with sha256:."
-                        .into(),
-                );
+                errors.insert("image".into(), "Expected sha256: digest.".into());
             } else {
                 let found = cx
                     .svc
@@ -471,7 +462,7 @@ impl Action for SetTag {
                     Err(RpcError::NotFound(_)) => {
                         errors.insert(
                             "image".into(),
-                            "This repository doesn't have that image. Push it here first.".into(),
+                            "Digest not found in repository. Push image first.".into(),
                         );
                     }
                     Err(error) => return Err(error.into()),
@@ -492,7 +483,7 @@ impl Action for SetTag {
         {
             return Err(ActionError::field(
                 "image",
-                "The tag already points to this image. Choose another one.",
+                "Tag already points to this digest.",
             ));
         }
         let response = cx
@@ -513,18 +504,15 @@ impl Action for SetTag {
             )
             .await?;
         let mut review = match current {
-            None => Review::planned(response, format!("add the tag {tag} to {repository}."))?
+            None => Review::planned(response, format!("add tag {repository}:{tag}."))?
                 .change(Change::add("Tag", tag))
-                .change(Change::add("Points to", image))
+                .change(Change::add("Digest", image))
                 .confirm("Add tag"),
-            Some(current) => Review::planned(
-                response,
-                format!("move the tag {tag} in {repository} to another image."),
-            )?
-            .changes([Change::update("Points to", current.digest, image)])
-            .consequence("The next person or machine that pulls this tag gets the new image. Containers that already run aren't affected.")
-            .consequence("The tag's history keeps the old image, so you can move it back.")
-            .confirm("Move tag"),
+            Some(current) => Review::planned(response, format!("move tag {repository}:{tag}."))?
+                .changes([Change::update("Digest", current.digest, image)])
+                .consequence("Future pulls receive the new digest; running containers unaffected.")
+                .consequence("Previous digest remains in tag history.")
+                .confirm("Move tag"),
         };
         review.warnings.clear();
         Ok(review)
@@ -567,19 +555,18 @@ impl Action for DeleteTag {
         let tag = load(cx, values.get("repository"), values.get("tag"))
             .await?
             .ok_or(PageError::NotFound)?;
-        Ok(Form::new(
-            format!("Delete {}:{}", tag.repository, tag.tag),
-            tag_href(cx, &tag.repository, &tag.tag),
+        Ok(
+            Form::new("Delete tag", tag_href(cx, &tag.repository, &tag.tag))
+                .field(Field::hidden("repository", tag.repository))
+                .field(Field::hidden("tag", tag.tag)),
         )
-        .field(Field::hidden("repository", tag.repository))
-        .field(Field::hidden("tag", tag.tag)))
     }
 
     async fn plan(&self, cx: &Cx, values: &Values, key: &str) -> Result<Review, ActionError> {
         let tag = load(cx, values.get("repository"), values.get("tag"))
             .await?
             .ok_or(PageError::NotFound)?;
-        let summary = format!("delete the tag {}:{}.", tag.repository, tag.tag);
+        let summary = format!("delete tag {}:{}.", tag.repository, tag.tag);
         if tag.ownership_kind != "manual" {
             return Ok(Review::direct(summary).blocker(protected_message(&tag)));
         }
@@ -603,10 +590,10 @@ impl Action for DeleteTag {
             .max(policy.deleted_tag_history_period_secs);
         let mut review = Review::planned(response, summary)?
             .change(Change::remove("Tag", tag.tag))
-            .change(Change::remove("Pointed to", tag.digest))
-            .consequence("Anything that pulls this tag starts to fail.")
+            .change(Change::remove("Digest", tag.digest))
+            .consequence("Pulls for this tag will fail.")
             .consequence(format!(
-                "The image itself stays for now. If nothing else uses it, a cleanup can delete it after {}.",
+                "Unreferenced image eligible for cleanup after {}.",
                 ui::duration(super::seconds(grace))
             ))
             .confirm("Delete tag");

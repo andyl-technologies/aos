@@ -10,7 +10,7 @@ use crate::web::console::manage::action::{
     Action, Change, Confirmed, Meta, Receipt, Review, Risk, confirm,
 };
 use crate::web::console::manage::cx::{Cx, PAGE_SIZE, collect};
-use crate::web::console::manage::form::{Choice, Errors, Field, Form, Rule, Suggestion};
+use crate::web::console::manage::form::{Choice, Errors, Field, Form, Rule, Step, Suggestion};
 use crate::web::console::manage::pages::organization::places::Places;
 use crate::web::console::manage::problem::{ActionError, PageError};
 use crate::web::console::manage::ui::{self, Tone};
@@ -43,18 +43,18 @@ pub(super) async fn page(cx: &Cx) -> Result<Page, PageError> {
         .collect();
     let scope = place.key.as_str();
     let add = ui::button_secondary(
-        "Add an existing account",
+        "Grant role",
         &cx.action_href_with("member-add", &[("scope", scope)]),
     );
     let invite = ui::button(
-        "Invite someone",
+        "Invite member",
         &cx.action_href_with("invitation-create", &[("scope", scope)]),
     );
     let table = ui::table(
         "Members",
         &["Member", "Role", "Actions"],
         &rows,
-        ui::empty("Nobody has access only to this", Some(add.clone())),
+        ui::empty("No members", Some(add.clone())),
     );
     let next = (!response.next_page_token.is_empty())
         .then(|| cx.here_with(&[("scope", scope), ("page", &response.next_page_token)]));
@@ -71,19 +71,16 @@ pub(super) async fn page(cx: &Cx) -> Result<Page, PageError> {
     let body = html! {
         (places.picker(cx, scope))
         @if owners == 1 {
-            (ui::note(Tone::Warn, "Only one person owns this organization", html! {
-                p { "If they lose access to their account, nobody can manage sign-in or signing keys. Give someone else the owner role too." }
+            (ui::note(Tone::Warn, "Single owner", html! {
+                p { "Single owner. Add a second to prevent lockout." }
             }))
         }
         (ui::section(
-            if whole_organization { "Members" } else { "People with access to this only" },
+            if whole_organization { "Members" } else { "Direct roles" },
             html! { (ui::filterable("members", rows.len(), table)) (ui::pager(first.as_deref(), next.as_deref())) },
         ))
         (invitations::section(cx, &places).await?)
-        details.technical {
-            summary { "What each role can do" }
-            (roles::reference())
-        }
+        (roles::reference())
     };
     Ok(Page::new("Members", body).action(invite).action(add))
 }
@@ -99,19 +96,20 @@ fn row(cx: &Cx, member: &pb::MembershipResponse) -> Vec<Html> {
             ],
         )
     };
+    let display = display_name(&member.principal_kind, &member.principal_ref);
     vec![
         html! {
-            (display_name(&member.principal_kind, &member.principal_ref))
+            (display)
             @if is_viewer(cx, &member.principal_kind, &member.principal_ref) { " " (ui::badge(Tone::Quiet, "You")) }
-            small { @if member.principal_kind == SERVICE_ACCOUNT { "Service account" } @else { "Person" } }
+            small { @if member.principal_kind == SERVICE_ACCOUNT { "Service account" } @else { "Member" } }
         },
-        html! { (roles::label(&member.role)) small { (roles::about(&member.role)) } },
+        html! { (roles::label(&member.role)) },
         html! {
             // Only owners may touch owners; the service refuses anyone else.
             @if member.role != "owner" || cx.allows("iam.admin") {
-                a href=(change("member-role")) { "Change role" span.sr-only { " of " (member.principal_ref) } }
+                a href=(change("member-role")) aria-label=(format!("Change role for {display}")) { "Change role" }
                 " "
-                a href=(change("member-remove")) { "Remove" span.sr-only { " " (member.principal_ref) } }
+                a href=(change("member-remove")) aria-label=(format!("Remove {display}")) { "Remove" }
             }
         },
     ]
@@ -225,11 +223,14 @@ impl RoleChange<'_> {
         let mut review = Review::planned(response, summary)?;
         review = match (before.role.as_str(), self.role) {
             (from, "") => review
+                .change(Change::remove("Member", who))
+                .change(Change::remove("Scope", &place))
                 .change(Change::remove("Role", roles::label(from)))
-                .consequence("They lose this access immediately, including in open browser tabs."),
+                .consequence("Access ends immediately, including active browser sessions."),
             ("", to) => review
+                .change(Change::add("Member", who))
                 .change(Change::add("Role", roles::label(to)))
-                .change(Change::add("Applies to", &place))
+                .change(Change::add("Scope", &place))
                 .consequence(roles::about(to)),
             (from, to) => review
                 .changes([Change::update("Role", roles::label(from), roles::label(to))])
@@ -239,31 +240,30 @@ impl RoleChange<'_> {
         let organization_wide = self.scope == places.organization_key();
         if self.role.is_empty() {
             review = review.consequence(if organization_wide {
-                "Roles they have on single projects, registries, or caches stay. Remove those separately."
+                "Direct roles on individual projects, registries, or caches remain."
             } else {
-                "A role on the whole organization, if they have one, still applies."
+                "Organization-level roles remain unaffected."
             });
             if self.kind == SERVICE_ACCOUNT {
-                review = review.consequence("Automation that uses this account may stop working.");
+                review = review.consequence("Automation using this service account may fail.");
             }
         }
         let steps_down = before.role == "owner" && self.role != "owner";
         if steps_down && organization_wide && self.kind == PERSON && owners.len() <= 1 {
             review = review.blocker(format!(
-                "The only owner is {who}. Make someone else an owner first, so the organization can still be managed."
+                "{who} is the single owner. Add a second owner first."
             ));
         }
         if is_viewer(cx, self.kind, self.who) && before.role != self.role {
             review = review.warning(if self.role.is_empty() {
-                "This is your own account. You'll lose access right away, and can't undo it yourself."
+                "Removing your own access takes effect immediately and cannot be self-reversed."
             } else {
-                "This is your own role. You may not be able to change it back yourself."
+                "Changing your own role may prevent reversing it."
             });
         }
         if self.role == "owner" && before.role != "owner" {
-            review = review.warning(
-                "Owners can remove you, change how everyone signs in, and delete the organization.",
-            );
+            review = review
+                .warning("Owners can remove other owners, edit SSO, and delete this organization.");
         }
         Ok(review)
     }
@@ -318,7 +318,7 @@ impl Action for AddMember {
     async fn form(&self, cx: &Cx, _values: &Values) -> Result<Form, PageError> {
         let places = Places::load(cx).await?;
         let accounts = super::identity::service_accounts(cx).await?;
-        let mut form = Form::new("Give someone a role", cx.page_href("members"));
+        let mut form = Form::new("Grant role", cx.page_href("members"));
         // Without service accounts there is nothing to choose between.
         if accounts.is_empty() {
             form = form
@@ -338,12 +338,10 @@ impl Action for AddMember {
                 .field(
                     Field::cards(
                         "kind",
-                        "Who?",
+                        "Type",
                         vec![
-                            Choice::new(PERSON, "A person")
-                                .about("Someone who signs in with an email address."),
-                            Choice::new(SERVICE_ACCOUNT, "A service account")
-                                .about("Automation, such as a CI pipeline."),
+                            Choice::new(PERSON, "Person"),
+                            Choice::new(SERVICE_ACCOUNT, "Service account"),
                         ],
                     )
                     .value(PERSON)
@@ -373,8 +371,8 @@ impl Action for AddMember {
                 errors.insert(
                     field.to_string(),
                     format!(
-                        "Already {} of {}. Change the role from the members list.",
-                        with_article(roles::label(&member.role)),
+                        "Already holds {} on {}. Change role from Members.",
+                        roles::label(&member.role),
                         places.describe(&place.key)
                     ),
                 );
@@ -383,8 +381,7 @@ impl Action for AddMember {
             Err(error) if error.code() == "not_found" => {
                 errors.insert(
                     field.to_string(),
-                    "Nobody has signed in with this address yet. Send them an invitation instead."
-                        .to_string(),
+                    "No account for this email. Send an invitation instead.".to_string(),
                 );
             }
             Err(error) => return Err(error.into()),
@@ -410,7 +407,7 @@ impl Action for AddMember {
             .take(10)
             .map(|member| Suggestion {
                 label: member.principal_ref.clone(),
-                about: format!("{} of the organization", roles::label(&member.role)),
+                about: format!("{} (organization)", roles::label(&member.role)),
                 value: member.principal_ref,
             })
             .collect())
@@ -426,7 +423,7 @@ impl Action for AddMember {
         }
         .plan(cx, key)
         .await?;
-        Ok(review.confirm("Give role"))
+        Ok(review.confirm("Grant role"))
     }
 
     async fn apply(
@@ -435,15 +432,13 @@ impl Action for AddMember {
         values: &Values,
         confirmed: &Confirmed,
     ) -> Result<Receipt, RpcError> {
-        apply(cx, confirmed, "Role given", values.get("scope")).await
+        apply(cx, confirmed, "Role granted", values.get("scope")).await
     }
 }
 
 fn email_field() -> Field {
-    Field::combobox("email", "Email address")
-        .hint(
-            "The address they sign in with. Members of the organization are suggested as you type.",
-        )
+    Field::combobox("email", "Email")
+        .hint("Account must already exist. Invite new users instead.")
         .placeholder("name@example.com")
         .required()
         .rule(Rule::Email)
@@ -488,14 +483,17 @@ impl Action for ChangeRole {
 
     async fn form(&self, cx: &Cx, values: &Values) -> Result<Form, PageError> {
         let member = existing(cx, values).await?;
-        let form = Form::new(
-            format!(
-                "Change the role of {}",
-                display_name(&member.principal_kind, &member.principal_ref)
-            ),
-            cx.page_href("members"),
+        let places = Places::load(cx).await?;
+        let who = display_name(&member.principal_kind, &member.principal_ref);
+        let form = Form::new("Change role", cx.page_href("members")).step(
+            Step::new("")
+                .aside(ui::facts(&[
+                    ("Member", html! { (who) }),
+                    ("Scope", html! { (places.describe(&member.scope)) }),
+                ]))
+                .field(roles::field(cx, &member.role)),
         );
-        Ok(target_fields(form, values).field(roles::field(cx, &member.role)))
+        Ok(target_fields(form, values))
     }
 
     async fn check(&self, cx: &Cx, values: &Values) -> Result<Errors, PageError> {
@@ -504,7 +502,7 @@ impl Action for ChangeRole {
             .then(|| {
                 (
                     "role".to_string(),
-                    "This is the role they already have. Choose a different one.".to_string(),
+                    "Already holds this role. Choose another.".to_string(),
                 )
             })
             .into_iter()
@@ -548,8 +546,16 @@ impl Action for RemoveMember {
     }
 
     async fn form(&self, cx: &Cx, values: &Values) -> Result<Form, PageError> {
-        existing(cx, values).await?;
-        let form = Form::new("Remove a member", cx.page_href("members"));
+        let member = existing(cx, values).await?;
+        let places = Places::load(cx).await?;
+        let who = display_name(&member.principal_kind, &member.principal_ref);
+        let form = Form::new("Remove member", cx.page_href("members")).step(Step::new("").aside(
+            ui::facts(&[
+                ("Member", html! { (who) }),
+                ("Role", html! { (roles::label(&member.role)) }),
+                ("Scope", html! { (places.describe(&member.scope)) }),
+            ]),
+        ));
         Ok(target_fields(form, values))
     }
 

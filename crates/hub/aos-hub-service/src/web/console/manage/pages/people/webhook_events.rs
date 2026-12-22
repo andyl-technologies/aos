@@ -1,216 +1,142 @@
-//! What each webhook event means, in the words of someone receiving it.
+//! Concise webhook event labels and grouping.
 
 use crate::web::console::manage::form::Choice;
 
-/// Event type, group, name, and explanation.
-const EVENTS: &[(&str, &str, &str, &str)] = &[
-    (
-        "release.published",
-        "Releases",
-        "Release published",
-        "A new version is available to install.",
-    ),
-    (
-        "channel.advanced",
-        "Releases",
-        "Rollout moved forward",
-        "A channel started offering a release to more machines.",
-    ),
-    (
-        "index.completed",
-        "Releases",
-        "Catalog updated",
-        "The Hub finished reading a publication and shows it.",
-    ),
+/// Event type, group, and concise label.
+const EVENTS: &[(&str, &str, &str)] = &[
+    ("release.published", "Releases", "Release published"),
+    ("channel.advanced", "Releases", "Channel advanced"),
+    ("index.completed", "Releases", "Catalog updated"),
     (
         "assessment.scan.completed",
         "Security",
-        "Security check finished",
-        "A registry's packages were checked for updates and vulnerabilities.",
+        "Security scan completed",
     ),
-    (
-        "assessment.scan.failed",
-        "Security",
-        "Security check failed",
-        "A check stopped before it finished.",
-    ),
+    ("assessment.scan.failed", "Security", "Security scan failed"),
     (
         "assessment.alert.opened",
         "Security",
         "Security alert opened",
-        "A package has a new vulnerability or needs an update.",
     ),
     (
         "assessment.alert.resolved",
         "Security",
         "Security alert resolved",
-        "An earlier alert no longer applies.",
     ),
     (
         "registry.configuration.updated",
         "Organization",
-        "Registry settings changed",
-        "Someone changed a registry's visibility, keys, or other settings.",
+        "Registry config updated",
     ),
-    (
-        "registry.deleted",
-        "Organization",
-        "Registry deleted",
-        "A registry is gone.",
-    ),
-    (
-        "project.created",
-        "Organization",
-        "Project created",
-        "Someone added a project.",
-    ),
-    (
-        "project.deleted",
-        "Organization",
-        "Project deleted",
-        "Someone removed a project.",
-    ),
-    (
-        "webhook.created",
-        "Organization",
-        "Webhook added",
-        "Someone started sending events to another address.",
-    ),
-    (
-        "webhook.deleted",
-        "Organization",
-        "Webhook deleted",
-        "Someone stopped sending events to an address.",
-    ),
+    ("registry.deleted", "Organization", "Registry deleted"),
+    ("project.created", "Organization", "Project created"),
+    ("project.deleted", "Organization", "Project deleted"),
+    ("webhook.created", "Organization", "Webhook added"),
+    ("webhook.deleted", "Organization", "Webhook deleted"),
     (
         "topology.storage_credential.validated",
         "Storage",
-        "Storage credentials work",
-        "The Hub signed in to a storage bucket successfully.",
+        "Storage credentials valid",
     ),
     (
         "topology.storage_credential.rejected",
         "Storage",
-        "Storage credentials refused",
-        "A bucket refused the Hub. Publishing may fail until this is fixed.",
+        "Storage credentials rejected",
     ),
-    (
-        "topology.route.created",
-        "Delivery: routes",
-        "Route added",
-        "A registry or cache got a new download address.",
-    ),
+    ("topology.route.created", "Delivery: routes", "Route added"),
     (
         "topology.route.revised",
         "Delivery: routes",
-        "Route changed",
-        "Someone changed how a download address works.",
+        "Route updated",
     ),
     (
         "topology.route.reconciled",
         "Delivery: routes",
-        "Route in effect",
-        "The latest change to a download address is live.",
+        "Route active",
     ),
     (
         "topology.route.deleted",
         "Delivery: routes",
         "Route deleted",
-        "A download address no longer works.",
     ),
     (
         "topology.endpoint.created",
         "Delivery: endpoints",
         "Endpoint added",
-        "Someone added a host name that can serve downloads.",
     ),
     (
         "topology.endpoint.generation_staged",
         "Delivery: endpoints",
-        "Endpoint change prepared",
-        "A new version of an endpoint waits to be activated.",
+        "Endpoint staged",
     ),
     (
         "topology.endpoint.generation_activated",
         "Delivery: endpoints",
-        "Endpoint change activated",
-        "A new version of an endpoint is taking over.",
+        "Endpoint activated",
     ),
     (
         "topology.endpoint.reconciled",
         "Delivery: endpoints",
-        "Endpoint in effect",
-        "The latest change to an endpoint is live.",
+        "Endpoint active",
     ),
     (
         "topology.endpoint.deleted",
         "Delivery: endpoints",
         "Endpoint deleted",
-        "A host name no longer serves downloads.",
     ),
     (
         "topology.gateway.created",
         "Delivery: gateways",
         "Gateway added",
-        "Someone added a gateway, which passes downloads on to storage.",
     ),
     (
         "topology.gateway.revised",
         "Delivery: gateways",
-        "Gateway changed",
-        "Someone changed a gateway's settings.",
+        "Gateway updated",
     ),
     (
         "topology.gateway.enabled",
         "Delivery: gateways",
-        "Gateway turned on",
-        "A gateway may serve downloads again.",
+        "Gateway enabled",
     ),
     (
         "topology.gateway.disabled",
         "Delivery: gateways",
-        "Gateway turned off",
-        "A gateway stopped serving downloads.",
+        "Gateway disabled",
     ),
     (
         "topology.gateway.reconciled",
         "Delivery: gateways",
-        "Gateway in effect",
-        "The latest change to a gateway is live.",
+        "Gateway active",
     ),
     (
         "topology.gateway.deleted",
         "Delivery: gateways",
         "Gateway deleted",
-        "A gateway is gone.",
     ),
     (
         "topology.network_policy.activation_started",
-        "Delivery: network boundaries",
-        "Boundary switching on",
-        "The Hub started applying a network boundary.",
+        "Delivery: network policies",
+        "Network policy activating",
     ),
     (
         "topology.network_policy.activated",
-        "Delivery: network boundaries",
-        "Boundary in effect",
-        "A network boundary now decides who can connect.",
+        "Delivery: network policies",
+        "Network policy active",
     ),
     (
         "topology.network_policy.retirement_started",
-        "Delivery: network boundaries",
-        "Boundary switching off",
-        "The Hub started removing a network boundary.",
+        "Delivery: network policies",
+        "Network policy retiring",
     ),
     (
         "topology.network_policy.retired",
-        "Delivery: network boundaries",
-        "Boundary removed",
-        "A network boundary no longer applies.",
+        "Delivery: network policies",
+        "Network policy retired",
     ),
 ];
 
-/// Events most people want, which a new webhook starts with.
+/// Events selected by default for a new webhook.
 pub(super) const RECOMMENDED: &[&str] = &[
     "release.published",
     "channel.advanced",
@@ -222,7 +148,7 @@ pub(super) fn label(event: &str) -> &str {
     EVENTS
         .iter()
         .find(|(kind, ..)| *kind == event)
-        .map_or(event, |(_, _, label, _)| label)
+        .map_or(event, |(_, _, label)| label)
 }
 
 /// Offers the events the service supports, grouped by subject.
@@ -232,11 +158,7 @@ pub(super) fn choices(supported: &[String]) -> Vec<Choice> {
     let known = EVENTS
         .iter()
         .filter(|(kind, ..)| supported.iter().any(|event| event == kind))
-        .map(|(kind, group, label, about)| {
-            Choice::new(*kind, *label)
-                .about(format!("{about} ({kind})"))
-                .group(*group)
-        });
+        .map(|(kind, group, label)| Choice::new(*kind, format!("{kind} — {label}")).group(*group));
     let unknown = supported
         .iter()
         .filter(|event| !EVENTS.iter().any(|(kind, ..)| kind == event))

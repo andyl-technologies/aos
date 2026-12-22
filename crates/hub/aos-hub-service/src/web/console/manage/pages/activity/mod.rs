@@ -9,7 +9,7 @@ use super::Page;
 use crate::service::RpcError;
 use crate::web::console::manage::action::{Action, Change, Confirmed, Meta, Receipt, Review, Risk};
 use crate::web::console::manage::cx::{Cx, PAGE_SIZE};
-use crate::web::console::manage::form::{Field, Form};
+use crate::web::console::manage::form::{Field, Form, Step};
 use crate::web::console::manage::problem::{ActionError, PageError, sentence};
 use crate::web::console::manage::ui;
 use crate::web::console::manage::values::Values;
@@ -24,9 +24,9 @@ const RETRY: MutateOperation = MutateOperation { retry: true };
 const STATES: &[(&str, &str)] = &[
     ("", "All"),
     ("running", "Running"),
-    ("pending", "Waiting"),
+    ("pending", "Pending"),
     ("failed", "Failed"),
-    ("succeeded", "Finished"),
+    ("succeeded", "Succeeded"),
     ("cancelled", "Cancelled"),
 ];
 
@@ -105,9 +105,10 @@ fn operation_table(cx: &Cx, operations: &[pb::OperationDetail], state: &str) -> 
                 html! { (ui::time(detail.updated_at)) },
                 html! {
                     @if cx.allows("iam.admin") {
-                        @if is_active(detail) { a href=(change("operation-cancel")) { "Cancel" } }
-                        @else if matches!(operation.state.as_str(), "failed" | "cancelled") {
-                            a href=(change("operation-retry")) { "Retry" }
+                        @if is_active(detail) {
+                            a href=(change("operation-cancel")) aria-label=(format!("Cancel {id}")) { "Cancel" }
+                        } @else if matches!(operation.state.as_str(), "failed" | "cancelled") {
+                            a href=(change("operation-retry")) aria-label=(format!("Retry {id}")) { "Retry" }
                         }
                     }
                 },
@@ -115,7 +116,7 @@ fn operation_table(cx: &Cx, operations: &[pb::OperationDetail], state: &str) -> 
         })
         .collect();
     let empty = if state.is_empty() {
-        ui::empty("Nothing has run yet", None)
+        ui::empty("No operations", None)
     } else {
         ui::empty(
             "No matching operations",
@@ -149,7 +150,7 @@ fn progress(detail: &pb::OperationDetail) -> Html {
         @match detail.total_units {
             Some(total) if total > 0 => {
                 progress max=(total) value=(detail.completed_units) aria-label="Progress" {}
-                small { (detail.completed_units) " of " (total) }
+                small { (detail.completed_units) " / " (total) }
             }
             _ if detail.completed_units > 0 => { (detail.completed_units) " done" }
             _ => { span.dim { "–" } }
@@ -198,26 +199,30 @@ impl Action for MutateOperation {
 
     async fn form(&self, cx: &Cx, values: &Values) -> Result<Form, PageError> {
         let detail = Self::load(cx, values.get("id")).await?;
-        let kind = detail
+        let (kind, state) = detail
             .operation
-            .map(|operation| ui::humanize(&operation.kind))
-            .unwrap_or_default();
-        let (title, intro) = if self.retry {
-            (
-                format!("Retry “{kind}”?"),
-                "This starts another attempt from where the operation can safely resume.",
-            )
+            .as_ref()
+            .map_or((String::new(), String::new()), |operation| {
+                (ui::humanize(&operation.kind), operation.state.clone())
+            });
+        let title = if self.retry {
+            "Retry operation"
         } else {
-            (
-                format!("Cancel “{kind}”?"),
-                "Work that already finished is kept. You can retry the operation later.",
-            )
+            "Cancel operation"
         };
         Ok(Form::new(title, cx.page_href("operations"))
-            // Carrying the reviewed version makes a concurrent change fail
-            // instead of acting on an operation that has since moved on.
-            .field(Field::hidden("id", values.get("id")))
-            .field(Field::hidden("version", detail.resource_version))
+            .step(
+                Step::new("")
+                    .aside(ui::facts(&[
+                        ("Operation", html! { (kind) }),
+                        ("ID", html! { code { (values.get("id")) } }),
+                        ("Status", html! { (ui::status(&state)) }),
+                    ]))
+                    // Carrying the reviewed version makes a concurrent change fail
+                    // instead of acting on an operation that has since moved on.
+                    .field(Field::hidden("id", values.get("id")))
+                    .field(Field::hidden("version", detail.resource_version)),
+            )
             .submit(if self.retry {
                 "Retry operation"
             } else {
@@ -228,11 +233,12 @@ impl Action for MutateOperation {
     async fn plan(&self, cx: &Cx, values: &Values, _key: &str) -> Result<Review, ActionError> {
         let detail = Self::load(cx, values.get("id")).await?;
         let operation = detail.operation.unwrap_or_default();
-        let target = if self.retry { "Waiting" } else { "Cancelled" };
+        let target = if self.retry { "Pending" } else { "Cancelled" };
         Ok(Review::direct(format!(
-            "{} “{}”.",
+            "{} operation {} ({}).",
             if self.retry { "retry" } else { "cancel" },
-            ui::humanize(&operation.kind)
+            ui::humanize(&operation.kind),
+            operation.operation_id,
         ))
         .changes([Change::update(
             "Status",
@@ -259,7 +265,7 @@ impl Action for MutateOperation {
         };
         let message = if self.retry {
             cx.svc.retry_operation(cx.auth(), request).await?;
-            "Operation restarted"
+            "Operation queued"
         } else {
             cx.svc.cancel_operation(cx.auth(), request).await?;
             "Operation cancelled"

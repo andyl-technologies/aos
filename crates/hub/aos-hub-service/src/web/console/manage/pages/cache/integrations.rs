@@ -1,7 +1,4 @@
-//! How each connected registry uses the cache.
-//!
-//! A connection has three independent parts: offering the cache to the
-//! registry's clients, keeping its releases, and copying them ahead of time.
+//! Connected registries, their retention rules, and coverage.
 
 use aos_hub_api as pb;
 use maud::{Html, html};
@@ -48,8 +45,8 @@ pub(super) async fn page(cx: &Cx) -> Result<Page, PageError> {
     let body = html! {
         @if panels.is_empty() {
             (ui::empty(
-                "No registry uses this cache yet",
-                can_connect.then(|| ui::button("Connect a registry", &cx.action_href("cache-connect"))),
+                "No connected registries",
+                can_connect.then(|| ui::button("Connect registry", &cx.action_href("cache-connect"))),
             ))
         }
         @for panel in &panels { (panel) }
@@ -57,7 +54,7 @@ pub(super) async fn page(cx: &Cx) -> Result<Page, PageError> {
     };
     Ok(Page::new("Connected registries", body).action_if(
         can_connect && !panels.is_empty(),
-        ui::button("Connect a registry", &cx.action_href("cache-connect")),
+        ui::button("Connect registry", &cx.action_href("cache-connect")),
     ))
 }
 
@@ -84,11 +81,11 @@ fn panel(
 
     let offered = html! {
         @if integration.publications.is_empty() {
-            (ui::badge(Tone::Quiet, "No"))
-            @if can_configure { " " a href=(link("cache-connect")) { "Offer it" } }
+            (ui::badge(Tone::Quiet, "Disabled"))
+            @if can_configure { " " a href=(link("cache-connect")) { "Offer" } }
         } @else {
-            (ui::badge(Tone::Good, "Yes")) " "
-            a href=(format!("/{registry}/-/settings/caches")) { "Change the order or remove" }
+            (ui::badge(Tone::Good, "Active")) " "
+            a href=(format!("/{registry}/-/settings/caches")) { "Manage" }
         }
     };
     let kept = html! {
@@ -96,20 +93,21 @@ fn panel(
             ul { @for part in describe(&selector) { li { (part) } } }
             @if can_keep { a href=(link("retention-rule")) { "Edit rule" } }
         } @else {
-            (ui::badge(Tone::Warn, "Nothing is protected"))
-            @if can_keep { " " a href=(link("retention-rule")) { "Add a keep rule" } }
+            (ui::badge(Tone::Warn, "None"))
+            @if can_keep { " " a href=(link("retention-rule")) { "Add rule" } }
         }
     };
+
+    let mut rows = vec![("Client access", offered), ("Retention rule", kept)];
+    if let Some(target) = &integration.population {
+        rows.push(("Replication", copying(target, can_configure, &link)));
+    }
 
     ui::section_with(
         registry,
         ui::button_secondary("View registry", &format!("/{registry}")),
         html! {
-            (ui::facts(&[
-                ("Clients download from here", offered),
-                ("Keeps", kept),
-                ("Copying", copying(integration, can_configure, &link)),
-            ]))
+            (ui::facts(&rows))
             @if let Some(coverage) = coverage { (coverage_view(integration, coverage)) }
         },
     )
@@ -124,25 +122,20 @@ fn selector(integration: &pb::CacheIntegration) -> Option<pb::RetentionSelector>
 }
 
 fn copying(
-    integration: &pb::CacheIntegration,
+    target: &pb::PopulationTarget,
     can_configure: bool,
     link: &dyn Fn(&str) -> String,
 ) -> Html {
-    let Some(target) = &integration.population else {
-        return html! {
-            "Not requested"
-            @if can_configure { " " a href=(link("population-edit")) { "Set up" } }
-        };
-    };
     let desired = target.desired.clone().unwrap_or_default();
     html! {
         (trigger_label(&desired.trigger))
-        @if desired.required { ", and missing objects count as a problem" }
-        div { @if can_configure {
-            a href=(link("population-run")) { "Copy now" } " · "
-            a href=(link("population-repair")) { "Copy what's missing" } " · "
-        }
-            a href=(link("population-check")) { "Check copies" }
+        @if desired.required { " (missing treated as error)" }
+        div {
+            @if can_configure {
+                a href=(link("population-run")) { "Copy now" } " · "
+                a href=(link("population-repair")) { "Copy missing" } " · "
+            }
+            a href=(link("population-check")) { "Check" }
             @if can_configure {
                 " · " a href=(link("population-edit")) { "Edit" }
                 " · " a href=(link("population-stop")) { "Stop" }
@@ -157,9 +150,9 @@ fn coverage_view(integration: &pb::CacheIntegration, coverage: &pb::CoverageResp
         return html! {
             p.dim {
                 @if integration.retention.is_some() {
-                    "The keep rule doesn't cover any objects yet. Refresh it after the registry publishes."
+                    "Rule matches 0 objects. Refresh after publishing."
                 } @else {
-                    "Add a keep rule to compare what the registry needs with what's stored here."
+                    "Add a retention rule to track coverage."
                 }
             }
         };
@@ -174,23 +167,23 @@ fn coverage_view(integration: &pb::CacheIntegration, coverage: &pb::CoverageResp
         .and_then(|target| target.desired.as_ref())
         .is_some_and(|desired| desired.required);
     html! {
-        h3 { "What the registry needs" }
-        (viz::proportion("Needed objects", &[
-            (Share::Keep, "Stored here", coverage.present_objects, count(coverage.present_objects, "object")),
+        h3 { "Coverage" }
+        (viz::proportion("Coverage", &[
+            (Share::Keep, "Present", coverage.present_objects, count(coverage.present_objects, "object")),
             (Share::Delete, "Missing", missing, count(missing, "object")),
         ]))
         @if missing > 0 {
-            (ui::note(if required { Tone::Bad } else { Tone::Warn }, "Some objects are missing", html! {
-                p { "Clients build these from source or download them elsewhere. Cleanup is also blocked until they're uploaded or the keep rule stops covering them." }
+            (ui::note(if required { Tone::Bad } else { Tone::Warn }, "Missing objects", html! {
+                p { "Clients fall back to source builds or other caches. Cleanup is blocked until uploaded or removed from retention." }
             }))
             details {
-                summary { "Show missing objects" }
+                summary { "Missing objects" }
                 ul { @for hash in coverage.missing_store_hashes.iter().take(MISSING) { li { code { (hash) } } } }
                 @if coverage.missing_store_hashes.len() > MISSING {
                     p.dim { "And " (coverage.missing_store_hashes.len() - MISSING) " more." }
                 }
             }
         }
-        p.dim { "Checked " (ui::time(coverage.observed_at)) "." }
+        p.dim { "Checked " (ui::time(coverage.observed_at)) }
     }
 }

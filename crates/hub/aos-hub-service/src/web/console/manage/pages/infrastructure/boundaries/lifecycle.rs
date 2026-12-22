@@ -1,6 +1,7 @@
-//! Puts versions of a network policy into effect and withdraws them.
+//! Activates and retires network policy revisions.
 
 use aos_hub_api as pb;
+use maud::html;
 
 use super::super::estate::{Estate, Kind, detail_href, policy_name};
 use super::super::grants::moving_traffic;
@@ -13,6 +14,7 @@ use crate::web::console::manage::action::{
 use crate::web::console::manage::cx::Cx;
 use crate::web::console::manage::form::{Choice, Field, Form, Step};
 use crate::web::console::manage::problem::{ActionError, PageError};
+use crate::web::console::manage::ui;
 use crate::web::console::manage::values::Values;
 
 struct Version {
@@ -41,12 +43,9 @@ async fn load(cx: &Cx, values: &Values) -> Result<Version, PageError> {
     })
 }
 
-/// Finds live traffic that still relies on another version.
 async fn dependents(cx: &Cx, version: &Version) -> Result<Vec<pb::TopologyPinImpact>, PageError> {
     let mut dependents = Vec::new();
     for impact in pins::live(&version.policy.grants) {
-        // An endpoint may already be prepared for the new version. The
-        // service rejects a plan that tries to move it again.
         let already_moved = matches!(impact.target_kind.as_str(), "endpoint" | "listener")
             && match pins::endpoint_generations(cx, &impact.target_stable_id).await {
                 Ok(generations) => generations.iter().any(|generation| {
@@ -81,7 +80,7 @@ fn lifecycle_request(version: &Version, key: &str) -> pb::PlanNetworkPolicyLifec
     }
 }
 
-/// Puts a confirmed version into effect.
+/// Activates a verified network policy revision.
 pub(in super::super) struct ActivatePolicy;
 
 #[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
@@ -91,7 +90,6 @@ impl Action for ActivatePolicy {
         Meta {
             key: "policy-activate",
             permission: "network_policy.manage",
-            // Switching live traffic can cut off everyone the new rules miss.
             risk: Risk::Destructive,
         }
     }
@@ -100,14 +98,14 @@ impl Action for ActivatePolicy {
         let version = load(cx, values).await?;
         let dependents = dependents(cx, &version).await?;
         let form = Form::new(
-            format!(
-                "Put version {} of {} into effect",
-                version.revision.revision,
-                policy_name(&version.policy)
-            ),
+            "Activate policy revision",
             detail_href(cx, Kind::Policy, &version.policy.stable_id),
         );
-        let start = Step::new("How to switch")
+        let start = Step::new("Rollout")
+            .aside(ui::facts(&[
+                ("Network policy", html! { (policy_name(&version.policy)) }),
+                ("Revision", html! { "v" (version.revision.revision) }),
+            ]))
             .field(Field::hidden("id", values.get("id")))
             .field(Field::hidden("version", values.get("version")));
         if dependents.is_empty() {
@@ -116,14 +114,12 @@ impl Action for ActivatePolicy {
 
         let form = form.step(
             start.field(mode_field(true)).field(
-                Field::switch("default", "Use this version for new endpoints")
-                    .hint("Turn this off to try the version on a single endpoint first.")
+                Field::switch("default", "Default for endpoints")
+                    .hint("Disable to test on individual endpoints first.")
                     .on(true)
                     .when("mode", &["overlap"]),
             ),
         );
-        // These questions matter only when switching everything at once, so
-        // they appear only after that is chosen and submitted.
         if values.get("mode") != "coordinated" || dependents.len() > pins::LIMIT {
             return Ok(form);
         }
@@ -141,18 +137,16 @@ impl Action for ActivatePolicy {
         let version = load(cx, values).await?;
         let name = policy_name(&version.policy);
         let number = version.revision.revision;
-        let summary = format!("put version {number} of {name} into effect.");
+        let summary = format!("activate v{number} of network policy {name}.");
         let stage = Stage::of(&version.revision);
         if stage != Stage::Ready {
             return Ok(Review::direct(summary).blocker(match stage {
-                Stage::Active => "This version is already in effect.",
+                Stage::Active => "Revision is already active.",
                 Stage::Mismatched => {
-                    "The network was checked and doesn't match these rules. Fix the network or write a new version."
+                    "Network verification failed. Fix network or publish a new revision."
                 }
-                Stage::Unconfirmed => {
-                    "The network hasn't been confirmed yet. The system that runs it has to report that it matches."
-                }
-                _ => "This version can no longer be put into effect. Write a new one.",
+                Stage::Unconfirmed => "Waiting for network controller verification.",
+                _ => "Revision cannot be activated. Publish a new revision.",
             }));
         }
 
@@ -164,12 +158,10 @@ impl Action for ActivatePolicy {
         };
         if let Some(notice) = pins::too_many(dependents.len()) {
             return Ok(Review::direct(summary)
-                .blocker("Too much depends on the old version to change at once.")
+                .blocker("Too many dependencies to migrate in one operation.")
                 .illustration(notice));
         }
         let dependencies = pins::load(cx, &version.estate, &dependents, Some(number)).await?;
-        // The service requires a switch that moves live traffic to become the
-        // default too.
         let default = coordinated || values.get("mode") != "overlap" || values.flag("default");
         let request = pb::PlanNetworkPolicyLifecycleRequest {
             activation_mode: if coordinated {
@@ -189,31 +181,27 @@ impl Action for ActivatePolicy {
             .map_err(pins::explain)?;
 
         let previous = version.policy.default_revision;
-        let mut review = Review::planned(response, summary)?.confirm("Put into effect");
+        let mut review = Review::planned(response, summary)?.confirm("Activate revision");
         if default {
             review = review.changes([if previous > 0 {
                 Change::update(
-                    "Used for new endpoints",
-                    format!("Version {previous}"),
-                    format!("Version {number}"),
+                    "Default revision",
+                    format!("v{previous}"),
+                    format!("v{number}"),
                 )
             } else {
-                Some(Change::add(
-                    "Used for new endpoints",
-                    format!("Version {number}"),
-                ))
+                Some(Change::add("Default revision", format!("v{number}")))
             }]);
         }
         for (label, outcome) in pins::describe(&dependencies, values) {
-            review = review.changes([Change::update(label, "On an older version", outcome)]);
+            review = review.changes([Change::update(label, "Previous revision", outcome)]);
         }
         Ok(if coordinated && !dependencies.is_empty() {
             review
-                .warning("Live traffic switches to the new rules. Anyone the new rules leave out loses access.")
-                .consequence("Everything listed moves together. The old version stops accepting anything new.")
+                .warning("Live traffic switches immediately; excluded networks lose access.")
+                .consequence("Migrates all listed dependencies and retires the old revision.")
         } else {
-            review
-                .consequence("Existing endpoints keep the version they use now. Move each one when you're ready.")
+            review.consequence("Existing endpoints keep pinned revisions until updated.")
         })
     }
 
@@ -231,33 +219,30 @@ impl Action for ActivatePolicy {
             .await?;
         let next = detail_href(cx, Kind::Policy, values.get("id"));
         Ok(if values.get("mode") == "coordinated" {
-            moving_traffic(cx, "Switching to the new version", next)
+            moving_traffic(cx, "Activating revision", next)
         } else {
-            Receipt::done("The new version is in effect", next)
+            Receipt::done("Revision activated.", next)
         })
     }
 }
 
 fn mode_field(in_use: bool) -> Field {
     let choices = vec![
-        Choice::new("overlap", "Gradually").about(
-            "Recommended. Both versions work side by side, and you move endpoints one at a time.",
-        ),
-        Choice::new("coordinated", "Everything at once").about(
-            "Moves all live traffic together and shuts the old version. Use this when the old rules must stop working.",
-        ),
+        Choice::new("overlap", "Overlap")
+            .about("Both revisions remain active; migrate endpoints individually."),
+        Choice::new("coordinated", "Coordinated cutover")
+            .about("Migrates all live traffic atomically and closes the previous revision."),
     ];
     if in_use {
-        Field::cards("mode", "How should live traffic move?", choices)
+        Field::cards("mode", "Rollout mode", choices)
             .value("overlap")
             .required()
     } else {
-        // Nothing is live, so both ways do the same thing.
         Field::hidden("mode", "first")
     }
 }
 
-/// Withdraws a version in two steps: no new use, then gone.
+/// Retires a network policy revision in two stages (draining, then retired).
 pub(in super::super) struct RetirePolicy;
 
 #[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
@@ -274,15 +259,18 @@ impl Action for RetirePolicy {
     async fn form(&self, cx: &Cx, values: &Values) -> Result<Form, PageError> {
         let version = load(cx, values).await?;
         Ok(Form::new(
-            format!(
-                "Withdraw version {} of {}",
-                version.revision.revision,
-                policy_name(&version.policy)
-            ),
+            "Retire policy revision",
             detail_href(cx, Kind::Policy, &version.policy.stable_id),
         )
-        .field(Field::hidden("id", values.get("id")))
-        .field(Field::hidden("version", values.get("version"))))
+        .step(
+            Step::default()
+                .aside(ui::facts(&[
+                    ("Network policy", html! { (policy_name(&version.policy)) }),
+                    ("Revision", html! { "v" (version.revision.revision) }),
+                ]))
+                .field(Field::hidden("id", values.get("id")))
+                .field(Field::hidden("version", values.get("version"))),
+        ))
     }
 
     async fn plan(&self, cx: &Cx, values: &Values, key: &str) -> Result<Review, ActionError> {
@@ -291,14 +279,13 @@ impl Action for RetirePolicy {
         let number = version.revision.revision;
         let finishing = Stage::of(&version.revision) == Stage::Stopping;
         let summary = if finishing {
-            format!("finish withdrawing version {number} of {name}.")
+            format!("finalize retirement of v{number} on {name}.")
         } else {
-            format!("start withdrawing version {number} of {name}.")
+            format!("start retiring v{number} on {name}.")
         };
         if number == version.policy.default_revision {
-            return Ok(Review::direct(summary).blocker(
-                "New endpoints use this version. Put another version into effect first.",
-            ));
+            return Ok(Review::direct(summary)
+                .blocker("Current default revision. Activate another revision first."));
         }
 
         let in_use: Vec<String> = version
@@ -319,7 +306,7 @@ impl Action for RetirePolicy {
                 .iter()
                 .fold(Review::direct(summary), |review, address| {
                     review.blocker(format!(
-                        "{address} still uses this version. Move it to another version first."
+                        "Endpoint {address} still pins v{number}. Migrate it first."
                     ))
                 }));
         }
@@ -331,15 +318,15 @@ impl Action for RetirePolicy {
         let review = Review::planned(response, summary)?;
         Ok(if finishing {
             review
-                .changes([Change::update("Status", "Being withdrawn", "Withdrawn")])
-                .consequence("This version can never be used again.")
-                .confirm("Finish withdrawing")
+                .changes([Change::update("Status", "Retiring", "Retired")])
+                .consequence("Irreversible. Revision cannot be re-activated.")
+                .confirm("Finish retiring")
         } else {
             review
-                .changes([Change::update("Status", "In effect", "Being withdrawn")])
-                .consequence("Nothing new can start using this version.")
-                .consequence("What uses it today keeps working. Once everything has moved off it, withdraw it again to finish.")
-                .confirm("Withdraw version")
+                .changes([Change::update("Status", "Active", "Retiring")])
+                .consequence("Blocks new attachments; existing endpoints keep running.")
+                .consequence("Retire again once all endpoints migrate.")
+                .confirm("Retire revision")
         })
     }
 
@@ -356,7 +343,7 @@ impl Action for RetirePolicy {
             )
             .await?;
         Ok(Receipt::done(
-            "Version withdrawn from new use",
+            "Revision retiring.",
             detail_href(cx, Kind::Policy, values.get("id")),
         ))
     }

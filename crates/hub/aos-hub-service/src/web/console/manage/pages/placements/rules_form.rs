@@ -1,4 +1,4 @@
-//! Guided creation and revision of download rules.
+//! Guided creation and revision of routing policies.
 
 use std::collections::BTreeMap;
 
@@ -19,26 +19,22 @@ use crate::web::console::manage::values::Values;
 
 use pb::placement_policy_revision_spec::Selector;
 
-/// Creates rules.
+/// Creates a routing policy.
 pub(super) const CREATE: SaveRules = SaveRules { create: true };
 
-/// Publishes a new version of existing rules.
+/// Publishes a new revision of an existing routing policy.
 pub(super) const REVISE: SaveRules = SaveRules { create: false };
 
-/// Positions offered for copies that are tried one after another.
-///
-/// Field names must be static, so the number of positions is too. Rules with
-/// more copies than this would try for minutes before giving up.
 const ORDER: [(&str, &str); 6] = [
-    ("order_1", "Try first"),
-    ("order_2", "Then"),
-    ("order_3", "Then"),
-    ("order_4", "Then"),
-    ("order_5", "Then"),
-    ("order_6", "Then"),
+    ("order_1", "Priority 1"),
+    ("order_2", "Priority 2"),
+    ("order_3", "Priority 3"),
+    ("order_4", "Priority 4"),
+    ("order_5", "Priority 5"),
+    ("order_6", "Priority 6"),
 ];
 
-/// Creates or revises download rules.
+/// Creates or revises a routing policy.
 pub(super) struct SaveRules {
     create: bool,
 }
@@ -68,42 +64,28 @@ impl Action for SaveRules {
         };
         let defaults = Defaults::new(&topology, existing.as_ref());
 
-        let (title, cancel, intro) = match &existing {
+        let (title, cancel) = match &existing {
             Some(existing) => (
-                format!("Change {}", existing.policy.name),
+                "Edit policy".to_string(),
                 with_query(
                     &cx.page_href("placements"),
                     &[("rules", &existing.policy.stable_id)],
                 ),
-                "Saving publishes a new version. Addresses keep the version they use now until you switch them.",
             ),
-            None => (
-                "Create download rules".to_string(),
-                cx.page_href("placements"),
-                "Rules let one address serve from several copies.",
-            ),
+            None => ("Add policy".to_string(), cx.page_href("placements")),
         };
         let choose = match &existing {
-            Some(existing) => Step::new("Copies")
+            Some(existing) => Step::new("Replicas")
                 .field(Field::hidden("rules", &existing.policy.stable_id))
                 .field(Field::hidden("kind", &existing.policy.kind)),
             None => kind_step(&topology, &defaults),
-        };
-        let intro = if defaults.order.len() > ORDER.len() {
-            format!(
-                "{intro} These rules try {} copies, but this form keeps only the first {}.",
-                defaults.order.len(),
-                ORDER.len()
-            )
-        } else {
-            intro.to_string()
         };
         let form = Form::new(title, cancel);
         Ok(if existing.is_some() {
             form.step(copy_fields(choose, &topology, &networks, &defaults))
         } else {
             form.step(choose).step(copy_fields(
-                Step::new("Copies"),
+                Step::new("Replicas"),
                 &topology,
                 &networks,
                 &defaults,
@@ -121,12 +103,8 @@ impl Action for SaveRules {
                 .iter()
                 .any(|policy| policy.name == values.get("name"));
         if taken {
-            errors.insert(
-                "name".into(),
-                "There are already rules with this name. Choose another name.".into(),
-            );
+            errors.insert("name".into(), "Policy name already exists.".into());
         }
-        // The network's version is looked up when planning; any will do here.
         if let Err((field, message)) = selector(&topology, values, 1) {
             errors.insert(field.into(), message);
         }
@@ -173,16 +151,13 @@ impl Action for SaveRules {
                 .policy;
             (
                 policy.map(|policy| policy.stable_id).unwrap_or_default(),
-                format!(
-                    "Created {}. Choose these rules on an address under Delivery to use them.",
-                    values.get("name")
-                ),
+                format!("Policy {} created.", values.get("name")),
             )
         } else {
             cx.svc.revise_placement_policy(cx.auth(), request).await?;
             (
                 values.get("rules").to_string(),
-                "Saved a new version. Switch your addresses to it under Delivery.".to_string(),
+                "Revision saved. Update routes under Delivery to adopt it.".to_string(),
             )
         };
         Ok(Receipt::done(
@@ -217,12 +192,14 @@ impl SaveRules {
                 },
             )
             .await;
-        Ok(planned_or_blocked(response, format!("create the download rules {name}."))?
-            .change(Change::add("Name", name))
-            .change(Change::add("How it chooses", kind_label(values.get("kind"))))
-            .illustration(illustration)
-            .consequence("Nothing changes for downloads yet. The rules take effect on the addresses you choose them for.")
-            .confirm("Create rules"))
+        Ok(
+            planned_or_blocked(response, format!("create routing policy {name}."))?
+                .change(Change::add("Name", name))
+                .change(Change::add("Strategy", kind_label(values.get("kind"))))
+                .illustration(illustration)
+                .consequence("Assign this policy to a route under Delivery to activate it.")
+                .confirm("Add policy"),
+        )
     }
 
     async fn plan_revision(
@@ -235,11 +212,10 @@ impl SaveRules {
     ) -> Result<Review, ActionError> {
         let existing = current(cx, topology, values).await?;
         let policy = &existing.policy;
-        let summary = format!("save a new version of {}.", policy.name);
+        let summary = format!("publish new revision of {}.", policy.name);
         let before = existing.revision.spec.clone().unwrap_or_default();
         if before == spec {
-            return Ok(Review::direct(summary)
-                .blocker("Nothing is different yet. Go back and change something first"));
+            return Ok(Review::direct(summary).blocker("No changes made."));
         }
 
         let copies = |spec: &pb::PlacementPolicyRevisionSpec| {
@@ -247,17 +223,17 @@ impl SaveRules {
                 spec: Some(spec.clone()),
                 ..Default::default()
             })
-            .join(", then ")
+            .join(" → ")
         };
         let changes = [
             Change::update(
-                "Version",
-                policy.current_revision.to_string(),
-                policy.current_revision.saturating_add(1).to_string(),
+                "Revision",
+                format!("v{}", policy.current_revision),
+                format!("v{}", policy.current_revision.saturating_add(1)),
             ),
-            Change::update("Copies", copies(&before), copies(&spec)),
+            Change::update("Replicas", copies(&before), copies(&spec)),
             Change::update(
-                "Try the next copy when",
+                "Retry on",
                 super::rules::retry_labels(&before),
                 super::rules::retry_labels(&spec),
             ),
@@ -282,21 +258,18 @@ impl SaveRules {
         let review = planned_or_blocked(response, summary)?
             .changes(changes)
             .illustration(illustration)
-            .confirm("Save new version");
+            .confirm("Save revision");
         Ok(if users.is_empty() {
-            review.consequence("No address uses these rules yet, so downloads don't change.")
+            review.consequence("No routes reference this policy yet.")
         } else {
             users.iter().fold(
-                review.consequence(
-                    "Downloads don't change until you switch these addresses to the new version:",
-                ),
+                review.consequence("Existing routes keep pinned revisions until updated:"),
                 |review, (address, _)| review.consequence(address),
             )
         })
     }
 }
 
-/// Existing rules and their current version.
 struct Existing {
     policy: pb::PlacementPolicy,
     revision: pb::PlacementPolicyRevision,
@@ -317,7 +290,6 @@ async fn current(cx: &Cx, topology: &Topology, values: &Values) -> Result<Existi
     Ok(Existing { policy, revision })
 }
 
-/// Loads the networks that can count as nearby.
 async fn networks(cx: &Cx, topology: &Topology) -> Result<Vec<pb::NetworkPolicy>, RpcError> {
     if !cx.allows("network_policy.read") {
         return Ok(Vec::new());
@@ -338,7 +310,6 @@ async fn networks(cx: &Cx, topology: &Topology) -> Result<Vec<pb::NetworkPolicy>
     super::surface::without_access(networks)
 }
 
-/// Starting values: the current version, or a sensible suggestion.
 #[derive(Debug, Default)]
 struct Defaults {
     kind: String,
@@ -442,23 +413,21 @@ impl Defaults {
 fn kind_step(topology: &Topology, defaults: &Defaults) -> Step {
     let has_parts = topology.placements.iter().any(|copy| kind(copy) == "shard");
     let mut kinds = vec![
-        Choice::new("ordered_failover", kind_label("ordered_failover")).about(
-            "Recommended. Use one copy, and switch to the next when it fails.",
-        ),
-        Choice::new("local_then_remote", kind_label("local_then_remote")).about(
-            "Send people on one network, such as an office, to a copy close to them, and everyone else to another.",
-        ),
+        Choice::new("ordered_failover", kind_label("ordered_failover"))
+            .about("Try replicas sequentially on retryable failures."),
+        Choice::new("local_then_remote", kind_label("local_then_remote"))
+            .about("Route local network policy traffic to local replicas, others to remote."),
     ];
     if has_parts {
         kinds.push(
             Choice::new("hash_partition", kind_label("hash_partition"))
-                .about("Find each file in the partial copy that holds it."),
+                .about("Route each object by hash slot to its shard."),
         );
     }
-    Step::new("How to choose")
+    Step::new("Strategy")
         .field(
             Field::text("name", "Name")
-                .hint("Shown when you choose rules for an address.")
+                .hint("Lowercase slug.")
                 .value(if topology.policies.is_empty() {
                     "failover"
                 } else {
@@ -469,7 +438,7 @@ fn kind_step(topology: &Topology, defaults: &Defaults) -> Step {
                 .required(),
         )
         .field(
-            Field::cards("kind", "How should a copy be chosen?", kinds)
+            Field::cards("kind", "Strategy", kinds)
                 .value(&defaults.kind)
                 .required(),
         )
@@ -495,7 +464,7 @@ fn copy_fields(
     for (index, (name, label)) in ORDER.iter().enumerate().take(complete.len()) {
         let mut choices = complete.clone();
         if index > 0 {
-            choices.insert(0, Choice::new("", "Stop here"));
+            choices.insert(0, Choice::new("", "None"));
         }
         let mut field = Field::select(name, *label, choices)
             .value(defaults.order.get(index).cloned().unwrap_or_default())
@@ -513,70 +482,66 @@ fn copy_fields(
         })
         .collect();
     step.field(
-        Field::select("network", "Which network is nearby?", network_choices)
-            .hint("People who connect from this network use the nearby copies. If the list is empty, an administrator has to add a network first.")
+        Field::select("network", "Local network policy", network_choices)
+            .hint("Traffic matching this network policy uses local replicas.")
             .value(&defaults.network)
             .required()
             .when("kind", &["local_then_remote"]),
     )
     .field(
-        Field::checks("nearby", "Copies for people on that network", complete.clone())
-            .hint("If you choose several, they're tried in the order shown.")
+        Field::checks("nearby", "Local replicas", complete.clone())
+            .hint("Tried in displayed read priority order.")
             .selected(defaults.nearby.clone())
             .required()
             .when("kind", &["local_then_remote"]),
     )
     .field(
-        Field::checks("elsewhere", "Copies for everyone else", complete.clone())
-            .hint("If you choose several, they're tried in the order shown.")
+        Field::checks("elsewhere", "Remote replicas", complete.clone())
+            .hint("Tried in displayed read priority order.")
             .selected(defaults.elsewhere.clone())
             .required()
             .when("kind", &["local_then_remote"]),
     )
     .field(
-        Field::switch("fallback", "Let the nearby network use the other copies too")
-            .hint("Recommended. Without this, downloads there fail when no nearby copy works.")
+        Field::switch("fallback", "Remote fallback")
+            .hint("Allows local clients to fall back to remote replicas on failure.")
             .on(defaults.fallback)
             .when("kind", &["local_then_remote"]),
     )
     .field(
-        Field::checks("parts", "Partial copies", of_kind("shard"))
-            .hint("Each file is looked up in the copy that holds its slot.")
+        Field::checks("parts", "Shards", of_kind("shard"))
             .selected(defaults.parts.clone())
             .required()
             .when("kind", &["hash_partition"]),
     )
     .field(
-        Field::checks("complete", "Full copies to fall back on", complete)
-            .hint("Recommended. Used for files that no partial copy holds, and when a partial copy fails.")
+        Field::checks("complete", "Complete fallbacks", complete)
+            .hint("Used for uncovered slots and shard failures.")
             .selected(defaults.complete.clone())
             .when("kind", &["hash_partition"]),
     )
 }
 
 fn retry_step(defaults: &Defaults) -> Step {
-    Step::new("When to switch").field(
+    Step::new("Retries").field(
         Field::checks(
             "retry",
-            "Try the next copy when",
+            "Retry conditions",
             RETRIES
                 .iter()
                 .map(|(value, _, label, _)| Choice::new(*value, *label))
                 .collect(),
         )
-        .hint("If you choose none, the first failure is reported to the person downloading.")
+        .hint("Empty = fail fast on first error.")
         .selected(defaults.retry.clone()),
     )
 }
 
-/// Builds the selector from a draft, or names the field to correct.
 fn selector(
     topology: &Topology,
     values: &Values,
     network_version: i64,
 ) -> Result<Selector, (&'static str, String)> {
-    // Listing copies in download order keeps the submitted order irrelevant
-    // for checkbox groups, which browsers send in page order anyway.
     let chosen = |field: &str| {
         let picked = values.list(field);
         topology
@@ -598,7 +563,7 @@ fn selector(
             if let Some(both) = nearby.iter().find(|name| elsewhere.contains(name)) {
                 return Err((
                     "elsewhere",
-                    format!("{both} is already used for the nearby network. Use each copy once."),
+                    format!("{both} is already selected as local. Use each replica once."),
                 ));
             }
             Ok(Selector::LocalThenRemote(
@@ -633,7 +598,7 @@ fn selector(
                 if names.contains(&name) {
                     return Err((
                         field,
-                        format!("{name} is already in the list. Use each copy once."),
+                        format!("{name} is already selected. Use each replica once."),
                     ));
                 }
                 names.push(name);
@@ -650,10 +615,6 @@ fn selector(
     }
 }
 
-/// Groups partial copies by the slots they hold.
-///
-/// The service requires each copy's range to match its rule exactly, so the
-/// ranges are read from the copies instead of being typed.
 fn partitions(
     topology: &Topology,
     names: &[String],
@@ -664,7 +625,7 @@ fn partitions(
             .placement(name)
             .and_then(|copy| copy.spec.as_ref())
             .and_then(|spec| spec.hash_range.as_ref())
-            .ok_or_else(|| ("parts", format!("{name} doesn't say which part it holds.")))?;
+            .ok_or_else(|| ("parts", format!("{name} has no configured hash range.")))?;
         ranges
             .entry((range.start, range.end))
             .or_default()
@@ -677,8 +638,8 @@ fn partitions(
             return Err((
                 "parts",
                 format!(
-                    "{} overlaps with another copy you chose. Use copies that hold the same part, or parts next to each other.",
-                    copies.join(" and ")
+                    "{} overlaps another shard range. Ranges must be identical or disjoint.",
+                    copies.join(", ")
                 ),
             ));
         }

@@ -10,7 +10,7 @@ use crate::web::console::manage::action::{
     Action, Change, Confirmed, Meta, Receipt, Review, Risk, confirm,
 };
 use crate::web::console::manage::cx::Cx;
-use crate::web::console::manage::form::{Choice, Errors, Field, Form, Rule};
+use crate::web::console::manage::form::{Choice, Errors, Field, Form, Rule, Step};
 use crate::web::console::manage::problem::{ActionError, PageError};
 use crate::web::console::manage::ui;
 use crate::web::console::manage::values::Values;
@@ -20,8 +20,12 @@ const NAME_LIMIT: usize = 120;
 /// Lists projects as an indented tree.
 pub(super) async fn page(cx: &Cx) -> Result<Page, PageError> {
     let organization = cx.org_slug()?;
-    let projects = shared::projects(cx, organization).await?;
-    let registries = shared::registries(cx, organization).await?;
+    let (projects, registries) = futures_util::future::join(
+        shared::projects(cx, organization),
+        shared::registries(cx, organization),
+    )
+    .await;
+    let (projects, registries) = (projects?, registries?);
     let can_edit = cx.allows("registry.configure");
     let create = ui::button("Create project", &cx.action_href("project-create"));
 
@@ -32,7 +36,7 @@ pub(super) async fn page(cx: &Cx) -> Result<Page, PageError> {
             vec![
                 html! {
                     (project.name)
-                    small { @if project.path.is_empty() { "Top level of the organization" } @else { code { (project.path) } } }
+                    small { @if project.path.is_empty() { "Organization root" } @else { code { (project.path) } } }
                 },
                 html! {
                     @if held == 0 { span.dim { "Empty" } }
@@ -41,17 +45,20 @@ pub(super) async fn page(cx: &Cx) -> Result<Page, PageError> {
                 html! { (ui::time(project.created_at)) },
                 html! {
                     @if can_edit {
-                        a href=(cx.action_href_with("registry-create", &[("project", &project.path)])) {
-                            "Add registry" span.sr-only { " to " (project.name) }
+                        a href=(cx.action_href_with("registry-create", &[("project", &project.path)]))
+                            aria-label=(format!("Add registry to {}", project.name)) {
+                            "+ Registry"
                         }
                         " "
-                        a href=(cx.action_href_with("project-create", &[("parent", &project.path)])) {
-                            "Add project inside" span.sr-only { " " (project.name) }
+                        a href=(cx.action_href_with("project-create", &[("parent", &project.path)]))
+                            aria-label=(format!("Add subproject under {}", project.name)) {
+                            "+ Subproject"
                         }
                         @if held == 0 {
                             " "
-                            a href=(cx.action_href_with("project-delete", &[("path", &project.path)])) {
-                                "Delete" span.sr-only { " " (project.name) }
+                            a href=(cx.action_href_with("project-delete", &[("path", &project.path)]))
+                                aria-label=(format!("Delete {}", project.name)) {
+                                "Delete"
                             }
                         }
                     }
@@ -61,9 +68,9 @@ pub(super) async fn page(cx: &Cx) -> Result<Page, PageError> {
         .collect();
     let table = ui::table(
         "Projects",
-        &["Project", "Contains", "Created", "Actions"],
+        &["Project", "Registries", "Created", "Actions"],
         &rows,
-        ui::empty("No projects yet", can_edit.then(|| create.clone())),
+        ui::empty("No projects", can_edit.then(|| create.clone())),
     );
 
     Ok(
@@ -72,15 +79,10 @@ pub(super) async fn page(cx: &Cx) -> Result<Page, PageError> {
     )
 }
 
-/// Explains project creation at its bookmarkable address.
+/// Bookmarkable entry page for project creation.
 pub(super) fn start(cx: &Cx) -> Page {
     shared::start_page(
-        "Create a project",
-        "A project is a folder for registries that belong together.",
-        &[
-            "Decide on a short name. It becomes part of the address of every registry inside.",
-            "Projects can contain other projects, but each one has its own access.",
-        ],
+        "Create project",
         "Create project",
         &cx.action_href("project-create"),
     )
@@ -151,23 +153,22 @@ impl Action for CreateProject {
     }
 
     async fn form(&self, cx: &Cx, _values: &Values) -> Result<Form, PageError> {
-        Ok(Form::new("Create a project", cx.page_href("projects"))
+        Ok(Form::new("Create project", cx.page_href("projects"))
             .field(
-                Field::text("name", "Name")
-                    .hint("What people see, such as “Platform team”.")
-                    .required()
+                Field::text("path", "Slug")
+                    .hint("Lowercase slug used in URLs. Permanent.")
+                    .placeholder("platform")
+                    .required(),
+            )
+            .field(
+                Field::text("name", "Display name")
+                    .placeholder("Platform team")
                     .rule(Rule::MaxLength(NAME_LIMIT)),
             )
             .field(
-                location_field(cx, "parent", "Inside")
+                location_field(cx, "parent", "Parent")
                     .await?
-                    .help("This only affects the address. Access isn't inherited between projects: give roles on each project separately, or on the whole organization."),
-            )
-            .field(
-                Field::text("path", "Address")
-                    .hint("A short lowercase name used in links, such as “platform”.")
-                    .placeholder("platform")
-                    .required(),
+                    .hint("Affects URL path only. Roles are not inherited by child projects."),
             ))
     }
 
@@ -191,7 +192,7 @@ impl Action for CreateProject {
         {
             errors.insert(
                 "path".to_string(),
-                format!("There's already a project at {path}. Choose another address."),
+                format!("Project {path} already exists. Choose another slug."),
             );
         } else if shared::registries(cx, organization)
             .await?
@@ -200,7 +201,7 @@ impl Action for CreateProject {
         {
             errors.insert(
                 "path".to_string(),
-                format!("A registry already uses {path}. Choose another address."),
+                format!("Registry {path} already exists. Choose another slug."),
             );
         }
         Ok(errors)
@@ -209,7 +210,9 @@ impl Action for CreateProject {
     async fn plan(&self, cx: &Cx, values: &Values, key: &str) -> Result<Review, ActionError> {
         let organization = cx.org_slug()?.to_string();
         let path = full_path(values);
-        let name = values.get("name");
+        let name = values
+            .optional("name")
+            .unwrap_or_else(|| path.rsplit('/').next().unwrap_or(&path).to_string());
         let response = cx
             .svc
             .plan_create_project(
@@ -217,7 +220,7 @@ impl Action for CreateProject {
                 pb::PlanCreateProjectRequest {
                     org_slug: organization.clone(),
                     path: path.clone(),
-                    name: name.to_string(),
+                    name: name.clone(),
                     idempotency_key: key.to_string(),
                     expected_resource_version: String::new(),
                 },
@@ -227,15 +230,17 @@ impl Action for CreateProject {
                 shared::taken(
                     error,
                     "path",
-                    format!("There's already a project at {path}. Choose another address."),
+                    format!("Project {path} already exists. Choose another slug."),
                 )
             })?;
-        Ok(Review::planned(response, format!("create the project “{name}”."))?
-            .change(Change::add("Name", name))
-            .change(Change::add("Address", format!("{organization}/{path}")))
-            .consequence("It starts empty. Nobody's access changes until you add registries to it or give someone a role on it.")
-            .consequence("Its address is permanent. You can delete it while it's empty.")
-            .confirm("Create project"))
+        Ok(
+            Review::planned(response, format!("create project {organization}/{path}."))?
+                .change(Change::add("Slug", format!("{organization}/{path}")))
+                .change(Change::add("Display name", &name))
+                .consequence("Slug is permanent.")
+                .consequence("Roles are not inherited by child projects.")
+                .confirm("Create project"),
+        )
     }
 
     async fn apply(
@@ -266,16 +271,27 @@ impl Action for DeleteProject {
     }
 
     async fn form(&self, cx: &Cx, values: &Values) -> Result<Form, PageError> {
+        let organization = cx.org_slug()?;
         let project = load(cx, values.get("path")).await?;
-        Ok(Form::new("Delete a project", cx.page_href("projects"))
-            .field(Field::hidden("path", project.path))
-            .field(Field::hidden("version", project.resource_version)))
+        let full_slug = project_slug(organization, &project.path);
+        Ok(Form::new("Delete project", cx.page_href("projects"))
+            .step(
+                Step::new("")
+                    .aside(ui::facts(&[
+                        ("Organization", html! { code { (organization) } }),
+                        ("Project", html! { code { (full_slug) } }),
+                    ]))
+                    .field(Field::hidden("path", project.path))
+                    .field(Field::hidden("version", project.resource_version)),
+            )
+            .submit("Delete project"))
     }
 
     async fn plan(&self, cx: &Cx, values: &Values, key: &str) -> Result<Review, ActionError> {
         let organization = cx.org_slug()?;
         let project = load(cx, values.get("path")).await?;
         let registries = shared::registries(cx, organization).await?;
+        let full_slug = project_slug(organization, &project.path);
         let response = cx
             .svc
             .plan_delete_project(
@@ -290,24 +306,16 @@ impl Action for DeleteProject {
             .await?;
         let mut review = Review::planned(
             response,
-            format!("delete the project “{}”.", project.name),
+            format!("delete project {full_slug} in {organization}."),
         )?
-        .change(Change::remove(
-            "Project",
-            if project.path.is_empty() {
-                &project.name
-            } else {
-                &project.path
-            },
-        ))
-        .consequence("Roles given on this project stop working. Roles on the organization stay.")
-        .consequence(
-            "You can create a project with the same address again, but its roles don't come back.",
-        )
+        .change(Change::remove("Organization", organization))
+        .change(Change::remove("Project", &full_slug))
+        .consequence("Project-scoped roles stop working. Organization roles remain.")
+        .consequence("Re-creating this slug does not restore previous roles.")
         .confirm("Delete project");
         for registry in held_by(&project.path, organization, &registries) {
             review = review.blocker(format!(
-                "The registry {} is in this project. Delete it first.",
+                "Contains registry {}. Delete it first.",
                 registry.slug
             ));
         }
@@ -324,6 +332,14 @@ impl Action for DeleteProject {
             .apply_delete_project(cx.auth(), confirm!(confirmed, ApplyProjectMutationRequest))
             .await?;
         Ok(Receipt::done("Project deleted", cx.page_href("projects")))
+    }
+}
+
+fn project_slug(organization: &str, path: &str) -> String {
+    if path.is_empty() {
+        organization.to_string()
+    } else {
+        format!("{organization}/{path}")
     }
 }
 

@@ -119,58 +119,6 @@ pub(crate) struct Overview<'a> {
     pub(crate) password_error: Option<&'a str>,
 }
 
-/// One thing that would make the account safer.
-#[derive(Clone, Debug, Eq, PartialEq)]
-struct Suggestion {
-    title: String,
-    reason: &'static str,
-    label: &'static str,
-    href: &'static str,
-}
-
-/// Picks suggestions that this account can act on, most useful first.
-fn suggestions(options: &Overview<'_>, now: i64) -> Vec<Suggestion> {
-    let mut suggestions = Vec::new();
-
-    if !options.sso_required && options.passkeys == 0 {
-        suggestions.push(Suggestion {
-            title: "Add a passkey".to_string(),
-            reason: "It's the safest way to sign in, and quicker than a password or an email link.",
-            label: "Add a passkey",
-            href: "/-/account/passkeys",
-        });
-    }
-
-    let unused = options
-        .tokens
-        .iter()
-        .filter(|token| token.is_unused(now))
-        .count();
-    if unused > 0 {
-        suggestions.push(Suggestion {
-            title: count(unused, "token hasn't", "tokens haven't") + " been used in 90 days",
-            reason: "Revoke tokens you no longer need, so a leaked copy can't be used.",
-            label: "Review tokens",
-            href: "#tokens",
-        });
-    }
-
-    let permanent = options
-        .tokens
-        .iter()
-        .filter(|token| token.expires_at.is_none())
-        .count();
-    if permanent > 0 {
-        suggestions.push(Suggestion {
-            title: count(permanent, "token never expires", "tokens never expire"),
-            reason: "Replace them with tokens that have an end date where you can.",
-            label: "Review tokens",
-            href: "#tokens",
-        });
-    }
-    suggestions
-}
-
 fn count(amount: usize, one: &str, many: &str) -> String {
     format!("{amount} {}", if amount == 1 { one } else { many })
 }
@@ -179,20 +127,19 @@ fn count(amount: usize, one: &str, many: &str) -> String {
 pub(crate) fn page(options: &Overview<'_>, started: Instant) -> String {
     let now = aos_hub_model::clock::now_unix_secs();
     let body = html! {
-        h1 { "Your account" }
-        p.lead { "Signed in as " strong { (options.email) } }
+        h1 { "Account" }
+        p.lead { strong { (options.email) } }
         @if let Some(notice) = options.notice { (ui::note(Tone::Good, notice, html! {})) }
         @if options.password_error.is_some() {
-            (alert("Your password was not changed"))
+            (alert("Password not changed"))
         }
-        (security(options, now))
-        div id="password" { (password(options)) }
-        div id="sessions" { (sessions(options)) }
+        div id="sign-in" { (sign_in_section(options)) }
         div id="tokens" { (tokens(options, now)) }
+        div id="sessions" { (sessions(options)) }
         (access(options.access))
     };
     document(
-        "Your account",
+        "Account",
         Width::Full,
         &SessionIndicator::signed_in(options.email),
         started,
@@ -200,54 +147,52 @@ pub(crate) fn page(options: &Overview<'_>, started: Instant) -> String {
     )
 }
 
-fn security(options: &Overview<'_>, now: i64) -> Html {
-    let suggestions = suggestions(options, now);
-    let passkeys = match options.passkeys {
-        0 => "None added".to_string(),
-        amount => count(amount, "passkey", "passkeys"),
+fn sign_in_section(options: &Overview<'_>) -> Html {
+    let passkeys_detail = match options.passkeys {
+        0 => html! { (ui::badge(Tone::Warn, "None added")) },
+        amount => html! { (count(amount, "passkey", "passkeys")) },
     };
-    let manage_passkeys = html! { a href="/-/account/passkeys" { "Manage passkeys" } };
+    let passkeys_action = if options.passkeys == 0 {
+        html! { a.button href="/-/account/passkeys" { "Add passkey" } }
+    } else {
+        html! { a.button.secondary href="/-/account/passkeys" { "Manage" } }
+    };
+    let password_detail = match (options.password_unavailable, options.password_set) {
+        (Some(reason), _) => reason,
+        (None, true) => "Set",
+        (None, false) => "Not set",
+    };
 
-    html! {
-        (ui::section("Suggestions", html! {
-            @if suggestions.is_empty() {
-                p { (ui::badge(Tone::Good, "Nothing needs your attention")) }
-            } @else {
-                ul.checklist {
-                    @for suggestion in &suggestions {
-                        li {
-                            span.mark aria-hidden="true" { "!" }
-                            div { strong { (suggestion.title) } p { (suggestion.reason) } }
-                            a.button.secondary href=(suggestion.href) { (suggestion.label) }
-                        }
-                    }
-                }
-            }
-        }))
-        (ui::section("Ways to sign in", html! {
+    ui::section(
+        "Sign-in",
+        html! {
             ul.checklist {
                 @if options.sso_required {
-                    (way(true, "Your organization's sign-in", "Required for this account.", html! {}))
+                    (way(true, "Organization SSO", html! { "Required." }, html! {}))
                 } @else {
-                    (way(options.passkeys > 0, "Passkeys", &passkeys, manage_passkeys))
-                    (way(true, "Email link", "Always available. Whoever can read your email can sign in.", html! {}))
+                    (way(options.passkeys > 0, "Passkeys", passkeys_detail, passkeys_action))
+                    (way(
+                        true,
+                        "Email link",
+                        html! { "Always enabled. Anyone with inbox access can sign in." },
+                        html! {},
+                    ))
                 }
                 (way(
                     options.password_set && options.password_unavailable.is_none(),
                     "Password",
-                    match (options.password_unavailable, options.password_set) {
-                        (Some(_), _) => "Not available for this account",
-                        (None, true) => "Set",
-                        (None, false) => "Not set",
-                    },
+                    html! { (password_detail) },
                     html! {},
                 ))
             }
-        }))
-    }
+            @if options.password_unavailable.is_none() {
+                div id="password" { (password_form(options)) }
+            }
+        },
+    )
 }
 
-fn way(available: bool, name: &str, detail: &str, action: Html) -> Html {
+fn way(available: bool, name: &str, detail: Html, action: Html) -> Html {
     html! {
         li.done[available] {
             span.mark aria-hidden="true" { @if available { "✓" } @else { "–" } }
@@ -257,29 +202,20 @@ fn way(available: bool, name: &str, detail: &str, action: Html) -> Html {
     }
 }
 
-fn password(options: &Overview<'_>) -> Html {
-    if let Some(reason) = options.password_unavailable {
-        return ui::section("Password", html! { p { (reason) } });
-    }
-    let (about, submit) = if options.password_set {
-        (
-            "Changing it signs you out everywhere except this browser.",
-            "Change password",
-        )
+fn password_form(options: &Overview<'_>) -> Html {
+    let label = if options.password_set {
+        "Change password"
     } else {
-        (
-            "Optional. With a password you can sign in without waiting for an email. \
-             Setting one signs you out everywhere except this browser.",
-            "Set password",
-        )
+        "Set password"
     };
-    ui::section(
-        "Password",
-        html! {
+    html! {
+        details.disclosure open[options.password_error.is_some()] {
+            summary { (label) }
             form.narrow method="post" action="/-/account/password" {
                 (csrf_field(options.csrf))
                 input.visually-hidden type="email" value=(options.email) autocomplete="username"
                     readonly tabindex="-1" aria-hidden="true";
+                p.hint { "Signs out all other browser sessions." }
                 label.field-row {
                     span.label { "New password" }
                     input type="password" name="password" required minlength=(MIN_PASSWORD_CHARS)
@@ -287,20 +223,17 @@ fn password(options: &Overview<'_>) -> Html {
                         aria-describedby="password-rules password-error"
                         aria-invalid=[options.password_error.map(|_| "true")];
                 }
-                p.hint id="password-rules" {
-                    "Use at least " (MIN_PASSWORD_CHARS) " characters. "
-                    "Four or more unrelated words work well. Don't reuse a password from another site."
-                }
+                p.hint id="password-rules" { "Minimum " (MIN_PASSWORD_CHARS) " characters." }
                 label.field-row {
-                    span.label { "Repeat the new password" }
+                    span.label { "Confirm password" }
                     input type="password" name="confirm" required
                         maxlength=(MAX_PASSWORD_BYTES) autocomplete="new-password";
                 }
                 p.field-error id="password-error" { @if let Some(error) = options.password_error { (error) } }
-                div.actions { button.primary type="submit" { (submit) } }
+                div.actions { button.primary type="submit" { (label) } }
             }
-        },
-    )
+        }
+    }
 }
 
 /// Describes how someone proved who they are.
@@ -309,8 +242,8 @@ fn method(authentication: &SessionAuthentication) -> &'static str {
         SessionAuthentication::Password => "Password",
         SessionAuthentication::MagicLink => "Email link",
         SessionAuthentication::Passkey => "Passkey",
-        SessionAuthentication::Oidc(_) => "Your organization's sign-in",
-        SessionAuthentication::LegacyLocal => "Not recorded",
+        SessionAuthentication::Oidc(_) => "Organization SSO",
+        SessionAuthentication::LegacyLocal => "Unrecorded",
     }
 }
 
@@ -319,18 +252,16 @@ fn sessions(options: &Overview<'_>) -> Html {
         "Sessions",
         html! {
             (ui::facts(&[
-                ("This browser signed in with", html! { (method(options.session.method)) }),
-                ("Last confirmed it was you", ui::time(options.session.confirmed_at)),
-                ("Signs out automatically", ui::time(options.session.ends_at)),
+                ("Sign-in method", html! { (method(options.session.method)) }),
+                ("Last verified", ui::time(options.session.confirmed_at)),
+                ("Expires", ui::time(options.session.ends_at)),
             ]))
             form method="post" action="/-/account/sessions/revoke-all" data-swap-form {
                 (csrf_field(options.csrf))
                 div.actions { button.danger type="submit" { "Sign out everywhere" } }
             }
             p.hint {
-                "Ends your sign-in on every browser, including this one. Use it if you lost a device "
-                "or left yourself signed in somewhere. Tokens and command-line sign-ins keep working; "
-                "revoke those below."
+                "Ends all browser sessions, including this one. Tokens stay active; revoke them below."
             }
         },
     )
@@ -341,10 +272,14 @@ fn tokens(options: &Overview<'_>, now: i64) -> Html {
         .tokens
         .iter()
         .map(|token| {
+            let unused = token.is_unused(now);
             vec![
                 html! { (token.name()) small { "Created " (ui::time(token.created_at)) } },
                 token_access(token),
-                ui::time(token.last_used_at.unwrap_or(0)),
+                html! {
+                    (ui::time(token.last_used_at.unwrap_or(0)))
+                    @if unused { " " (ui::badge(Tone::Warn, "Unused 90d+")) }
+                },
                 token_expiry(token, now),
                 html! {
                     @if let Some(href) = token.revoke_href() {
@@ -358,8 +293,8 @@ fn tokens(options: &Overview<'_>, now: i64) -> Html {
     ui::section(
         "Tokens",
         ui::table(
-            "Your tokens",
-            &["Name", "Access", "Last used", "Expires", "Actions"],
+            "Tokens",
+            &["Name", "Scope", "Last used", "Expires", "Actions"],
             &rows,
             ui::empty("No tokens", None),
         ),
@@ -370,7 +305,7 @@ fn token_access(token: &Token) -> Html {
     html! {
         @if let Some(href) = &token.manage_href { a href=(href) { (token.scope) } } @else { (token.scope) }
         details.disclosure {
-            summary { (count(token.permissions.len(), "kind of access", "kinds of access")) }
+            summary { (count(token.permissions.len(), "permission", "permissions")) }
             ul { @for verb in &token.permissions { li { (label(verb)) } } }
         }
     }
@@ -388,20 +323,20 @@ fn access(access: &[Access]) -> Html {
     let rows: Vec<Vec<Html>> = access
         .iter()
         .map(|entry| {
-            let (role, about) = role_summary(&entry.role);
+            let (role, _) = role_summary(&entry.role);
             vec![
-                html! { (entry.scope.as_deref().unwrap_or("This whole Hub")) },
-                html! { (role) small { (about) } },
+                html! { (entry.scope.as_deref().unwrap_or("Instance")) },
+                html! { (role) },
             ]
         })
         .collect();
     ui::section(
-        "Where you have access",
+        "Access",
         ui::table(
-            "Your roles",
-            &["Place", "Role"],
+            "Access",
+            &["Scope", "Role"],
             &rows,
-            ui::empty("No roles yet", None),
+            ui::empty("No roles", None),
         ),
     )
 }
@@ -488,44 +423,40 @@ mod tests {
     }
 
     #[test]
-    fn suggestions_only_cover_what_the_account_can_improve() {
-        assert!(suggestions(&overview(&[]), NOW).is_empty());
+    fn inline_warnings_appear_on_sign_in_and_tokens() {
+        let clean = page(&overview(&[]), Instant::now());
+        assert!(!clean.contains("None added"));
 
         let without_passkey = Overview {
             passkeys: 0,
             ..overview(&[])
         };
-        assert_eq!(suggestions(&without_passkey, NOW)[0].label, "Add a passkey");
+        let html = page(&without_passkey, Instant::now());
+        assert!(html.contains("None added"));
+        assert!(html.contains("Add passkey"));
 
         let sso = Overview {
             sso_required: true,
             ..without_passkey
         };
-        assert!(suggestions(&sso, NOW).is_empty());
+        assert!(!page(&sso, Instant::now()).contains("None added"));
 
+        let now = aos_hub_model::clock::now_unix_secs();
         let stale = [Token {
-            created_at: NOW - UNUSED_SECS - 1,
+            created_at: now - UNUSED_SECS - 1,
             expires_at: None,
             ..token(None)
         }];
-        let titles: Vec<String> = suggestions(&overview(&stale), NOW)
-            .into_iter()
-            .map(|suggestion| suggestion.title)
-            .collect();
-        assert_eq!(
-            titles,
-            [
-                "1 token hasn't been used in 90 days",
-                "1 token never expires"
-            ]
-        );
+        let html = page(&overview(&stale), Instant::now());
+        assert!(html.contains("Unused 90d+"));
+        assert!(html.contains("Never"));
     }
 
     #[test]
     fn password_rules_are_shown_before_submitting() {
         let html = page(&overview(&[]), Instant::now());
 
-        assert!(html.contains("at least 12 characters"));
+        assert!(html.contains("Minimum 12 characters."));
         assert!(html.contains("minlength=\"12\""));
     }
 

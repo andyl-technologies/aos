@@ -49,6 +49,16 @@ fn tag_href(slug: &str, repository: &RepositoryName, tag: &str) -> String {
     )
 }
 
+/// Renders the switcher between release-pinned containers and OCI repositories.
+fn container_view_bar(slug: &str, active: &str) -> Html {
+    html! {
+        nav.target-picker aria-label="Container view" {
+            a href=(format!("/{slug}/-/containers")) aria-current=[(active == "release").then_some("true")] { "Release images" }
+            a href=(format!("/{slug}/-/containers/repositories")) aria-current=[(active == "repositories").then_some("true")] { "Repositories" }
+        }
+    }
+}
+
 /// Trims a filter and drops it when blank, as an unfiltered menu submits.
 fn filter_value(value: &Option<String>) -> Option<&str> {
     value
@@ -123,15 +133,13 @@ pub(crate) fn release_index(
     let body = html! {
         (context.bar(slug, "containers", &path, &kept))
         h1 { "Containers" }
-        p.lede {
-            "Images built from this registry's packages. The commands below pull the exact image each release signed."
-        }
+        (container_view_bar(slug, "release"))
         (release_filters(&path, context, containers, browse))
 
         @if page.is_empty() {
             (ui::empty(
                 "No containers match these filters.",
-                Some(html! { a href=(format!("{path}/repositories")) { "Browse all repositories" } }),
+                Some(html! { a href=(format!("{path}/repositories")) { "Browse repositories" } }),
             ))
         } @else {
             // Rows are sorted by release, so each group is one contiguous run.
@@ -144,7 +152,6 @@ pub(crate) fn release_index(
                 }
             }
             (pager_nav(pager, &path, &page_query))
-            p { a href=(format!("{path}/repositories")) { "Browse repositories and current tags" } }
         }
     };
 
@@ -257,10 +264,7 @@ fn next_page(href: &str, cursor: Option<&str>) -> Html {
 fn pull_commands(reference: Option<&str>) -> Html {
     let Some(reference) = reference else {
         return html! {
-            p.dim {
-                "No ready OCI delivery route is available, so container clients cannot pull this yet. "
-                "An administrator of this registry can add one."
-            }
+            p.dim { "No ready OCI delivery route configured." }
         };
     };
     let clients = [
@@ -280,7 +284,6 @@ fn pull_commands(reference: Option<&str>) -> Html {
 fn platform_table(platforms: &[OciAdminPlatformRecord]) -> Html {
     html! {
         h2 { "Runnable platforms" }
-        p.dim { "Your client picks the entry that matches the machine it runs on." }
         div.table-scroll role="region" aria-label="Runnable platforms" tabindex="0" {
             table {
                 thead { tr {
@@ -306,7 +309,7 @@ fn platform_table(platforms: &[OciAdminPlatformRecord]) -> Html {
                 } }
             }
         }
-        @if platforms.is_empty() { p.dim { "No runnable platforms are recorded for this image." } }
+        @if platforms.is_empty() { p.dim { "No runnable platforms." } }
     }
 }
 
@@ -349,19 +352,19 @@ pub fn repository_index(
     let body = html! {
         (registry_nav_at_release(slug, "containers", None))
         h1 { "Container repositories" }
-        p.lede { "A repository holds every published version of one container image." }
+        (container_view_bar(slug, "repositories"))
         form.filter-form method="get" action=(path) role="search" {
-            label { "Name starts with " input name="q" value=(query.unwrap_or_default()) autocomplete="off"; }
+            label { "Prefix " input name="q" value=(query.unwrap_or_default()) autocomplete="off"; }
             " " button type="submit" { "Filter" }
         }
         @if repositories.is_empty() && is_filtered {
             (ui::empty(
-                "No container repositories match this prefix.",
+                "No matching repositories",
                 Some(html! { a href=(path) { "Show all repositories" } }),
             ))
         } @else if repositories.is_empty() {
             (ui::empty(
-                "No container repositories have been published yet.",
+                "No container repositories",
                 None,
             ))
         } @else {
@@ -372,7 +375,7 @@ pub fn repository_index(
                         th scope="col" { "Description" }
                         th scope="col" { "Tags" }
                         th scope="col" { "Size" }
-                        th scope="col" { "Address" }
+                        th scope="col" { "Reference" }
                     } }
                     tbody { @for repository in repositories {
                         tr {
@@ -382,7 +385,7 @@ pub fn repository_index(
                             td { (human_size(repository.compressed_byte_size)) }
                             td { @match distribution_reference(authority, &repository.name) {
                                 Some(reference) => code { (reference) },
-                                None => span.dim { "Not available to clients yet" },
+                                None => span.dim { "No route" },
                             } }
                         }
                     } }
@@ -436,15 +439,14 @@ pub fn repository(
         }
         @if let Some(tag) = tags.first() {
             h2 { "Pull a published image" }
-            p {
-                "This pulls exactly what tag " a href=(tag_href(slug, name, tag.name.as_str())) { (tag.name) }
-                " points to today, even if the tag moves later. For another version, choose a tag below."
+            p.dim {
+                "Tag " a href=(tag_href(slug, name, tag.name.as_str())) { (tag.name) } " (pinned by digest):"
             }
             (pull_commands(base.map(|base| format!("{base}@{}", tag.digest)).as_deref()))
         }
         h2 { "Tags" }
         @if tags.is_empty() {
-            p.dim { "No tags are published. Pull commands appear when a published tag identifies an available manifest." }
+            p.dim { "No tags are published." }
         } @else {
             (tag_table(slug, name, tags))
         }
@@ -524,16 +526,13 @@ pub fn tag(
         p.dim { "Follows: " (tag_source(tag)) " · updated " (ui::time(tag.updated_at)) }
 
         h2 { "Pull by tag" }
-        p { "Gets whatever the tag points to when you run it, so you receive updates." }
         (pull_commands(tag_reference.as_deref()))
-        h2 { "Pull immutably" }
-        p { "Always gets this exact image. Use it where every machine must run the same thing." }
+        h2 { "Pull by digest" }
         (pull_commands(digest_reference.as_deref()))
 
         (platform_table(platforms))
         (next_page(&tag_href(slug, repository, tag.name.as_str()), next_cursor))
         h2 { "Manifest" }
-        p.dim { "The signed list of layers that make up this image." }
         (manifest_summary(manifest))
     };
     document(

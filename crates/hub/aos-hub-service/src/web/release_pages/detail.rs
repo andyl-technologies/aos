@@ -50,13 +50,13 @@ pub(crate) fn release_page(
         h1 { "Release " (version) }
         (summary_line(release))
         @if release.signer.is_none() {
-            (ui::note(Tone::Warn, "This release is not verified", html! {
-                p { "No key this registry trusts has signed it, so there is no proof of who published it." }
+            (ui::note(Tone::Warn, "Unsigned release", html! {
+                p { "Not signed by any trusted key for this registry." }
             }))
         }
         (contents_tiles(slug, version, contents))
         @if let Some(previous) = previous_release(context, version) {
-            p { a href=(compare_href(slug, previous, version)) { "See what changed since " (previous) " →" } }
+            p { a href=(compare_href(slug, previous, version)) { "Compare with " (previous) " →" } }
         }
 
         @if let Some(notes) = notes {
@@ -68,7 +68,6 @@ pub(crate) fn release_page(
         @if let Some(record) = record { (qualification_section(record)) }
 
         h2 { "Current rollout" }
-        p.dim { "Channels that give this release to machines right now." }
         (channel_participation(slug, version, channels))
         (publication_details(release))
     };
@@ -147,12 +146,11 @@ fn publication_details(release: &ReleaseRow) -> Html {
                 }),
                 ("Git pack", html! {
                     (if release.pack_present { "Available" } else { "Not advertised" })
-                    span.dim { " · one file with the release's whole history, for faster first downloads" }
                 }),
                 ("Signing key", html! {
                     @match &release.signer {
                         Some(signer) => (hash(signer)),
-                        None => "Unverified",
+                        None => "Unsigned",
                     }
                 }),
             ]))
@@ -198,36 +196,43 @@ fn qualification_section(record: &ReleaseRecordV1) -> Html {
         Outcome::Failed => ("bad", "Failed qualification"),
     };
     html! {
-        h2 { "Qualification" }
-        p.dim { "The checks this release went through before publication, as signed by the qualification authority." }
-        div.release-facts {
-            div.release-fact {
-                span { "Result" }
+        details {
+            summary {
+                "Qualification · "
                 strong.(result_class) { (result) }
-                small.dim { (summary.qualified_at) }
-            }
-            div.release-fact {
-                span { "Class" }
-                strong { (release_class_label(record.release_class)) }
-                @if let Some(phase) = summary.phase {
-                    small.dim { (qualification_phase_label(phase)) " hold point" }
+                @if let Some(support) = &record.support {
+                    " · " (record.train) " " (support.kind.label())
                 }
             }
-            div.release-fact {
-                span { "Policy" }
-                strong { (summary.policy_id) }
-                small.dim { (hash(&summary.policy_digest.to_string())) }
-            }
-            div.release-fact { span { "Authority" } strong { (summary.authority_id) } }
-            @if let Some(support) = &record.support {
+            div.release-facts {
                 div.release-fact {
-                    span { "Support at release" }
-                    strong { (record.train) " " (support.kind.label()) }
-                    @if let Some(until) = &support.supported_until { small.dim { "Until " (until) } }
+                    span { "Result" }
+                    strong.(result_class) { (result) }
+                    small.dim { (summary.qualified_at) }
+                }
+                div.release-fact {
+                    span { "Class" }
+                    strong { (release_class_label(record.release_class)) }
+                    @if let Some(phase) = summary.phase {
+                        small.dim { (qualification_phase_label(phase)) " hold point" }
+                    }
+                }
+                div.release-fact {
+                    span { "Policy" }
+                    strong { (summary.policy_id) }
+                    small.dim { (hash(&summary.policy_digest.to_string())) }
+                }
+                div.release-fact { span { "Authority" } strong { (summary.authority_id) } }
+                @if let Some(support) = &record.support {
+                    div.release-fact {
+                        span { "Support at release" }
+                        strong { (record.train) " " (support.kind.label()) }
+                        @if let Some(until) = &support.supported_until { small.dim { "Until " (until) } }
+                    }
                 }
             }
+            @if !summary.claims.is_empty() { (claims_table(&summary.claims)) }
         }
-        @if !summary.claims.is_empty() { (claims_table(&summary.claims)) }
         details {
             summary { "Provenance" }
             (ui::facts(&[
@@ -244,9 +249,6 @@ fn qualification_section(record: &ReleaseRecordV1) -> Html {
 
 fn claims_table(claims: &[ClaimOutcome]) -> Html {
     html! {
-        p.dim {
-            "Assurance levels run from A0 to A3. A higher level means stronger evidence."
-        }
         div.table-scroll role="region" aria-label="Qualification claims" tabindex="0" {
             table {
                 thead { tr {

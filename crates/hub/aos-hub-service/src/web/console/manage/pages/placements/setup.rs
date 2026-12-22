@@ -1,4 +1,4 @@
-//! Adding a stored copy and changing how it's used.
+//! Adding and editing replicas.
 
 use aos_hub_api as pb;
 use maud::{Html, html};
@@ -17,10 +17,9 @@ use crate::web::console::manage::ui;
 use crate::web::console::manage::values::Values;
 use crate::web::console::manage::viz::{self, Task};
 
-/// Number of slots that partial copies divide content into.
 const SLOTS: u32 = 65_536;
 
-/// Adds a copy.
+/// Adds a replica as a single-page form.
 pub(super) struct Add;
 
 #[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
@@ -37,48 +36,87 @@ impl Action for Add {
     async fn form(&self, cx: &Cx, _values: &Values) -> Result<Form, PageError> {
         let topology = Topology::load(cx).await?;
         let storage = bindings(cx, &topology.surface).await?;
-        let first = topology.placements.is_empty();
-        let title = if first {
-            "Choose where to store content"
-        } else {
-            "Add a copy"
-        };
-        let intro = if first {
-            "The first copy becomes the home of your uploads. You can add more copies later."
-        } else {
-            "A second copy in another place keeps downloads working when the first has problems."
-        };
-
-        let mut place = Step::new("Where");
+        let form = Form::new("Add replica", cx.page_href("placements"));
         if storage.is_empty() {
-            place = place.aside(no_storage(cx));
+            return Ok(form.step(Step::new("Prerequisites").aside(no_storage(cx))));
         }
-        let place = place
+
+        let step = Step::default()
             .field(
                 Field::select("storage", "Storage", storage_choices(&storage, &topology))
-                    .hint("Buckets and folders connected to this organization, or shared with it.")
                     .value(suggested_storage(&storage, &topology))
                     .required(),
             )
             .field(
                 Field::text("name", "Name")
-                    .hint("A short label for this copy. It can't be changed later.")
+                    .hint("Lowercase slug. Permanent.")
                     .value(suggested_name(&topology))
                     .rule(Rule::Slug)
                     .rule(Rule::MaxLength(64))
                     .required(),
             )
             .field(
-                Field::text("folder", "Folder inside the storage")
-                    .hint("Files go in here, so that several copies can share one bucket. The suggested folder suits most people.")
-                    .help("The folder also appears in download addresses that a CDN serves straight from this storage. It can't be changed later.")
+                Field::text("folder", "Path prefix")
+                    .hint("Subfolder inside storage. Permanent.")
+                    .help("Appears in gateway route URLs. Cannot be changed after creation.")
                     .value(&topology.surface.slug),
+            )
+            .field(
+                Field::cards(
+                    "kind",
+                    "Replica type",
+                    vec![
+                        Choice::new("complete", "Complete")
+                            .about("Full dataset; serves downloads and can become primary."),
+                        Choice::new("shard", "Shard")
+                            .about("Hash-range subset; requires a hash-partition routing policy."),
+                        Choice::new("archive", "Archive")
+                            .about("Backup only; never serves downloads."),
+                    ],
+                )
+                .value("complete")
+                .required(),
+            )
+            .field(
+                Field::text("slot_from", "Start slot")
+                    .hint("0–65535 inclusive.")
+                    .value("0")
+                    .rule(Rule::Range(0, 65_535))
+                    .required()
+                    .when("kind", &["shard"]),
+            )
+            .field(
+                Field::text("slot_to", "End slot")
+                    .hint("1–65536 exclusive.")
+                    .value("32768")
+                    .rule(Rule::Range(1, 65_536))
+                    .required()
+                    .when("kind", &["shard"]),
+            )
+            .field(
+                Field::select(
+                    "state",
+                    "Initial state",
+                    vec![
+                        Choice::new("active", "Active"),
+                        Choice::new("offline", "Offline"),
+                    ],
+                )
+                .value("active")
+                .required(),
+            )
+            .field(
+                Field::switch("reads", "Serve downloads")
+                    .hint("Active once Ready. Ignored for archives.")
+                    .on(true),
+            )
+            .field(priority_field(suggested_priority(&topology), &topology))
+            .field(
+                Field::switch("safe_writes", "Conditional writes")
+                    .help("Requires storage conditional-write support for uploads. Permanent."),
             );
 
-        Ok(Form::new(title, cx.page_href("placements"))
-            .step(place)
-            .step(contents_step())
-            .step(use_step(&topology)))
+        Ok(form.step(step))
     }
 
     async fn check(&self, cx: &Cx, values: &Values) -> Result<Errors, PageError> {
@@ -89,10 +127,15 @@ impl Action for Add {
     async fn plan(&self, cx: &Cx, values: &Values, key: &str) -> Result<Review, ActionError> {
         let topology = Topology::load(cx).await?;
         let storage = bindings(cx, &topology.surface).await?;
+        if storage.is_empty() {
+            return Ok(Review::direct("add a replica.")
+                .blocker("No storage bindings available.")
+                .illustration(no_storage(cx)));
+        }
         let chosen = storage
             .iter()
             .find(|binding| binding.stable_id == values.get("storage"))
-            .ok_or_else(|| ActionError::field("storage", "Choose storage from the list."))?;
+            .ok_or_else(|| ActionError::field("storage", "Select a storage binding."))?;
         let draft = Draft::read(values);
         let first = topology.placements.is_empty();
 
@@ -113,52 +156,46 @@ impl Action for Add {
         let response = cx.svc.plan_create_placement(cx.auth(), request).await;
         let mut review = planned_or_blocked(
             response,
-            format!(
-                "add a copy of {} named {}.",
-                topology.surface.slug, draft.name
-            ),
+            format!("add replica {} to {}.", draft.name, topology.surface.slug),
         )?
         .changes([
-            Some(Change::add("Name", &draft.name)),
+            Some(Change::add("Replica", &draft.name)),
             Some(Change::add("Storage", storage_name(chosen))),
             Some(Change::add(
-                "Folder",
+                "Path prefix",
                 if draft.folder.is_empty() {
-                    "The top level"
+                    "Root"
                 } else {
                     &draft.folder
                 },
             )),
-            Some(Change::add("Holds", holds(&draft.kind))),
+            Some(Change::add("Type", holds(&draft.kind))),
             draft
                 .range
                 .as_ref()
-                .map(|range| Change::add("Which part", super::detail::share_of(range))),
+                .map(|range| Change::add("Hash range", super::detail::share_of(range))),
             Some(Change::add(
                 "State",
-                if draft.on { "In use" } else { "Turned off" },
+                if draft.on { "Active" } else { "Offline" },
             )),
             Some(Change::add(
-                "Serves downloads",
+                "Downloads",
                 if draft.reads {
-                    format!("Yes, with priority {}", draft.priority)
+                    format!("Enabled (priority {})", draft.priority)
                 } else {
-                    "No".to_string()
+                    "Disabled".to_string()
                 },
             )),
             draft
                 .safe_writes
-                .then(|| Change::add("Safe overwrite checks", "Required")),
+                .then(|| Change::add("Conditional writes", "Required")),
         ])
-        .consequence("The copy starts empty. It serves downloads once it's up to date.")
-        .confirm("Add copy");
+        .consequence("Starts empty; serves downloads after scanning or replicating.")
+        .confirm("Add replica");
 
         if first {
-            review = review.consequence(
-                "Uploads stay off until you check this copy and choose it as the main one. The next page shows how.",
-            );
-        } else {
-            review = review.consequence("Nothing changes for uploads and downloads yet.");
+            review =
+                review.consequence("Uploads stay disabled until scanned and promoted to primary.");
         }
         let writable = chosen
             .capabilities
@@ -166,7 +203,7 @@ impl Action for Add {
             .is_none_or(|capabilities| capabilities.writes_supported);
         if !writable {
             review = review.warning(
-                "The Hub can only read from this storage. The copy can't become the main one, and content can't be copied to it",
+                "Storage is read-only; this replica cannot accept uploads or replication writes.",
             );
         }
         Ok(review)
@@ -184,96 +221,29 @@ impl Action for Add {
         let name = values.get("name");
         let topology = Topology::load(cx).await.ok();
         let body = next_steps(cx, topology.as_ref(), name);
-        Ok(Receipt::done(format!("Added the copy {name}"), copy_href(cx, name)).page(body))
+        Ok(Receipt::done(format!("Replica {name} added"), copy_href(cx, name)).page(body))
     }
-}
-
-fn contents_step() -> Step {
-    Step::new("What it holds")
-        .field(
-            Field::cards(
-                "kind",
-                "How much should this copy hold?",
-                vec![
-                    Choice::new("complete", "Everything").about(
-                        "Recommended. It can serve any download and take over if another copy fails.",
-                    ),
-                    Choice::new("shard", "Part of the content").about(
-                        "For very large collections that are split over several storage services. It needs download rules to be useful.",
-                    ),
-                    Choice::new("archive", "Everything, for safekeeping only")
-                        .about("A backup. It never serves downloads."),
-                ],
-            )
-            .value("complete")
-            .required(),
-        )
-        .field(
-            Field::text("slot_from", "First slot")
-                .hint("Content is spread evenly over slots 0 to 65535 by its fingerprint. To split it in two, use 0 to 32768 for one copy and 32768 to 65536 for the other.")
-                .value("0")
-                .rule(Rule::Range(0, 65_535))
-                .required()
-                .when("kind", &["shard"]),
-        )
-        .field(
-            Field::text("slot_to", "Up to, but not including, slot")
-                .value("32768")
-                .rule(Rule::Range(1, 65_536))
-                .required()
-                .when("kind", &["shard"]),
-        )
-}
-
-fn use_step(topology: &Topology) -> Step {
-    Step::new("How it's used")
-        .field(
-            Field::cards(
-                "state",
-                "Start using it right away?",
-                vec![
-                    Choice::new("active", "Yes")
-                        .about("Recommended. It can receive content as soon as it's added."),
-                    Choice::new("offline", "Not yet")
-                        .about("The copy is listed but not used until you turn it on."),
-                ],
-            )
-            .value("active")
-            .required(),
-        )
-        .field(
-            Field::switch("reads", "Serve downloads from it")
-                .hint("Only once it's up to date. Archives never serve downloads.")
-                .on(true),
-        )
-        .field(priority_field(suggested_priority(topology), topology))
-        .field(
-            Field::switch("safe_writes", "Require safe overwrite checks")
-                .hint("Leave this off unless you know you need it.")
-                .help("Some storage services can refuse to replace a file that changed in the meantime. With this on, the copy only accepts uploads if its storage supports that check. It can't be changed later."),
-        )
 }
 
 fn priority_field(value: i64, topology: &Topology) -> Field {
     let others = topology
         .placements
         .iter()
-        .map(|copy| format!("{} is {}", copy.name, read_order(copy)))
+        .map(|copy| format!("{}={}", copy.name, read_order(copy)))
         .collect::<Vec<_>>()
         .join(", ");
     let hint = if others.is_empty() {
-        "Copies with a lower number are tried first.".to_string()
+        "Lower tried first.".to_string()
     } else {
-        format!("Copies with a lower number are tried first. Now: {others}.")
+        format!("Lower tried first. Current: {others}.")
     };
-    Field::text("priority", "Download priority")
+    Field::text("priority", "Read priority")
         .hint(hint)
         .value(value.to_string())
         .rule(Rule::Range(0, 1_000_000))
         .required()
 }
 
-/// A submitted description of a new copy.
 #[derive(Debug)]
 struct Draft {
     name: String,
@@ -303,7 +273,6 @@ impl Draft {
                 end: slot("slot_to"),
             }),
             on: values.get("state") != "offline",
-            // The service refuses archives that serve downloads.
             reads: values.flag("reads") && kind != "archive",
             priority: values.integer("priority").unwrap_or_default(),
             safe_writes: values.flag("safe_writes"),
@@ -318,7 +287,7 @@ fn add_errors(topology: &Topology, values: &Values) -> Errors {
     if topology.placement(&draft.name).is_some() {
         errors.insert(
             "name".into(),
-            format!("There's already a copy named {}.", draft.name),
+            format!("Replica {} already exists.", draft.name),
         );
     }
 
@@ -331,22 +300,18 @@ fn add_errors(topology: &Topology, values: &Values) -> Errors {
     if !segments_are_plain {
         errors.insert(
             "folder".into(),
-            "Use folder names separated by single slashes, like acme/tools.".into(),
+            "Use single-slash path segments without dot segments (e.g. acme/tools).".into(),
         );
     }
 
     if let Some(range) = &draft.range
         && (range.start >= range.end || range.end > SLOTS)
     {
-        errors.insert(
-            "slot_to".into(),
-            "This has to be higher than the first slot.".into(),
-        );
+        errors.insert("slot_to".into(), "Must be greater than start slot.".into());
     }
     errors
 }
 
-/// Suggests `main` first, then the next free `replica-N`.
 fn suggested_name(topology: &Topology) -> String {
     if topology.placements.is_empty() {
         return "main".to_string();
@@ -357,7 +322,6 @@ fn suggested_name(topology: &Topology) -> String {
         .unwrap_or_default()
 }
 
-/// Puts a new copy behind the existing ones.
 fn suggested_priority(topology: &Topology) -> i64 {
     topology
         .placements
@@ -367,7 +331,6 @@ fn suggested_priority(topology: &Topology) -> i64 {
         .map_or(0, |highest| highest.saturating_add(1))
 }
 
-/// Suggests working storage that doesn't hold a copy yet.
 fn suggested_storage(storage: &[pb::Binding], topology: &Topology) -> String {
     let unused = |binding: &&pb::Binding| {
         !topology
@@ -375,7 +338,7 @@ fn suggested_storage(storage: &[pb::Binding], topology: &Topology) -> String {
             .iter()
             .any(|copy| copy.binding_name == storage_name(binding))
     };
-    let works = |binding: &&pb::Binding| {
+    let ready = |binding: &&pb::Binding| {
         binding
             .health
             .as_ref()
@@ -383,8 +346,8 @@ fn suggested_storage(storage: &[pb::Binding], topology: &Topology) -> String {
     };
     storage
         .iter()
-        .find(|binding| unused(binding) && works(binding))
-        .or_else(|| storage.iter().find(works))
+        .find(|binding| unused(binding) && ready(binding))
+        .or_else(|| storage.iter().find(ready))
         .or_else(|| storage.first())
         .map(|binding| binding.stable_id.clone())
         .unwrap_or_default()
@@ -412,12 +375,12 @@ fn storage_choices(storage: &[pb::Binding], topology: &Topology) -> Vec<Choice> 
                 .iter()
                 .any(|copy| copy.binding_name == name)
             {
-                about.push_str(", already holds a copy");
+                about.push_str(" · in use");
             }
             match health {
                 "valid" => {}
-                "" => about.push_str(", not checked yet"),
-                other => about.push_str(&format!(", {}", ui::humanize(other).to_lowercase())),
+                "" => about.push_str(" · unchecked"),
+                other => about.push_str(&format!(" · {}", ui::humanize(other))),
             }
             Choice::new(&binding.stable_id, name).about(about)
         })
@@ -426,13 +389,12 @@ fn storage_choices(storage: &[pb::Binding], topology: &Topology) -> Vec<Choice> 
 
 fn holds(kind: &str) -> &'static str {
     match kind {
-        "shard" => "Part of the content",
-        "archive" => "Everything, for safekeeping only",
-        _ => "Everything",
+        "shard" => "Shard",
+        "archive" => "Archive",
+        _ => "Complete",
     }
 }
 
-/// Shows what's left to do before a new copy is useful.
 fn next_steps(cx: &Cx, topology: Option<&Topology>, name: &str) -> Html {
     let link = |label: &str, key: &str| {
         Some((
@@ -446,42 +408,40 @@ fn next_steps(cx: &Cx, topology: Option<&Topology>, name: &str) -> Html {
     let has_writer = topology.is_some_and(|topology| topology.writer().is_some());
 
     let mut tasks = vec![Task {
-        title: "Add the copy".into(),
-        about: "It's listed and connected to its storage.".into(),
+        title: "Add replica".into(),
+        about: String::new(),
         done: true,
         action: None,
     }];
     if has_source {
         tasks.push(Task {
-            title: "Fill it".into(),
-            about: "Copy everything from an existing copy. This runs in the background.".into(),
+            title: "Replicate contents".into(),
+            about: "Sync objects from an existing complete replica.".into(),
             done: ready,
-            action: link("Copy content", "placement-copy"),
+            action: link("Replicate", "placement-copy"),
         });
     } else {
         tasks.push(Task {
-            title: "Check its contents".into(),
-            about: "The Hub looks at what's in the storage, even when that's nothing yet.".into(),
+            title: "Scan contents".into(),
+            about: "Verify initial inventory before serving or promoting.".into(),
             done: ready,
-            action: link("Check contents", "placement-scan"),
+            action: link("Scan", "placement-scan"),
         });
     }
-    // Partial copies and archives can't accept uploads.
     if !has_writer && copy.is_some_and(|copy| kind(copy) == "complete") {
         tasks.push(Task {
-            title: "Make it the main copy".into(),
-            about: "Uploads work from then on. This needs the check above to finish.".into(),
+            title: "Set primary".into(),
+            about: "Enable uploads once the scan completes.".into(),
             done: false,
-            action: link("Make it the main copy", "placement-promote"),
+            action: link("Set primary", "placement-promote"),
         });
     }
     html! {
-        p { "Here's what's left before it does its job." }
         (viz::checklist(&tasks))
     }
 }
 
-/// Changes how an existing copy is used.
+/// Edits state, downloads, and read priority of a replica.
 pub(super) struct Edit;
 
 #[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
@@ -502,11 +462,8 @@ impl Action for Edit {
             .spec
             .as_ref()
             .is_some_and(|spec| spec.desired_read_enabled);
-        let mut form = Form::new(
-            format!("Change settings of {}", copy.name),
-            copy_href(cx, &copy.name),
-        )
-        .field(Field::hidden("copy", &copy.name));
+        let mut form = Form::new("Edit replica", copy_href(cx, &copy.name))
+            .field(Field::hidden("copy", &copy.name));
 
         if desired_state(&copy) != "draining" {
             form = form.field(
@@ -514,11 +471,9 @@ impl Action for Edit {
                     "state",
                     "State",
                     vec![
-                        Choice::new("active", "In use")
-                            .about("The copy receives new content and can serve downloads."),
-                        Choice::new("offline", "Turned off").about(
-                            "The copy is kept but not used, for example during maintenance.",
-                        ),
+                        Choice::new("active", "Active")
+                            .about("Receives replication and downloads."),
+                        Choice::new("offline", "Offline").about("Disabled for reads and writes."),
                     ],
                 )
                 .value(desired_state(&copy))
@@ -527,8 +482,8 @@ impl Action for Edit {
         }
         if !archive {
             form = form.field(
-                Field::switch("reads", "Serve downloads from it")
-                    .hint("Turn this off to keep a copy up to date without sending people to it.")
+                Field::switch("reads", "Serve downloads")
+                    .hint("Disable to sync without serving client traffic.")
                     .on(reads),
             );
         }
@@ -539,12 +494,13 @@ impl Action for Edit {
         let (topology, copy) = selected(cx, values).await?;
         let edit = SettingsEdit::new(&copy, values);
         let summary = format!(
-            "change how {} uses the copy {}.",
-            topology.surface.slug, copy.name
+            "update replica {} ({}) on {}.",
+            copy.name,
+            location(&copy),
+            topology.surface.slug
         );
         if edit.mask.is_empty() {
-            return Ok(Review::direct(summary)
-                .blocker("Nothing is different yet. Go back and change a setting first"));
+            return Ok(Review::direct(summary).blocker("No changes made."));
         }
 
         let response = cx
@@ -565,33 +521,28 @@ impl Action for Edit {
             .await;
         let mut review = planned_or_blocked(response, summary)?
             .changes(edit.changes(&copy))
-            .confirm("Save settings");
+            .confirm("Save replica");
 
         let stops_serving = edit.stops_serving(&copy);
         if stops_serving {
             let addresses = topology.addresses_using(cx, &copy.name).await?;
-            let people = topology.surface.people();
             if is_last_reader(&topology, &copy.name) {
                 review = review.warning(format!(
-                    "This is the only copy serving downloads. Downloads stop working for {people}"
+                    "Last serving replica. Downloads fail for {}.",
+                    topology.surface.slug
                 ));
             }
             for address in addresses {
-                review = review.warning(format!(
-                    "{address} serves from this copy. It may stop working for {people}"
-                ));
+                review = review.warning(format!("Route {address} reads from this replica."));
             }
         }
         if edit.state == "offline" && topology.owns_writes(&copy.name) {
             review = review.warning(format!(
-                "This is the main copy. Publishing to {} fails while it's off",
+                "Active primary replica. Uploads to {} fail while offline.",
                 topology.surface.slug
             ));
         }
-        if !stops_serving {
-            review = review.consequence("Downloads keep working while the change takes effect.");
-        }
-        Ok(review.consequence("You can change this back at any time."))
+        Ok(review)
     }
 
     async fn apply(
@@ -605,13 +556,12 @@ impl Action for Edit {
             .await?;
         let name = values.get("copy");
         Ok(Receipt::done(
-            format!("Saved the settings of {name}."),
+            format!("Replica {name} updated."),
             copy_href(cx, name),
         ))
     }
 }
 
-/// The settings that differ from a copy's current ones.
 #[derive(Debug)]
 struct SettingsEdit {
     state: String,
@@ -623,7 +573,6 @@ struct SettingsEdit {
 impl SettingsEdit {
     fn new(copy: &pb::Placement, values: &Values) -> Self {
         let current = copy.spec.clone().unwrap_or_default();
-        // A retiring copy has no state field: that change has its own flow.
         let state = values
             .optional("state")
             .unwrap_or_else(|| current.desired_state.clone());
@@ -650,21 +599,21 @@ impl SettingsEdit {
 
     fn changes(&self, copy: &pb::Placement) -> [Option<Change>; 3] {
         let state = |value: &str| match value {
-            "active" => "In use".to_string(),
-            "offline" => "Turned off".to_string(),
+            "active" => "Active".to_string(),
+            "offline" => "Offline".to_string(),
             other => ui::humanize(other),
         };
-        let on = |value: bool| if value { "On" } else { "Off" };
+        let on = |value: bool| if value { "Enabled" } else { "Disabled" };
         let current = copy.spec.clone().unwrap_or_default();
         [
             Change::update("State", state(&current.desired_state), state(&self.state)),
             Change::update(
-                "Serves downloads",
+                "Downloads",
                 on(current.desired_read_enabled),
                 on(self.reads),
             ),
             Change::update(
-                "Download priority",
+                "Read priority",
                 current.read_order.to_string(),
                 self.priority.to_string(),
             ),

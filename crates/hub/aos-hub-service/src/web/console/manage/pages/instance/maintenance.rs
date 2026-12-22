@@ -35,56 +35,56 @@ const fn job(
 const JOBS: &[Job] = &[
     job(
         "dispatch_maintenance",
-        "Everything that's due",
-        "Starts the regular maintenance round early. Choose this if you aren't sure.",
+        "All due tasks",
+        "Run the scheduled maintenance cycle immediately.",
         false,
     ),
     job(
         "run_topology_probes",
-        "Check storage and delivery",
-        "Tests storage, endpoints, and routes, and updates their status.",
+        "Probe storage and delivery",
+        "Check storage bindings, endpoints, and routes and refresh status.",
         false,
     ),
     job(
         "rebuild_directory",
-        "Rebuild the public registry list",
-        "Use it when a registry is missing from the front page or shows old details.",
+        "Rebuild registry directory",
+        "Refresh the public registry index on the home page.",
         false,
     ),
     job(
         "recover_cache_writes",
-        "Recover interrupted cache uploads",
-        "Finishes or clears uploads that stopped partway.",
+        "Recover cache uploads",
+        "Complete or abort interrupted binary cache uploads.",
         false,
     ),
     job(
         "run_cache_gc",
         "Clean up caches",
-        "Deletes cache objects that each cache's own rules no longer keep.",
+        "Delete unretained binary cache objects past grace period.",
         false,
     ),
     job(
         "recover_oci_uploads",
-        "Recover interrupted container uploads",
-        "Finishes or clears image uploads that stopped partway.",
+        "Recover container uploads",
+        "Complete or abort interrupted OCI image uploads.",
         false,
     ),
     job(
         "inventory_oci_providers",
-        "Take stock of container storage",
-        "Lists what is stored, so cleanup knows what exists.",
+        "Inventory container storage",
+        "Scan OCI storage backends before container cleanup.",
         true,
     ),
     job(
         "probe_oci_conditional_deletes",
-        "Check that container storage can delete safely",
-        "Tests that storage refuses to delete an object that changed in the meantime.",
+        "Probe container conditional deletes",
+        "Verify storage rejects deletes when an object changed.",
         true,
     ),
     job(
         "run_oci_gc",
         "Clean up containers",
-        "Deletes container data that no image uses anymore.",
+        "Delete unreferenced OCI blobs and manifests.",
         true,
     ),
 ];
@@ -110,31 +110,27 @@ impl Action for RunMaintenance {
             .filter(|job| cleanup || !job.needs_container_cleanup)
             .map(|job| Choice::new(job.key, job.label).about(job.about))
             .collect();
-        let mut field = Field::cards("job", "What should run?", choices)
+        let mut field = Field::cards("job", "Task", choices)
             .value("dispatch_maintenance")
             .required();
         if !cleanup {
-            field = field.hint(
-                "Container cleanup is turned off for this deployment, so its jobs aren't listed.",
-            );
+            field = field.hint("Container cleanup is disabled on this deployment.");
         }
-        Ok(Form::new("Run maintenance now", cx.route.base_path.clone())
-            .submit("Continue")
-            .field(field))
+        Ok(Form::new("Run maintenance", cx.route.base_path.clone()).field(field))
     }
 
     async fn plan(&self, _cx: &Cx, values: &Values, _key: &str) -> Result<Review, ActionError> {
         let job = JOBS
             .iter()
             .find(|job| job.key == values.get("job"))
-            .ok_or_else(|| ActionError::field("job", "Choose what should run."))?;
-        let review = Review::direct("start a maintenance job now.")
-            .change(Change::add("Run", job.label))
+            .ok_or_else(|| ActionError::field("job", "Select a maintenance task."))?;
+        let review = Review::direct("run a maintenance task.")
+            .change(Change::add("Task", job.label))
             .consequence(job.about)
-            .consequence("It runs in the background. You can keep working.")
-            .confirm("Run now");
+            .consequence("Runs asynchronously in Operations.")
+            .confirm("Run maintenance");
         Ok(if matches!(job.key, "run_cache_gc" | "run_oci_gc") {
-            review.consequence("Deleted objects can't be brought back. Nothing is deleted that the scheduled run would have kept.")
+            review.consequence("Deleted objects cannot be recovered.")
         } else {
             review
         })
@@ -155,7 +151,7 @@ impl Action for RunMaintenance {
             )
             .await?;
         Ok(Receipt::done(
-            "Maintenance started. Any work it creates appears here.",
+            "Maintenance started",
             cx.page_href("operations"),
         ))
     }

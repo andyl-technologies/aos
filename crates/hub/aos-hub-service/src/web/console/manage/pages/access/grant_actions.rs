@@ -23,6 +23,7 @@ use crate::web::console::manage::action::{
 use crate::web::console::manage::cx::{Cx, PAGE_SIZE, collect};
 use crate::web::console::manage::form::{Choice, Errors, Field, Form, Rule, Step, Suggestion};
 use crate::web::console::manage::problem::{ActionError, PageError};
+use crate::web::console::manage::ui;
 use crate::web::console::manage::values::Values;
 
 /// How many organizations to search when suggesting an instance administrator.
@@ -39,25 +40,25 @@ fn home(cx: &Cx) -> String {
     })
 }
 
-/// Names the current scope inside a sentence.
+/// Names the current scope for confirmations and summaries.
 fn place(cx: &Cx) -> String {
     match &cx.route.scope {
-        ConsoleScope::Organization { slug } => format!("the organization {slug}"),
-        ConsoleScope::Registry { path } => format!("the registry {path}"),
-        ConsoleScope::Cache { path } => format!("the cache {path}"),
-        _ => "this Hub".to_string(),
+        ConsoleScope::Organization { slug } => format!("organization {slug}"),
+        ConsoleScope::Registry { path } => format!("registry {path}"),
+        ConsoleScope::Cache { path } => format!("cache {path}"),
+        _ => "Instance".to_string(),
     }
 }
 
 /// Says how far a role given at the current scope reaches.
 fn reach(cx: &Cx) -> &'static str {
     match cx.route.scope {
-        ConsoleScope::Registry { .. } => "This applies to this registry only.",
-        ConsoleScope::Cache { .. } => "This applies to this cache only.",
+        ConsoleScope::Registry { .. } => "Applies to this registry only.",
+        ConsoleScope::Cache { .. } => "Applies to this cache only.",
         ConsoleScope::Organization { .. } => {
-            "This applies to every project, registry, and cache in the organization."
+            "Applies to all projects, registries, and caches in this organization."
         }
-        _ => "This applies to every organization, registry, and cache on this Hub.",
+        _ => "Applies to all organizations, registries, and caches on this Hub.",
     }
 }
 
@@ -135,7 +136,7 @@ async fn guard_reduction(
         .map_or(0, human_owners);
     if kind == USER && current.role == "owner" && new_role != "owner" && owners <= 1 {
         review = review.blocker(format!(
-            "the only owner of {} is {who}. Make someone else an owner first",
+            "{who} is the single owner of {}. Add a second owner first.",
             place(cx)
         ));
     }
@@ -143,7 +144,7 @@ async fn guard_reduction(
     let kept = remaining(&layers, kind, who);
     for (layer, role) in &kept {
         review = review.consequence(format!(
-            "They keep the {} role through {}.",
+            "Retains {} role inherited from {}.",
             roles::label(role),
             layer.name
         ));
@@ -159,13 +160,11 @@ async fn guard_reduction(
         return Ok(review);
     }
     if matches!(cx.route.scope, ConsoleScope::Instance) && !still_has(Permission::IamAdmin) {
-        review = review.warning(
-            "this is your own access: afterwards you can't open or change the settings of this Hub",
-        );
+        review = review.warning("Removing your own access locks you out of Hub settings.");
     }
     if !still_has(Permission::MembersManage) {
         review = review.warning(format!(
-            "this is your own access: afterwards you can't manage access to {} or undo this yourself",
+            "Removing your own access prevents managing {} or reversing this.",
             place(cx)
         ));
     }
@@ -188,61 +187,48 @@ impl Action for GiveAccess {
 
     async fn form(&self, cx: &Cx, _values: &Values) -> Result<Form, PageError> {
         let accounts = service_accounts(cx).await?;
-        let mut kinds =
-            vec![Choice::new(USER, "A person").about("Someone with an account on this Hub.")];
+        let mut kinds = vec![Choice::new(USER, "Person")];
         if !accounts.is_empty() {
-            kinds.push(
-                Choice::new(SERVICE_ACCOUNT, "A service account")
-                    .about("Shared automation that isn't tied to one person."),
-            );
+            kinds.push(Choice::new(SERVICE_ACCOUNT, "Service account"));
         }
 
-        let mut who = Step::new("Who").aside(html! {
+        let mut step = Step::new("").aside(html! {
             @if cx.allows("tokens.self") {
-                p.dim {
-                    "Setting up CI or a machine? It needs a token rather than a role. "
-                    a href=(cx.action_href("token-create")) { "Create a token" } "."
+                p.hint {
+                    "CI or machine access? "
+                    a href=(cx.action_href("token-create")) { "Create token" } " instead."
                 }
             }
+            (roles::comparison())
         });
         // With only one kind available, asking would be noise.
-        who = if accounts.is_empty() {
-            who.field(Field::hidden("kind", USER))
+        step = if accounts.is_empty() {
+            step.field(Field::hidden("kind", USER))
         } else {
-            who.field(
-                Field::cards("kind", "Who needs access?", kinds)
-                    .value(USER)
-                    .required(),
-            )
+            step.field(Field::cards("kind", "Type", kinds).value(USER).required())
         };
-        who = who.field(
-            Field::combobox("person", "Email address")
-                .hint("Start typing to see people you work with.")
-                .help("The person must have signed in to this Hub at least once. To bring in someone new, invite them from the organization's Members page.")
+        step = step.field(
+            Field::combobox("person", "Email")
+                .help("Account must already exist. Invite new users from organization Members.")
                 .placeholder("name@example.com")
                 .required()
                 .rule(Rule::Email)
                 .when("kind", &[USER]),
         );
         if !accounts.is_empty() {
-            who = who.field(
+            step = step.field(
                 Field::select("account", "Service account", accounts)
                     .required()
                     .when("kind", &[SERVICE_ACCOUNT]),
             );
         }
-
-        Ok(Form::new("Give access", home(cx)).step(who).step(
-            Step::new("Role").aside(roles::comparison()).field(
-                Field::cards(
-                    "role",
-                    "What should they be able to do?",
-                    roles::choices(cx),
-                )
-                .hint("You can give only roles whose permissions you hold yourself.")
+        step = step.field(
+            Field::cards("role", "Role", roles::choices(cx))
+                .hint("Limited to roles you hold.")
                 .required(),
-            ),
-        ))
+        );
+
+        Ok(Form::new("Grant role", home(cx)).step(step))
     }
 
     async fn check(&self, cx: &Cx, values: &Values) -> Result<Errors, PageError> {
@@ -254,12 +240,11 @@ impl Action for GiveAccess {
         let message = match current_role(cx, kind, &who).await {
             Ok(current) if current.role.is_empty() => return Ok(Errors::new()),
             Ok(current) => format!(
-                "They already have the {} role here. Change it from the list instead.",
+                "Already holds {}. Change it from the list.",
                 roles::label(&current.role)
             ),
             Err(RpcError::NotFound(_)) => {
-                "Nobody with this email has an account yet. Invite them from the organization's Members page."
-                    .to_string()
+                "No account for this email. Invite them from organization Members.".to_string()
             }
             Err(error) => return Err(error.into()),
         };
@@ -318,7 +303,7 @@ impl Action for GiveAccess {
         if !current.role.is_empty() {
             return Err(ActionError::field(
                 if kind == USER { "person" } else { "account" },
-                "They already have a role here. Change it from the list instead.",
+                "Already holds a role here. Change it from the list.",
             ));
         }
         let response = plan_role(cx, &current, role, key).await?;
@@ -326,24 +311,25 @@ impl Action for GiveAccess {
         let mut review = Review::planned(
             response,
             format!(
-                "give {who} the {} role in {}.",
+                "grant {} role to {who} in {}.",
                 roles::label(role),
                 place(cx)
             ),
         )?
+        .change(Change::add("Principal", &who))
+        .change(Change::add("Scope", place(cx)))
         .change(Change::add("Role", roles::label(role)))
-        .change(Change::add("Can", roles::abilities(role).join("\n")))
-        .consequence(format!("It takes effect immediately. {}", reach(cx)))
-        .confirm("Give access");
+        .consequence(format!("Takes effect immediately. {}", reach(cx)))
+        .confirm("Grant role");
         for (layer, held) in remaining(&layers(cx).await?, kind, &who) {
             review = review.consequence(format!(
-                "They already have the {} role through {}, so this may add nothing new today.",
+                "Already holds {} via {}.",
                 roles::label(held),
                 layer.name
             ));
         }
         if role == "owner" {
-            review = review.warning("an owner can remove other owners, including you");
+            review = review.warning("Owners can remove other owners, including you.");
         }
         Ok(review)
     }
@@ -354,7 +340,7 @@ impl Action for GiveAccess {
         _values: &Values,
         confirmed: &Confirmed,
     ) -> Result<Receipt, RpcError> {
-        apply_role(cx, confirmed, "Access given").await
+        apply_role(cx, confirmed, "Role granted").await
     }
 }
 
@@ -463,15 +449,21 @@ impl Action for ChangeAccess {
     async fn form(&self, cx: &Cx, values: &Values) -> Result<Form, PageError> {
         let (kind, who) = listed_subject(values)?;
         let current = current_role(cx, kind, who).await?;
-        Ok(Form::new(format!("Change access for {who}"), home(cx))
-            .field(Field::hidden("kind", kind))
-            .field(Field::hidden("who", who))
-            .field(
-                Field::cards("role", "New role", roles::choices(cx))
-                    .hint("You can give only roles whose permissions you hold yourself.")
-                    .value(current.role)
-                    .required(),
-            ))
+        Ok(Form::new("Change role", home(cx)).step(
+            Step::new("")
+                .aside(ui::facts(&[
+                    ("Principal", html! { (who) }),
+                    ("Scope", html! { (place(cx)) }),
+                ]))
+                .field(Field::hidden("kind", kind))
+                .field(Field::hidden("who", who))
+                .field(
+                    Field::cards("role", "Role", roles::choices(cx))
+                        .hint("Limited to roles you hold.")
+                        .value(current.role)
+                        .required(),
+                ),
+        ))
     }
 
     async fn plan(&self, cx: &Cx, values: &Values, key: &str) -> Result<Review, ActionError> {
@@ -481,7 +473,7 @@ impl Action for ChangeAccess {
         if current.role == role {
             return Err(ActionError::field(
                 "role",
-                "This is already their role. Choose another to make a change.",
+                "Already holds this role. Choose another.",
             ));
         }
         let response = plan_role(cx, &current, role, key).await?;
@@ -495,19 +487,17 @@ impl Action for ChangeAccess {
                 .join("\n")
         };
         let (gained, lost) = (difference(&after, &before), difference(&before, &after));
-        let mut review = Review::planned(
-            response,
-            format!("change what {who} can do in {}.", place(cx)),
-        )?
-        .changes([
-            Change::update("Role", roles::label(&current.role), roles::label(role)),
-            (!gained.is_empty()).then(|| Change::add("Can now also", gained)),
-            (!lost.is_empty()).then(|| Change::remove("Can no longer", lost)),
-        ])
-        .consequence("It takes effect immediately, including for tokens they created.")
-        .confirm("Change role");
+        let mut review =
+            Review::planned(response, format!("change role for {who} in {}.", place(cx)))?
+                .changes([
+                    Change::update("Role", roles::label(&current.role), roles::label(role)),
+                    (!gained.is_empty()).then(|| Change::add("Added capabilities", gained)),
+                    (!lost.is_empty()).then(|| Change::remove("Removed capabilities", lost)),
+                ])
+                .consequence("Takes effect immediately, including for existing tokens.")
+                .confirm("Change role");
         if role == "owner" {
-            review = review.warning("an owner can remove other owners, including you");
+            review = review.warning("Owners can remove other owners, including you.");
         }
         guard_reduction(cx, review, &current, role).await
     }
@@ -538,9 +528,21 @@ impl Action for RemoveAccess {
 
     async fn form(&self, cx: &Cx, values: &Values) -> Result<Form, PageError> {
         let (kind, who) = listed_subject(values)?;
-        Ok(Form::new("Remove access", home(cx))
-            .field(Field::hidden("kind", kind))
-            .field(Field::hidden("who", who))
+        let current = current_role(cx, kind, who).await?;
+        if current.role.is_empty() {
+            return Err(PageError::NotFound);
+        }
+        Ok(Form::new("Revoke role", home(cx))
+            .step(
+                Step::new("")
+                    .aside(ui::facts(&[
+                        ("Principal", html! { (who) }),
+                        ("Role", html! { (roles::label(&current.role)) }),
+                        ("Scope", html! { (place(cx)) }),
+                    ]))
+                    .field(Field::hidden("kind", kind))
+                    .field(Field::hidden("who", who)),
+            )
             .submit("Continue"))
     }
 
@@ -553,12 +555,18 @@ impl Action for RemoveAccess {
         let response = plan_role(cx, &current, "", key).await?;
         let review = Review::planned(
             response,
-            format!("remove the role {who} holds in {}.", place(cx)),
+            format!(
+                "revoke {} role for {who} in {}.",
+                roles::label(&current.role),
+                place(cx)
+            ),
         )?
+        .change(Change::remove("Principal", who))
+        .change(Change::remove("Scope", place(cx)))
         .change(Change::remove("Role", roles::label(&current.role)))
-        .consequence("It takes effect immediately, including for tokens they created.")
-        .consequence("Releases and other content they published stay.")
-        .confirm("Remove access");
+        .consequence("Takes effect immediately, including for existing tokens.")
+        .consequence("Published releases and objects remain.")
+        .confirm("Revoke role");
         let review = if is_viewer(cx, kind, who) {
             review.type_to_confirm(who)
         } else {
@@ -573,7 +581,7 @@ impl Action for RemoveAccess {
         _values: &Values,
         confirmed: &Confirmed,
     ) -> Result<Receipt, RpcError> {
-        apply_role(cx, confirmed, "Access removed").await
+        apply_role(cx, confirmed, "Role revoked").await
     }
 }
 

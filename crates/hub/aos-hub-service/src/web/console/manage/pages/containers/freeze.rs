@@ -44,27 +44,27 @@ async fn load(cx: &Cx) -> Result<Current, PageError> {
         obstacles: obstacles(&[
             (
                 left.repositories > 0,
-                "Delete the container repositories first. Turn off container access, then clean up everything.",
+                "Disable container access and run retiring cleanup to remove repositories.",
             ),
             (
                 left.catalog_objects > 0,
-                "Image files are still recorded. Clean up everything and wait for it to finish.",
+                "Run retiring cleanup and wait for completion.",
             ),
             (
                 left.staged_container_objects > 0,
-                "Discard the staged releases that hold container images.",
+                "Discard staged releases containing container images.",
             ),
             (
                 left.active_sessions > 0,
-                "Wait for open container uploads to finish or expire.",
+                "Wait for open uploads to finish or expire.",
             ),
             (
                 left.applying_gc_runs > 0 || left.pending_gc_actions > 0,
-                "Wait for the running cleanup to finish.",
+                "Wait for active cleanup to finish.",
             ),
             (
                 left.active_untracked_repairs > 0,
-                "Wait for stray files to be deleted.",
+                "Wait for stray file removals to finish.",
             ),
         ]),
         registry_version: registry.resource_version,
@@ -90,21 +90,18 @@ pub(super) async fn section(cx: &Cx) -> Result<Html, PageError> {
     let plan = cx.query.get("freeze");
     Ok(html! {
         details.technical open[frozen || !plan.is_empty()] {
-            summary { "Freeze uploads before deleting the registry" }
-            p {
-                "Once every image is gone, a freeze keeps new ones from arriving while the Hub proves that storage is empty. "
-                "Deleting the registry does this by itself, so freeze by hand only to check storage beforehand."
-            }
+            summary { "Upload freeze" }
+            p.dim { "Optional pre-deletion lock; registry deletion applies this automatically." }
             @if frozen {
-                (ui::note(Tone::Warn, "Uploads are frozen", html! {
-                    p { "Nobody can push or publish images to this registry." }
-                    (ui::button_secondary("Allow uploads again", &cx.action_href("container-unfreeze")))
+                (ui::note(Tone::Warn, "Uploads frozen", html! {
+                    p { "OCI pushes and publications are blocked." }
+                    (ui::button_secondary("Unfreeze", &cx.action_href("container-unfreeze")))
                 }))
             } @else {
                 (ui::button_secondary("Freeze uploads", &cx.action_href("container-freeze")))
             }
             @if !plan.is_empty() { (progress(cx, plan).await?) }
-            p { a href=(cx.page_href("danger")) { "See everything that has to happen before deletion" } }
+            p { a href=(cx.page_href("danger")) { "Deletion blockers" } }
         }
     })
 }
@@ -127,19 +124,13 @@ async fn progress(cx: &Cx, plan_id: &str) -> Result<Html, PageError> {
     let blockers = fence.blockers.clone().unwrap_or_default();
     let remaining = [
         ("Repositories", blockers.repositories),
-        ("Recorded image files", blockers.catalog_objects),
+        ("Catalog objects", blockers.catalog_objects),
         ("Open uploads", blockers.active_sessions),
-        ("Cleanup work", blockers.gc_work),
-        ("Files in storage", blockers.tracked_provider_objects),
-        (
-            "Stray files in storage",
-            blockers.untracked_provider_objects,
-        ),
-        (
-            "Storage locations to check again",
-            blockers.stale_or_missing_inventories,
-        ),
-        ("Image snapshots", blockers.snapshot_references),
+        ("Pending cleanup", blockers.gc_work),
+        ("Tracked objects", blockers.tracked_provider_objects),
+        ("Stray files", blockers.untracked_provider_objects),
+        ("Stale inventories", blockers.stale_or_missing_inventories),
+        ("Snapshot references", blockers.snapshot_references),
     ];
     let left: Vec<_> = remaining
         .iter()
@@ -148,16 +139,16 @@ async fn progress(cx: &Cx, plan_id: &str) -> Result<Html, PageError> {
         .collect();
     let body = html! {
         (ui::facts(&[
-            ("Freeze", html! {
+            ("Status", html! {
                 @match fence.fence_state.as_str() {
-                    "collecting" => { "In place" }
+                    "collecting" => { "Frozen" }
                     "aborted" => { "Lifted" }
                     _ => { (ui::status(&fence.fence_state)) }
                 }
             }),
-            ("Storage checked since", html! { @if fence.post_fence_inventory_ready { "Yes" } @else { "Not yet" } }),
+            ("Post-freeze inventory", html! { @if fence.post_fence_inventory_ready { "Ready" } @else { "Pending" } }),
         ]))
-        (ui::table("What's left", &["Left to remove", "Amount"], &left, html! { p { "Nothing is left to remove." } }))
+        (ui::table("Remaining blockers", &["Blocker", "Count"], &left, html! { p.dim { "None" } }))
         @if !fence.last_error.is_empty() { p { (sentence(&fence.last_error)) } }
     };
     Ok(ui::live(
@@ -219,17 +210,14 @@ impl Action for Freeze {
     }
 
     async fn form(&self, cx: &Cx, _values: &Values) -> Result<Form, PageError> {
-        Ok(Form::new(
-            "Freeze container uploads",
-            view_href(cx, "cleanup"),
-        ))
+        Ok(Form::new("Freeze uploads", view_href(cx, "cleanup")))
     }
 
     async fn plan(&self, cx: &Cx, _values: &Values, key: &str) -> Result<Review, ActionError> {
-        let summary = "stop all container uploads to this registry.";
+        let summary = "freeze container uploads.";
         let current = load(cx).await?;
         if current.freeze_version.is_some() {
-            return Ok(Review::direct(summary).blocker("Uploads are already frozen."));
+            return Ok(Review::direct(summary).blocker("Uploads already frozen."));
         }
         if !current.obstacles.is_empty() {
             return Ok(current
@@ -245,11 +233,9 @@ impl Action for Freeze {
         )
         .await?;
         let mut review = Review::planned(response, summary)?
-            .changes([Change::update("Container uploads", "Allowed", "Frozen")])
-            .consequence(
-                "Pushing and publishing images fails for everyone until you allow it again.",
-            )
-            .consequence("No images are deleted.")
+            .changes([Change::update("Uploads", "Allowed", "Frozen")])
+            .consequence("Blocks all OCI pushes and publications until unfrozen.")
+            .consequence("Existing images are not deleted.")
             .confirm("Freeze uploads");
         review.warnings.clear();
         Ok(review)
@@ -267,13 +253,12 @@ impl Action for Freeze {
                 // An image can arrive between the review and this step. The
                 // service then reports the failed database statement.
                 RpcError::FailedPrecondition(_) => RpcError::FailedPrecondition(
-                    "Something in this registry changed, or an image arrived in the meantime. Review it again."
-                        .into(),
+                    "Registry state changed or an image arrived during review. Retry.".into(),
                 ),
                 other => other,
             })?;
         Ok(Receipt::done(
-            "Uploads are frozen",
+            "Uploads frozen",
             with_query(
                 &cx.page_href("containers"),
                 &[("view", "cleanup"), ("freeze", &confirmed.plan_id)],
@@ -297,16 +282,13 @@ impl Action for Unfreeze {
     }
 
     async fn form(&self, cx: &Cx, _values: &Values) -> Result<Form, PageError> {
-        Ok(Form::new(
-            "Allow container uploads",
-            view_href(cx, "cleanup"),
-        ))
+        Ok(Form::new("Unfreeze uploads", view_href(cx, "cleanup")))
     }
 
     async fn plan(&self, cx: &Cx, _values: &Values, key: &str) -> Result<Review, ActionError> {
-        let summary = "allow container uploads to this registry again.";
+        let summary = "unfreeze container uploads.";
         let Some(version) = load(cx).await?.freeze_version else {
-            return Ok(Review::direct(summary).blocker("Uploads aren't frozen."));
+            return Ok(Review::direct(summary).blocker("Uploads are not frozen."));
         };
         let response = plan_change(
             cx,
@@ -316,10 +298,10 @@ impl Action for Unfreeze {
         )
         .await?;
         let mut review = Review::planned(response, summary)?
-            .changes([Change::update("Container uploads", "Frozen", "Allowed")])
-            .consequence("People can push and publish images right away.")
-            .consequence("If you delete the registry later, its storage has to be checked again.")
-            .confirm("Allow uploads");
+            .changes([Change::update("Uploads", "Frozen", "Allowed")])
+            .consequence("Re-enables OCI pushes and publications immediately.")
+            .consequence("Invalidates post-freeze storage emptiness proof.")
+            .confirm("Unfreeze");
         review.warnings.clear();
         Ok(review)
     }
@@ -331,9 +313,6 @@ impl Action for Unfreeze {
         confirmed: &Confirmed,
     ) -> Result<Receipt, RpcError> {
         apply_change(cx, confirmed).await?;
-        Ok(Receipt::done(
-            "Uploads are allowed again",
-            view_href(cx, "cleanup"),
-        ))
+        Ok(Receipt::done("Uploads unfrozen", view_href(cx, "cleanup")))
     }
 }

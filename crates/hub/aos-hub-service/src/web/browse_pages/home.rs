@@ -5,7 +5,7 @@ use aos_hub_model::clock::Instant;
 use maud::{Html, html};
 
 use super::LIST_PER_PAGE;
-use super::chrome::{crumb, document, pager_nav, query_string};
+use super::chrome::{document, pager_nav, query_string};
 use crate::web::console::manage::ui;
 use crate::web::console_render::{Pager, SessionIndicator, StateLine};
 use crate::web::host_delivery::{HostDelivery, HostRoutes};
@@ -35,11 +35,10 @@ pub fn instance_home(
     let pager = Pager::new(page_number, LIST_PER_PAGE, matches.len());
 
     let body = html! {
-        header.public-head {
+        header.page-head {
             h1 { "Registries" }
-            p.lede {
-                "A registry publishes signed AOS releases: packages, system images, and containers. "
-                "Open one to see what it offers and how to install from it."
+            @if session.email.is_some() {
+                div.page-actions { (ui::button("Create registry", "/-/orgs")) }
             }
         }
         @if rows.is_empty() {
@@ -77,13 +76,7 @@ pub fn instance_home(
         }
     };
 
-    document(
-        "Registries",
-        &[crumb("Registries")],
-        body,
-        &StateLine::timed(started),
-        session,
-    )
+    document("Registries", &[], body, &StateLine::timed(started), session)
 }
 
 /// Whether a registry's slug, name, or description contains `needle`.
@@ -99,8 +92,8 @@ fn mentions(registry: &RegistryRecord, status: Option<&IndexStatus>, needle: &st
 fn no_registries(session: &SessionIndicator) -> Html {
     if session.email.is_some() {
         return ui::empty(
-            "No registries yet",
-            Some(ui::button("Open your organizations", "/-/orgs")),
+            "No registries",
+            Some(ui::button("Create registry", "/-/orgs")),
         );
     }
     ui::empty(
@@ -143,22 +136,31 @@ fn registry_row(
         .map(|routes| routes.delivery(&registry.slug))
         .and_then(HostDelivery::badge_html);
 
+    let org_slug = registry.slug.split_once('/').map(|(org, _)| org);
+    let secondary_name = name
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .filter(|value| {
+            !value.eq_ignore_ascii_case(&registry.slug)
+                && org_slug.is_none_or(|org| !value.eq_ignore_ascii_case(org))
+        });
+
     html! {
         tr {
             td {
-                a.registry-name href=(format!("/{}/", registry.slug)) { (name.unwrap_or(&registry.slug)) }
+                a.registry-name href=(format!("/{}/", registry.slug)) { (registry.slug) }
                 @if registry.visibility != "public" { " " span.badge { (ui::humanize(&registry.visibility)) } }
                 // The badge is fixed markup chosen by delivery state.
                 @if let Some(badge) = delivery_badge { " " (Html::from_already_escaped(badge.to_string())) }
-                @if name.is_some() { div.subline { (registry.slug) } }
+                @if let Some(display_name) = secondary_name { div.subline { (display_name) } }
             }
             td { @match description {
                 Some(description) => (description),
-                None => span.dim { "No description" },
+                None => span.dim { "—" },
             } }
             td.nowrap { @match updated {
                 Some(updated) => (ui::time(updated)),
-                None => span.dim { "Nothing published yet" },
+                None => span.dim { "Unpublished" },
             } }
         }
     }
@@ -171,32 +173,74 @@ mod tests {
 
     #[tokio::test]
     async fn instance_home_lists_registry_identity_and_filters() {
-        let rows = vec![(
-            registry(),
-            Some(IndexStatus {
-                state: "<bad&state>".into(),
-                error: None,
-                last_indexed_commit: None,
-                name: Some("Demo".into()),
-                description: Some("Fixture registry".into()),
-                readme: None,
-                support: None,
-                indexed_at: None,
-                generation: 0,
-                content_digest: None,
-            }),
-        )];
+        let mut nested = registry();
+        nested.slug = "demo/cdn".into();
+        let mut titled = registry();
+        titled.slug = "demo/prod".into();
+        let rows = vec![
+            (
+                registry(),
+                Some(IndexStatus {
+                    state: "<bad&state>".into(),
+                    error: None,
+                    last_indexed_commit: None,
+                    name: Some("Demo".into()),
+                    description: Some("Fixture registry".into()),
+                    readme: None,
+                    support: None,
+                    indexed_at: None,
+                    generation: 0,
+                    content_digest: None,
+                }),
+            ),
+            (
+                nested,
+                Some(IndexStatus {
+                    state: "fresh".into(),
+                    error: None,
+                    last_indexed_commit: None,
+                    name: Some("demo".into()),
+                    description: None,
+                    readme: None,
+                    support: None,
+                    indexed_at: None,
+                    generation: 0,
+                    content_digest: None,
+                }),
+            ),
+            (
+                titled,
+                Some(IndexStatus {
+                    state: "fresh".into(),
+                    error: None,
+                    last_indexed_commit: None,
+                    name: Some("Production CDN".into()),
+                    description: None,
+                    readme: None,
+                    support: None,
+                    indexed_at: None,
+                    generation: 0,
+                    content_digest: None,
+                }),
+            ),
+        ];
         let html = instance_home(&rows, None, 1, Instant::now(), &anon(), None);
-        assert!(html.contains("href=\"/demo/\">Demo</a>"));
-        assert!(html.contains("<div class=\"subline\">demo</div>"));
+        assert!(html.contains("href=\"/demo/\">demo</a>"));
+        assert!(html.contains("href=\"/demo/cdn/\">demo/cdn</a>"));
+        assert!(html.contains("href=\"/demo/prod/\">demo/prod</a>"));
+        assert!(!html.contains("<div class=\"subline\">Demo</div>"));
+        assert!(!html.contains("<div class=\"subline\">demo</div>"));
+        assert!(html.contains("<div class=\"subline\">Production CDN</div>"));
         assert!(html.contains("<td>Fixture registry</td>"));
-        assert!(html.contains("Nothing published yet"));
+        assert!(html.contains("Unpublished"));
         assert!(!html.contains("<bad&state>"));
+        assert!(!html.contains("aria-label=\"Breadcrumb\""));
+        assert!(!html.contains("A registry publishes"));
 
         let html = instance_home(&rows, Some("fixture"), 1, Instant::now(), &anon(), None);
-        assert!(html.contains("1 of 1 registries match"));
+        assert!(html.contains("1 of 3 registries match"));
         let html = instance_home(&rows, Some("zzz"), 1, Instant::now(), &anon(), None);
-        assert!(html.contains("0 of 1 registries match"));
+        assert!(html.contains("0 of 3 registries match"));
         assert!(html.contains("No registries match."));
     }
 
@@ -205,9 +249,12 @@ mod tests {
         let anonymous = instance_home(&[], None, 1, Instant::now(), &anon(), None);
         assert!(anonymous.contains("No public registries"));
         assert!(anonymous.contains("href=\"/login\""));
+        assert!(!anonymous.contains("Create registry"));
 
         let member = SessionIndicator::signed_in("a@example.com");
         let signed_in = instance_home(&[], None, 1, Instant::now(), &member, None);
-        assert!(signed_in.contains("No registries yet"));
+        assert!(signed_in.contains("No registries"));
+        assert!(signed_in.contains("Create registry"));
+        assert!(signed_in.contains("href=\"/-/orgs\""));
     }
 }

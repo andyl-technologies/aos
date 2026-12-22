@@ -1,8 +1,4 @@
-//! Network policies: rules about which networks may reach an address.
-//!
-//! The service versions the rules. A version is written, confirmed by the
-//! network's controller, and only then takes effect, which lets operators
-//! change who can connect without an interruption.
+//! Network policies: list and detail views.
 
 mod cidr;
 pub(super) mod edit;
@@ -21,44 +17,32 @@ use crate::web::console::manage::cx::{Cx, PAGE_SIZE, collect};
 use crate::web::console::manage::problem::PageError;
 use crate::web::console::manage::ui::{self, Tone};
 
-/// Describes each kind: wire name, label, and when to use it.
+/// Network policy kinds: wire key, label, and concise scope note.
 pub(super) const KINDS: &[(&str, &str, &str)] = &[
-    (
-        "source_allowlist",
-        "Listed IP addresses",
-        "Only computers at addresses you list, such as an office or a build cluster.",
-    ),
-    (
-        "vpn",
-        "A VPN",
-        "Only devices connected to your company's VPN.",
-    ),
-    (
-        "vpc",
-        "A private cloud network",
-        "Only machines inside one network at your cloud provider, often called a VPC.",
-    ),
+    ("source_allowlist", "IP allowlist", "Explicit CIDR ranges."),
+    ("vpn", "VPN", "Devices connected to a VPN."),
+    ("vpc", "Private cloud (VPC)", "Cloud provider VPC or VNet."),
     (
         "tunnel",
-        "A private tunnel",
-        "Only traffic that arrives through a tunnel, such as Cloudflare Tunnel.",
+        "Private tunnel",
+        "Tunnel ingress (e.g. Cloudflare Tunnel).",
     ),
     (
         "trusted_ingress",
-        "A trusted proxy",
-        "Only traffic that your own load balancer or access proxy has already checked.",
+        "Trusted proxy",
+        "Load balancer or access proxy with verified ingress identity.",
     ),
 ];
 
-/// Returns the plain name of a policy kind.
+/// Returns the canonical label for a network policy kind.
 pub(super) fn kind_label(kind: &str) -> &'static str {
     KINDS
         .iter()
         .find(|(key, ..)| *key == kind)
-        .map_or("Anyone on the internet", |(_, label, _)| label)
+        .map_or("Public internet", |(_, label, _)| label)
 }
 
-/// Lists network policies, or shows one when the query names it.
+/// Lists network policies, or renders one policy when `id` is set.
 ///
 /// # Errors
 ///
@@ -76,7 +60,7 @@ pub(super) async fn page(cx: &Cx) -> Result<Page, PageError> {
             vec![
                 html! {
                     a href=(detail_href(cx, Kind::Policy, &policy.stable_id)) { (policy_name(policy)) }
-                    @if policy.kind == "public" { " " (ui::badge(Tone::Quiet, "Built in")) }
+                    @if policy.kind == "public" { " " (ui::badge(Tone::Quiet, "Built-in")) }
                     @else { (shared_badge(&estate, &policy.owner_scope_key)) }
                 },
                 html! { (kind_label(&policy.kind)) },
@@ -88,16 +72,13 @@ pub(super) async fn page(cx: &Cx) -> Result<Page, PageError> {
     let add = cx
         .allows("network_policy.manage")
         .then(|| ui::button("Add network policy", &cx.action_href("policy-create")));
-    // The built-in public policy is always there, so an otherwise empty list
-    // still needs to explain what more policies are for.
     let only_built_in = estate.policies.iter().all(|policy| policy.kind == "public");
-    let explanation = ui::empty("Everything is open to the internet", add.clone());
     Ok(Page::new(
         "Network policies",
         html! {
-            (ui::filterable("network policies", rows.len(), ui::table("Network policies", &["Name", "Who can connect", "In effect", "Used by"], &rows, html! {})))
+            (ui::filterable("network policies", rows.len(), ui::table("Network policies", &["Name", "Type", "Active revision", "Used by"], &rows, html! {})))
             (pager)
-            @if only_built_in { (explanation) }
+            @if only_built_in { (ui::empty("No custom network policies", add.clone())) }
         },
     )
     .action_if(!only_built_in, html! { @if let Some(add) = add { (add) } }))
@@ -105,13 +86,13 @@ pub(super) async fn page(cx: &Cx) -> Result<Page, PageError> {
 
 fn effective(policy: &pb::NetworkPolicy) -> Html {
     if policy.default_revision > 0 {
-        html! { (ui::badge(Tone::Good, "Yes")) small { "Version " (policy.default_revision) } }
+        html! { (ui::badge(Tone::Good, "Active")) small { "v" (policy.default_revision) } }
     } else {
-        html! { (ui::badge(Tone::Warn, "Not yet")) small { "No version is active" } }
+        html! { (ui::badge(Tone::Warn, "Inactive")) }
     }
 }
 
-/// Lists every version of a policy's rules, newest first.
+/// Lists all revisions of a network policy, newest first.
 ///
 /// # Errors
 ///
@@ -138,27 +119,20 @@ pub(super) async fn revisions(
     Ok(revisions)
 }
 
-/// Where a version is in its life.
+/// Lifecycle stage of a network policy revision.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum Stage {
-    /// Written, but the network hasn't been confirmed to match.
     Unconfirmed,
-    /// Confirmed and ready to take effect.
     Ready,
-    /// The network was checked and doesn't match.
     Mismatched,
-    /// Taking effect while traffic moves.
     Starting,
-    /// In effect.
     Active,
-    /// Being withdrawn.
     Stopping,
-    /// Withdrawn for good.
     Retired,
 }
 
 impl Stage {
-    /// Classifies a version from its lifecycle and what was observed.
+    /// Classifies a revision from its lifecycle and observation state.
     pub(super) fn of(revision: &pb::NetworkPolicyRevision) -> Self {
         let state = revision
             .lifecycle
@@ -181,13 +155,13 @@ impl Stage {
 
     fn badge(self) -> Html {
         match self {
-            Self::Unconfirmed => ui::badge(Tone::Busy, "Waiting for confirmation"),
-            Self::Ready => ui::badge(Tone::Good, "Ready to use"),
-            Self::Mismatched => ui::badge(Tone::Bad, "Network doesn't match"),
-            Self::Starting => ui::badge(Tone::Busy, "Taking effect"),
-            Self::Active => ui::badge(Tone::Good, "In effect"),
-            Self::Stopping => ui::badge(Tone::Busy, "Being withdrawn"),
-            Self::Retired => ui::badge(Tone::Quiet, "Withdrawn"),
+            Self::Unconfirmed => ui::badge(Tone::Busy, "Unverified"),
+            Self::Ready => ui::badge(Tone::Good, "Ready"),
+            Self::Mismatched => ui::badge(Tone::Bad, "Failed"),
+            Self::Starting => ui::badge(Tone::Busy, "Activating"),
+            Self::Active => ui::badge(Tone::Good, "Active"),
+            Self::Stopping => ui::badge(Tone::Busy, "Retiring"),
+            Self::Retired => ui::badge(Tone::Quiet, "Retired"),
         }
     }
 }
@@ -199,8 +173,6 @@ async fn detail(cx: &Cx, id: &str) -> Result<Page, PageError> {
     let owned = estate.owns(&policy.owner_scope_key);
     let manageable = owned && !built_in && cx.allows("network_policy.manage");
 
-    // A shared policy's history belongs to its owner, and the service hides
-    // it from everyone else.
     let revisions = match revisions(cx, id).await {
         Ok(revisions) => revisions,
         Err(RpcError::NotFound(_) | RpcError::PermissionDenied(_)) => Vec::new(),
@@ -228,7 +200,7 @@ async fn detail(cx: &Cx, id: &str) -> Result<Page, PageError> {
                 .map_or(0, |desired| desired.boundary_revision);
             vec![
                 html! { a href=(detail_href(cx, Kind::Endpoint, &endpoint.stable_id)) { (estate.endpoint_address(endpoint)) } },
-                html! { "Version " (version) },
+                html! { "v" (version) },
                 super::endpoints::health(endpoint),
             ]
         })
@@ -242,52 +214,52 @@ async fn detail(cx: &Cx, id: &str) -> Result<Page, PageError> {
         &policy.resource_version,
         (policy.created_at, policy.updated_at),
         vec![
-            ("Network identity", identity(policy)),
-            ("Fingerprint", ui::hash(&policy.identity_fingerprint)),
+            ("Identity", identity(policy)),
+            ("Identity digest", ui::hash(&policy.identity_fingerprint)),
         ],
     )
     .await?;
 
     let revise = manageable.then(|| {
         ui::button_secondary(
-            "Change rules",
+            "New revision",
             &cx.action_href_with("policy-revise", &[("id", id)]),
         )
     });
     let body = html! {
         @if built_in {
-            (ui::note(Tone::Quiet, "Built in", html! { p { "Every Hub has this policy. It can't be changed or deleted. Share it with an organization to let it serve downloads to everyone." } }))
+            (ui::note(Tone::Quiet, "Built-in", html! { p { "Immutable instance policy. Share with organizations to allow public endpoints." } }))
         } @else {
             (shared_note(&estate, &policy.owner_scope_key, Kind::Policy))
         }
         @if policy.default_revision == 0 {
-            (ui::note(Tone::Warn, "Not in effect yet", html! {
-                p { "New endpoints can't use this policy until one version is confirmed and put into effect. The system that runs the network reports to the Hub once the network matches." }
+            (ui::note(Tone::Warn, "No active revision", html! {
+                p { "Verify and activate a revision before attaching endpoints." }
             }))
         }
         (ui::section_with(
-            "Rules in effect",
+            "Active rules",
             html! { @if let Some(revise) = revise { (revise) } },
             html! {
                 @if let Some(current) = current { (rules(current)) }
-                @else { p.dim { "No version is in effect." } }
+                @else { p.dim { "None." } }
             },
         ))
         @if !built_in && !rows.is_empty() {
             (ui::live("policy-versions", moving, ui::section(
-                "Versions",
-                ui::table("Versions", &["Version", "Status", "Rules", "Actions"], &rows, html! {}),
+                "Revisions",
+                ui::table("Revisions", &["Revision", "Status", "Rules", ""], &rows, html! {}),
             )))
         }
         (ui::section(
             "Endpoints",
-            ui::table("Endpoints", &["Address", "Uses", "Status"], &endpoint_rows, html! { p.dim { "No endpoint uses this policy." } }),
+            ui::table("Endpoints", &["Endpoint", "Revision", "Status"], &endpoint_rows, html! { p.dim { "No endpoints." } }),
         ))
         (grants)
         (technical)
     };
     Ok(Page::new(policy_name(policy), body)
-        .lead(format!("{}.", kind_label(&policy.kind)))
+        .lead(kind_label(&policy.kind))
         .action_if(
             manageable,
             ui::button_danger(
@@ -309,30 +281,30 @@ fn version_row(
     let link = |key: &str, label: &str| {
         html! {
             a href=(cx.action_href_with(key, &[("id", &policy.stable_id), ("version", &number)])) {
-                (label) span.sr-only { " version " (number) }
+                (label)
             }
         }
     };
     vec![
         html! {
-            (revision.revision)
-            @if revision.revision == policy.default_revision { " " (ui::badge(Tone::Quiet, "Used for new endpoints")) }
+            "v" (revision.revision)
+            @if revision.revision == policy.default_revision { " " (ui::badge(Tone::Quiet, "Default")) }
             small { (ui::time(revision.created_at)) }
         },
         html! {
             (stage.badge())
             @if !observation.error.is_empty() { small { (observation.error) } }
-            @else if stage != Stage::Unconfirmed && observation.observed_at > 0 { small { "Checked " (ui::time(observation.observed_at)) } }
+            @else if stage != Stage::Unconfirmed && observation.observed_at > 0 { small { (ui::time(observation.observed_at)) } }
         },
         html! {
-            details { summary { "Show rules" } (rules(revision)) p.dim { "Fingerprint " (ui::hash(&revision.content_digest)) } }
+            details { summary { "Rules" } (rules(revision)) p.dim { (ui::hash(&revision.content_digest)) } }
         },
         html! {
             @if manageable {
                 @match stage {
-                    Stage::Ready => (link("policy-activate", "Put into effect")),
-                    Stage::Active => (link("policy-retire", "Withdraw")),
-                    Stage::Stopping => (link("policy-retire", "Finish withdrawing")),
+                    Stage::Ready => (link("policy-activate", "Activate")),
+                    Stage::Active => (link("policy-retire", "Retire")),
+                    Stage::Stopping => (link("policy-retire", "Finish retiring")),
                     _ => {}
                 }
             }
@@ -350,33 +322,33 @@ fn rules(revision: &pb::NetworkPolicyRevision) -> Html {
     ui::facts(&[
         (
             "Encryption",
-            html! { @if spec.protected_transport_required { "Required all the way" } @else { "Not required" } },
+            html! { @if spec.protected_transport_required { "Required" } @else { "Optional" } },
         ),
         (
-            "Allowed addresses",
+            "Allowed CIDRs",
             html! {
-                @if spec.source_allowlist_cidrs.is_empty() { "Any address in this network" }
+                @if spec.source_allowlist_cidrs.is_empty() { "Any in network" }
                 @else { ul { @for range in &spec.source_allowlist_cidrs { li { code { (range) } } } } }
             },
         ),
         (
-            "The proxy proves itself with",
+            "Ingress auth",
             match ingress {
                 Some(Configuration::Mtls(mtls)) => html! {
-                    "A client certificate"
-                    small { "Signed by " code { (mtls.ca_secret_ref) } }
-                    @for name in &mtls.client_sans { small { "Named " code { (name) } } }
+                    "mTLS"
+                    small { "CA: " code { (mtls.ca_secret_ref) } }
+                    @for name in &mtls.client_sans { small { "SAN: " code { (name) } } }
                 },
                 Some(Configuration::SignedAssertion(signed)) => html! {
-                    "A signed statement"
-                    small { "From " code { (signed.issuer) } " for " code { (signed.audience) } }
-                    small { "Checked with " code { (signed.verification_key_secret_ref) } }
+                    "Signed assertion"
+                    small { code { (signed.issuer) } " → " code { (signed.audience) } }
+                    small { "Key: " code { (signed.verification_key_secret_ref) } }
                 },
-                Some(Configuration::None(_)) | None => html! { "Nothing. No proxy is involved" },
+                Some(Configuration::None(_)) | None => html! { span.dim { "None" } },
             },
         ),
         (
-            "Checked from",
+            "Probe location",
             super::common::or_unset(&spec.probe_location_configuration_ref),
         ),
     ])
@@ -386,7 +358,7 @@ fn identity(policy: &pb::NetworkPolicy) -> Html {
     use pb::network_policy_identity::Identity;
 
     let resource = |provider: &str, account: &str, id: &str| {
-        html! { (provider) small { "Account " code { (account) } } small { code { (id) } } }
+        html! { (provider) small { code { (account) } } small { code { (id) } } }
     };
     match policy
         .identity
@@ -409,8 +381,8 @@ fn identity(policy: &pb::NetworkPolicy) -> Html {
             &found.listener_id,
         ),
         Some(Identity::SourceAllowlistId(id)) => html! { code { (id) } },
-        Some(Identity::Public(_)) => html! { "The internet" },
-        None => html! { span.dim { "Not available" } },
+        Some(Identity::Public(_)) => html! { "Public internet" },
+        None => html! { span.dim { "Unset" } },
     }
 }
 

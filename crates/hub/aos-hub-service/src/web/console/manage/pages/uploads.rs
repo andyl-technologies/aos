@@ -51,7 +51,7 @@ impl Uploader {
     }
 }
 
-/// What one upload panel is about.
+/// Configuration for one upload panel.
 struct Panel<'a> {
     /// `cache` or `registry`, which selects the script's workflow.
     kind: &'static str,
@@ -60,11 +60,9 @@ struct Panel<'a> {
     /// Name shown to people.
     name: &'a str,
     title: &'static str,
-    about: &'static str,
-    command_about: &'static str,
     command: String,
     app: Html,
-    /// Shown after the upload, to say what to do with the result.
+    /// Shown after upload completes.
     next: Html,
 }
 
@@ -82,13 +80,13 @@ pub(crate) async fn cache_objects(cx: &Cx) -> Result<Uploader, PageError> {
     let cache = cx.cache().await?;
     let connect_origins = cx.svc.cache_upload_origins(&cache.stable_id).await?;
 
-    // A cache without a public address can still be filled from here, so a
-    // missing one only changes the example command.
-    let address = cx
+    // A cache without a public URL can still be filled from here, so a missing
+    // one only changes the example command.
+    let url = cx
         .svc
         .cache_public_address(&cache.stable_id)
         .await?
-        .unwrap_or_else(|| "<cache address>".into());
+        .unwrap_or_else(|| "<cache-url>".into());
     let reload = cx.here_with(&[]);
 
     let panel = render(
@@ -97,16 +95,13 @@ pub(crate) async fn cache_objects(cx: &Cx) -> Result<Uploader, PageError> {
             kind: "cache",
             target: &cache.stable_id,
             name: &cache.name,
-            title: "Add files",
-            about: "Upload Nix packages you exported earlier. Each package is two files: an archive (.nar, .nar.zst or .nar.xz) and a .narinfo file that describes it.",
-            command_about: "This builds, compresses, signs and uploads a package together with everything it needs. Use it unless you already have exported files.",
-            command: format!("aos cache push --to {address} <store path or package>"),
+            title: "Upload objects",
+            command: format!("aos cache push --to {url} <store-path>"),
             app: cache_app(),
             next: html! {
-                p { "The list above is updated by a regular scan, so new packages can take up to 15 minutes to show. "
-                    "Nix can already download a package from this cache's address once both of its files are stored." }
+                p { "Index refreshes every 15 minutes; Nix can fetch immediately once .nar and .narinfo upload." }
                 div.form-actions {
-                    a.button href=(reload) { "Refresh the list" }
+                    a.button href=(reload) { "Refresh list" }
                 }
             },
         },
@@ -138,20 +133,18 @@ pub(crate) async fn registry_publication(cx: &Cx) -> Result<Uploader, PageError>
             kind: "registry",
             target: &registry.slug,
             name: &registry.slug,
-            title: "Publish from this browser",
-            about: "Upload a registry folder that you prepared with the apr tool. Visitors keep seeing the current version until every file is stored and you choose Publish.",
-            command_about: "Uploads and publishes the prepared folder in one step, which also suits CI.",
+            title: "Upload release",
             command: format!(
-                "aos hub registry publish upload {} --root <prepared folder> --hub {}",
+                "aos hub registry publish upload {} --root <dir> --hub {}",
                 registry.slug,
                 cx.deps.external_url.trim_end_matches('/')
             ),
             app: registry_app(&unfinished),
             next: html! {
-                p { "The Hub now reads the new version and updates the catalog. If something in it can't be read, the registry's overview says what." }
+                p { "Indexing new publication." }
                 div.form-actions {
-                    a.button href=(cx.route.base_path) { "Go to the registry" }
-                    a.button.secondary href=(cx.here_with(&[])) { "Show the updated history" }
+                    a.button href=(cx.route.base_path) { "View registry" }
+                    a.button.secondary href=(cx.here_with(&[])) { "Refresh history" }
                 }
             },
         },
@@ -199,12 +192,12 @@ fn render(cx: &Cx, panel: &Panel<'_>) -> Html {
             data-engine=(format!("/_assets/{}", assets::upload_engine_js_name()))
             data-module=(format!("/_assets/{}", assets::upload_engine_wasm_name())) {
             div.panel-head {
-                div { h2 { (panel.title) } p.panel-about { (panel.about) } }
+                h2 { (panel.title) }
             }
             @if available {
                 noscript {
-                    (ui::note(Tone::Warn, "Uploading here needs JavaScript", html! {
-                        p { "Turn it on for this site, or use the command below. It does the same." }
+                    (ui::note(Tone::Warn, "JavaScript required", html! {
+                        p { "Enable JavaScript for browser uploads, or use the CLI command below." }
                     }))
                 }
                 div data-upload-app hidden {
@@ -220,13 +213,12 @@ fn render(cx: &Cx, panel: &Panel<'_>) -> Html {
                 div data-upload-message hidden {}
                 script type="module" src=(format!("/_assets/upload.js?v={version}")) {}
             } @else {
-                (ui::note(Tone::Warn, "This Hub was built without browser uploads", html! {
-                    p { "Use the command below. It does the same." }
+                (ui::note(Tone::Warn, "Browser uploads disabled", html! {
+                    p { "Use the CLI command below." }
                 }))
             }
-            details.upload-cli data-upload-cli open[!available] {
-                summary { "Use the command line instead" }
-                p { (panel.command_about) }
+            details.upload-cli data-upload-cli open {
+                summary { "CLI command" }
                 (ui::copyable(&panel.command))
             }
         }
@@ -247,7 +239,7 @@ fn activity() -> Html {
     }
 }
 
-/// The question asked before something is thrown away.
+/// Confirmation dialog for discarding in-progress state.
 fn confirmation() -> Html {
     html! {
         dialog.upload-dialog data-part="confirm" aria-labelledby="upload-confirm-title" {
@@ -264,23 +256,23 @@ fn confirmation() -> Html {
 fn cache_app() -> Html {
     html! {
         div.upload-drop data-part="drop" {
-            p.upload-drop-title { "Drop files or a folder here" }
+            p.upload-drop-title { "Drop files or folder" }
             div.form-actions {
                 label.button {
                     "Choose files"
                     input.sr-only type="file" multiple accept=".nar,.zst,.xz,.narinfo" data-part="files";
                 }
                 label.button.secondary {
-                    "Choose a folder"
+                    "Choose folder"
                     input.sr-only type="file" webkitdirectory multiple data-part="folder";
                 }
             }
-            p.dim data-part="keeps" { "Files are checked before anything is sent." }
+            p.dim data-part="keeps" { "Matching .nar (.nar, .nar.zst, .nar.xz) and .narinfo files." }
         }
         div data-part="rejected" {}
         div.upload-saved data-part="saved" hidden {
-            h3 { "Unfinished uploads from this browser" }
-            p.dim { "Choose the same file again to continue where it stopped." }
+            h3 { "Resumable uploads" }
+            p.dim { "Re-select the same file to resume." }
             ul.upload-list data-part="saved-list" {}
         }
         (activity())
@@ -289,9 +281,9 @@ fn cache_app() -> Html {
         p.dim data-part="more" hidden {}
         div.form-actions data-part="controls" hidden {
             button.button type="button" data-do="start" { "Upload" }
-            button.button.secondary type="button" data-do="pause" hidden { "Pause all" }
-            button.button.secondary type="button" data-do="retry" hidden { "Retry failed files" }
-            button.button.quiet type="button" data-do="clear" { "Clear the list" }
+            button.button.secondary type="button" data-do="pause" hidden { "Pause" }
+            button.button.secondary type="button" data-do="retry" hidden { "Retry failed" }
+            button.button.quiet type="button" data-do="clear" { "Clear" }
         }
     }
 }
@@ -301,33 +293,31 @@ fn registry_app(unfinished: &[pb::RegistryPublication]) -> Html {
         @if !unfinished.is_empty() {
             div.upload-saved data-part="saved" {
                 h3 { "Unfinished publications" }
-                p.dim { "These were started but not published. Visitors don't see them." }
                 ul.upload-list {
                     @for publication in unfinished { (unfinished_row(publication)) }
                 }
             }
         }
         ol.upload-steps aria-label="Steps" {
-            li data-step="choose" aria-current="step" { "Choose the folder" }
+            li data-step="choose" aria-current="step" { "Select" }
             li data-step="review" { "Review" }
             li data-step="upload" { "Upload" }
             li data-step="publish" { "Publish" }
         }
         div data-part="choose" {
             div.upload-drop data-part="drop" {
-                p.upload-drop-title { "Drop the prepared folder here" }
+                p.upload-drop-title { "Drop prepared directory" }
                 div.form-actions {
                     label.button {
-                        "Choose a folder"
+                        "Choose folder"
                         input.sr-only type="file" webkitdirectory multiple data-part="folder";
                     }
                 }
-                p.dim { "The folder contains files named HEAD and info/refs. Checking it sends nothing." }
+                p.dim { "Directory prepared by apr (contains HEAD and info/refs)." }
             }
             details {
-                summary { "Use a publication description you already have" }
-                p.dim { "By default, the Hub's list of files is made from the folder. If a tool wrote a reviewed description (JSON), choose it before the folder, and exactly that list is published." }
-                label.field-label for="upload-description" { "Description file" }
+                summary { "Use manifest JSON" }
+                label.field-label for="upload-description" { "Manifest file" }
                 input #upload-description type="file" accept=".json,application/json" data-part="description";
                 p.dim data-part="description-status" aria-live="polite" {}
             }
@@ -341,10 +331,10 @@ fn registry_app(unfinished: &[pb::RegistryPublication]) -> Html {
                 dl.facts data-part="technical" {}
             }
         }
-        ul.upload-list data-part="list" aria-label="Files that need attention" {}
+        ul.upload-list data-part="list" aria-label="Files needing attention" {}
         p.dim data-part="more" hidden {}
         div.form-actions data-part="controls" hidden {
-            button.button type="button" data-do="start" { "Start upload" }
+            button.button type="button" data-do="start" { "Upload" }
             button.button type="button" data-do="publish" hidden { "Publish" }
             button.button.secondary type="button" data-do="pause" hidden { "Pause" }
             button.button.quiet type="button" data-do="cancel" { "Cancel" }
@@ -358,21 +348,21 @@ fn unfinished_row(publication: &pb::RegistryPublication) -> Html {
     html! {
         li.upload-item {
             div.upload-item-name {
-                strong { "Version " code { (short) } }
+                strong { "Commit " code { (short) } }
                 span.dim { "Started " (ui::time(publication.created_at)) }
             }
             (ui::badge(
                 if publishing { Tone::Warn } else { Tone::Quiet },
-                if publishing { "Publishing was interrupted" } else { "Upload not finished" },
+                if publishing { "Interrupted" } else { "Incomplete" },
             ))
             div.upload-item-actions {
                 button.button.secondary type="button" data-do="open"
                     data-id=(publication.publication_id)
-                    aria-label=(format!("Continue version {short}")) { "Continue" }
+                    aria-label=(format!("Resume {short}")) { "Resume" }
                 button.button.quiet type="button" data-do="discard"
                     data-id=(publication.publication_id)
                     data-state=(publication.state)
-                    aria-label=(format!("Cancel version {short}")) { "Cancel" }
+                    aria-label=(format!("Cancel {short}")) { "Cancel" }
             }
         }
     }
@@ -419,7 +409,7 @@ mod tests {
         };
         let markup = registry_app(&[publication]).into_string();
 
-        assert!(markup.contains("Publishing was interrupted"));
+        assert!(markup.contains("Interrupted"));
         assert!(markup.contains("data-do=\"open\" data-id=\"publication-1\""));
         assert!(markup.contains("data-do=\"discard\" data-id=\"publication-1\""));
         assert!(!markup.contains(">writing_pointers<"));

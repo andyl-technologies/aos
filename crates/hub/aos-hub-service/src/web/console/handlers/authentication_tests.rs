@@ -389,7 +389,7 @@ async fn invitations_are_only_described_to_the_invited_address() {
         .await
         .unwrap();
     let other = invitation_page(deps.clone(), headers.clone()).await;
-    assert!(other.contains("Use a different account"), "{other}");
+    assert!(other.contains("Switch account"), "{other}");
     assert!(!other.contains("someone@example.test"));
     assert!(!other.contains("Viewer"));
 
@@ -453,8 +453,8 @@ async fn device_review_leaves_out_what_the_approver_cannot_grant() {
     .await;
 
     let page = page_text(response).await;
-    assert!(page.contains("1 kind of access"), "{page}");
-    assert!(page.contains("1 more requested, but not given"), "{page}");
+    assert!(page.contains("1 permission"), "{page}");
+    assert!(page.contains("1 withheld"), "{page}");
     assert!(page.contains("value=\"approve\""), "{page}");
 }
 

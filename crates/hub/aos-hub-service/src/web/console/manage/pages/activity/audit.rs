@@ -39,78 +39,57 @@ const SUBJECTS: &[(&str, &str)] = &[
 
 /// Actions whose names don't explain themselves once separators are removed.
 const ACTIONS: &[(&str, &str)] = &[
-    ("membership.grant", "Gave a role"),
-    ("membership.revoke", "Removed a role"),
-    ("invitation.create", "Invited someone"),
-    ("invitation.accept", "Accepted an invitation"),
-    ("invitation.cancel", "Cancelled an invitation"),
-    ("idp.set", "Changed single sign-on"),
-    ("idp.remove", "Turned off single sign-on"),
-    ("domain.claim", "Added an email domain"),
-    ("domain.verify", "Verified an email domain"),
-    ("domain.release", "Removed an email domain"),
-    ("project.created", "Created a project"),
-    ("project.deleted", "Deleted a project"),
+    ("membership.grant", "Granted role"),
+    ("membership.revoke", "Revoked role"),
+    ("invitation.create", "Invited member"),
+    ("invitation.accept", "Accepted invitation"),
+    ("invitation.cancel", "Cancelled invitation"),
+    ("idp.set", "Configured SSO"),
+    ("idp.remove", "Disabled SSO"),
+    ("domain.claim", "Added email domain"),
+    ("domain.verify", "Verified email domain"),
+    ("domain.release", "Removed email domain"),
+    ("project.created", "Created project"),
+    ("project.deleted", "Deleted project"),
     (
         "registry.configuration.updated",
-        "Changed registry settings",
+        "Updated registry settings",
     ),
-    ("registry.deleted", "Deleted a registry"),
-    ("release.published", "Published a release"),
-    ("index.completed", "Updated the catalog"),
-    (
-        "index.external_commit",
-        "Found a publication made outside the Hub",
-    ),
-    ("webhook.created", "Added a webhook"),
-    ("webhook.deleted", "Deleted a webhook"),
-    ("topology.organization.create", "Created the organization"),
-    ("topology.organization.delete", "Deleted the organization"),
-    (
-        "topology.placement.promote",
-        "Changed where new content is written",
-    ),
-    (
-        "topology.write_authority.remove",
-        "Stopped accepting new content",
-    ),
+    ("registry.deleted", "Deleted registry"),
+    ("release.published", "Published release"),
+    ("index.completed", "Updated catalog"),
+    ("index.external_commit", "Indexed external commit"),
+    ("webhook.created", "Added webhook"),
+    ("webhook.deleted", "Deleted webhook"),
+    ("topology.organization.create", "Created organization"),
+    ("topology.organization.delete", "Deleted organization"),
+    ("topology.placement.promote", "Promoted primary replica"),
+    ("topology.write_authority.remove", "Disabled uploads"),
     (
         "topology.write_authority.reconcile",
-        "Finished changing where new content is written",
+        "Reconciled write authority",
     ),
     (
         "topology.storage_credential.validated",
-        "Confirmed storage credentials",
+        "Validated storage credentials",
     ),
     (
         "topology.storage_credential.rejected",
-        "Storage refused the Hub's credentials",
+        "Rejected storage credentials",
     ),
-    ("assessment.scan.request", "Started a security check"),
-    ("assessment.scan.retry", "Retried a security check"),
-    ("assessment.scan.cancel", "Cancelled a security check"),
-    ("assessment.schedule.upsert", "Scheduled security checks"),
-    (
-        "assessment.schedule.delete",
-        "Stopped scheduled security checks",
-    ),
-    (
-        "assessment.alert.acknowledge",
-        "Acknowledged a security alert",
-    ),
-    (
-        "assessment.disposition.create",
-        "Recorded a decision on a security finding",
-    ),
-    (
-        "assessment.disposition.revoke",
-        "Withdrew a decision on a security finding",
-    ),
-    ("instance.settings", "Changed Hub settings"),
-    ("container.namespace", "Changed the container address"),
+    ("assessment.scan.request", "Started security scan"),
+    ("assessment.scan.retry", "Retried security scan"),
+    ("assessment.scan.cancel", "Cancelled security scan"),
+    ("assessment.schedule.upsert", "Updated scan schedule"),
+    ("assessment.schedule.delete", "Deleted scan schedule"),
+    ("assessment.alert.acknowledge", "Acknowledged alert"),
+    ("assessment.disposition.create", "Recorded disposition"),
+    ("assessment.disposition.revoke", "Revoked disposition"),
+    ("instance.settings", "Updated instance settings"),
+    ("container.namespace", "Updated container route"),
     (
         "oidc.role_mapping.skipped_last_owner",
-        "Kept the last owner despite their sign-in groups",
+        "Preserved last owner during SSO role sync",
     ),
 ];
 
@@ -165,7 +144,7 @@ impl Filter {
     ///
     /// Returns what to correct when a date cannot be used.
     fn range(&self) -> Result<(i64, i64), &'static str> {
-        const FORMAT: &str = "Enter dates as year-month-day, like 2026-03-31.";
+        const FORMAT: &str = "Use YYYY-MM-DD dates (e.g. 2026-03-31).";
         let parse = |text: &str| match text {
             "" => Ok(None),
             text => parse_date(text).map(Some).ok_or(FORMAT),
@@ -174,7 +153,7 @@ impl Filter {
         if let (Some(from), Some(to)) = (from, to)
             && from > to
         {
-            return Err("The first day is after the last one. Swap them.");
+            return Err("Start date is after end date.");
         }
         Ok((from.unwrap_or(0), to.map_or(0, |day| day + DAY)))
     }
@@ -184,12 +163,12 @@ impl Filter {
             self.subject.is_empty() || SUBJECTS.iter().any(|(value, _)| *value == self.subject);
         html! {
             form.toolbar method="get" action=(cx.here_with(&[])) {
-                label { "Who"
-                    input.input type="search" name="person" value=(self.person) placeholder="Complete email address" maxlength="200";
+                label { "Actor"
+                    input.input type="search" name="person" value=(self.person) placeholder="Email address" maxlength="200";
                 }
-                label { "What"
+                label { "Category"
                     select.input name="subject" {
-                        option value="" selected[self.subject.is_empty()] { "Everything" }
+                        option value="" selected[self.subject.is_empty()] { "All" }
                         @for (value, label) in SUBJECTS {
                             option value=(value) selected[*value == self.subject] { (label) }
                         }
@@ -198,8 +177,8 @@ impl Filter {
                         @if !known { option value=(self.subject) selected { (describe(&self.subject)) } }
                     }
                 }
-                label { "First day (UTC)" input.input type="date" name="from" value=(self.from); }
-                label { "Last day (UTC)" input.input type="date" name="to" value=(self.to); }
+                label { "From (UTC)" input.input type="date" name="from" value=(self.from); }
+                label { "To (UTC)" input.input type="date" name="to" value=(self.to); }
                 button.button.secondary type="submit" { "Filter" }
                 @if !self.parameters().is_empty() { a.button.quiet href=(cx.here_with(&[])) { "Clear" } }
             }
@@ -237,13 +216,16 @@ fn parse_date(text: &str) -> Option<i64> {
 /// Renders the log, newest first.
 pub(super) async fn page(cx: &Cx) -> Result<Page, PageError> {
     let filter = Filter::read(&cx.query);
-    let page = |body: Html| Page::new("Audit log", body);
+    let page = |body: Html| {
+        Page::new("Audit log", body)
+            .lead("Immutable log. Does not yet log tokens, signing keys, or storage credentials.")
+    };
     let (since, before) = match filter.range() {
         Ok(range) => range,
         Err(problem) => {
             return Ok(page(html! {
                 (filter.render(cx))
-                (ui::note(Tone::Bad, "Check the dates", html! { p { (problem) } }))
+                (ui::note(Tone::Bad, "Invalid date range", html! { p { (problem) } }))
             }));
         }
     };
@@ -294,7 +276,7 @@ pub(super) async fn page(cx: &Cx) -> Result<Page, PageError> {
         .map(|entry| row(cx, places.as_ref(), &emails, entry))
         .collect();
     let empty = if filter.parameters().is_empty() {
-        ui::empty("Nothing has happened yet", None)
+        ui::empty("No audit entries", None)
     } else {
         ui::empty(
             "No matching entries",
@@ -311,7 +293,7 @@ pub(super) async fn page(cx: &Cx) -> Result<Page, PageError> {
 
     Ok(page(html! {
         (filter.render(cx))
-        (ui::table("Audit log", &["What happened", "Who", "Where", "When"], &rows, empty))
+        (ui::table("Audit log", &["Action", "Actor", "Scope", "Time"], &rows, empty))
         (ui::pager(first.as_deref(), next.as_deref()))
     }))
 }
@@ -346,7 +328,7 @@ fn row(
     entry: &pb::AuditEntry,
 ) -> Vec<Html> {
     let person = |name: &str| {
-        html! { a href=(cx.here_with(&[("person", name)])) { (name) span.sr-only { ": show only their changes" } } }
+        html! { a href=(cx.here_with(&[("person", name)])) title="Filter by actor" { (name) } }
     };
     let actor = Actor::parse(&entry.actor_label);
     vec![
@@ -357,7 +339,7 @@ fn row(
         },
         html! {
             @match actor {
-                Actor::Hub => { "The Hub itself" }
+                Actor::Hub => { "Hub" }
                 Actor::Key(name) => { (name) small { "Signing key" } }
                 Actor::Session(account) => {
                     @if let Some(email) = emails.get(&account) { (person(email)) }
@@ -371,8 +353,8 @@ fn row(
                 Some((places, Some(place))) if place.key == places.organization_key() => { "Organization" }
                 Some((_, Some(place))) => { (place.name) small { (place.kind) } }
                 // Its name is gone with it, but the details still identify it.
-                Some((_, None)) => { span.dim { "Since removed" } }
-                None => { span.dim { "Here" } }
+                Some((_, None)) => { span.dim { "Removed" } }
+                None => { span.dim { "Current" } }
             }
         },
         html! { (ui::time(entry.created_at)) small { (ui::utc(entry.created_at)) } },
@@ -425,22 +407,27 @@ impl<'a> Actor<'a> {
 
 /// Folds away the recorded facts, which matter mostly to investigators.
 fn details(entry: &pb::AuditEntry) -> Html {
+    // Omit detail fields that duplicate `entry.scope` (e.g. `Registry id` == `Scope`).
+    let fields: Vec<_> = recorded(&entry.detail)
+        .into_iter()
+        .filter(|(_, value)| value != &entry.scope)
+        .collect();
     html! {
         details.technical {
             summary { "Details" }
             dl.facts {
                 div { dt { "Action" } dd { code { (entry.action) } } }
-                @for (name, value) in recorded(&entry.detail) {
+                @for (name, value) in &fields {
                     div { dt { (name) } dd { (value) } }
                 }
                 @if !entry.change_id.is_empty() {
                     div { dt { "Change ID" } dd { code { (entry.change_id) } } }
                 }
                 @if !entry.result_commit.is_empty() {
-                    div { dt { "Resulting commit" } dd { (ui::hash(&entry.result_commit)) } }
+                    div { dt { "Commit" } dd { (ui::hash(&entry.result_commit)) } }
                 }
                 @if !entry.result_tag.is_empty() {
-                    div { dt { "Resulting tag" } dd { (ui::hash(&entry.result_tag)) } }
+                    div { dt { "Tag" } dd { (ui::hash(&entry.result_tag)) } }
                 }
                 div { dt { "Scope" } dd { code { (entry.scope) } } }
             }
@@ -526,8 +513,22 @@ mod tests {
 
     #[test]
     fn unknown_actions_still_read_as_words() {
-        assert_eq!(describe("membership.grant"), "Gave a role");
+        assert_eq!(describe("membership.grant"), "Granted role");
         assert_eq!(describe("topology.route.reconciled"), "Route reconciled");
+    }
+
+    #[test]
+    fn details_deduplicate_scope_matching_fields() {
+        let entry = pb::AuditEntry {
+            action: "registry.configuration.updated".into(),
+            scope: "registry:abc123".into(),
+            detail: r#"{"registryId":"registry:abc123","visibility":"public"}"#.into(),
+            ..Default::default()
+        };
+        let html = details(&entry).into_string();
+        assert!(!html.contains("Registry id"), "{html}");
+        assert!(html.contains("Visibility"), "{html}");
+        assert_eq!(html.matches("registry:abc123").count(), 1, "{html}");
     }
 
     #[test]

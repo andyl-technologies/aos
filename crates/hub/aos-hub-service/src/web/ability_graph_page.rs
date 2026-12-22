@@ -80,7 +80,7 @@ pub fn page(
             }
         }
         details {
-            summary { "Where this comes from" }
+            summary { "Source" }
             (ui::facts(&[
                 ("Commit", hash(&graph.registry_commit)),
                 ("Reference graph digest", hash(digest)),
@@ -115,7 +115,7 @@ fn rendered(reference: &RuntimeDocument) -> Html {
     Html::from_already_escaped(reference.render_html())
 }
 
-/// Wraps `content` in the heading, explanation, and release selector.
+/// Wraps `content` in the heading and release selector.
 fn frame(
     registry: &RegistryRecord,
     status: Option<&IndexStatus>,
@@ -128,12 +128,6 @@ fn frame(
     let body = html! {
         (context.bar(slug, "abilities", &format!("/{slug}/-/abilities"), &[]))
         h1 { "Native ability declarations" }
-        p.lede {
-            "An ability is an operation one package offers and others rely on, such as creating a user or starting a service."
-        }
-        p.dim {
-            "These are the signed declarations in the release. They say what packages are designed to do, not what is running on any machine."
-        }
         (content)
     };
     document(

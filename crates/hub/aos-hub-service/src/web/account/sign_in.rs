@@ -46,13 +46,13 @@ pub(crate) fn page(options: &SignIn<'_>, started: Instant) -> String {
 
         @if password_first { (password_form(options)) } @else { (email_link_form(options)) }
 
-        section.alternatives aria-label="Other ways to sign in" {
+        section.alternatives aria-label="Other sign-in methods" {
             p.divider { span { "or" } }
-            (sign_in_button("Sign in with a passkey", options.next))
+            (sign_in_button("Use passkey", options.next))
             @if options.password && options.email_link {
                 a.button.secondary
                     href=(with_query("/login", &[("email", options.email), ("next", options.next)])) {
-                    "Use a password"
+                    "Use password"
                 }
             }
             @if options.sso { (organization_form(options.next)) }
@@ -66,12 +66,11 @@ fn already_signed_in(options: &SignIn<'_>) -> Html {
     html! {
         @if let Some(email) = &options.session.email {
             div.notice {
-                strong.notice-title { "You're already signed in as " (email) }
+                strong.notice-title { "Signed in as " (email) }
                 p {
-                    a href=(options.next.unwrap_or("/")) { "Continue as " (email) }
-                    ", sign in again below, or "
-                    a href=(with_query("/logout", &[("next", options.next)])) { "sign out" }
-                    " to use another account."
+                    a href=(options.next.unwrap_or("/")) { "Continue" }
+                    " · "
+                    a href=(with_query("/logout", &[("next", options.next)])) { "Sign out" }
                 }
             }
         }
@@ -81,7 +80,7 @@ fn already_signed_in(options: &SignIn<'_>) -> Html {
 fn destination(next: Option<&str>) -> Html {
     html! {
         @if let Some(place) = next.and_then(describe) {
-            p.lead { "After you sign in, you'll go to " strong { (place) } "." }
+            p.lead { "Continue to " strong { (place) } }
         }
     }
 }
@@ -111,13 +110,10 @@ fn password_form(options: &SignIn<'_>) -> Html {
                 // Skipping validation lets the shared form be sent without a
                 // password; the server checks the address either way.
                 button.secondary type="submit" formaction="/login" formnovalidate {
-                    "Email me a sign-in link"
+                    "Send email link"
                 }
             }
-            p.hint {
-                "No password, or forgot it? Enter your email and choose the link. "
-                "It works once and expires in 15 minutes."
-            }
+            p.hint { "Email link is single-use and expires in 15 minutes." }
         }
     }
 }
@@ -128,8 +124,8 @@ fn email_link_form(options: &SignIn<'_>) -> Html {
             (next_field(options.next))
             @if options.email_link { (hidden("mode", "magic")) }
             (email_input(options))
-            div.actions { button.primary type="submit" { "Email me a sign-in link" } }
-            p.hint { "The link works once and expires in 15 minutes." }
+            div.actions { button.primary type="submit" { "Send email link" } }
+            p.hint { "Single-use link. Expires in 15 minutes." }
         }
     }
 }
@@ -137,18 +133,15 @@ fn email_link_form(options: &SignIn<'_>) -> Html {
 fn organization_form(next: Option<&str>) -> Html {
     html! {
         details.disclosure {
-            summary { "Sign in through your organization" }
+            summary { "Organization SSO" }
             form method="post" action="/auth/sso" {
                 (next_field(next))
                 label.field-row {
-                    span.label { "Organization name" }
+                    span.label { "Organization slug" }
                     input type="text" name="org" required autocomplete="organization"
-                        autocapitalize="none" spellcheck="false" aria-describedby="sso-hint";
+                        autocapitalize="none" spellcheck="false" placeholder="acme" aria-describedby="sso-hint";
                 }
-                p.hint id="sso-hint" {
-                    "The short name in the organization's address, such as "
-                    code { "acme" } " in " code { "/-/org/acme" } "."
-                }
+                p.hint id="sso-hint" { "Slug from " code { "/-/org/<slug>" } "." }
                 div.actions { button.secondary type="submit" { "Continue" } }
             }
         }
@@ -158,11 +151,8 @@ fn organization_form(next: Option<&str>) -> Html {
 fn first_time(invite_only: bool) -> Html {
     html! {
         p.hint.first-time {
-            strong { "New here? " }
-            "Ask for a sign-in link. Opening it creates your account. "
-            @if invite_only {
-                "Organizations on this Hub are by invitation, so ask an administrator to invite you."
-            }
+            "First sign-in link creates an account."
+            @if invite_only { " Organizations require an invitation." }
         }
     }
 }
@@ -187,29 +177,22 @@ pub(crate) fn link_sent(
         ],
     );
     let body = html! {
-        h1 { "Check your email" }
-        p.lead { "If " strong { (email) } " can receive mail, a sign-in link is on its way." }
-        ol.steps {
-            li { "Open the message on the device you want to sign in on." }
-            li { "Follow the link and choose " strong { "Continue signing in" } "." }
-        }
-        p.hint { "The link works once and expires in 15 minutes." }
+        h1 { "Check email" }
+        p.lead { "If " strong { (email) } " can receive mail, a sign-in link was sent." }
+        p.hint { "Single-use link. Expires in 15 minutes." }
         @if let Some(link) = dev_link {
             div.notice.notice-warn {
                 strong.notice-title { "Development mode" }
-                p { "No email was sent. " a href=(link) { "Open the sign-in link" } }
+                p { "No email sent. " a href=(link) { "Open sign-in link" } }
             }
         }
-        section.alternatives {
-            h2 { "No message after a few minutes?" }
-            p {
-                "Check your spam folder and the spelling of the address, then "
-                a href=(again) { "try again" }
-                ". If nothing arrives, ask the people who run this Hub whether it can send mail."
-            }
+        p.hint {
+            "Not received? Check spam or "
+            a href=(again) { "send another link" }
+            "."
         }
     };
-    document("Check your email", Width::Focused, session, started, body)
+    document("Check email", Width::Focused, session, started, body)
 }
 
 /// Renders the choice between an organization's own sign-in and an email link.
@@ -233,16 +216,13 @@ pub(crate) fn organization_offer(
     );
     let body = html! {
         h1 { "Sign in with " (org_slug) }
-        p.lead {
-            strong { (email) } " can sign in through " (org_slug)
-            "'s own sign-in page, with the account you use for work."
-        }
+        p.lead { strong { (email) } " can use SSO for " (org_slug) "." }
         form method="post" action="/auth/sso" {
             (hidden("org", org_slug))
             (next_field(next))
             div.actions {
                 button.primary type="submit" { "Continue to " (org_slug) }
-                (ui::button_secondary("Use an email link instead", &email_link))
+                (ui::button_secondary("Use email link", &email_link))
             }
         }
     };
@@ -291,7 +271,7 @@ mod tests {
         );
 
         assert!(!html.contains("action=\"/login/password\""));
-        assert!(!html.contains("Use a password"));
+        assert!(!html.contains("Use password"));
         assert!(html.contains("name=\"mode\" value=\"magic\""));
         assert!(html.contains("value=\"user@acme.example\""));
     }

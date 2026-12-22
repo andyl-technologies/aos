@@ -18,30 +18,25 @@ use crate::web::console::manage::cx::{Cx, PAGE_SIZE, collect};
 use crate::web::console::manage::pages::Page;
 use crate::web::console::manage::problem::PageError;
 use crate::web::console::manage::ui::{self, Tone};
-use crate::web::console::manage::viz::{self, Stop};
 
 /// Lists every instance container route.
 pub(super) async fn page(cx: &Cx) -> Result<Page, PageError> {
     let routes = all(cx).await?;
-    let create = ui::button("Add a route", &cx.action_href("container-route-create"));
-    let convert = ui::button_secondary(
-        "Convert a registry's route",
-        &cx.action_href("container-route-convert"),
-    );
+    let create = ui::button("Add route", &cx.action_href("container-route-create"));
+    let convert = ui::button_secondary("Convert route", &cx.action_href("container-route-convert"));
 
     let body = html! {
         @if routes.is_empty() {
             (ui::empty(
-                "No shared container address yet",
+                "No container routes",
                 Some(html! { (create) " " (convert) }),
             ))
         }
         @for route in &routes { (route_card(cx, route)) }
-        (ui::section("How image names work", html! {
-            p { "People put the registry's name between the hostname and the image name:" }
-            (ui::copyable(&format!("docker pull {}/ORGANIZATION/REGISTRY/IMAGE:TAG", routes.first().map_or("images.example.com", host))))
-            p { "A registry answers here only after its owner turns on container images for it, on that registry's Containers page. Its visibility still decides who can pull." }
-        }))
+        (ui::section("Pull format", ui::copyable(&format!(
+            "docker pull {}/<org>/<registry>/<image>:<tag>",
+            routes.first().map_or("images.example.com", host)
+        ))))
     };
     let page = Page::new("Container routes", body);
     Ok(if routes.is_empty() {
@@ -56,40 +51,34 @@ fn route_card(cx: &Cx, route: &pb::InstanceOciRoute) -> Html {
     let subject = [("id", route.stable_id.as_str())];
     let (tone, state, about) = readiness(route);
     let default = if spec.default_registry.is_empty() {
-        "Refused"
+        "Rejected"
     } else {
         &spec.default_registry
     };
     ui::section_with(
         host(route),
         html! {
-            (ui::button_secondary("Change", &cx.action_href_with("container-route-edit", &subject)))
+            (ui::button_secondary("Edit", &cx.action_href_with("container-route-edit", &subject)))
             " "
-            (ui::button_secondary(if spec.enabled { "Turn off" } else { "Turn on" }, &cx.action_href_with("container-route-switch", &subject)))
+            (ui::button_secondary(if spec.enabled { "Disable" } else { "Enable" }, &cx.action_href_with("container-route-switch", &subject)))
             @if !spec.enabled {
                 " " (ui::button_danger("Delete", &cx.action_href_with("container-route-delete", &subject)))
             }
         },
         html! {
-            (viz::path("How an image is found", &[
-                Stop::new("Address", host(route), if spec.enabled { tone } else { Tone::Quiet }),
-                Stop::new("Registry", "Chosen by name", Tone::Good),
-                Stop::new("Image", "Tag or digest", Tone::Good),
-            ]))
             (ui::facts(&[
-                ("Status", html! { (ui::badge(tone, state)) " " span.dim { (about) } }),
-                ("Who can connect", html! { (access_label(spec.access_policy.as_ref())) }),
-                ("Names without a registry", html! { (default) }),
+                ("Status", html! { (ui::badge(tone, state)) @if !about.is_empty() { " " span.dim { (about) } } }),
+                ("Access", html! { (access_label(spec.access_policy.as_ref())) }),
+                ("Default registry", html! { (default) }),
             ]))
-            @if let Some(policy) = hub_auth(spec.access_policy.as_ref()) { (restrictions(policy)) }
             details.technical {
                 summary { "Technical details" }
                 (ui::facts(&[
                     ("Route", html! { code { (route.stable_id) } }),
-                    ("Address", html! { code { (route.canonical_rendered_url) } }),
-                    ("Endpoint", html! { code { (spec.endpoint_id) } ", version " (spec.endpoint_generation) }),
-                    ("Record version", html! { (route.resource_version) }),
-                    ("Last changed", ui::time(route.updated_at)),
+                    ("URL", html! { code { (route.canonical_rendered_url) } }),
+                    ("Endpoint", html! { code { (spec.endpoint_id) } ", generation " (spec.endpoint_generation) }),
+                    ("Version", html! { (route.resource_version) }),
+                    ("Updated", ui::time(route.updated_at)),
                 ]))
             }
         },
@@ -98,37 +87,12 @@ fn route_card(cx: &Cx, route: &pb::InstanceOciRoute) -> Html {
 
 fn readiness(route: &pb::InstanceOciRoute) -> (Tone, &'static str, &'static str) {
     if !is_enabled(route) {
-        (Tone::Quiet, "Off", "Container tools can't connect.")
+        (Tone::Quiet, "Disabled", "")
     } else if route.ready {
         (Tone::Good, "Ready", "")
     } else {
-        (
-            Tone::Warn,
-            "Not ready",
-            "The endpoint hasn't passed its latest check. This usually clears within a few minutes.",
-        )
+        (Tone::Warn, "Unready", "Endpoint health check pending.")
     }
-}
-
-fn restrictions(policy: &pb::HubAuthPolicy) -> Html {
-    let list = |values: &[String]| {
-        if values.is_empty() {
-            "Any".to_string()
-        } else {
-            values.join(", ")
-        }
-    };
-    ui::facts(&[
-        ("Listed accounts", html! { (list(&policy.principals)) }),
-        (
-            "Listed client types",
-            html! { (list(&policy.client_classes)) },
-        ),
-        (
-            "Details without signing in",
-            html! { @if policy.allow_anonymous_metadata { "Allowed" } @else { "Not allowed" } },
-        ),
-    ])
 }
 
 /// Returns whether the route is turned on.
@@ -156,9 +120,9 @@ pub(super) fn hub_auth(policy: Option<&pb::DeliveryAccessPolicy>) -> Option<&pb:
 /// Describes who may connect.
 pub(super) fn access_label(policy: Option<&pb::DeliveryAccessPolicy>) -> &'static str {
     if hub_auth(policy).is_some() {
-        "People and tokens signed in to this Hub"
+        "Authenticated only"
     } else {
-        "Anyone, for registries that are public"
+        "Per-registry visibility"
     }
 }
 
@@ -321,6 +285,6 @@ mod tests {
             ready: true,
             ..Default::default()
         };
-        assert_eq!(readiness(&route).1, "Off");
+        assert_eq!(readiness(&route).1, "Disabled");
     }
 }

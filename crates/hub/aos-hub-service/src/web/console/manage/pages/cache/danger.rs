@@ -1,4 +1,4 @@
-//! Deleting a cache, and what has to be cleared first.
+//! Deleting a cache, and unresolved blockers preventing deletion.
 
 use aos_hub_api as pb;
 use maud::{Html, html};
@@ -14,30 +14,28 @@ use crate::web::console::manage::form::{Field, Form};
 use crate::web::console::manage::problem::{ActionError, PageError};
 use crate::web::console::manage::ui;
 use crate::web::console::manage::values::Values;
-use crate::web::console::manage::viz::{self, Task};
 
-/// Renders what stands between the cache and its deletion.
+/// Renders unresolved blockers and the delete action.
 pub(super) async fn page(cx: &Cx) -> Result<Page, PageError> {
     let cache = cx.cache().await?;
     let dependencies = Dependencies::load(cx, &cache).await?;
-    let ready = dependencies.are_cleared();
+    let rows = dependencies.blocker_rows(cx);
 
     let body = html! {
-        (ui::section("Delete this cache", html! {
-            p { "Machines that use " strong { (cache.slug) } " will build from source or fail. "
-                "Deleting doesn't erase files from your storage provider; clean those up there." }
-            (dependencies.render(cx))
-            @if ready {
-                @if cx.allows("iam.admin") { (ui::button_danger("Delete cache", &cx.action_href("cache-delete"))) }
-            } @else {
-                p.dim { "The delete button appears here once every step is done." }
+        (ui::section("Delete cache", html! {
+            p { "Clients will fall back to source builds or fail. Files in your storage provider are not deleted." }
+            @if !rows.is_empty() {
+                h3 { "Blockers" }
+                (ui::table("Deletion blockers", &["Resource", "Remaining", ""], &rows, html! {}))
+            } @else if cx.allows("iam.admin") {
+                (ui::button_danger("Delete cache", &cx.action_href("cache-delete")))
             }
         }))
     };
     Ok(Page::new("Danger zone", body))
 }
 
-/// Everything that the service requires to be gone before deletion.
+/// Prerequisites the service requires to be cleared before deletion.
 struct Dependencies {
     placements: u64,
     routes: Option<usize>,
@@ -63,6 +61,7 @@ impl Dependencies {
         })
     }
 
+    #[cfg(test)]
     fn are_cleared(&self) -> bool {
         self.blockers().is_empty()
     }
@@ -71,76 +70,75 @@ impl Dependencies {
         let mut blockers = Vec::new();
         if let Some(routes) = self.routes.filter(|routes| *routes > 0) {
             blockers.push(format!(
-                "Remove {} from the delivery page.",
+                "Remove {} on Delivery.",
                 count(routes as u64, "route")
             ));
         }
         if !self.copying.is_empty() {
-            blockers.push(format!("Stop copying from {}.", self.copying.join(", ")));
+            blockers.push(format!("Stop replication for {}.", self.copying.join(", ")));
         }
         if !self.keeping.is_empty() {
             blockers.push(format!(
-                "Remove the keep rules for {}.",
+                "Remove retention rules for {}.",
                 self.keeping.join(", ")
             ));
         }
         if self.placements > 0 {
             blockers.push(format!(
-                "Remove {} from the storage page.",
-                count(self.placements, "storage location")
+                "Remove {} on Storage.",
+                count(self.placements, "replica")
             ));
         }
         blockers
     }
 
-    fn render(&self, cx: &Cx) -> Html {
-        let task = |title: &str, about: String, done: bool, page: &str| Task {
-            title: title.into(),
-            about,
-            done,
-            action: (!done).then(|| ("Open".to_string(), cx.page_href(page))),
-        };
-        let names = |list: &[String], none: &str| {
-            if list.is_empty() {
-                none.to_string()
-            } else {
-                list.join(", ")
-            }
-        };
-        let routes = self.routes.map_or_else(
-            || {
-                "You can't see this cache's routes. Ask someone who manages delivery to check."
-                    .into()
-            },
-            |routes| count(routes as u64, "route"),
-        );
+    fn blocker_rows(&self, cx: &Cx) -> Vec<Vec<Html>> {
+        let mut rows = Vec::new();
+        match self.routes {
+            None => rows.push(vec![
+                html! { "Routes" },
+                html! { "Unverified; ask a delivery administrator." },
+                html! {},
+            ]),
+            Some(routes) if routes > 0 => rows.push(vec![
+                html! { "Routes" },
+                html! { (count(routes as u64, "route")) },
+                html! { a href=(cx.page_href("delivery")) { "Manage" } },
+            ]),
+            Some(_) => {}
+        }
+        if !self.copying.is_empty() {
+            rows.push(vec![
+                html! { "Replication" },
+                html! { (self.copying.join(", ")) },
+                html! { a href=(cx.page_href("integrations")) { "Manage" } },
+            ]);
+        }
+        if !self.keeping.is_empty() {
+            rows.push(vec![
+                html! { "Retention rules" },
+                html! { (self.keeping.join(", ")) },
+                html! { a href=(cx.page_href("retention")) { "Manage" } },
+            ]);
+        }
+        if self.placements > 0 {
+            rows.push(vec![
+                html! { "Storage" },
+                html! { (count(self.placements, "replica")) },
+                html! { a href=(cx.page_href("placements")) { "Manage" } },
+            ]);
+        }
+        rows
+    }
 
-        viz::checklist(&[
-            task(
-                "Remove its addresses",
-                routes,
-                self.routes == Some(0),
-                "delivery",
-            ),
-            task(
-                "Stop copying releases into it",
-                names(&self.copying, "Nothing is copied automatically."),
-                self.copying.is_empty(),
-                "integrations",
-            ),
-            task(
-                "Remove its keep rules",
-                names(&self.keeping, "No registry relies on it."),
-                self.keeping.is_empty(),
-                "retention",
-            ),
-            task(
-                "Detach its storage",
-                count(self.placements, "storage location"),
-                self.placements == 0,
-                "placements",
-            ),
-        ])
+    fn render(&self, cx: &Cx) -> Html {
+        let rows = self.blocker_rows(cx);
+        ui::table(
+            "Deletion blockers",
+            &["Resource", "Remaining", ""],
+            &rows,
+            html! {},
+        )
     }
 }
 
@@ -166,7 +164,7 @@ impl Action for DeleteCache {
     async fn plan(&self, cx: &Cx, _values: &Values, key: &str) -> Result<Review, ActionError> {
         let cache = cx.cache().await?;
         let dependencies = Dependencies::load(cx, &cache).await?;
-        let summary = format!("permanently delete the cache {}.", cache.slug);
+        let summary = format!("permanently delete {}.", cache.slug);
 
         let blockers = dependencies.blockers();
         if !blockers.is_empty() {
@@ -187,17 +185,17 @@ impl Action for DeleteCache {
         Ok(review
             .change(Change::remove("Cache", &cache.slug))
             .change(Change::remove(
-                "Record of stored files",
+                "Indexed objects",
                 format!(
                     "{}, {}",
                     count(cache.object_count, "object"),
                     bytes(cache.used_bytes)
                 ),
             ))
-            .consequence("This can't be undone. The settings, pins, and cleanup history go with it.")
-            .consequence("Machines that still list this cache will build from source or fail. Remove it from their nix.conf.")
-            .consequence("Registries that hand this cache to their clients keep doing so until you edit their cache list.")
-            .consequence("If an upload is still running, deletion is refused and nothing changes. Wait for it to finish.")
+            .consequence("Irreversible. Removes settings, pins, and cleanup history.")
+            .consequence("Clients will fall back to source builds or fail.")
+            .consequence("Files in your storage provider are not deleted.")
+            .consequence("Blocked if an upload is in progress.")
             .confirm("Delete cache")
             .type_to_confirm(cache.slug))
     }

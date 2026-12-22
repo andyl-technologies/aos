@@ -42,17 +42,13 @@ pub(crate) fn releases_page(
     let body = html! {
         (context.nav(slug, "releases"))
         h1 { "Releases" }
-        p.lede {
-            "A release is one signed, unchanging version of everything in this registry."
-        }
         @if releases.is_empty() {
             (ui::empty(
-                "No releases have been published yet.",
+                "No releases published",
                 None,
             ))
         } @else {
-            h2 { "Supported now" }
-            p.dim { "These release lines still receive updates. Pick the newest one unless you need another." }
+            h2 { "Supported" }
             (support_board(slug, releases, channels, policy, today))
 
             h2 { "All releases" }
@@ -61,7 +57,7 @@ pub(crate) fn releases_page(
                 p.dim { (matching.len()) " of " (releases.len()) " releases match." }
             }
             @if matching.is_empty() {
-                p { "No releases match these filters." }
+                p.dim { "No matching releases." }
             } @else {
                 (release_table(slug, pager.slice(&matching), contents, channels))
                 (pager_nav(pager, &format!("/{slug}/-/releases"), &filter_query(query)))
@@ -106,7 +102,7 @@ fn release_table(
                                 a.release-version id=(format!("release-{}", urlencode(version)))
                                     href=(release_href(slug, version)) { (version) }
                                 @if maturity != ReleaseStatus::Stable { div.subline { (maturity.label()) } }
-                                @if release.signer.is_none() { div.subline.warn { "Not verified" } }
+                                @if release.signer.is_none() { div.subline.warn { "Unsigned" } }
                             }
                             td { @match release.tagged_at { Some(at) => (ui::time(at)), None => "—" } }
                             td { (contents_line(slug, version, contents.get(version).unwrap_or(&not_indexed))) }
@@ -138,7 +134,6 @@ fn compare_form(slug: &str, releases: &[ReleaseRow]) -> Html {
     html! {
         section {
             h2 { "Compare releases" }
-            p.dim { "See which packages were added, removed, or updated between two releases." }
             form.release-filter method="get" action=(format!("/{slug}/-/releases")) {
                 label { "From " input name="from" list="compare-releases" required placeholder=(releases[1].semver) autocomplete="off"; }
                 label { "To " input name="to" list="compare-releases" required placeholder=(releases[0].semver) autocomplete="off"; }

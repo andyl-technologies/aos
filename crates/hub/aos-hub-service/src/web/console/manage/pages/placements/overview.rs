@@ -1,36 +1,35 @@
-//! Overview of every stored copy, who takes uploads, and how reads are routed.
+//! Replicas, write authority, routing policies, and object lookup.
 
 use aos_hub_api as pb;
 use maud::{Html, html};
 
 use super::super::Page;
-use super::describe::{flow, health, health_badge, location, role};
+use super::describe::{flow, health, health_badge, location};
 use super::matching;
 use super::rules;
-use super::surface::{Topology, read_order, serves_downloads};
+use super::surface::{Topology, kind, read_order, serves_downloads};
 use crate::service::RpcError;
 use crate::web::console::manage::cx::{Cx, PAGE_SIZE};
 use crate::web::console::manage::problem::{PageError, Problem, sentence};
 use crate::web::console::manage::ui::{self, Tone};
 
-/// Renders the storage overview.
+/// Renders the replicas overview.
 ///
 /// # Errors
 ///
 /// Returns permission or service failures.
 pub(super) async fn page(cx: &Cx) -> Result<Page, PageError> {
     let topology = Topology::load(cx).await?;
-    let noun = topology.surface.noun();
     let manages = cx.allows("placement.manage");
     let settling = is_settling(&topology);
 
-    let copies = html! {
+    let replicas = html! {
         (attention(cx, &topology))
         (flow(&topology))
         (copy_table(cx, &topology))
     };
     let body = html! {
-        (ui::live("storage-copies", settling, copies))
+        (ui::live("storage-copies", settling, replicas))
         (uploads(cx, &topology))
         @if !topology.placements.is_empty() {
             (rules::section(cx, &topology))
@@ -38,17 +37,12 @@ pub(super) async fn page(cx: &Cx) -> Result<Page, PageError> {
             (find_file(cx, &topology).await)
         }
     };
-    Ok(Page::new(cx.route.page.label, body)
-        .lead(format!(
-            "Where this {noun}'s content is stored. Extra copies keep downloads working when one storage service has a bad day."
-        ))
-        .action_if(
-            manages && !topology.placements.is_empty(),
-            ui::button("Add a copy", &cx.action_href("placement-add")),
-        ))
+    Ok(Page::new(cx.route.page.label, body).action_if(
+        manages && !topology.placements.is_empty(),
+        ui::button("Add replica", &cx.action_href("placement-add")),
+    ))
 }
 
-/// Returns whether the page should refresh itself while work finishes.
 fn is_settling(topology: &Topology) -> bool {
     let switching = topology
         .authority
@@ -62,7 +56,6 @@ fn is_settling(topology: &Topology) -> bool {
             .any(|copy| health(copy).tone == Tone::Busy)
 }
 
-/// Lists problems first, each with the change that fixes it.
 fn attention(cx: &Cx, topology: &Topology) -> Html {
     let troubled: Vec<_> = topology
         .placements
@@ -74,24 +67,23 @@ fn attention(cx: &Cx, topology: &Topology) -> Html {
 
     html! {
         @if unserved {
-            (ui::note(Tone::Bad, "Nothing serves downloads", html! {
-                p { "No copy is both working and turned on for downloads, so requests that need stored content fail for "
-                    (topology.surface.people()) ". Check a copy's contents, or turn its downloads on." }
+            (ui::note(Tone::Bad, "No replica serving downloads", html! {
+                p { "Downloads fail until a ready replica has downloads enabled." }
             }))
         }
         @if !troubled.is_empty() {
-            (ui::note(Tone::Warn, "Some copies need attention", html! {
+            (ui::note(Tone::Warn, "Replicas need attention", html! {
                 ul { @for copy in &troubled {
                     li { a href=(cx.here_with(&[("copy", &copy.name)])) { (copy.name) } ": " (health(copy).meaning) }
                 } }
             }))
         }
         @if !topology.operations.is_empty() {
-            (ui::note(Tone::Busy, "Work is in progress", html! {
+            (ui::note(Tone::Busy, "Operations running", html! {
                 ul { @for operation in topology.operations.iter().take(5) {
-                    li { (ui::humanize(&operation.kind)) ", started " (ui::time(operation.created_at)) }
+                    li { (ui::humanize(&operation.kind)) " · " (ui::time(operation.created_at)) }
                 } }
-                p { a href=(cx.page_href("operations")) { "Follow it under Operations" } }
+                p { a href=(cx.page_href("operations")) { "View Operations" } }
             }))
         }
     }
@@ -103,38 +95,45 @@ fn copy_table(cx: &Cx, topology: &Topology) -> Html {
         .iter()
         .map(|copy| {
             let writer = topology.writer() == Some(copy.name.as_str());
+            let promoting = !writer && topology.owns_writes(&copy.name);
+            let role_badge = if writer {
+                Some(ui::badge(Tone::Good, "Primary"))
+            } else if promoting {
+                Some(ui::badge(Tone::Busy, "Promoting"))
+            } else if kind(copy) == "shard" {
+                Some(ui::badge(Tone::Quiet, "Shard"))
+            } else if kind(copy) == "archive" {
+                Some(ui::badge(Tone::Quiet, "Archive"))
+            } else {
+                None
+            };
             vec![
                 html! {
                     a href=(cx.here_with(&[("copy", &copy.name)])) { (copy.name) }
+                    @if let Some(badge) = role_badge { " " (badge) }
                     small { (location(copy)) }
                 },
-                html! { (role(topology, copy)) },
-                html! { (health_badge(copy)) small { "Checked " (ui::time(observed_at(copy))) } },
+                html! { (health_badge(copy)) small { (ui::time(observed_at(copy))) } },
                 html! { @if writer { "Yes" } @else { span.dim { "No" } } },
                 html! {
                     @if serves_downloads(copy) { "Yes" small { "Priority " (read_order(copy)) } }
                     @else { span.dim { "No" } }
                 },
-                html! { a href=(cx.here_with(&[("copy", &copy.name)])) aria-label=(format!("Manage {}", copy.name)) { "Manage" } },
+                html! { a href=(cx.here_with(&[("copy", &copy.name)])) { "Manage" } },
             ]
         })
         .collect();
 
-    let first = if cx.allows("placement.manage") {
-        Some(ui::button(
-            "Choose where to store it",
-            &cx.action_href("placement-add"),
-        ))
-    } else {
-        None
-    };
-    let empty = ui::empty("No storage yet", first);
+    let first = cx
+        .allows("placement.manage")
+        .then(|| ui::button("Add replica", &cx.action_href("placement-add")));
+    let empty = ui::empty("No replicas", first);
     ui::filterable(
-        "copies",
+        "replicas",
         rows.len(),
         ui::table(
-            "Stored copies",
-            &["Copy", "Job", "Health", "Uploads", "Downloads", ""],
+            "Replicas",
+            &["Replica", "Health", "Uploads", "Downloads", ""],
             &rows,
             empty,
         ),
@@ -147,15 +146,14 @@ fn observed_at(copy: &pb::Placement) -> i64 {
         .map_or(0, |observation| observation.observed_at)
 }
 
-/// Explains who takes uploads, and offers to change it.
 fn uploads(cx: &Cx, topology: &Topology) -> Html {
     let manages = cx.allows("placement.manage");
     let Some(authority) = &topology.authority else {
         return html! {
             @if !topology.placements.is_empty() {
                 (ui::section("Uploads", ui::empty(
-                    "Uploads are turned off",
-                    manages.then(|| ui::button_secondary("Choose the main copy", &cx.action_href("placement-promote"))),
+                    "Uploads disabled",
+                    manages.then(|| ui::button_secondary("Set primary", &cx.action_href("placement-promote"))),
                 )))
             }
         };
@@ -166,44 +164,43 @@ fn uploads(cx: &Cx, topology: &Topology) -> Html {
     let failed = authority.reconciliation_state == "failed";
     let actions = html! {
         @if manages && switching && previous {
-            (ui::button_secondary("Stay with the current main copy", &cx.action_href("placement-keep-main")))
+            (ui::button_secondary("Cancel switch", &cx.action_href("placement-keep-main")))
         }
-        // A failed switch may be retried or replaced by another choice.
         @if manages && (!switching || failed) {
-            (ui::button_secondary("Change the main copy", &cx.action_href("placement-promote")))
+            (ui::button_secondary("Change primary", &cx.action_href("placement-promote")))
         }
         @if manages && !switching {
-            (ui::button_secondary("Stop accepting uploads", &cx.action_href("placement-stop-uploads")))
+            (ui::button_secondary("Stop uploads", &cx.action_href("placement-stop-uploads")))
         }
     };
     let body = html! {
         @if failed {
-            (ui::note(Tone::Bad, "Switching the main copy didn't work", html! {
-                p { (sentence(&authority.reconciliation_error)) " Uploads stay paused until you stay with the current copy or the switch succeeds." }
+            (ui::note(Tone::Bad, "Primary switch failed", html! {
+                p { (sentence(&authority.reconciliation_error)) " Uploads stay paused until cancelled or retried." }
             }))
         } @else if switching {
-            (ui::note(Tone::Busy, "Switching the main copy", html! {
-                p { "Uploads are paused for a moment while every part of the Hub agrees on the new main copy." }
+            (ui::note(Tone::Busy, "Switching primary", html! {
+                p { "Uploads paused while primary authority reconciles." }
             }))
         }
         (ui::facts(&[
-            ("Main copy", html! {
-                @if previous { (authority.observed_placement_name) } @else { span.dim { "None yet" } }
+            ("Primary", html! {
+                @if previous { (authority.observed_placement_name) } @else { span.dim { "None" } }
                 @if authority.desired_placement_name != authority.observed_placement_name { " → " (authority.desired_placement_name) }
             }),
-            ("Status", if switching { ui::status(&authority.reconciliation_state) } else { ui::badge(Tone::Good, "Accepting uploads") }),
+            ("Status", if switching { ui::status(&authority.reconciliation_state) } else { ui::badge(Tone::Good, "Active") }),
         ]))
         details.technical {
             summary { "Technical details" }
             (ui::facts(&[
                 ("Mode", html! { (ui::humanize(&authority.mode)) }),
-                ("Requested settings version", html! {
-                    (authority.desired_generation) ", copy settings " (authority.desired_write_spec_version)
-                    ", storage settings " (authority.desired_binding_write_revision)
+                ("Desired generation", html! {
+                    (authority.desired_generation) " · replica v" (authority.desired_write_spec_version)
+                    " · storage rev " (authority.desired_binding_write_revision)
                 }),
-                ("Confirmed settings version", html! {
-                    (authority.observed_generation) ", copy settings " (authority.observed_write_spec_version)
-                    ", storage settings " (authority.observed_binding_write_revision)
+                ("Observed generation", html! {
+                    (authority.observed_generation) " · replica v" (authority.observed_write_spec_version)
+                    " · storage rev " (authority.observed_binding_write_revision)
                 }),
                 ("Incarnation", ui::hash(&authority.incarnation_id)),
             ]))
@@ -212,28 +209,27 @@ fn uploads(cx: &Cx, topology: &Topology) -> Html {
     ui::section_with("Uploads", actions, body)
 }
 
-/// Offers to look up which copies hold one file.
+/// Collapsed diagnostic lookup for object presence across replicas.
 async fn find_file(cx: &Cx, topology: &Topology) -> Html {
     let wanted = cx.query.get("file");
-    let example = if topology.surface.is_cache {
-        "For example nar/0abc….nar.zst or 0abc….narinfo"
+    let placeholder = if topology.surface.is_cache {
+        "nar/0abc….nar.zst or 0abc….narinfo"
     } else {
-        "For example the path of an image or package file"
+        "packages/foo.tar.zst"
     };
-    ui::section(
-        "Find a file",
-        html! {
+    html! {
+        details.panel open[!wanted.is_empty()] {
+            summary { "Locate object" }
             form.action-form method="get" {
                 div.field {
-                    label.field-label for="file" { "Path in storage" }
-                    div.field-hint id="file-hint" { (example) }
-                    input.input id="file" name="file" value=(wanted) aria-describedby="file-hint" autocomplete="off" spellcheck="false" autocapitalize="none" required;
+                    label.field-label for="file" { "Object path" }
+                    input.input id="file" name="file" value=(wanted) placeholder=(placeholder) autocomplete="off" spellcheck="false" autocapitalize="none" required;
                 }
-                button.button.secondary type="submit" { "Find" }
+                button.button.secondary type="submit" { "Locate" }
             }
             @if !wanted.is_empty() { (file_results(cx, topology, wanted).await) }
-        },
-    )
+        }
+    }
 }
 
 async fn file_results(cx: &Cx, topology: &Topology, wanted: &str) -> Html {
@@ -264,7 +260,7 @@ fn presence_table(cx: &Cx, wanted: &str, response: &pb::ListObjectPresenceRespon
             vec![
                 html! { a href=(cx.here_with(&[("copy", &presence.placement_name)])) { (presence.placement_name) } },
                 html! {
-                    @if presence.state == "present" { (ui::badge(Tone::Good, "Here")) }
+                    @if presence.state == "present" { (ui::badge(Tone::Good, "Present")) }
                     @else { (ui::status(&presence.state)) }
                 },
                 html! { (crate::web::render::human_size(presence.size)) },
@@ -280,21 +276,18 @@ fn presence_table(cx: &Cx, wanted: &str, response: &pb::ListObjectPresenceRespon
         .contains("page")
         .then(|| cx.here_with(&[("file", wanted)]));
     html! {
-        h3 { "Copies that hold " code { (wanted) } }
+        h3 { code { (wanted) } }
         (ui::table(
-            "Copies that hold the file",
-            &["Copy", "Found", "Size", "Fingerprint", "Last seen"],
+            "Object presence",
+            &["Replica", "Status", "Size", "Digest", "Observed"],
             &rows,
-            ui::empty(
-                "No copy is known to hold this file",
-                None,
-            ),
+            ui::empty("Object not found", None),
         ))
         (ui::pager(first.as_deref(), next.as_deref()))
     }
 }
 
-/// Explains a failed lookup in place, keeping the rest of the page.
+/// Renders a failed lookup inline.
 pub(super) fn lookup_problem(error: &RpcError) -> Html {
     let problem = Problem::from_rpc(error);
     ui::note(

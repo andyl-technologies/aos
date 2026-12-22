@@ -304,7 +304,6 @@ pub fn package_index(
     let body = html! {
         (browse.context.bar(slug, "packages", &links.path, &kept_by_release_form))
         h1 { "Packages (" (browse.total_all) ")" }
-        p.lede { "Software this registry builds and signs. Open a package for its install command." }
         (filter_form(browse))
         (result_line(browse, &links))
         (navigation)
@@ -352,19 +351,16 @@ fn filter_form(browse: &PackageBrowse<'_>) -> Html {
         }
         (filter_suggestions(browse))
         details.filter-help {
-            summary { "Filter by license, platform, or size" }
-            p {
-                "A plain word matches any field. To be exact, compare a field with a value: "
-                code { "size > 100MB" } " or " code { "license == MIT and not name ~ dev" } "."
-            }
+            summary { "Filter syntax" }
             p {
                 "Fields: "
                 @for field in ["name", "version", "license", "platform", "size", "description"] { code { (field) } " " }
             }
             p {
-                "Comparisons: " code { "==" } " is, " code { "!=" } " is not, " code { "~" } " contains, "
-                code { ">" } " " code { "<" } " " code { ">=" } " " code { "<=" } " compare sizes and versions. "
-                "Combine them with " code { "and" } ", " code { "or" } ", and " code { "not" } "."
+                "Operators: " code { "==" } " " code { "!=" } " " code { "~" } " "
+                code { ">" } " " code { "<" } " " code { ">=" } " " code { "<=" } " · "
+                code { "and" } " " code { "or" } " " code { "not" } " · Example: "
+                code { "license == MIT and size > 100MB" }
             }
         }
     }
@@ -378,23 +374,27 @@ fn result_line(browse: &PackageBrowse<'_>, links: &IndexLinks<'_>) -> Html {
         sort: links.sort,
     }
     .href();
+    let package_noun = if browse.total_all == 1 {
+        "package"
+    } else {
+        "packages"
+    };
     html! {
         @match (browse.filter_error, browse.filter) {
             (Some(error), _) => {
                 // The full list stays visible so the expression can be corrected against it.
                 p.bad role="alert" { "filter error: " (error) " — showing all packages" }
-                p.dim { (browse.total_all) " packages" }
+                p.dim { (browse.total_all) " " (package_noun) }
             },
             (None, Some(filter)) => p.dim {
                 (browse.total_matches) " of " (browse.total_all) " packages matching "
                 code { (filter) } " · " a href=(clear) { "clear filter" }
             },
-            (None, None) => p.dim { (browse.total_all) " packages" },
+            (None, None) => p.dim { (browse.total_all) " " (package_noun) },
         }
         @if browse.truncated {
             p.dim {
-                "Showing the first " (browse.total_all) " packages of a larger registry. "
-                "Filtering and sorting apply only to these."
+                "Showing first " (browse.total_all) " packages; filter and sort apply to this subset."
             }
         }
     }
@@ -465,10 +465,10 @@ pub fn package_snapshot_unavailable(
         (registry_nav_at_release(slug, "packages", None))
         h1 { "Package snapshot unavailable" }
         p {
-            "No complete, verified package snapshot is available for " code { (selection) }
-            ". The release may not exist, or the Hub may still be reading it."
+            "No package snapshot is available for " code { (selection) }
+            ". The release may not exist or is still indexing."
         }
-        p { a href=(format!("/{slug}/-/releases")) { "Browse published releases" } }
+        p { a href=(format!("/{slug}/-/releases")) { "Browse releases" } }
     };
     document(
         "Package snapshot unavailable",
@@ -525,7 +525,7 @@ mod tests {
         assert!(html.contains("No packages have been published"));
         let html =
             package_snapshot_unavailable(&registry(), None, "<unknown>", Instant::now(), &anon());
-        assert!(html.contains("No complete, verified package snapshot"));
+        assert!(html.contains("No package snapshot is available"));
         assert!(html.contains("&lt;unknown&gt;"));
         assert!(!html.contains("No packages have been published"));
     }

@@ -1,6 +1,6 @@
 //! Per-request context shared by management pages and guided actions.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use aos_hub_api as pb;
 use aos_hub_model::clock::Instant;
@@ -39,9 +39,42 @@ pub(crate) struct Cx {
     pub(crate) started: Instant,
     pub(super) bearer: String,
     pub(super) permissions: Vec<String>,
+    // Per-request memoization avoids redundant DB/DO RPC hops when a handler
+    // and its helpers (e.g. `scope_key`, `page`, `form`) load the same scope.
+    cached_organization: Mutex<Option<pb::Organization>>,
+    cached_registry: Mutex<Option<pb::Registry>>,
+    cached_cache: Mutex<Option<pb::BinaryCache>>,
 }
 
 impl Cx {
+    /// Creates a request context with empty per-request scope caches.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn new(
+        svc: Arc<RpcService>,
+        deps: ConsoleDeps,
+        route: ConsoleRoute,
+        query: Values,
+        email: String,
+        csrf: String,
+        started: Instant,
+        bearer: String,
+        permissions: Vec<String>,
+    ) -> Self {
+        Self {
+            svc,
+            deps,
+            route,
+            query,
+            email,
+            csrf,
+            started,
+            bearer,
+            permissions,
+            cached_organization: Mutex::new(None),
+            cached_registry: Mutex::new(None),
+            cached_cache: Mutex::new(None),
+        }
+    }
     /// Returns the bearer to pass as the `auth` argument of service methods.
     pub(crate) fn auth(&self) -> Option<&str> {
         Some(&self.bearer)
@@ -126,46 +159,76 @@ impl Cx {
         }
     }
 
-    /// Loads the organization that contains this scope.
+    /// Loads the organization that contains this scope, cached for this request.
     ///
     /// # Errors
     ///
     /// Returns the service failure, including not-found for hidden resources.
     pub(crate) async fn organization(&self) -> Result<pb::Organization, PageError> {
+        if let Ok(guard) = self.cached_organization.lock()
+            && let Some(cached) = guard.as_ref()
+        {
+            return Ok(cached.clone());
+        }
         let slug = self.org_slug()?.to_string();
-        self.svc
+        let organization = self
+            .svc
             .get_organization(self.auth(), pb::GetOrganizationRequest { slug })
             .await?
             .organization
-            .ok_or(PageError::NotFound)
+            .ok_or(PageError::NotFound)?;
+        if let Ok(mut guard) = self.cached_organization.lock() {
+            *guard = Some(organization.clone());
+        }
+        Ok(organization)
     }
 
-    /// Loads this scope's registry.
+    /// Loads this scope's registry, cached for this request.
     ///
     /// # Errors
     ///
     /// Returns the service failure, including not-found for hidden resources.
     pub(crate) async fn registry(&self) -> Result<pb::Registry, PageError> {
+        if let Ok(guard) = self.cached_registry.lock()
+            && let Some(cached) = guard.as_ref()
+        {
+            return Ok(cached.clone());
+        }
         let slug = self.registry_slug()?.to_string();
-        self.svc
+        let registry = self
+            .svc
             .get_registry(self.auth(), pb::GetRegistryRequest { slug })
             .await?
             .registry
-            .ok_or(PageError::NotFound)
+            .ok_or(PageError::NotFound)?;
+        if let Ok(mut guard) = self.cached_registry.lock() {
+            *guard = Some(registry.clone());
+        }
+        Ok(registry)
     }
 
-    /// Loads this scope's binary cache.
+    /// Loads this scope's binary cache, cached for this request.
     ///
     /// # Errors
     ///
     /// Returns the service failure, including not-found for hidden resources.
     pub(crate) async fn cache(&self) -> Result<pb::BinaryCache, PageError> {
+        if let Ok(guard) = self.cached_cache.lock()
+            && let Some(cached) = guard.as_ref()
+        {
+            return Ok(cached.clone());
+        }
         let slug = self.cache_slug()?.to_string();
-        self.svc
+        let cache = self
+            .svc
             .get_binary_cache(self.auth(), pb::GetBinaryCacheRequest { cache_id: slug })
             .await?
             .cache
-            .ok_or(PageError::NotFound)
+            .ok_or(PageError::NotFound)?;
+        if let Ok(mut guard) = self.cached_cache.lock() {
+            *guard = Some(cache.clone());
+        }
+        Ok(cache)
     }
 
     /// Resolves the immutable authorization scope key for this scope.

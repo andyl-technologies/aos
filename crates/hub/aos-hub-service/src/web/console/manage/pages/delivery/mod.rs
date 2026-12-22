@@ -1,15 +1,10 @@
-//! Delivery: the addresses people download from.
+//! Delivery routes and pending provider setups for a registry or binary cache.
 //!
-//! The service calls an address a *route* and builds it from an endpoint, a
-//! target, and an access policy. These pages talk about addresses, and about
-//! setups while a provider's address is still being prepared.
-//!
-//! - [`overview`] and [`detail`] show addresses, and [`setups`] shows progress.
-//! - [`wizard`] sets one up from scratch, with [`options`] and [`wizard_plan`]
-//!   working out what each answer leads to.
-//! - [`form`] and [`form_plan`] cover every setting of an address by hand, and
-//!   [`lifecycle`] turns addresses on or off, removes them, and publishes them.
-//! - [`infra`], [`access`], [`address`], and [`describe`] are shared pieces.
+//! - [`overview`] and [`detail`] render routes; [`setups`] renders pending setups.
+//! - [`wizard`], [`options`], and [`wizard_plan`] implement guided route setup.
+//! - [`form`] and [`form_plan`] handle manual route creation, editing, and replacement.
+//! - [`lifecycle`] handles enabling, disabling, deleting, and publishing routes.
+//! - [`infra`], [`access`], [`address`], and [`describe`] are shared helpers.
 
 mod access;
 mod address;

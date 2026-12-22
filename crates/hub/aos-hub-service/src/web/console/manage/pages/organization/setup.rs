@@ -13,7 +13,7 @@ use super::shared::{self, registry_href};
 use crate::web::console::manage::cx::{Cx, with_query};
 use crate::web::console::manage::problem::PageError;
 use crate::web::console::manage::ui::{self, Tone};
-use crate::web::console::manage::viz::{Task, checklist};
+use crate::web::console::manage::viz::Task;
 
 /// Renders progress for the selected registry.
 pub(super) async fn page(cx: &Cx) -> Result<Page, PageError> {
@@ -34,18 +34,19 @@ pub(super) async fn page(cx: &Cx) -> Result<Page, PageError> {
     let page = |body| Page::new("Setup", body);
     let Some(registry) = selected else {
         return Ok(page(html! {
-            (checklist(&[Task {
-                title: "Create your first registry".into(),
-                about: "Choose its name, who can see it, and where files are stored. The remaining steps appear here afterwards.".into(),
+            (render_checklist(&[Task {
+                title: "Create registry".into(),
+                about: "Set slug, visibility, and storage.".into(),
                 done: false,
                 action: Some(("Create registry".into(), cx.action_href("registry-create"))),
-            }]))
+            }], true))
         }));
     };
 
     let progress = Progress::load(cx, registry).await?;
     let required = progress.required(&registry.slug);
     let done = required.iter().filter(|task| task.done).count();
+    let next_required = required.iter().find(|task| !task.done);
     let address = format!(
         "{}/{}",
         cx.deps.external_url.trim_end_matches('/'),
@@ -53,28 +54,57 @@ pub(super) async fn page(cx: &Cx) -> Result<Page, PageError> {
     );
     let body = html! {
         (picker(cx, &registries, &registry.slug))
-        @if let Some(next) = required.iter().find(|task| !task.done) {
-            (ui::note(Tone::Quiet, &format!("{done} of {} done", required.len()), html! {
+        @if let Some(next) = next_required {
+            (ui::note(Tone::Quiet, &format!("{done} of {} complete", required.len()), html! {
                 p { "Next: " (next.title) "." }
             }))
         } @else {
-            (ui::note(Tone::Good, "This registry is ready", html! {
-                p { "People and machines can use it at this address:" }
+            (ui::note(Tone::Good, "Ready", html! {
                 (ui::copyable(&address))
             }))
         }
         (ui::live("setup-steps", progress.is_waiting(), html! {
-            (ui::section("Get ready to publish", checklist(&required)))
+            (ui::section("Required", render_checklist(&required, true)))
         }))
         (ui::section(
             "Optional",
-            checklist(&progress.optional(cx, registry)),
+            render_checklist(&progress.optional(cx, registry), false),
         ))
     };
-    Ok(page(body).action(ui::button_secondary(
-        "Create another registry",
-        &cx.action_href("registry-create"),
-    )))
+    let create_href = cx.action_href("registry-create");
+    let create_button = if next_required.is_some() {
+        ui::button_secondary("Create registry", &create_href)
+    } else {
+        ui::button("Create registry", &create_href)
+    };
+    Ok(page(body).action(create_button))
+}
+
+/// Renders setup tasks with at most one primary action button on the page.
+fn render_checklist(tasks: &[Task], primary_next: bool) -> Html {
+    let next_index = primary_next
+        .then(|| {
+            tasks
+                .iter()
+                .position(|task| !task.done && task.action.is_some())
+        })
+        .flatten();
+    html! {
+        ol.checklist {
+            @for (index, task) in tasks.iter().enumerate() {
+                li.done[task.done] {
+                    span.mark {
+                        @if task.done { span aria-hidden="true" { "✓" } span.sr-only { "Done: " } } @else { (index + 1) }
+                    }
+                    div { strong { (task.title) } p { (task.about) } }
+                    @if let Some((label, href)) = &task.action {
+                        @let secondary = Some(index) != next_index;
+                        a.button.secondary[secondary] href=(href) { (label) }
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// Lets people switch between registries, without JavaScript.
@@ -162,22 +192,18 @@ impl Progress {
         let writable = self.storage == Storage::Writable;
         vec![
             Task {
-                title: "Create the registry".into(),
-                about: format!("{slug} exists."),
+                title: "Create registry".into(),
+                about: format!("{slug} created."),
                 done: true,
                 action: None,
             },
             Task {
                 title: "Connect storage".into(),
                 about: match self.storage {
-                    Storage::Unknown => {
-                        "You don't have permission to see this registry's storage. Ask an administrator."
-                    }
-                    Storage::Missing => "Choose the bucket or folder that holds published files.",
-                    Storage::Checking => {
-                        "The Hub is checking that it can read and write there. This page updates by itself."
-                    }
-                    _ => "The Hub can read and write there.",
+                    Storage::Unknown => "No storage permission. Ask an administrator.",
+                    Storage::Missing => "Attach a storage binding for published files.",
+                    Storage::Checking => "Verifying read/write access. Updates automatically.",
+                    _ => "Read/write access verified.",
                 }
                 .into(),
                 done: connected && self.storage != Storage::Checking,
@@ -188,52 +214,51 @@ impl Progress {
                 },
             },
             Task {
-                title: "Choose where new releases are written".into(),
+                title: "Set primary replica".into(),
                 about: match self.storage {
-                    Storage::Writable => "New releases have a home.",
-                    Storage::Switching => {
-                        "The Hub is switching over. This page updates by itself."
-                    }
-                    Storage::Ready => {
-                        "Storage is ready. Make it the primary copy, the one place that accepts new releases."
-                    }
-                    _ => "Possible once storage has been checked. Exactly one copy accepts new releases; any others follow it.",
+                    Storage::Writable => "Primary replica accepts writes.",
+                    Storage::Switching => "Promoting primary replica. Updates automatically.",
+                    Storage::Ready => "Storage verified. Promote it to primary replica.",
+                    _ => "Available after storage verification completes.",
                 }
                 .into(),
                 done: writable,
                 action: match self.storage {
-                    Storage::Ready => open("Choose primary copy", "placements"),
+                    Storage::Ready => open("Set primary", "placements"),
                     Storage::Switching => open("View progress", "placements"),
                     _ => None,
                 },
             },
             Task {
-                title: "Trust a signing key".into(),
+                title: "Trust signing key".into(),
                 about: if self.trusts_keys {
-                    "Only releases signed by a trusted key are accepted.".into()
+                    "Only signed releases are accepted.".into()
                 } else {
-                    "Add the public key you sign releases with. Unsigned releases are always refused."
-                        .into()
+                    "Add a public signing key. Unsigned releases are rejected.".into()
                 },
                 done: self.trusts_keys,
                 action: open(
-                    if self.trusts_keys { "Review keys" } else { "Add key" },
+                    if self.trusts_keys {
+                        "Manage keys"
+                    } else {
+                        "Add key"
+                    },
                     "overview",
                 ),
             },
             Task {
-                title: "Publish the first release".into(),
+                title: "Publish first release".into(),
                 about: if self.published {
-                    "Releases are available.".into()
+                    "Releases available.".into()
                 } else {
-                    "Create a token that can publish, then publish from the command line or CI.".into()
+                    "Create a publish token, then publish via CLI or CI.".into()
                 },
                 done: self.published,
                 action: if self.published {
-                    Some(("Browse".into(), format!("/{slug}")))
+                    Some(("View registry".into(), format!("/{slug}")))
                 } else {
                     Some((
-                        "Create publishing token".into(),
+                        "Create token".into(),
                         with_query(
                             &format!("/{slug}/-/settings/actions/token-create"),
                             &[("access", "publish"), ("comment", "First release")],
@@ -247,32 +272,31 @@ impl Progress {
     fn optional(&self, cx: &Cx, registry: &pb::Registry) -> Vec<Task> {
         let open =
             |label: &str, key: &str| Some((label.to_string(), registry_href(&registry.slug, key)));
-        let verb = |done: bool| if done { "Review" } else { "Set up" };
+        let verb = |done: bool| if done { "View" } else { "Configure" };
         let mut tasks = vec![
             Task {
-                title: "Offer ready-made builds".into(),
-                about: "Attach a binary cache so machines download packages instead of building them.".into(),
+                title: "Attach binary cache".into(),
+                about: "Serve prebuilt packages alongside this registry.".into(),
                 done: self.offers_cache,
                 action: open(verb(self.offers_cache), "caches"),
             },
             Task {
-                title: "Serve from your own domain".into(),
-                about: "Give the registry an address like packages.example.com, or serve it through a CDN.".into(),
+                title: "Add custom domain".into(),
+                about: "Serve from your own hostname or CDN.".into(),
                 done: self.own_address,
                 action: open(verb(self.own_address), "delivery"),
             },
             Task {
-                title: "Offer container images".into(),
-                about: "Let people pull images from this registry with Docker, Podman, or Kubernetes.".into(),
+                title: "Enable containers".into(),
+                about: "Serve OCI images for Docker, Podman, and Kubernetes.".into(),
                 done: self.containers,
                 action: open(verb(self.containers), "containers"),
             },
         ];
         if cx.allows("members.manage") {
             tasks.push(Task {
-                title: "Invite your team".into(),
-                about: "Give each person their own access, so you can see who did what.".into(),
-                // Only the inviter can judge when everyone is here.
+                title: "Invite members".into(),
+                about: "Grant individual accounts instead of sharing credentials.".into(),
                 done: false,
                 action: Some(("Manage members".into(), cx.page_href("members"))),
             });

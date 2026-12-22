@@ -24,7 +24,13 @@ fn sync_directory_tree_syncs_nested_dirs_and_rejects_symlinks() {
 
     symlink("file.txt", dir.path().join("a/b/link.txt")).unwrap();
     let err = sync_directory_tree(dir.path(), true).unwrap_err();
-    assert!(matches!(err, FsError::UnsupportedEntry { kind: "symlink", .. }));
+    assert!(matches!(
+        err,
+        FsError::UnsupportedEntry {
+            kind: "symlink",
+            ..
+        }
+    ));
 
     sync_directory_tree_with(dir.path(), true, SymlinkPolicy::Skip).unwrap();
 }
@@ -194,8 +200,7 @@ fn walk_files_is_sorted_and_symlink_aware() {
         ]
     );
 
-    let skipped = walk_files(dir.path(), WalkOptions::new().symlinks(SymlinkPolicy::Skip))
-        .unwrap();
+    let skipped = walk_files(dir.path(), WalkOptions::new().symlinks(SymlinkPolicy::Skip)).unwrap();
     assert_eq!(
         skipped,
         vec![PathBuf::from("bin/a"), PathBuf::from("share/z.txt")]
@@ -209,10 +214,7 @@ fn persist_tree_publishes_atomically_and_rejects_invalid_or_existing() {
 
     persist_tree(
         &output,
-        &[
-            ("receipt.json", b"{}"),
-            ("nested/log.txt", b"line1\n"),
-        ],
+        &[("receipt.json", b"{}"), ("nested/log.txt", b"line1\n")],
         Durability::Full,
     )
     .unwrap();
@@ -220,8 +222,7 @@ fn persist_tree_publishes_atomically_and_rejects_invalid_or_existing() {
     assert_eq!(fs::read(output.join("nested/log.txt")).unwrap(), b"line1\n");
 
     // Second publication to same destination fails without overwriting or leaking temp dirs.
-    let err = persist_tree(&output, &[("receipt.json", b"other")], Durability::Full)
-        .unwrap_err();
+    let err = persist_tree(&output, &[("receipt.json", b"other")], Durability::Full).unwrap_err();
     assert!(matches!(
         err,
         FsError::Io { ref source, .. } if source.kind() == io::ErrorKind::AlreadyExists
@@ -232,8 +233,7 @@ fn persist_tree_publishes_atomically_and_rejects_invalid_or_existing() {
     // Invalid relative paths and duplicates are rejected cleanly.
     for bad in ["", "/abs", "../escape", "a/../b", "a//b", "a/"] {
         let bad_err =
-            persist_tree(&dir.path().join("bad"), &[(bad, b"x")], Durability::None)
-                .unwrap_err();
+            persist_tree(&dir.path().join("bad"), &[(bad, b"x")], Durability::None).unwrap_err();
         assert!(matches!(bad_err, FsError::InvalidRelativePath { .. }));
     }
     let dup_err = persist_tree(

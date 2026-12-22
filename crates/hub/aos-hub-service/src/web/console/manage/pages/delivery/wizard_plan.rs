@@ -1,4 +1,4 @@
-//! Turns a finished setup draft into a plan and a review.
+//! Plans and reviews for guided route setup.
 
 use aos_hub_api as pb;
 
@@ -18,28 +18,28 @@ use pb::delivery_destination_intent::Endpoint as Destination;
 use pb::delivery_endpoint_input::HostnameSource;
 
 impl Options {
-    /// Plans an address that the Hub serves itself.
+    /// Plans a Hub-served route.
     ///
     /// # Errors
     ///
-    /// Returns a field correction or the service failure.
+    /// Returns a field correction or service failure.
     pub(super) async fn plan_hub(
         &self,
         cx: &Cx,
         values: &Values,
         key: &str,
     ) -> Result<Review, ActionError> {
-        let endpoint = self.chosen_endpoint(values).ok_or_else(|| {
-            ActionError::field("hub_endpoint", "Choose a hostname from the list.")
-        })?;
+        let endpoint = self
+            .chosen_endpoint(values)
+            .ok_or_else(|| ActionError::field("hub_endpoint", "Select an endpoint."))?;
         let folder = normalize_folder(values.get("folder"))
             .map_err(|message| ActionError::field("folder", message))?;
         let serves = values.list("serves");
         let copy = values.get("copy").to_string();
         let policy = access::read(values, &self.infrastructure);
-        let address = self
+        let url = self
             .address(values)
-            .unwrap_or_else(|| "the new address".to_string());
+            .unwrap_or_else(|| "new route".to_string());
 
         let spec = pb::RouteSpec {
             surface: Some(self.topology.surface.reference()),
@@ -72,24 +72,21 @@ impl Options {
             .await;
         let review = planned_or_blocked(
             response,
-            format!(
-                "make {} available at {address}.",
-                self.topology.surface.slug
-            ),
+            format!("add route {url} for {}.", self.topology.surface.slug),
         )?
-        .confirm("Set up address");
+        .confirm("Add route");
         Ok(self
-            .describe_draft(review, values, &address, &policy)
-            .consequence("The Hub starts answering on this address right away and checks that it works.")
-            .consequence("Clients are only told to use it once you publish it, which is the next step.")
-            .consequence("The address stays reserved for you. Nobody else can take it, even if you remove it."))
+            .describe_draft(review, values, &url, &policy)
+            .consequence("Route activates immediately and begins probing.")
+            .consequence("Not advertised to clients until published.")
+            .consequence("Route URL remains permanently reserved, even after deletion."))
     }
 
-    /// Plans the preparation of an address that a provider serves.
+    /// Plans a provider-served delivery setup workflow.
     ///
     /// # Errors
     ///
-    /// Returns a field correction or the service failure.
+    /// Returns a field correction or service failure.
     pub(super) async fn plan_provider(
         &self,
         cx: &Cx,
@@ -122,78 +119,75 @@ impl Options {
                 },
             )
             .await;
-        // Hostnames are unique across the whole Hub, including those that the
-        // viewer isn't allowed to see.
         if let Err(RpcError::AlreadyExists(_)) = &response
             && values.get("via") == HOSTNAME
         {
             return Err(ActionError::field(
                 "hostname",
-                "This hostname is already registered on this Hub. If it's yours, ask an administrator to share its domain. Otherwise choose another.",
+                "Hostname already registered on this Hub. Choose another or ask an admin to share it.",
             ));
         }
 
-        let address = self
+        let url = self
             .address(values)
-            .unwrap_or_else(|| "the new address".to_string());
+            .unwrap_or_else(|| "new route".to_string());
         let mut review = planned_or_blocked(
             response,
             format!(
-                "start setting up {address} for {}.",
+                "start route setup for {url} on {}.",
                 self.topology.surface.slug
             ),
         )?;
-        // The service's caution assumes its own vocabulary; say it plainly.
         review.warnings.clear();
         let mut review = self
-            .describe_draft(review, values, &address, &policy)
-            .change(Change::add(
-                "Published address for",
-                labels(&values.list("official")),
-            ))
-            .consequence("Current downloads don't change. This only prepares the address.")
-            .consequence("The Hub then waits until it sees your provider answer correctly. After that, you activate the address in a second step.")
-            .consequence("The address stays reserved for you. A setup can't be deleted once it has started, only left unfinished.")
+            .describe_draft(review, values, &url, &policy)
+            .change(Change::add("Publish for", labels(&values.list("official"))))
+            .consequence("Live traffic is unchanged until activation.")
+            .consequence("Waits for provider verification before activation.")
+            .consequence("Route URL is permanently reserved; started setups cannot be deleted.")
             .confirm("Start setup");
         if values.get("via") == HOSTNAME {
             review = review
                 .change(Change::add(
                     "Domain",
                     if self.manages_domain(values.get("hostname")) {
-                        "Uses the domain you already manage"
+                        "Existing managed domain"
                     } else {
-                        "Adds a new domain, which you verify next"
+                        "New domain (requires verification)"
                     },
                 ))
-                .warning("The hostname has to be connected at your provider with exactly the details you entered. The Hub checks this but can't set it up for you");
+                .warning("Configure matching DNS, TLS, and gateway settings at your provider.");
         }
         for audience in values.list("official") {
             if let Some(current) = super::published_address(&self.topology, &audience) {
                 review = review.consequence(format!(
-                    "On activation, clients move from {current} to this address for {}.",
-                    audience_label(&audience).to_lowercase()
+                    "Activation switches {} from {current} to {url}.",
+                    audience_label(&audience)
                 ));
             }
         }
         Ok(review)
     }
 
-    /// Adds what both kinds of address have in common.
     fn describe_draft(
         &self,
         review: Review,
         values: &Values,
-        address: &str,
+        url: &str,
         policy: &pb::DeliveryAccessPolicy,
     ) -> Review {
         let copy = values.get("copy");
         let mut review = review
-            .change(Change::add("Address", address))
+            .change(Change::add("Route", url))
             .change(Change::add("Serves", labels(&values.list("serves"))))
-            .change(Change::add("From the copy", copy))
+            .change(Change::add("Replica", copy))
             .change(Change::add(
-                "Who can download",
-                access::describe(Some(policy), Some(&self.infrastructure)),
+                "Access",
+                access::describe(
+                    Some(policy),
+                    Some(&self.infrastructure),
+                    self.topology.surface.public,
+                ),
             ))
             .illustration(self.path(values));
         let ready = self
@@ -202,7 +196,7 @@ impl Options {
             .is_some_and(is_complete_and_ready);
         if !ready {
             review = review.warning(format!(
-                "The copy {copy} isn't known to be complete, so some downloads may fail. Check its contents or fill it first"
+                "Replica {copy} is not verified complete; downloads may fail until synced."
             ));
         }
         review
@@ -210,9 +204,9 @@ impl Options {
 
     fn destination(&self, values: &Values) -> Result<Destination, ActionError> {
         if values.get("via") == PROVIDER {
-            let endpoint = self.chosen_endpoint(values).ok_or_else(|| {
-                ActionError::field("provider_endpoint", "Choose a hostname from the list.")
-            })?;
+            let endpoint = self
+                .chosen_endpoint(values)
+                .ok_or_else(|| ActionError::field("provider_endpoint", "Select an endpoint."))?;
             return Ok(Destination::ExistingEndpoint(
                 pb::DeliveryEndpointReference {
                     endpoint_id: endpoint.stable_id.clone(),
@@ -224,7 +218,7 @@ impl Options {
         let network = self
             .infrastructure
             .network(values.get("network"))
-            .ok_or_else(|| ActionError::field("network", "Choose a network from the list."))?;
+            .ok_or_else(|| ActionError::field("network", "Select a network policy."))?;
         let hostname = values.get("hostname");
         let source = self.domain(hostname).map_or_else(
             || HostnameSource::Hostname(normalize_hostname(hostname)),
@@ -248,10 +242,7 @@ impl Options {
     }
 }
 
-/// Builds the signed-probe settings in the service's JSON form.
-///
-/// The service compares the text with its own rendering of the same type, so
-/// field order matters and must not be assembled by hand.
+/// Serializes the endpoint probe signing identity in canonical JSON field order.
 fn probe(values: &Values) -> Result<String, ActionError> {
     let identity = aos_hub_db::db::EndpointProbeSigningIdentity {
         provider: values.get("signer").to_string(),

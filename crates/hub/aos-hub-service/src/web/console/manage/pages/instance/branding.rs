@@ -28,20 +28,24 @@ const LINKS: &[(&str, &str, &str)] = &[
     ("support", "support_url", "Support"),
 ];
 
-/// Renders the current branding with a preview of every page's frame.
+/// Renders the current branding settings.
 pub(super) async fn page(cx: &Cx) -> Result<Page, PageError> {
     let settings = settings::load(cx).await?.values;
     let change = |key: &str, label: &str| ui::button_secondary(label, &cx.action_href(key));
+    let announce_label = if settings.announcement.is_empty() {
+        "Post announcement"
+    } else {
+        "Edit announcement"
+    };
     let body = html! {
-        (preview("How every page is framed", &settings))
-        (ui::section_with("Name", change("branding-name", "Change name"), ui::facts(&[
+        (ui::section_with("Site identity", change("branding-name", "Edit"), ui::facts(&[
             ("Site name", html! { (title(&settings)) }),
             ("Tagline", html! { (or_none(&settings.tagline)) }),
         ])))
         (ui::section_with("Announcement",
-            change("announcement", if settings.announcement.is_empty() { "Post an announcement" } else { "Change announcement" }),
+            ui::button(announce_label, &cx.action_href("announcement")),
             html! { p { (or_none(&settings.announcement)) } }))
-        (ui::section_with("Footer links", change("footer-links", "Change links"), ui::facts(
+        (ui::section_with("Footer links", change("footer-links", "Edit"), ui::facts(
             &LINKS.iter().map(|(field, _, label)| (*label, html! { (or_none(link(&settings, field))) })).collect::<Vec<_>>(),
         )))
     };
@@ -68,7 +72,7 @@ fn link<'a>(settings: &'a pb::InstanceSettings, field: &str) -> &'a str {
     }
 }
 
-/// Draws the header, announcement, and footer with the given settings.
+/// Renders a review preview of updated branding fields.
 fn preview(heading: &str, settings: &pb::InstanceSettings) -> Html {
     let links: Vec<_> = LINKS
         .iter()
@@ -83,9 +87,8 @@ fn preview(heading: &str, settings: &pb::InstanceSettings) -> Html {
                 @if !settings.tagline.is_empty() { small.dim { (settings.tagline) } }
             }
             @if !settings.announcement.is_empty() { div.announce { (settings.announcement) } }
-            p.dim { "Page content" }
-            p.dim {
-                @if links.is_empty() { "No footer links" } @else { "Footer: " (links.join(" · ")) }
+            @if !links.is_empty() {
+                p.dim { "Footer: " (links.join(" · ")) }
             }
         },
     )
@@ -99,7 +102,7 @@ fn meta(key: &'static str) -> Meta {
     }
 }
 
-/// Plans changes to text settings and shows the resulting page frame.
+/// Plans changes to text settings.
 async fn plan_text(
     cx: &Cx,
     current: &Current,
@@ -110,18 +113,13 @@ async fn plan_text(
     (summary, first_field): (&str, &'static str),
 ) -> Result<Review, ActionError> {
     if changes.iter().all(Option::is_none) {
-        return Err(ActionError::field(
-            first_field,
-            "Nothing has changed yet. Edit the text to continue.",
-        ));
+        return Err(ActionError::field(first_field, "No changes to save."));
     }
     let response = settings::plan(cx, current, key, writes).await?;
     Ok(Review::planned(response, summary)?
         .changes(changes)
         .illustration(preview("Preview", &after))
-        .consequence(
-            "Everyone sees this within a minute, including visitors who aren't signed in.",
-        ))
+        .consequence("Visible to all visitors within one minute."))
 }
 
 async fn apply(cx: &Cx, confirmed: &Confirmed, message: &str) -> Result<Receipt, RpcError> {
@@ -141,17 +139,16 @@ impl Action for ChangeIdentity {
 
     async fn form(&self, cx: &Cx, _values: &Values) -> Result<Form, PageError> {
         let settings = settings::load(cx).await?.values;
-        Ok(Form::new("Change the site name", cx.page_href("branding"))
+        Ok(Form::new("Edit site identity", cx.page_href("branding"))
             .field(
                 Field::text("title", "Site name")
-                    .hint(format!("Leave blank to use “{DEFAULT_TITLE}”."))
+                    .hint(format!("Blank uses {DEFAULT_TITLE}."))
                     .value(settings.site_title)
                     .rule(Rule::MaxLength(TITLE_LIMIT)),
             )
             .field(
                 Field::text("tagline", "Tagline")
-                    .hint("A few words under the name, such as who this Hub is for.")
-                    .placeholder("Packages for the Acme platform team")
+                    .placeholder("Packages for Acme platform")
                     .value(settings.tagline)
                     .rule(Rule::MaxLength(TAGLINE_LIMIT)),
             ))
@@ -200,8 +197,8 @@ impl Action for ChangeAnnouncement {
         let settings = settings::load(cx).await?.values;
         Ok(Form::new("Announcement", cx.page_href("branding")).field(
             Field::area("text", "Message", 3)
-                .hint("Plain text. Leave empty to show no announcement.")
-                .placeholder("Downloads may be slow on Saturday from 08:00 to 10:00 UTC.")
+                .hint("Plain text. Blank clears announcement.")
+                .placeholder("Maintenance window: Saturday 08:00–10:00 UTC.")
                 .value(settings.announcement)
                 .rule(Rule::MaxLength(ANNOUNCEMENT_LIMIT)),
         ))
@@ -257,7 +254,7 @@ impl Action for ChangeFooter {
         let form = Form::new("Footer links", cx.page_href("branding"));
         Ok(LINKS.iter().fold(form, |form, (field, _, label)| {
             form.field(
-                Field::text(field, format!("{label} page address"))
+                Field::text(field, format!("{label} URL"))
                     .placeholder("https://example.com/…")
                     .value(link(&settings, field)),
             )
@@ -274,7 +271,7 @@ impl Action for ChangeFooter {
             .map(|(field, ..)| {
                 (
                     (*field).to_string(),
-                    "Enter a full address that starts with https://.".to_string(),
+                    "Enter a full URL starting with https:// or http://.".to_string(),
                 )
             })
             .collect())

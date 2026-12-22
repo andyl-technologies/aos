@@ -25,7 +25,7 @@ const STATES: &[(&str, &str)] = &[
 /// Lists publications of signed images.
 pub(super) async fn list(cx: &Cx) -> Result<Html, PageError> {
     if !cx.allows("publish") {
-        return Ok(ui::empty("You can't see uploads", None));
+        return Ok(ui::empty("Publish permission required", None));
     }
     let state = cx.query.get("state");
     let repository = cx.query.get("repository");
@@ -72,19 +72,19 @@ pub(super) async fn list(cx: &Cx) -> Result<Html, PageError> {
         })
         .collect();
     let empty = if state.is_empty() {
-        ui::empty("No signed images yet", None)
+        ui::empty("No publications", None)
     } else {
-        ui::empty("No matching images", None)
+        ui::empty("No matching publications", None)
     };
     Ok(html! {
-        @if !cx.svc.container_rollout.verified_publication { (unavailable("Publishing signed images")) }
+        @if !cx.svc.container_rollout.verified_publication { (unavailable("Verified image publication")) }
         nav.local-nav aria-label="Filter by status" {
             @for (value, label) in STATES {
                 a href=(cx.here_with(&[("view", "uploads"), ("state", value), ("repository", repository)]))
                     aria-current=[(*value == state).then_some("page")] { (label) }
             }
         }
-        (ui::table("Published images", &["Image", "Status", "Started", "Published"], &rows, empty))
+        (ui::table("Publications", &["Image", "Status", "Started", "Published"], &rows, empty))
         (ui::pager(first.as_deref(), next.as_deref()))
     })
 }
@@ -96,7 +96,7 @@ pub(super) async fn detail(cx: &Cx) -> Result<Page, PageError> {
     let repository = publication.repository.as_str();
     let waiting = publication.state == "preparing";
     let body = html! {
-        p { a href=(view_href(cx, "uploads")) { "All published images" } }
+        p { a href=(view_href(cx, "uploads")) { "Publications" } }
         (ui::facts(&[
             ("Status", ui::badge(tone, label)),
             ("Repository", html! { a href=(super::repository_href(cx, repository)) { (repository) } }),
@@ -104,8 +104,8 @@ pub(super) async fn detail(cx: &Cx) -> Result<Page, PageError> {
                 @if publication.target_tag.is_empty() { span.dim { "None" } }
                 @else { a href=(tag_href(cx, repository, &publication.target_tag)) { (publication.target_tag) } }
             }),
-            ("Image", html! {
-                @if publication.state == "ready" { a href=(image_href(cx, repository, &publication.root_digest, "")) { "Look inside" } " " }
+            ("Digest", html! {
+                @if publication.state == "ready" { a href=(image_href(cx, repository, &publication.root_digest, "")) { "Inspect" } " " }
                 (ui::hash(&publication.root_digest))
             }),
             ("Started", ui::time(publication.created_at)),
@@ -115,12 +115,12 @@ pub(super) async fn detail(cx: &Cx) -> Result<Page, PageError> {
         details.technical {
             summary { "Technical details" }
             (ui::facts(&[
-                ("Publication ID", html! { code { (publication.publication_id) } }),
+                ("ID", html! { code { (publication.publication_id) } }),
                 ("Source", html! { (ui::humanize(&publication.source_kind)) }),
                 ("Catalog", ui::hash(&publication.catalog_digest)),
-                ("Release signature", ui::hash(&publication.verified_release_root)),
-                ("Storage layout", ui::hash(&publication.topology_digest)),
-                ("Required storage locations", html! { (publication.required_placement_count) }),
+                ("Release root", ui::hash(&publication.verified_release_root)),
+                ("Topology", ui::hash(&publication.topology_digest)),
+                ("Required replicas", html! { (publication.required_placement_count) }),
             ]))
         }
     };
@@ -147,7 +147,7 @@ fn title(publication: &pb::ContainerPublication) -> String {
 fn state_label(state: &str) -> (Tone, &str) {
     match state {
         "preparing" => (Tone::Busy, "Uploading"),
-        "committing" => (Tone::Busy, "Being published"),
+        "committing" => (Tone::Busy, "Publishing"),
         "ready" => (Tone::Good, "Published"),
         "aborted" => (Tone::Quiet, "Cancelled"),
         "failed" => (Tone::Bad, "Failed"),
@@ -192,7 +192,7 @@ impl Action for CancelUpload {
     async fn form(&self, cx: &Cx, values: &Values) -> Result<Form, PageError> {
         let publication = load(cx, values.get("upload")).await?;
         Ok(Form::new(
-            format!("Cancel the upload of {}", title(&publication)),
+            "Cancel upload",
             detail_href(cx, &publication.publication_id),
         )
         .field(Field::hidden("upload", publication.publication_id))
@@ -201,17 +201,15 @@ impl Action for CancelUpload {
 
     async fn plan(&self, cx: &Cx, values: &Values, _key: &str) -> Result<Review, ActionError> {
         let publication = load(cx, values.get("upload")).await?;
-        let review = Review::direct(format!("cancel the upload of {}.", title(&publication)))
+        let review = Review::direct(format!("cancel upload {}.", title(&publication)))
             .change(Change::remove("Upload", title(&publication)))
-            .consequence("Whoever is uploading has to start again.")
-            .consequence(
-                "The space reserved for the image is freed. Published images aren't affected.",
-            )
+            .consequence("Active upload fails; uploader must restart.")
+            .consequence("Only the originating uploader can cancel; published images unaffected.")
             .confirm("Cancel upload");
         Ok(if publication.state == "preparing" {
             review
         } else {
-            review.blocker("This upload has already finished.")
+            review.blocker("Upload already finished.")
         })
     }
 
@@ -235,7 +233,7 @@ impl Action for CancelUpload {
             .map_err(|error| match error {
                 // The service hides uploads from everyone but their owner.
                 RpcError::NotFound(_) => RpcError::PermissionDenied(format!(
-                    "Only the account that started this upload to {registry} can cancel it. It expires by itself."
+                    "Only the account that started this upload to {registry} can cancel it; unfinished uploads expire automatically."
                 )),
                 other => other,
             })?;

@@ -15,6 +15,7 @@ use crate::web::console::manage::cx::{Cx, PAGE_SIZE, collect};
 use crate::web::console::manage::form::{Choice, Errors, Field, Form, Step};
 use crate::web::console::manage::pages::access::outdated;
 use crate::web::console::manage::problem::{ActionError, PageError};
+use crate::web::console::manage::ui::{self, Tone};
 use crate::web::console::manage::values::Values;
 
 const PUBLIC: &str = "public";
@@ -52,60 +53,31 @@ async fn listed_route(
     Ok((route, spec))
 }
 
-/// Builds the fields that decide who may connect.
-fn access_fields(policy: Option<&pb::DeliveryAccessPolicy>) -> [Field; 4] {
-    let current = hub_auth(policy).cloned().unwrap_or_default();
-    [
-        Field::cards(
-            "access",
-            "Who can connect?",
-            vec![
-                Choice::new(PUBLIC, access_label(None)).about(
-                    "Private registries still ask people to sign in when they pull from them.",
-                ),
-                Choice::new(SIGNED_IN, "People and tokens signed in to this Hub")
-                    .about("Every request needs a sign-in, even for public registries."),
-            ],
-        )
-        .value(if hub_auth(policy).is_some() {
-            SIGNED_IN
-        } else {
-            PUBLIC
-        })
-        .required(),
-        Field::area("principals", "Accounts", 3)
-            .hint("One per line, such as user:name@example.com. Leave empty for everyone.")
-            .help("This list is recorded with the route. This version of the Hub checks only that a client is signed in, so use each registry's own access settings to keep people out.")
-            .value(current.principals.join("\n"))
-            .when("access", &[SIGNED_IN]),
-        Field::area("clients", "Client types", 2)
-            .hint("One per line. Leave empty for every client.")
-            .help("Recorded with the route, but not checked by this version of the Hub.")
-            .value(current.client_classes.join("\n"))
-            .when("access", &[SIGNED_IN]),
-        Field::switch("metadata", "Show image details without signing in")
-            .hint("Recorded with the route, but not used by this version of the Hub.")
-            .on(current.allow_anonymous_metadata)
-            .when("access", &[SIGNED_IN]),
-    ]
+/// Builds the enforced access control selector.
+fn access_field(policy: Option<&pb::DeliveryAccessPolicy>) -> Field {
+    Field::cards(
+        "access",
+        "Access",
+        vec![
+            Choice::new(PUBLIC, access_label(None)).about(
+                "Anonymous pulls allowed for public registries; private registries require authentication.",
+            ),
+            Choice::new(SIGNED_IN, "Authenticated only")
+                .about("Require Hub authentication for all pulls, including public registries."),
+        ],
+    )
+    .value(if hub_auth(policy).is_some() {
+        SIGNED_IN
+    } else {
+        PUBLIC
+    })
+    .required()
 }
 
-/// Reads the access policy the form describes, in the service's stored order.
+/// Reads the enforced access policy described by the form.
 fn access_policy(values: &Values) -> pb::DeliveryAccessPolicy {
-    let sorted = |name: &str| {
-        values
-            .lines(name)
-            .into_iter()
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .collect()
-    };
     let policy = if values.get("access") == SIGNED_IN {
-        pb::delivery_access_policy::Policy::HubAuth(pb::HubAuthPolicy {
-            principals: sorted("principals"),
-            client_classes: sorted("clients"),
-            allow_anonymous_metadata: values.flag("metadata"),
-        })
+        pb::delivery_access_policy::Policy::HubAuth(pb::HubAuthPolicy::default())
     } else {
         pb::delivery_access_policy::Policy::Public(true)
     };
@@ -114,29 +86,9 @@ fn access_policy(values: &Values) -> pb::DeliveryAccessPolicy {
     }
 }
 
-/// Describes a policy completely enough that any difference shows.
-fn describe_access(policy: Option<&pb::DeliveryAccessPolicy>) -> String {
-    let mut lines = vec![access_label(policy).to_string()];
-    if let Some(policy) = hub_auth(policy) {
-        if !policy.principals.is_empty() {
-            lines.push(format!("Accounts: {}", policy.principals.join(", ")));
-        }
-        if !policy.client_classes.is_empty() {
-            lines.push(format!(
-                "Client types: {}",
-                policy.client_classes.join(", ")
-            ));
-        }
-        if policy.allow_anonymous_metadata {
-            lines.push("Image details without signing in".to_string());
-        }
-    }
-    lines.join("\n")
-}
-
-/// Offers the registry that answers for names without a registry.
+/// Offers the fallback registry for image pulls without a registry prefix.
 async fn default_field(cx: &Cx, current: &str) -> Result<Field, PageError> {
-    let mut choices = vec![Choice::new("", "None: refuse them")];
+    let mut choices = vec![Choice::new("", "None (reject)")];
     choices.extend(
         routes::all_registries(cx)
             .await?
@@ -147,14 +99,13 @@ async fn default_field(cx: &Cx, current: &str) -> Result<Field, PageError> {
     if !choices.iter().any(|choice| choice.value == current) {
         choices.push(Choice::new(current, current));
     }
-    Ok(Field::select("default", "Names without a registry", choices)
-        .hint("When someone pulls HOST/IMAGE without naming a registry, use this one.")
-        .help("Handy when moving from an address that served a single registry: old image names keep working.")
+    Ok(Field::select("default", "Default registry", choices)
+        .hint("Used when pulls omit the registry prefix.")
         .value(current))
 }
 
 fn default_label(slug: &str) -> &str {
-    if slug.is_empty() { "Refused" } else { slug }
+    if slug.is_empty() { "Rejected" } else { slug }
 }
 
 /// Adds a container route at an endpoint.
@@ -174,45 +125,34 @@ impl Action for CreateRoute {
             .into_iter()
             .map(|(endpoint, address)| Choice::new(endpoint.stable_id, address))
             .collect();
-        let [access, principals, clients, metadata] = access_fields(None);
-        Ok(Form::new("Add a container route", home(cx))
-            .step(
-                Step::new("Address")
-                    .aside(html! {
-                        @if missing {
-                            p {
-                                "There is no free endpoint that can serve containers. "
-                                a href=(cx.page_href("endpoints-new")) { "Create an endpoint" }
-                                " that sends its traffic through the Hub, then come back."
-                            }
-                        }
-                    })
-                    .field(
-                        Field::select("endpoint", "Endpoint", choices)
-                            .hint("Only endpoints that send traffic through the Hub, and don't have a container route yet, are listed.")
-                            .help("The route takes over the whole hostname for container traffic, because container tools don't support a path in the address.")
-                            .required(),
-                    ),
+        let mut step = Step::new("");
+        if missing {
+            step = step.aside(ui::note(
+                Tone::Warn,
+                "No available endpoint",
+                html! {
+                    p {
+                        "Requires an unused Hub-routed endpoint. "
+                        a href=(cx.page_href("endpoints-new")) { "Add endpoint" }
+                    }
+                },
+            ));
+        }
+        Ok(Form::new("Add container route", home(cx)).step(
+            step.field(
+                Field::select("endpoint", "Endpoint", choices)
+                    .hint("Claims the entire hostname; OCI clients do not support path prefixes.")
+                    .help("Only unused Hub-routed endpoints are listed.")
+                    .required(),
             )
-            .step(
-                Step::new("Access")
-                    .field(access)
-                    .field(principals)
-                    .field(clients)
-                    .field(metadata),
-            )
-            .step(
-                Step::new("Options")
-                    .field(default_field(cx, "").await?)
-                    .field(
-                        Field::switch("enabled", "Turn it on right away")
-                            .on(true),
-                    )
-                    .field(
-                        Field::switch("takeover", "Take over the address from an earlier route")
-                            .hint("Needed only if this address served something before."),
-                    ),
-            ))
+            .field(access_field(None))
+            .field(default_field(cx, "").await?)
+            .field(Field::switch("enabled", "Enable immediately").on(true))
+            .field(
+                Field::switch("takeover", "Rebind reserved route")
+                    .hint("Required only if this hostname previously served another route."),
+            ),
+        ))
     }
 
     async fn plan(&self, cx: &Cx, values: &Values, key: &str) -> Result<Review, ActionError> {
@@ -220,7 +160,7 @@ impl Action for CreateRoute {
             .await?
             .into_iter()
             .find(|(endpoint, _)| endpoint.stable_id == values.get("endpoint"))
-            .ok_or_else(|| ActionError::field("endpoint", "Choose one of the listed endpoints."))?;
+            .ok_or_else(|| ActionError::field("endpoint", "Select an available endpoint."))?;
         let policy = access_policy(values);
         let enabled = values.flag("enabled");
         let default = values.get("default").to_string();
@@ -248,31 +188,28 @@ impl Action for CreateRoute {
             Err(RpcError::FailedPrecondition(message)) if message.contains("already reserved") => {
                 return Err(ActionError::field(
                     "takeover",
-                    "This address served something before. Turn this on to use it for containers.",
+                    "Hostname is reserved by a prior route. Enable Rebind reserved route to continue.",
                 ));
             }
             other => other?,
         };
 
-        let mut review = Review::planned(response, format!("serve containers at {address}."))?
-            .change(Change::add("Address", &address))
+        let mut review = Review::planned(response, format!("add container route {address}."))?
+            .change(Change::add("Hostname", &address))
+            .change(Change::add("Access", access_label(Some(&policy))))
+            .change(Change::add("Default registry", default_label(&default)))
             .change(Change::add(
-                "Who can connect",
-                describe_access(Some(&policy)),
+                "Status",
+                if enabled { "Enabled" } else { "Disabled" },
             ))
-            .change(Change::add(
-                "Names without a registry",
-                default_label(&default),
-            ))
-            .change(Change::add("Status", if enabled { "On" } else { "Off" }))
-            .consequence(format!(
-                "People can pull {address}/ORGANIZATION/REGISTRY/IMAGE for every registry that has container images turned on."
-            ))
-            .consequence("Each registry's own visibility still decides who can pull from it.")
+            .consequence("Claims the entire hostname; OCI clients do not support path prefixes.")
+            .consequence("Each registry's own visibility still governs pull access.")
             .confirm("Add route");
         if !review.warnings.is_empty() {
             review.warnings.clear();
-            review = review.warning("this address belonged to an earlier route. Anything still using it will now reach this container route");
+            review = review.warning(
+                "rebinds a previously reserved hostname; existing clients will route here",
+            );
         }
         Ok(review)
     }
@@ -379,19 +316,15 @@ impl Action for EditRoute {
 
     async fn form(&self, cx: &Cx, values: &Values) -> Result<Form, PageError> {
         let (route, spec) = listed_route(cx, values).await?;
-        let [access, principals, clients, metadata] = access_fields(spec.access_policy.as_ref());
-        let mut form = Form::new(format!("Change {}", host(&route)), home(cx))
+        let mut form = Form::new(format!("Edit {}", host(&route)), home(cx))
             .field(Field::hidden("id", &route.stable_id))
-            .field(access)
-            .field(principals)
-            .field(clients)
-            .field(metadata)
+            .field(access_field(spec.access_policy.as_ref()))
             .field(default_field(cx, &spec.default_registry).await?);
         let newest = endpoint_version(cx, &spec.endpoint_id).await?;
         if newest.is_some_and(|newest| newest != spec.endpoint_generation) {
             form = form.field(
-                Field::switch("refresh", "Use the endpoint's newest settings")
-                    .hint("The endpoint has changed since this route was set up. The route isn't ready until it uses the newest settings.")
+                Field::switch("refresh", "Sync endpoint generation")
+                    .hint("Endpoint changed; route stays unready until updated.")
                     .on(true),
             );
         }
@@ -412,49 +345,43 @@ impl Action for EditRoute {
         }
         let mask = changed_fields(&spec, &desired);
         if mask.is_empty() {
-            return Err(ActionError::field(
-                "access",
-                "Nothing has changed yet. Change a setting to continue.",
-            ));
+            return Err(ActionError::field("access", "No changes to save."));
         }
         let response = plan_update(cx, &route, desired.clone(), &mask, key).await?;
 
         let requires_sign_in =
             |spec: &pb::InstanceOciRouteSpec| hub_auth(spec.access_policy.as_ref()).is_some();
-        let mut review = Review::planned(
-            response,
-            format!("change how {} serves containers.", host(&route)),
-        )?
-        .changes([
-            Change::update(
-                "Who can connect",
-                describe_access(spec.access_policy.as_ref()),
-                describe_access(desired.access_policy.as_ref()),
-            ),
-            Change::update(
-                "Names without a registry",
-                default_label(&spec.default_registry),
-                default_label(&desired.default_registry),
-            ),
-            Change::update(
-                "Endpoint version",
-                spec.endpoint_generation.to_string(),
-                desired.endpoint_generation.to_string(),
-            ),
-        ]);
+        let mut review = Review::planned(response, format!("update route {}.", host(&route)))?
+            .changes([
+                Change::update(
+                    "Access",
+                    access_label(spec.access_policy.as_ref()),
+                    access_label(desired.access_policy.as_ref()),
+                ),
+                Change::update(
+                    "Default registry",
+                    default_label(&spec.default_registry),
+                    default_label(&desired.default_registry),
+                ),
+                Change::update(
+                    "Endpoint generation",
+                    spec.endpoint_generation.to_string(),
+                    desired.endpoint_generation.to_string(),
+                ),
+            ]);
         if requires_sign_in(&desired) && !requires_sign_in(&spec) {
-            review = review.consequence(
-                "Machines that pull without signing in will stop working. Give them a token first.",
-            );
+            review = review.consequence("Anonymous pulls will fail; clients must authenticate.");
         } else if requires_sign_in(&spec) && !requires_sign_in(&desired) {
-            review = review.consequence("Images in public registries can be pulled without signing in. Other registries still ask.");
+            review = review.consequence(
+                "Public registries allow anonymous pulls; private registries still require auth.",
+            );
         }
         if desired.default_registry != spec.default_registry {
             review = review.consequence(if desired.default_registry.is_empty() {
-                "Image names that leave out the registry will stop working.".to_string()
+                "Pulls without a registry prefix will be rejected.".to_string()
             } else {
                 format!(
-                    "Image names that leave out the registry will come from {}.",
+                    "Pulls without a registry prefix will route to {}.",
                     desired.default_registry
                 )
             });
@@ -509,11 +436,18 @@ impl Action for SwitchRoute {
 
     async fn form(&self, cx: &Cx, values: &Values) -> Result<Form, PageError> {
         let (route, spec) = listed_route(cx, values).await?;
-        let verb = if spec.enabled { "Turn off" } else { "Turn on" };
+        let verb = if spec.enabled { "Disable" } else { "Enable" };
         Ok(Form::new(format!("{verb} {}", host(&route)), home(cx))
-            .field(Field::hidden("id", &route.stable_id))
-            .field(Field::hidden("to", if spec.enabled { "off" } else { "on" }))
-            .submit("Continue"))
+            .step(
+                Step::new("")
+                    .aside(ui::facts(&[
+                        ("Hostname", html! { code { (host(&route)) } }),
+                        ("Action", html! { (verb) }),
+                    ]))
+                    .field(Field::hidden("id", &route.stable_id))
+                    .field(Field::hidden("to", if spec.enabled { "off" } else { "on" })),
+            )
+            .submit(verb))
     }
 
     async fn plan(&self, cx: &Cx, values: &Values, key: &str) -> Result<Review, ActionError> {
@@ -521,8 +455,7 @@ impl Action for SwitchRoute {
         let enabled = values.flag("to");
         if enabled == spec.enabled {
             return Err(RpcError::FailedPrecondition(
-                "someone already changed this route. Reload the page to see its current state"
-                    .into(),
+                "route state changed; reload the page".into(),
             )
             .into());
         }
@@ -531,12 +464,12 @@ impl Action for SwitchRoute {
             ..spec.clone()
         };
         let response = plan_update(cx, &route, desired, &["spec.enabled"], key).await?;
-        let status = |on: bool| if on { "On" } else { "Off" };
+        let status = |on: bool| if on { "Enabled" } else { "Disabled" };
         let review = Review::planned(
             response,
             format!(
-                "turn {} the container route at {}.",
-                if enabled { "on" } else { "off" },
+                "{} container route {}.",
+                if enabled { "enable" } else { "disable" },
                 host(&route)
             ),
         )?
@@ -547,18 +480,16 @@ impl Action for SwitchRoute {
         )]);
         Ok(if enabled {
             review
-                .consequence(
-                    "Container tools can connect as soon as the endpoint passes its check.",
-                )
-                .confirm("Turn on")
+                .consequence("Traffic routes once endpoint health checks pass.")
+                .confirm("Enable route")
         } else {
             review
                 .consequence(format!(
-                    "Every pull and push through {} will fail until you turn it back on.",
+                    "Pulls and pushes through {} fail while disabled.",
                     host(&route)
                 ))
-                .consequence("Images aren't deleted.")
-                .confirm("Turn off")
+                .consequence("Stored images are unchanged.")
+                .confirm("Disable route")
         })
     }
 
@@ -569,9 +500,9 @@ impl Action for SwitchRoute {
         confirmed: &Confirmed,
     ) -> Result<Receipt, RpcError> {
         let message = if values.flag("to") {
-            "Container route turned on"
+            "Container route enabled"
         } else {
-            "Container route turned off"
+            "Container route disabled"
         };
         apply_update(cx, confirmed, message).await
     }
@@ -590,18 +521,24 @@ impl Action for DeleteRoute {
     async fn form(&self, cx: &Cx, values: &Values) -> Result<Form, PageError> {
         let (route, _) = listed_route(cx, values).await?;
         Ok(Form::new(format!("Delete {}", host(&route)), home(cx))
-            .field(Field::hidden("id", &route.stable_id))
-            .submit("Continue"))
+            .step(
+                Step::new("")
+                    .aside(ui::facts(&[(
+                        "Hostname",
+                        html! { code { (host(&route)) } },
+                    )]))
+                    .field(Field::hidden("id", &route.stable_id)),
+            )
+            .submit("Delete route"))
     }
 
     async fn plan(&self, cx: &Cx, values: &Values, key: &str) -> Result<Review, ActionError> {
         let (route, spec) = listed_route(cx, values).await?;
-        let summary = format!("delete the container route at {}.", host(&route));
+        let summary = format!("delete container route {}.", host(&route));
         if spec.enabled {
-            // The service refuses this outright, so explain it as a step.
-            return Ok(Review::direct(summary).blocker(
-                "This route is on. Turn it off first, and check that nobody still relies on it",
-            ));
+            return Ok(
+                Review::direct(summary).blocker("Route is enabled. Disable it before deleting.")
+            );
         }
         let response = cx
             .svc
@@ -617,13 +554,9 @@ impl Action for DeleteRoute {
         let mut review = Review::planned(response, summary)?;
         review.warnings.clear();
         Ok(review
-            .change(Change::remove("Address", host(&route)))
-            .consequence(
-                "Images stay in their registries, and can still be pulled through any other route.",
-            )
-            .consequence(
-                "The address stays reserved, so you can add a container route here again later.",
-            )
+            .change(Change::remove("Hostname", host(&route)))
+            .consequence("Images remain in their registries.")
+            .consequence("Hostname reservation stays available for future container routes.")
             .confirm("Delete route")
             .type_to_confirm(host(&route)))
     }
@@ -739,22 +672,24 @@ impl Action for ConvertRoute {
             .iter()
             .map(|candidate| {
                 Choice::new(&candidate.route.stable_id, candidate.host())
-                    .about(format!("Serves {} today.", candidate.registry))
+                    .about(format!("Currently serves {}.", candidate.registry))
             })
             .collect();
-        Ok(Form::new("Convert a registry's route", home(cx))
-            .step(
-                Step::new("Address")
-                    .aside(html! {
-                        @if missing {
-                            p {
-                                "No registry has a route that can be converted. A route qualifies when it serves only containers, at the root of its hostname, through the Hub. "
-                                a href=(cx.action_href("container-route-create")) { "Add a new route instead" } "."
-                            }
-                        }
-                    })
-                    .field(Field::cards("route", "Which address?", choices).required()),
-            ))
+        let mut step = Step::new("");
+        if missing {
+            step = step.aside(ui::note(
+                Tone::Warn,
+                "No convertible routes",
+                html! {
+                    p {
+                        "Requires an OCI-only root-path Hub route. "
+                        a href=(cx.action_href("container-route-create")) { "Add route" }
+                    }
+                },
+            ));
+        }
+        Ok(Form::new("Convert route", home(cx))
+            .step(step.field(Field::cards("route", "Route", choices).required())))
     }
 
     async fn check(&self, _cx: &Cx, _values: &Values) -> Result<Errors, PageError> {
@@ -766,7 +701,7 @@ impl Action for ConvertRoute {
             .await?
             .into_iter()
             .find(|candidate| candidate.route.stable_id == values.get("route"))
-            .ok_or_else(|| ActionError::field("route", "Choose one of the listed addresses."))?;
+            .ok_or_else(|| ActionError::field("route", "Select a route."))?;
         let response = cx
             .svc
             .plan_convert_route_to_instance_oci_route(
@@ -782,21 +717,24 @@ impl Action for ConvertRoute {
         let registry = &candidate.registry;
         let mut review = Review::planned(
             response,
-            format!("open {} to every registry's containers.", candidate.host()),
+            format!(
+                "convert {} to an instance container route.",
+                candidate.host()
+            ),
         )?;
         review.warnings.clear();
         Ok(review
             .change(Change::add("Container route", candidate.host()))
-            .change(Change::add("Names without a registry", registry))
+            .change(Change::add("Default registry", registry))
             .change(Change::remove(
-                "Route owned by the registry",
-                format!("{} for {registry}", candidate.host()),
+                "Registry route",
+                format!("{} ({registry})", candidate.host()),
             ))
             .consequence(format!(
-                "Existing image names keep coming from {registry}, until you change which registry answers for names without one."
+                "Pulls without a registry prefix keep routing to {registry}."
             ))
-            .consequence(format!("Container images are turned on for {registry} under its full name too."))
-            .consequence("The instance manages this address from now on, not the registry's owners. This can't be converted back.")
+            .consequence(format!("Enables full-name container pulls for {registry}."))
+            .consequence("Irreversible. Instance admins manage this route going forward.")
             .confirm("Convert route"))
     }
 
@@ -837,20 +775,21 @@ mod tests {
     }
 
     #[test]
-    fn hidden_restrictions_are_dropped_with_public_access() {
-        let policy = access_policy(&Values::from_body(
+    fn unenforced_restrictions_are_never_stored() {
+        let public = access_policy(&Values::from_body(
             b"access=public&principals=user%3Aa%40example.com",
         ));
-        assert!(hub_auth(Some(&policy)).is_none());
-    }
+        assert!(hub_auth(Some(&public)).is_none());
 
-    #[test]
-    fn restrictions_are_stored_sorted_and_without_repeats() {
-        let policy = access_policy(&Values::from_body(
-            b"access=signed-in&principals=b%0D%0Aa%0D%0Ab",
+        let signed_in = access_policy(&Values::from_body(
+            b"access=signed-in&principals=user%3Aa%40example.com&clients=docker&metadata=on",
         ));
-        let policy = hub_auth(Some(&policy)).unwrap();
-        assert_eq!(policy.principals, ["a", "b"]);
+        let Some(policy) = hub_auth(Some(&signed_in)) else {
+            panic!("expected signed-in policy");
+        };
+        assert!(policy.principals.is_empty());
+        assert!(policy.client_classes.is_empty());
+        assert!(!policy.allow_anonymous_metadata);
     }
 
     #[test]

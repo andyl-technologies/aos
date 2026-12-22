@@ -1,10 +1,5 @@
-//! Decides what happens to live traffic that depends on something being
-//! withdrawn.
-//!
-//! The service calls each dependency a pin. It refuses to withdraw access or
-//! switch a network policy while pins exist unless the plan says, for every
-//! one of them, what replaces it. This module turns pins into one plain
-//! question each and turns the answers back into exact resolutions.
+//! Resolves live dependencies (pins) affected by revoking grants or activating
+//! network policy revisions.
 
 use std::sync::LazyLock;
 
@@ -19,13 +14,9 @@ use crate::web::console::manage::problem::{ActionError, PageError};
 use crate::web::console::manage::ui::{self, Tone};
 use crate::web::console::manage::values::Values;
 
-/// Most dependencies one change can settle.
-///
-/// Beyond this, a form with one question each stops being something a person
-/// can review, and the dependencies should be moved first.
+/// Maximum pin impacts resolved in a single form submission.
 pub(super) const LIMIT: usize = 100;
 
-/// Field names must be static, so a fixed set is made once.
 static FIELDS: LazyLock<Vec<&'static str>> = LazyLock::new(|| {
     (0..LIMIT)
         .map(|index| &*Box::leak(format!("pin_{index}").into_boxed_str()))
@@ -34,21 +25,18 @@ static FIELDS: LazyLock<Vec<&'static str>> = LazyLock::new(|| {
 
 const RELEASE: &str = "release";
 
-/// One dependency with the ways it can be settled.
+/// One live dependency and its available resolution choices.
 pub(super) struct Dependency {
     impact: pb::TopologyPinImpact,
     label: String,
     choices: Vec<Choice>,
 }
 
-/// Loads each dependency's name and the alternatives that exist for it.
-///
-/// `revision` is the network policy version traffic must end up on, when the
-/// change switches versions. Endpoint versions on any other are not offered.
+/// Loads each live dependency's exact label and replacement options.
 ///
 /// # Errors
 ///
-/// Returns a failure to read a dependency or its alternatives.
+/// Returns failures reading referenced routes or endpoints.
 pub(super) async fn load(
     cx: &Cx,
     estate: &Estate,
@@ -60,14 +48,7 @@ pub(super) async fn load(
         dependencies.push(match impact.target_kind.as_str() {
             "route" => route_dependency(cx, impact).await?,
             "endpoint" | "listener" => endpoint_dependency(cx, estate, impact, revision).await?,
-            "placement" => Dependency {
-                impact: impact.clone(),
-                label: "A copy of a registry or cache kept here".to_string(),
-                choices: vec![Choice::new(
-                    RELEASE,
-                    "Remove the copy. It must already be offline and unused",
-                )],
-            },
+            "placement" => placement_dependency(cx, impact).await,
             other => Dependency {
                 impact: impact.clone(),
                 label: format!("{} {}", ui::humanize(other), impact.target_stable_id),
@@ -78,18 +59,106 @@ pub(super) async fn load(
     Ok(dependencies)
 }
 
+async fn placement_dependency(cx: &Cx, impact: &pb::TopologyPinImpact) -> Dependency {
+    let label = match parse_placement_target(impact) {
+        Some((placement_id, fallback_name)) => {
+            resolve_placement_label(cx, placement_id, fallback_name).await
+        }
+        None => format!("Replica {}", impact.target_stable_id),
+    };
+    Dependency {
+        impact: impact.clone(),
+        label,
+        choices: vec![Choice::new(
+            RELEASE,
+            "Remove replica (must be offline and unused)",
+        )],
+    }
+}
+
+fn parse_placement_target(impact: &pb::TopologyPinImpact) -> Option<(i64, &str)> {
+    if let Some(rest) = impact.target_stable_id.strip_prefix("placement:")
+        && let Some((id_str, name)) = rest.split_once(':')
+        && let Ok(id) = id_str.parse::<i64>()
+    {
+        return Some((id, name));
+    }
+    let id = impact
+        .pin_id
+        .strip_prefix("placement-pin:")?
+        .parse::<i64>()
+        .ok()?;
+    Some((id, impact.target_stable_id.as_str()))
+}
+
+async fn resolve_placement_label(cx: &Cx, placement_id: i64, fallback_name: &str) -> String {
+    let Ok(Some(record)) = cx.deps.db.surface_placement(placement_id).await else {
+        return format!("Replica {fallback_name} (#{placement_id})");
+    };
+    let role = match record.derived_role.as_str() {
+        "primary" => "primary",
+        "shard" => "shard",
+        "archive" => "archive",
+        _ => "replica",
+    };
+    // Confirm caller read authorization via the service before exposing a slug.
+    let slug = if let Some(registry_id) = record.registry_id {
+        match cx.deps.db.registry_by_id(registry_id).await {
+            Ok(Some(registry))
+                if cx
+                    .svc
+                    .get_registry(
+                        cx.auth(),
+                        pb::GetRegistryRequest {
+                            slug: registry.slug.clone(),
+                        },
+                    )
+                    .await
+                    .is_ok() =>
+            {
+                Some(registry.slug)
+            }
+            _ => None,
+        }
+    } else if let Some(cache_id) = record.cache_id {
+        match cx.deps.db.binary_cache_by_id(cache_id).await {
+            Ok(Some(cache))
+                if cx
+                    .svc
+                    .get_binary_cache(
+                        cx.auth(),
+                        pb::GetBinaryCacheRequest {
+                            cache_id: cache.slug.clone(),
+                        },
+                    )
+                    .await
+                    .is_ok() =>
+            {
+                Some(cache.slug)
+            }
+            _ => None,
+        }
+    } else {
+        None
+    };
+    match slug {
+        Some(slug) if record.name == role => format!("{slug} — {role}"),
+        Some(slug) => format!("{slug} — {} ({role})", record.name),
+        None => format!("Replica {} ({role}, #{placement_id})", record.name),
+    }
+}
+
 async fn route_dependency(
     cx: &Cx,
     impact: &pb::TopologyPinImpact,
 ) -> Result<Dependency, PageError> {
     let route = match route(cx, &impact.target_stable_id).await {
         Ok(route) => route,
-        // A viewer may manage this resource without seeing every consumer.
         Err(RpcError::NotFound(_) | RpcError::PermissionDenied(_)) => {
             return Ok(Dependency {
                 impact: impact.clone(),
-                label: "A URL you don't have access to".to_string(),
-                choices: vec![Choice::new(RELEASE, "Turn the URL off")],
+                label: format!("Route {} (hidden)", impact.target_stable_id),
+                choices: vec![Choice::new(RELEASE, "Disable route")],
             });
         }
         Err(error) => return Err(error.into()),
@@ -122,14 +191,11 @@ async fn route_dependency(
         .map(|sibling| {
             Choice::new(
                 format!("route:{}", sibling.stable_id),
-                format!("Use {} instead", sibling.canonical_rendered_url),
+                format!("Replace with {}", sibling.canonical_rendered_url),
             )
         })
         .collect();
-    choices.push(Choice::new(
-        RELEASE,
-        "Turn the URL off, with no replacement",
-    ));
+    choices.push(Choice::new(RELEASE, "Disable route"));
     Ok(Dependency {
         impact: impact.clone(),
         label: route.canonical_rendered_url,
@@ -146,7 +212,6 @@ async fn endpoint_dependency(
     let id = &impact.target_stable_id;
     let label = match estate.endpoint(id) {
         Some(endpoint) => estate.endpoint_address(endpoint),
-        // The Hub's operators see endpoints of organizations only one by one.
         None => match endpoint(cx, id).await {
             Ok(endpoint) => estate.endpoint_address(&endpoint),
             Err(RpcError::NotFound(_) | RpcError::PermissionDenied(_)) => id.clone(),
@@ -171,7 +236,7 @@ async fn endpoint_dependency(
                     .map(|generation| {
                         Choice::new(
                             format!("endpoint:{}", generation.generation),
-                            format!("Switch it to version {}", generation.generation),
+                            format!("Switch to v{}", generation.generation),
                         )
                     }),
             );
@@ -179,10 +244,7 @@ async fn endpoint_dependency(
         Err(RpcError::NotFound(_) | RpcError::PermissionDenied(_)) => {}
         Err(error) => return Err(error.into()),
     }
-    choices.push(Choice::new(
-        RELEASE,
-        "Delete the endpoint. Nothing else may use it",
-    ));
+    choices.push(Choice::new(RELEASE, "Delete endpoint (must be unused)"));
     Ok(Dependency {
         impact: impact.clone(),
         label,
@@ -200,7 +262,7 @@ async fn endpoint(cx: &Cx, id: &str) -> Result<pb::Endpoint, RpcError> {
         )
         .await?
         .endpoint
-        .ok_or_else(|| RpcError::Unavailable("the Hub returned an empty endpoint".into()))
+        .ok_or_else(|| RpcError::Unavailable("empty endpoint response".into()))
 }
 
 async fn route(cx: &Cx, id: &str) -> Result<pb::Route, RpcError> {
@@ -213,27 +275,29 @@ async fn route(cx: &Cx, id: &str) -> Result<pb::Route, RpcError> {
         )
         .await?
         .route
-        .ok_or_else(|| RpcError::Unavailable("the Hub returned an empty route".into()))
+        .ok_or_else(|| RpcError::Unavailable("empty route response".into()))
 }
 
-/// Rewords the service's refusal to delete something that is still in use.
+/// Translates release precondition errors into actionable guidance.
 pub(super) fn explain(error: RpcError) -> RpcError {
     match error {
         RpcError::FailedPrecondition(message) if message.contains("endpoint release requires") => {
             RpcError::FailedPrecondition(
-                "An endpoint can be deleted only when no URL, gateway, or default uses it. Switch it to another version instead, or move what uses it first.".to_string(),
+                "Endpoint is still referenced by routes, gateways, or defaults. Switch to another version or remove references first."
+                    .to_string(),
             )
         }
         RpcError::FailedPrecondition(message) if message.contains("placement release requires") => {
             RpcError::FailedPrecondition(
-                "A copy can be removed only after it's offline and nothing reads from it. Take it offline on the page of its registry or cache first.".to_string(),
+                "Replica must be offline and unused before removal. Take it offline on its registry or cache first."
+                    .to_string(),
             )
         }
         error => error,
     }
 }
 
-/// Lists every version of an endpoint.
+/// Lists all generations of an endpoint.
 ///
 /// # Errors
 ///
@@ -258,22 +322,21 @@ pub(super) async fn endpoint_generations(
     .await
 }
 
-/// Builds the step that asks one question per dependency.
+/// Builds the step asking how to resolve each live dependency.
 pub(super) fn step(dependencies: &[Dependency]) -> Step {
-    let step = Step::new("Live traffic");
+    let step = Step::new("Affected resources");
     dependencies
         .iter()
         .zip(FIELDS.iter())
         .fold(step, |step, (dependency, name)| {
-            // Nothing is preselected, even with a single choice: the choice that
-            // is always there turns live traffic off.
+            // Never preselect a release action that disables live traffic.
             step.field(
                 Field::select(name, &dependency.label, dependency.choices.clone()).required(),
             )
         })
 }
 
-/// Says in words what the answers do, for the review.
+/// Formats selected dependency resolutions for the review screen.
 pub(super) fn describe(dependencies: &[Dependency], values: &Values) -> Vec<(String, String)> {
     dependencies
         .iter()
@@ -290,12 +353,11 @@ pub(super) fn describe(dependencies: &[Dependency], values: &Values) -> Vec<(Str
         .collect()
 }
 
-/// Turns the answers into the exact resolutions the service requires.
+/// Converts submitted selections into service [`pb::PinResolution`] entries.
 ///
 /// # Errors
 ///
-/// Returns a field correction for a missing or outdated answer, or the
-/// failure to read a chosen replacement.
+/// Returns field corrections or failures loading replacement resources.
 pub(super) async fn resolve(
     cx: &Cx,
     dependencies: &[Dependency],
@@ -311,7 +373,7 @@ pub(super) async fn resolve(
             .iter()
             .any(|choice| choice.value == answer)
         {
-            return Err(ActionError::field(name, "Choose what should happen."));
+            return Err(ActionError::field(name, "Select an action."));
         }
 
         let impact = &dependency.impact;
@@ -335,7 +397,7 @@ pub(super) async fn resolve(
                 .into_iter()
                 .find(|candidate| candidate.generation.to_string() == generation)
                 .ok_or_else(|| {
-                    ActionError::field(name, "That version no longer exists. Choose another.")
+                    ActionError::field(name, "Endpoint version no longer exists. Select another.")
                 })?;
             Resolution::MoveEndpoint(pb::MoveEndpointPinResolution {
                 replacement_endpoint: Some(pb::PinResolutionTarget {
@@ -343,8 +405,6 @@ pub(super) async fn resolve(
                     resource_stable_id: endpoint.clone(),
                     resource_generation: replacement.generation,
                     configuration_digest: replacement.content_digest,
-                    // Both sides are the same endpoint, so the version that
-                    // guards the source also guards the replacement.
                     expected_resource_version: source.clone(),
                 }),
                 expected_source_resource_version: source,
@@ -362,7 +422,7 @@ pub(super) async fn resolve(
     Ok(resolutions)
 }
 
-/// Returns every live dependency recorded on any grant, without repeats.
+/// Deduplicates live pin impacts across grants.
 pub(super) fn live(grants: &[pb::ConsumerScopeGrant]) -> Vec<pb::TopologyPinImpact> {
     let mut impacts: Vec<pb::TopologyPinImpact> = grants
         .iter()
@@ -373,7 +433,7 @@ pub(super) fn live(grants: &[pb::ConsumerScopeGrant]) -> Vec<pb::TopologyPinImpa
     impacts
 }
 
-/// Summarizes dependencies by kind, such as "3 URLs and 1 stored copy".
+/// Summarizes live dependencies by canonical kind.
 pub(super) fn summary(impacts: &[pb::TopologyPinImpact]) -> String {
     let count = |kinds: &[&str]| {
         impacts
@@ -382,9 +442,9 @@ pub(super) fn summary(impacts: &[pb::TopologyPinImpact]) -> String {
             .count()
     };
     let named = [
-        (count(&["route"]), "URL", "URLs"),
+        (count(&["route"]), "route", "routes"),
         (count(&["endpoint", "listener"]), "endpoint", "endpoints"),
-        (count(&["placement"]), "stored copy", "stored copies"),
+        (count(&["placement"]), "replica", "replicas"),
         (count(&["gateway"]), "gateway", "gateways"),
     ];
     let known: usize = named.iter().map(|(count, ..)| count).sum();
@@ -395,24 +455,24 @@ pub(super) fn summary(impacts: &[pb::TopologyPinImpact]) -> String {
         .collect();
     match impacts.len() - known {
         0 => {}
-        1 => parts.push("1 other thing".to_string()),
-        others => parts.push(format!("{others} other things")),
+        1 => parts.push("1 other".to_string()),
+        others => parts.push(format!("{others} others")),
     }
 
     match parts.as_slice() {
-        [] => "Nothing".to_string(),
+        [] => "None".to_string(),
         [only] => only.clone(),
         [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
     }
 }
 
-/// Renders a notice when a change has more dependencies than a form can hold.
+/// Renders a blocker notice when dependency count exceeds [`LIMIT`].
 pub(super) fn too_many(count: usize) -> Option<Html> {
     (count > LIMIT).then(|| {
         ui::note(
             Tone::Warn,
-            "Too much depends on this",
-            html! { p { "It has " (count) " live dependencies, and one change can move at most " (LIMIT) ". Move or turn off some of them first." } },
+            "Too many dependencies",
+            html! { p { (count) " live dependencies exceed single-change limit (" (LIMIT) "). Migrate or disable some first." } },
         )
     })
 }
@@ -427,7 +487,7 @@ mod tests {
         let RpcError::FailedPrecondition(message) = explain(refused) else {
             panic!("expected the same kind of error");
         };
-        assert!(message.contains("Switch it to another version"));
+        assert!(message.contains("Switch to another version"));
     }
 
     fn impact(id: &str, kind: &str) -> pb::TopologyPinImpact {
@@ -449,9 +509,20 @@ mod tests {
             grant(vec![impact("b", "route"), impact("c", "route")]),
         ]);
         assert_eq!(live.len(), 3);
-        assert_eq!(summary(&live), "2 URLs and 1 endpoint");
-        assert_eq!(summary(&[]), "Nothing");
-        assert_eq!(summary(&[impact("x", "job")]), "1 other thing");
+        assert_eq!(summary(&live), "2 routes and 1 endpoint");
+        assert_eq!(summary(&[]), "None");
+        assert_eq!(summary(&[impact("x", "job")]), "1 other");
+    }
+
+    #[test]
+    fn placement_targets_parse_id_and_name() {
+        let pin = pb::TopologyPinImpact {
+            pin_id: "placement-pin:42".into(),
+            target_kind: "placement".into(),
+            target_stable_id: "placement:42:primary".into(),
+            ..Default::default()
+        };
+        assert_eq!(parse_placement_target(&pin), Some((42, "primary")));
     }
 
     #[test]
@@ -467,10 +538,10 @@ mod tests {
                 .render("", &Values::default(), &Default::default())
                 .into_string()
         };
-        let release = Choice::new(RELEASE, "Turn it off");
+        let release = Choice::new(RELEASE, "Disable route");
         let alone = html(&[dependency(vec![release.clone()])]);
         assert!(!alone.contains("value=\"release\" selected"), "{alone}");
-        let several = html(&[dependency(vec![Choice::new("route:x", "Use x"), release])]);
+        let several = html(&[dependency(vec![Choice::new("route:x", "Replace"), release])]);
         assert!(!several.contains("value=\"release\" selected"), "{several}");
     }
 }

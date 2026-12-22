@@ -11,7 +11,7 @@ use crate::web::console::manage::problem::PageError;
 use crate::web::console::manage::ui::{self, Tone};
 
 /// Views of the page, in the order shown.
-const VIEWS: &[(&str, &str)] = &[("", "Change requests"), ("all", "All settings changes")];
+const VIEWS: &[(&str, &str)] = &[("", "Change requests"), ("all", "Settings changes")];
 
 /// Returns the link to one recorded change.
 pub(super) fn change_href(cx: &Cx, id: &str) -> String {
@@ -81,7 +81,8 @@ async fn requests(cx: &Cx) -> Result<Html, PageError> {
         })
         .collect();
     Ok(html! {
-        (ui::table("Change requests", &["Change", "Status", "Affects", "Proposed by", "When"], &rows, ui::empty(
+        p.dim { "Review-only here; sign and merge drafts with apr CLI." }
+        (ui::table("Change requests", &["Change", "Status", "Files", "Author", "Created"], &rows, ui::empty(
             "No change requests",
             None,
         )))
@@ -130,12 +131,12 @@ async fn recorded(cx: &Cx) -> Result<Html, PageError> {
         })
         .collect();
     Ok(html! {
-        (ui::table("Settings changes", &["Change", "Status", "Made by", "When", "Took effect"], &rows, ui::empty(
-            "No settings changes yet",
+        (ui::table("Settings changes", &["Change", "Status", "Author", "Created", "Applied"], &rows, ui::empty(
+            "No settings changes",
             None,
         )))
         (ui::pager(first.as_deref(), next.as_deref()))
-        p { a href=(cx.page_href("audit")) { "Open the audit log" } " for a record of everything that happened." }
+        p { a href=(cx.page_href("audit")) { "Audit log" } }
     })
 }
 
@@ -145,9 +146,9 @@ fn title(summary: &str) -> &str {
     if summary.trim().is_empty() {
         "Untitled change"
     } else if summary.starts_with("config: edit registry.toml") {
-        "Change registry settings"
+        "Edit registry.toml"
     } else if summary.starts_with("config: edit keys.toml") {
-        "Change trusted signing keys"
+        "Edit keys.toml"
     } else {
         summary
     }
@@ -155,9 +156,9 @@ fn title(summary: &str) -> &str {
 
 fn state(status: &str) -> Html {
     match status {
-        "draft" => ui::badge(Tone::Busy, "Waiting to be merged"),
-        "applied" => ui::badge(Tone::Good, "In effect"),
-        "reverted" => ui::badge(Tone::Quiet, "Undone"),
+        "draft" => ui::badge(Tone::Busy, "Pending merge"),
+        "applied" => ui::badge(Tone::Good, "Applied"),
+        "reverted" => ui::badge(Tone::Quiet, "Reverted"),
         other => ui::status(other),
     }
 }
@@ -200,24 +201,24 @@ async fn detail(cx: &Cx, id: &str) -> Result<Page, PageError> {
     let actors = Actors::load(cx, vec![change.actor_label.as_str()]).await?;
     let waiting = change.status == "draft";
     let body = html! {
-        p { a href=(cx.here_with(&[])) { "All change requests" } }
+        p { a href=(cx.here_with(&[])) { "Change requests" } }
         (ui::facts(&[
             ("Status", state(&change.status)),
-            ("Proposed by", html! { (actors.name(&change.actor_label)) }),
-            ("When", ui::time(change.created_at)),
-            ("Took effect", ui::time(change.applied_at)),
-            ("Undone by", html! {
-                @if change.reverted_by_change_id.is_empty() { span.dim { "Nothing" } }
-                @else { a href=(change_href(cx, &change.reverted_by_change_id)) { "A later change" } }
+            ("Author", html! { (actors.name(&change.actor_label)) }),
+            ("Created", ui::time(change.created_at)),
+            ("Applied", ui::time(change.applied_at)),
+            ("Reverted by", html! {
+                @if change.reverted_by_change_id.is_empty() { span.dim { "None" } }
+                @else { a href=(change_href(cx, &change.reverted_by_change_id)) { "Later change" } }
             }),
         ]))
         @if let Some(request) = &request {
-            (ui::section("What it changes", html! {
+            (ui::section("Diff", html! {
                 @for file in &request.file_diffs {
                     h3.diff-file { (file.path) }
                     (diff(&file.diff))
                 }
-                @if request.file_diffs.is_empty() { p.dim { "No file differences were recorded." } }
+                @if request.file_diffs.is_empty() { p.dim { "No file diffs." } }
             }))
             @if waiting { (merge_steps(request)) }
         } @else {
@@ -232,25 +233,22 @@ fn merge_steps(request: &pb::ChangeRequest) -> Html {
         .merge_command
         .replacen("apr change merge", "apr change show", 1);
     ui::section(
-        "Accept it",
+        "Sign and merge",
         html! {
-            ol {
-                li { "Check it against the live version." (ui::copyable(&review)) }
-                li { "Sign and merge it." (ui::copyable(&request.merge_command)) }
-            }
+            p { strong { "Inspect" } }
+            (ui::copyable(&review))
+            p { strong { "Merge" } }
+            (ui::copyable(&request.merge_command))
             p.dim {
-                "Replace " code { "<configured-registry>" } " with the name you gave this registry in your local "
-                code { "apr" } " configuration."
+                "Replace " code { "<configured-registry>" } " with your local "
+                code { "apr" } " registry alias. Unmerged drafts have no effect."
             }
-            (ui::note(Tone::Quiet, "Don't want this change?", html! {
-                p { "Leave it unmerged. A draft never affects visitors, and proposing a newer change doesn't require closing this one." }
-            }))
             details.technical {
                 summary { "Technical details" }
                 (ui::facts(&[
                     ("Change ID", html! { code { (request.change_id) } }),
-                    ("Draft branch", html! { code { (request.git_ref) } }),
-                    ("Draft version", ui::hash(&request.git_commit)),
+                    ("Branch", html! { code { (request.git_ref) } }),
+                    ("Commit", ui::hash(&request.git_commit)),
                 ]))
             }
         },
@@ -259,17 +257,17 @@ fn merge_steps(request: &pb::ChangeRequest) -> Html {
 
 fn field_changes(revisions: &[pb::Revision]) -> Html {
     ui::section(
-        "What it changed",
+        "Field changes",
         html! {
-            @if revisions.is_empty() { p.dim { "No field-level details were recorded." } }
+            @if revisions.is_empty() { p.dim { "None" } }
             @for revision in revisions {
                 h3 { (ui::humanize(&revision.op)) " " (ui::humanize(&revision.object_type).to_lowercase()) }
                 @let rows: Vec<_> = revision.diffs.iter().map(|field| vec![
                     html! { (ui::humanize(&field.field)) },
-                    html! { @if field.old.is_empty() { span.dim { "Not set" } } @else { (field.old) } },
-                    html! { @if field.new.is_empty() { span.dim { "Not set" } } @else { (field.new) } },
+                    html! { @if field.old.is_empty() { span.dim { "Unset" } } @else { (field.old) } },
+                    html! { @if field.new.is_empty() { span.dim { "Unset" } } @else { (field.new) } },
                 ]).collect();
-                (ui::table("Changed fields", &["Setting", "Before", "After"], &rows, html! { p.dim { "No fields changed." } }))
+                (ui::table("Field changes", &["Field", "Before", "After"], &rows, html! { p.dim { "None" } }))
             }
         },
     )

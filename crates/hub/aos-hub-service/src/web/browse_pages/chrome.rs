@@ -170,9 +170,14 @@ pub(super) fn hash_link(value: &str, href: &str) -> Html {
     Html::from_already_escaped(render::hash_value_link(value, href))
 }
 
-/// Renders a shortened signing key whose full value can be copied.
-pub(super) fn trust_key(value: &str) -> Html {
-    Html::from_already_escaped(render::trust_key_value(value))
+/// Renders a full machine value beside a copy button without truncating it.
+pub(super) fn copy_inline(value: &str, label: &str) -> Html {
+    html! {
+        span.hash {
+            code { (value) }
+            button.copy type="button" data-copy=(value) aria-label=(label) { "Copy" }
+        }
+    }
 }
 
 #[cfg(test)]

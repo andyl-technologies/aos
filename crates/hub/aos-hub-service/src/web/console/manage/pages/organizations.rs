@@ -35,12 +35,7 @@ pub(crate) async fn page(cx: &Cx) -> Result<Page, PageError> {
     match (&cx.route.scope, cx.route.page.key) {
         (ConsoleScope::Caches, _) => cache_inventory(cx).await,
         (_, "new") => Ok(shared::start_page(
-            "Create an organization",
-            "An organization holds your registries, caches, and team.",
-            &[
-                "You become its owner and can invite others.",
-                "Decide on a short name. It becomes a permanent part of every address.",
-            ],
+            "Create organization",
             "Create organization",
             CREATE_HREF,
         )),
@@ -82,7 +77,7 @@ async fn inventory(cx: &Cx) -> Result<Page, PageError> {
         "Organizations",
         &["Organization", "Created"],
         &rows,
-        ui::empty("You're not in an organization yet", Some(create.clone())),
+        ui::empty("No organizations", Some(create.clone())),
     );
     let next = (!response.next_page_token.is_empty())
         .then(|| cx.here_with(&[("page", &response.next_page_token)]));
@@ -99,81 +94,78 @@ async fn inventory(cx: &Cx) -> Result<Page, PageError> {
 
 async fn cache_inventory(cx: &Cx) -> Result<Page, PageError> {
     // An empty owner asks for every cache the viewer can see.
-    let response = cx
-        .svc
-        .list_binary_caches(
+    let (caches_res, orgs_res) = futures_util::future::join(
+        cx.svc.list_binary_caches(
             cx.auth(),
             pb::ListBinaryCachesRequest {
                 owner_scope_key: String::new(),
                 page_size: PAGE_SIZE,
                 page_token: cx.query.get("page").to_string(),
             },
-        )
-        .await?;
+        ),
+        cx.svc.list_organizations(
+            cx.auth(),
+            pb::ListOrganizationsRequest {
+                page_size: 2,
+                page_token: String::new(),
+            },
+        ),
+    )
+    .await;
+    let response = caches_res?;
     let first_page = !cx.query.contains("page");
-    let offering: Vec<_> = if first_page {
-        shared::all_registries(cx)
-            .await?
-            .into_iter()
-            .filter(|registry| !registry.consumer_cache_stack.is_empty())
-            .collect()
-    } else {
-        Vec::new()
+
+    let create_href = match orgs_res {
+        Ok(orgs) if orgs.organizations.len() == 1 => Some(format!(
+            "/-/org/{}/actions/cache-create",
+            orgs.organizations[0].slug
+        )),
+        Ok(orgs) if !orgs.organizations.is_empty() => Some("/-/orgs".to_string()),
+        _ => None,
     };
+    let create = create_href
+        .as_deref()
+        .map(|href| ui::button("Create cache", href));
+    let empty_action = create
+        .clone()
+        .or_else(|| Some(ui::button("Create organization", CREATE_HREF)));
 
     let table = ui::table(
         "Binary caches",
         caches::HEADERS,
         &caches::rows(&response.caches),
-        ui::empty(
-            "No caches to show",
-            Some(ui::button_secondary("Choose an organization", "/-/orgs")),
-        ),
+        ui::empty("No caches", empty_action),
     );
     let next = (!response.next_page_token.is_empty())
         .then(|| cx.here_with(&[("page", &response.next_page_token)]));
     let first = (!first_page).then(|| cx.here_with(&[]));
-    let registry_rows: Vec<_> = offering
-        .iter()
-        .map(|registry| {
-            vec![
-                html! { a href=(format!("/{}", registry.slug)) { (registry.slug) } },
-                html! { (shared::counted(registry.consumer_cache_stack.len(), "cache", "caches")) },
-                html! { (shared::visibility_label(&registry.visibility)) },
-            ]
-        })
-        .collect();
 
-    Ok(Page::new(
+    let mut page = Page::new(
         "Binary caches",
         html! {
             (ui::filterable("caches", response.caches.len(), table))
             (ui::pager(first.as_deref(), next.as_deref()))
-            @if !registry_rows.is_empty() {
-                (ui::section(
-                    "Registries that come with a cache",
-                    ui::table("Registries that come with a cache", &["Registry", "Offers", "Visible to"], &registry_rows, html! {}),
-                ))
-            }
         },
-    ))
+    );
+    if let Some(button) = create.filter(|_| !response.caches.is_empty()) {
+        page = page.action(button);
+    }
+    Ok(page)
 }
 
 /// Creates an organization owned by the viewer.
 struct CreateOrganization;
 
-/// Explains what is wrong with a proposed address.
+/// Validates a proposed organization slug.
 fn address_problem(slug: &str) -> Option<String> {
     match iam::validate_org_slug(slug) {
-        Err(iam::SlugError::Empty) => Some("Enter an address.".into()),
-        Err(iam::SlugError::Reserved) => {
-            Some("The Hub uses this name for its own pages. Choose another.".into())
-        }
+        Err(iam::SlugError::Empty) => Some("Enter a slug.".into()),
+        Err(iam::SlugError::Reserved) => Some("Reserved by the Hub. Choose another slug.".into()),
         Err(iam::SlugError::BadChar) => {
-            Some("Use only lowercase letters, numbers, hyphens, and underscores.".into())
+            Some("Use lowercase letters, numbers, hyphens, and underscores.".into())
         }
         Ok(()) if slug.len() > ADDRESS_LIMIT => {
-            Some(format!("Shorten this to {ADDRESS_LIMIT} characters."))
+            Some(format!("Maximum {ADDRESS_LIMIT} characters."))
         }
         Ok(()) if !slug.starts_with(|first: char| first.is_ascii_alphanumeric()) => {
             Some("Start with a letter or number.".into())
@@ -195,19 +187,17 @@ impl Action for CreateOrganization {
     }
 
     async fn form(&self, _cx: &Cx, _values: &Values) -> Result<Form, PageError> {
-        Ok(Form::new("Create an organization", "/-/orgs")
+        Ok(Form::new("Create organization", "/-/orgs")
             .field(
-                Field::text("display_name", "Name")
-                    .hint("What people see. You can change it later.")
-                    .placeholder("Acme Corporation")
-                    .required()
-                    .rule(Rule::MaxLength(overview::NAME_LIMIT)),
-            )
-            .field(
-                Field::text("slug", "Address")
-                    .hint("A short lowercase name, like “acme”. It's part of every link and command, and can't be changed.")
+                Field::text("slug", "Slug")
+                    .hint("Lowercase slug used in URLs and CLI. Permanent.")
                     .placeholder("acme")
                     .required(),
+            )
+            .field(
+                Field::text("display_name", "Display name")
+                    .placeholder("Acme Corporation")
+                    .rule(Rule::MaxLength(overview::NAME_LIMIT)),
             ))
     }
 
@@ -245,14 +235,16 @@ impl Action for CreateOrganization {
 
     async fn plan(&self, cx: &Cx, values: &Values, key: &str) -> Result<Review, ActionError> {
         let slug = values.get("slug");
-        let name = values.get("display_name");
+        let name = values
+            .optional("display_name")
+            .unwrap_or_else(|| slug.to_string());
         let response = cx
             .svc
             .plan_create_organization(
                 cx.auth(),
                 pb::PlanCreateOrganizationRequest {
                     slug: slug.to_string(),
-                    display_name: name.to_string(),
+                    display_name: name.clone(),
                     idempotency_key: key.to_string(),
                     expected_resource_version: String::new(),
                 },
@@ -260,11 +252,11 @@ impl Action for CreateOrganization {
             .await
             .map_err(|error| shared::taken(error, "slug", taken_message(slug)))?;
         Ok(
-            Review::planned(response, format!("create the organization “{name}”."))?
-                .change(Change::add("Name", name))
-                .change(Change::add("Address", slug))
+            Review::planned(response, format!("create organization {slug}."))?
+                .change(Change::add("Slug", slug))
+                .change(Change::add("Display name", &name))
                 .change(Change::add("Owner", &cx.email))
-                .consequence("The address is permanent. The name can be changed at any time.")
+                .consequence("Slug is permanent.")
                 .confirm("Create organization"),
         )
     }
@@ -281,7 +273,6 @@ impl Action for CreateOrganization {
                 confirm!(confirmed, ApplyOrganizationMutationRequest),
             )
             .await?;
-        // Setup is the only useful next step for an empty organization.
         Ok(Receipt::done(
             "Organization created",
             format!("/-/org/{}/setup", values.get("slug")),
@@ -290,7 +281,7 @@ impl Action for CreateOrganization {
 }
 
 fn taken_message(slug: &str) -> String {
-    format!("“{slug}” is already in use. Choose another address.")
+    format!("“{slug}” is already in use. Choose another slug.")
 }
 
 #[cfg(test)]

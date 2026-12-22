@@ -12,7 +12,7 @@ use crate::web::console::manage::action::{
     Action, Change, Confirmed, Meta, Receipt, Review, Risk, confirm,
 };
 use crate::web::console::manage::cx::{Cx, PAGE_SIZE, collect};
-use crate::web::console::manage::form::{Errors, Field, Form, Rule};
+use crate::web::console::manage::form::{Errors, Field, Form, Rule, Step};
 use crate::web::console::manage::problem::{ActionError, PageError};
 use crate::web::console::manage::ui::{self, Tone};
 use crate::web::console::manage::values::Values;
@@ -58,13 +58,16 @@ pub(super) fn section(cx: &Cx, domains: &[pb::OrganizationDomain]) -> Html {
                 html! { (domain.domain) },
                 html! {
                     @if verified { (ui::badge(Tone::Good, "Verified")) small { (ui::time(domain.verified_at)) } }
-                    @else { (ui::badge(Tone::Warn, "Waiting for DNS record")) }
+                    @else { (ui::badge(Tone::Warn, "Unverified")) }
                 },
                 html! {
-                    @if !verified { a href=(link("email-domain-verify")) { "Verify" span.sr-only { " " (domain.domain) } } " " }
-                    a href=(link("email-domain-rotate")) { "New record" span.sr-only { " for " (domain.domain) } }
+                    @if !verified {
+                        a href=(link("email-domain-verify")) aria-label=(format!("Verify {}", domain.domain)) { "Verify" }
+                        " "
+                    }
+                    a href=(link("email-domain-rotate")) aria-label=(format!("Rotate DNS record for {}", domain.domain)) { "Rotate record" }
                     " "
-                    a href=(link("email-domain-release")) { "Remove" span.sr-only { " " (domain.domain) } }
+                    a href=(link("email-domain-release")) aria-label=(format!("Remove {}", domain.domain)) { "Remove" }
                 },
             ]
         })
@@ -76,7 +79,7 @@ pub(super) fn section(cx: &Cx, domains: &[pb::OrganizationDomain]) -> Html {
             "Email domains",
             &["Domain", "Status", "Actions"],
             &rows,
-            ui::empty("No email domains yet", Some(add.clone())),
+            ui::empty("No email domains", Some(add.clone())),
         ),
     )
 }
@@ -89,9 +92,7 @@ fn record(domain: &pb::OrganizationDomain) -> Html {
             ("Host", html! { (ui::copyable(&domain.domain)) }),
             ("Value", html! { (ui::copyable(&domain.txt_challenge)) }),
         ]))
-        p.dim {
-            "Some DNS providers write the host as “@”. Keep any TXT records you already have. New records can take up to an hour to become visible."
-        }
+        p.dim { "Keep existing TXT records. Propagation may take up to an hour." }
     }
 }
 
@@ -126,7 +127,7 @@ async fn plan_claim(
             taken(
                 error,
                 "domain",
-                "Another organization on this Hub already uses this domain. If it's yours, ask the Hub's operator.",
+                "Already claimed by another organization. Contact the Hub operator if you own it.",
             )
         })
 }
@@ -140,8 +141,8 @@ async fn apply_claim(cx: &Cx, confirmed: &Confirmed, message: &str) -> Result<Re
         .ok_or_else(|| RpcError::Unavailable("the Hub omitted the domain".into()))?;
     let verify = cx.action_href_with("email-domain-verify", &[("domain", &domain.domain)]);
     Ok(Receipt::done(message, cx.page_href("sso"))
-        .page(ui::section("Add this record to your DNS", record(&domain)))
-        .link("I've added it", verify))
+        .page(ui::section("DNS TXT record", record(&domain)))
+        .link("Verify record", verify))
 }
 
 /// Claims a domain and shows the record that proves ownership.
@@ -160,11 +161,10 @@ impl Action for ClaimDomain {
     }
 
     async fn form(&self, cx: &Cx, _values: &Values) -> Result<Form, PageError> {
-        Ok(Form::new("Add an email domain", cx.page_href("sso"))
+        Ok(Form::new("Add domain", cx.page_href("sso"))
             .field(
                 Field::text("domain", "Domain")
-                    .hint("The part after the @ in your team's email addresses.")
-                    .help("Add only domains your organization controls. Subdomains count separately: add both example.com and eu.example.com if people use both.")
+                    .hint("Exact domain match; list subdomains separately.")
                     .placeholder("example.com")
                     .required()
                     .rule(Rule::Hostname),
@@ -179,7 +179,7 @@ impl Action for ClaimDomain {
             .then(|| {
                 (
                     "domain".to_string(),
-                    "You've already added this domain. Verify it from the list.".to_string(),
+                    "Domain already added. Verify it from SSO.".to_string(),
                 )
             })
             .into_iter()
@@ -189,8 +189,8 @@ impl Action for ClaimDomain {
     async fn plan(&self, cx: &Cx, values: &Values, key: &str) -> Result<Review, ActionError> {
         let name = values.get("domain").to_lowercase();
         let response = plan_claim(cx, &name, ABSENT, key).await?;
-        let mut review = Review::planned(response, format!("add the domain {name}."))?
-            .change(Change::add("Email domain", &name));
+        let mut review = Review::planned(response, format!("add domain {name}."))?
+            .change(Change::add("Domain", &name));
         // The outcome page asks for exactly the step this warning describes.
         review.warnings.clear();
         Ok(review)
@@ -222,9 +222,20 @@ impl Action for RotateChallenge {
 
     async fn form(&self, cx: &Cx, values: &Values) -> Result<Form, PageError> {
         let domain = load(cx, values).await?;
-        Ok(Form::new("Get a new DNS record", cx.page_href("sso"))
-            .field(Field::hidden("domain", domain.domain))
-            .field(Field::hidden("version", domain.resource_version)))
+        let status = if domain.state == VERIFIED {
+            "Verified"
+        } else {
+            "Unverified"
+        };
+        Ok(Form::new("Rotate DNS record", cx.page_href("sso")).step(
+            Step::new("")
+                .aside(ui::facts(&[
+                    ("Domain", html! { (domain.domain) }),
+                    ("Status", html! { (status) }),
+                ]))
+                .field(Field::hidden("domain", domain.domain))
+                .field(Field::hidden("version", domain.resource_version)),
+        ))
     }
 
     async fn plan(&self, cx: &Cx, values: &Values, key: &str) -> Result<Review, ActionError> {
@@ -232,14 +243,14 @@ impl Action for RotateChallenge {
         let response = plan_claim(cx, &domain.domain, values.get("version"), key).await?;
         let mut review = Review::planned(
             response,
-            format!("get a new DNS record for {}.", domain.domain),
+            format!("rotate DNS record for {}.", domain.domain),
         )?
-        .consequence("The current record stops counting. Replace it with the new one.")
-        .confirm("Get new record");
+        .consequence("Invalidates the current TXT challenge.")
+        .confirm("Rotate record");
         review.warnings.clear();
         if domain.state == VERIFIED {
             review = review.warning(
-                "This domain is verified now. It stops being verified until you add the new record, and people with this address won't be sent to your identity provider meanwhile.",
+                "Removes verified status until the new TXT record is verified; SSO routing pauses for this domain.",
             );
         }
         Ok(review)
@@ -251,7 +262,7 @@ impl Action for RotateChallenge {
         _values: &Values,
         confirmed: &Confirmed,
     ) -> Result<Receipt, RpcError> {
-        apply_claim(cx, confirmed, "New DNS record created").await
+        apply_claim(cx, confirmed, "DNS record rotated").await
     }
 }
 
@@ -271,27 +282,32 @@ impl Action for VerifyDomain {
 
     async fn form(&self, cx: &Cx, values: &Values) -> Result<Form, PageError> {
         let domain = load(cx, values).await?;
-        let mut step = crate::web::console::manage::form::Step::new("")
-            .aside(record(&domain))
-            .field(Field::hidden("domain", &domain.domain))
-            .field(Field::hidden("version", domain.resource_version));
-        if domain.state == VERIFIED {
-            step = step.aside(ui::note(Tone::Good, "Already verified", html! {}));
+        let notice = if domain.state == VERIFIED {
+            Some(ui::note(Tone::Good, "Already verified", html! {}))
         } else if super::sso::provider(cx)
             .await?
             .is_some_and(|provider| provider.enforce_sso)
         {
             // Verifying is what makes a requirement set earlier take effect.
-            step = step.aside(ui::note(
+            Some(ui::note(
                 Tone::Warn,
-                "Verifying forces SSO for this domain",
+                "Verifying a domain while SSO is required forces SSO immediately.",
                 html! {},
-            ));
-        }
+            ))
+        } else {
+            None
+        };
+        let step = Step::new("")
+            .aside(html! {
+                @if let Some(notice) = notice { (notice) }
+                (record(&domain))
+            })
+            .field(Field::hidden("domain", &domain.domain))
+            .field(Field::hidden("version", domain.resource_version));
         Ok(
             Form::new(format!("Verify {}", domain.domain), cx.page_href("sso"))
                 .step(step)
-                .submit("Check the record"),
+                .submit("Verify DNS record"),
         )
     }
 
@@ -344,9 +360,20 @@ impl Action for ReleaseDomain {
 
     async fn form(&self, cx: &Cx, values: &Values) -> Result<Form, PageError> {
         let domain = load(cx, values).await?;
-        Ok(Form::new("Remove an email domain", cx.page_href("sso"))
-            .field(Field::hidden("domain", domain.domain))
-            .field(Field::hidden("version", domain.resource_version)))
+        let status = if domain.state == VERIFIED {
+            "Verified"
+        } else {
+            "Unverified"
+        };
+        Ok(Form::new("Remove domain", cx.page_href("sso")).step(
+            Step::new("")
+                .aside(ui::facts(&[
+                    ("Domain", html! { (domain.domain) }),
+                    ("Status", html! { (status) }),
+                ]))
+                .field(Field::hidden("domain", domain.domain))
+                .field(Field::hidden("version", domain.resource_version)),
+        ))
     }
 
     async fn plan(&self, cx: &Cx, values: &Values, key: &str) -> Result<Review, ActionError> {
@@ -363,15 +390,15 @@ impl Action for ReleaseDomain {
                 },
             )
             .await?;
-        let mut review = Review::planned(response, format!("remove {}.", domain.domain))?
-            .change(Change::remove("Email domain", &domain.domain))
-            .consequence("Another organization on this Hub could then claim and verify it.")
-            .consequence("Nobody loses their account or role.")
+        let mut review = Review::planned(response, format!("remove domain {}.", domain.domain))?
+            .change(Change::remove("Domain", &domain.domain))
+            .consequence("Releases domain for other organizations to claim.")
+            .consequence("Existing accounts and roles remain.")
             .confirm("Remove domain");
         review.warnings.clear();
         if domain.state == VERIFIED {
             review = review.warning(format!(
-                "People with an address at {} won't be sent to your identity provider any more. If single sign-on is required now, it no longer is for them.",
+                "Stops SSO routing and enforcement for {} addresses.",
                 domain.domain
             ));
         }

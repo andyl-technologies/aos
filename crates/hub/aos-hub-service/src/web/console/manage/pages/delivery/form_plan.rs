@@ -1,4 +1,4 @@
-//! Reviews of changes made with the full address form.
+//! Review builders for manual route creation, editing, and replacement.
 
 use aos_hub_api as pb;
 
@@ -13,7 +13,7 @@ use crate::web::console::manage::problem::ActionError;
 use crate::web::console::manage::values::Values;
 
 impl Draft {
-    /// Plans changes to an existing address.
+    /// Plans edits to an existing route.
     ///
     /// # Errors
     ///
@@ -25,35 +25,39 @@ impl Draft {
         spec: pb::RouteSpec,
         key: &str,
     ) -> Result<Review, ActionError> {
-        let address = &route.canonical_rendered_url;
-        let summary = format!("change the settings of {address}.");
+        let url = &route.canonical_rendered_url;
+        let summary = format!("update route {url}.");
         let before = route.spec.clone().unwrap_or_default();
         let mask = changed_fields(&before, &spec);
         if mask.is_empty() {
-            return Ok(Review::direct(summary)
-                .blocker("Nothing is different yet. Go back and change something first"));
+            return Ok(Review::direct(summary).blocker("No changes made."));
         }
 
         let after = pb::Route {
             spec: Some(spec.clone()),
-            canonical_rendered_url: address.clone(),
+            canonical_rendered_url: url.clone(),
             ..Default::default()
         };
+        let public = self.topology.surface.public;
         let who = |spec: &pb::RouteSpec| {
-            access::describe(spec.access_policy.as_ref(), Some(&self.infrastructure))
+            access::describe(
+                spec.access_policy.as_ref(),
+                Some(&self.infrastructure),
+                public,
+            )
         };
         let changes = [
-            Change::update("How it's served", source(route), source(&after)),
+            Change::update("Origin", source(route), source(&after)),
             Change::update(
                 "Serves",
                 labels(&served(before.capabilities.as_ref())),
                 labels(&served(spec.capabilities.as_ref())),
             ),
-            Change::update("Who can download", who(&before), who(&spec)),
+            Change::update("Access", who(&before), who(&spec)),
             Change::update(
-                "Hostname settings",
-                format!("Version {}", before.endpoint_generation),
-                format!("Version {}", spec.endpoint_generation),
+                "Endpoint generation",
+                format!("v{}", before.endpoint_generation),
+                format!("v{}", spec.endpoint_generation),
             ),
         ];
         let narrower = before.access_policy != spec.access_policy;
@@ -74,29 +78,26 @@ impl Draft {
         let mut review = planned_or_blocked(response, summary)?
             .changes(changes)
             .illustration(illustration)
-            .confirm("Save changes");
+            .confirm("Save route");
 
         if !is_enabled(route) {
-            return Ok(review.consequence("The address is turned off, so nobody notices yet."));
+            return Ok(review.consequence("Route is disabled; clients are unaffected."));
         }
         if narrower {
-            review = review.warning(format!(
-                "The new access rule applies at once to {}. Anyone it doesn't let in can no longer download from {address}",
-                self.topology.surface.people()
-            ));
+            review = review.warning(format!("New access policy applies immediately on {url}."));
         }
         let published = self.topology.advertised_for(&route.stable_id);
         Ok(if published.is_empty() {
-            review.consequence("The Hub checks the address again with the new settings.")
+            review.consequence("Route is re-probed after saving.")
         } else {
             review.warning(format!(
-                "Clients are told to use this address for {}. After saving, the Hub checks it again and doesn't hand it out until that succeeds. If the new settings don't work, downloads fail",
-                labels(&published).to_lowercase()
+                "Published route for {}. Re-probed after save; failed probes break client downloads.",
+                labels(&published)
             ))
         })
     }
 
-    /// Plans a new address, or the successor of an existing one.
+    /// Plans a new route or a replacement route.
     ///
     /// # Errors
     ///
@@ -108,24 +109,28 @@ impl Draft {
         spec: pb::RouteSpec,
         key: &str,
     ) -> Result<Review, ActionError> {
-        let address = self
+        let url = self
             .address(&spec)
-            .unwrap_or_else(|| "the new address".to_string());
+            .unwrap_or_else(|| "new route".to_string());
         let route = pb::Route {
             stable_id: super::new_address_id(),
-            canonical_rendered_url: address.clone(),
+            canonical_rendered_url: url.clone(),
             spec: Some(spec.clone()),
             ..Default::default()
         };
         let changes = [
-            Change::add("Address", &address),
-            Change::add("How it's served", source(&route)),
+            Change::add("Route", &url),
+            Change::add("Origin", source(&route)),
             Change::add("Serves", labels(&values.list("serves"))),
             Change::add(
-                "Who can download",
-                access::describe(spec.access_policy.as_ref(), Some(&self.infrastructure)),
+                "Access",
+                access::describe(
+                    spec.access_policy.as_ref(),
+                    Some(&self.infrastructure),
+                    self.topology.surface.public,
+                ),
             ),
-            Change::add("Starts", if spec.enabled { "On" } else { "Turned off" }),
+            Change::add("Status", if spec.enabled { "Active" } else { "Disabled" }),
         ];
         let (response, summary) = if let Some(current) = &self.existing {
             let request = pb::PlanReplaceRouteRequest {
@@ -138,7 +143,7 @@ impl Draft {
             (
                 cx.svc.plan_replace_route(cx.auth(), request).await,
                 format!(
-                    "prepare {address} to take over from {}.",
+                    "create replacement route {url} for {}.",
                     current.canonical_rendered_url
                 ),
             )
@@ -151,30 +156,30 @@ impl Draft {
             };
             (
                 cx.svc.plan_create_route(cx.auth(), request).await,
-                format!("add {address} for {}.", self.topology.surface.slug),
+                format!("add route {url} for {}.", self.topology.surface.slug),
             )
         };
 
         let mut review = planned_or_blocked(response, summary)?
             .illustration(route_path(&self.topology, &self.infrastructure, &route))
-            .consequence("The address stays reserved for you. Nobody else can take it, even if you remove it.");
+            .consequence("Route URL remains permanently reserved, even after deletion.");
         for change in changes {
             review = review.change(change);
         }
         Ok(if self.existing.is_some() {
             review
-                .consequence("Downloads from the current address aren't affected.")
-                .consequence("To finish the move, turn the new address on, publish it once it works, and then turn off the old one.")
-                .confirm("Prepare new address")
+                .consequence("Starts disabled; current route stays active.")
+                .consequence("Enable, publish, then disable the old route to complete cutover.")
+                .confirm("Create replacement")
         } else {
             review
-                .consequence("Clients aren't told about it until you publish it.")
-                .confirm("Add address")
+                .consequence("Not advertised to clients until published.")
+                .confirm("Add route")
         })
     }
 }
 
-/// Names the service's fields that differ between two settings.
+/// Lists route spec fields that changed.
 fn changed_fields(before: &pb::RouteSpec, after: &pb::RouteSpec) -> Vec<String> {
     [
         (

@@ -111,8 +111,72 @@
       });
     }, CHECK_DELAY);
 
-    form.addEventListener("input", refresh);
     form.addEventListener("change", refresh);
+  }
+
+  function localCheckField(form, field) {
+    if (field.hidden) return "";
+    var name = field.getAttribute("data-field");
+    var required = field.hasAttribute("data-required");
+    var values = new FormData(form).getAll(name).map(function (v) { return typeof v === "string" ? v.trim() : ""; }).filter(Boolean);
+    var first = values[0] || "";
+    if (required && !values.length) {
+      if (field.querySelector("select, input[type=radio]")) return "Choose an option.";
+      if (field.querySelector("input[type=checkbox]")) return "Choose at least one.";
+      return "Fill this in to continue.";
+    }
+    if (!first) return "";
+    var rules = (field.getAttribute("data-rules") || "").split(",").filter(Boolean);
+    for (var i = 0; i < rules.length; i += 1) {
+      var rule = rules[i];
+      if (rule === "slug") {
+        if (first.length > 128 || first === "." || first === ".." || !/^[a-z0-9._-]+$/.test(first)) {
+          return "Use lowercase letters, numbers, hyphens, underscores, or periods.";
+        }
+      } else if (rule === "email") {
+        if (/\s/.test(first) || !/^[^@\s]+@[^@\s.]+\.[^@\s]+$/.test(first)) {
+          return "Enter an email address (name@example.com).";
+        }
+      } else if (rule === "hostname") {
+        if (first.indexOf("://") !== -1) return "Enter a hostname without https://.";
+        var h = first.replace(/\.$/, "");
+        if (h.length > 253 || h.indexOf(".") === -1 || !h.split(".").every(function (l) {
+          return l.length > 0 && l.length <= 63 && !l.startsWith("-") && !l.endsWith("-") && /^[A-Za-z0-9-]+$/.test(l);
+        })) {
+          return "Enter a hostname (packages.example.com).";
+        }
+      } else if (rule === "https-url") {
+        try {
+          var parsed = new URL(first);
+          if (parsed.protocol !== "https:" || !parsed.hostname) return "Enter an https:// URL.";
+        } catch (_) {
+          return "Enter an https:// URL.";
+        }
+      } else if (rule.startsWith("range:")) {
+        var parts = rule.split(":");
+        var lo = Number(parts[1]), hi = Number(parts[2]), num = Number(first);
+        if (!Number.isInteger(num) || num < lo || num > hi) {
+          return "Enter a whole number from " + lo + " to " + hi + ".";
+        }
+      } else if (rule.startsWith("max:")) {
+        var lim = Number(rule.slice(4));
+        if (Array.from(first).length > lim) {
+          return "Max " + lim + " characters.";
+        }
+      }
+    }
+    return "";
+  }
+
+  function localErrors(form, names) {
+    var errs = {};
+    names.forEach(function (name) {
+      var field = form.querySelector('[data-field="' + CSS.escape(name) + '"]');
+      if (!field) return;
+      var msg = localCheckField(form, field);
+      if (msg) errs[name] = msg;
+    });
+    return errs;
   }
 
   function initForm(form) {
@@ -155,8 +219,13 @@
     }
 
     var checkTouched = debounce(function () {
+      var names = Array.from(touched);
+      var local = localErrors(form, names);
+      present(local, names);
+      // Avoid a Worker/origin round-trip while basic syntax errors remain.
+      if (Object.keys(local).length > 0) return;
       check().then(function (errors) {
-        if (errors) present(errors, Array.from(touched));
+        if (errors) present(errors, names);
       }).catch(function () {
         // Live checking is a convenience. Submitting checks again and reports
         // any real failure in full.
@@ -234,6 +303,13 @@
     function advance() {
       var names = namesIn(steps[current]);
       names.forEach(function (name) { touched.add(name); });
+      var local = localErrors(form, names);
+      var localWrong = names.filter(function (name) { return Boolean(local[name]); });
+      if (localWrong.length) {
+        present(local, names);
+        focusField(form, localWrong[0]);
+        return;
+      }
       check().then(function (errors) {
         if (!errors) return;
         present(errors, names);
@@ -455,7 +531,8 @@
   // Refetches the page and swaps one element, so live status needs no second
   // rendering path. Polling backs off on failure and stops in the background.
   function initLive(region) {
-    var BASE = 4000;
+    var BASE = 5000;
+    var IDLE_LIMIT = 20000;
     var LIMIT = 60000;
     var delay = BASE;
     var id = region.id;
@@ -481,15 +558,20 @@
       }).then(function (text) {
         var next = new DOMParser().parseFromString(text, "text/html").getElementById(id);
         if (!next) return;
+        var changed = next.innerHTML !== target.innerHTML;
         var opened = openDetails(target);
         var finished = target.hasAttribute("data-live") && !next.hasAttribute("data-live");
-        target.replaceWith(next);
-        opened.forEach(function (key) {
-          var item = document.getElementById(key);
-          if (item) item.open = true;
-        });
-        enhance(next);
-        delay = BASE;
+        if (changed) {
+          target.replaceWith(next);
+          opened.forEach(function (key) {
+            var item = document.getElementById(key);
+            if (item) item.open = true;
+          });
+          enhance(next);
+          delay = BASE;
+        } else {
+          delay = Math.min(Math.round(delay * 1.5), IDLE_LIMIT);
+        }
         if (finished) announce("Finished updating.");
         else schedule();
       }).catch(function () {

@@ -28,7 +28,7 @@ pub(super) fn read_revision(stage: &pb::StagedRelease) -> Result<StageRevision, 
     if matches {
         Ok(revision)
     } else {
-        Err("Its summary doesn't match its description. Reload the page in case it was just replaced.".into())
+        Err("Stage metadata mismatch. Reload the page.".into())
     }
 }
 
@@ -47,44 +47,41 @@ pub(super) fn read_candidate(
     }
 
     if json.len() > MAX_DECODED_REVISION_BYTES {
-        return Err("This is larger than the 32 MiB limit.".into());
+        return Err("Exceeds 32 MiB limit.".into());
     }
     let revision = match serde_json::from_str(json) {
         Ok(Candidate::Revision(revision)) => revision,
         // Only the Hub decides the state, so the local one is ignored.
         Ok(Candidate::Record(record)) => record.revision,
         Err(_) => {
-            return Err(
-                "This isn't a complete stage.json file. Copy the whole file and paste it again."
-                    .into(),
-            );
+            return Err("Invalid stage.json. Paste the complete file.".into());
         }
     };
     revision
         .validate()
-        .map_err(|error| format!("This release description isn't valid: {error}."))?;
+        .map_err(|error| format!("Invalid stage revision: {error}."))?;
     if revision.registry != registry {
         return Err(format!(
-            "This release was prepared for {}, not {registry}.",
+            "Prepared for {}, expected {registry}.",
             revision.registry
         ));
     }
     if revision.publication.is_empty() {
-        return Err("This release isn't fully prepared yet. Finish the staging step of apr, then paste the file again.".into());
+        return Err("Incomplete stage.json. Finish apr staging first.".into());
     }
     match current {
-        Some(current) if revision.id != current.id => Err(
-            "This file describes a different staged release. Add it as a new one instead.".into(),
-        ),
+        Some(current) if revision.id != current.id => {
+            Err("Matches a different staged release. Import as new instead.".into())
+        }
         Some(current) if Some(revision.revision) != current.revision.checked_add(1) => {
             Err(format!(
-                "The next revision must be {}, but this file is revision {}.",
+                "Expected revision {}, got {}.",
                 current.revision.saturating_add(1),
                 revision.revision
             ))
         }
         None if revision.revision != 1 => Err(format!(
-            "A new staged release starts at revision 1, but this file is revision {}.",
+            "New staged release must be revision 1, got {}.",
             revision.revision
         )),
         _ => Ok(revision),
@@ -113,11 +110,11 @@ pub(super) fn compare(before: &[StageObject], after: &[StageObject]) -> (u64, u6
 /// Names a kind of file for people.
 pub(super) fn kind_label(kind: &str) -> String {
     match kind {
-        "image" | "system_image" => "System image".into(),
+        "image" | "system_image" => "Image".into(),
         "package" | "nar" | "narinfo" => "Package".into(),
-        "container" | "oci_blob" | "oci_manifest" => "Container image".into(),
+        "container" | "oci_blob" | "oci_manifest" => "Container".into(),
         "registry" | "registry_metadata" | "git_object" => "Registry data".into(),
-        "tuf_metadata" => "Release signature data".into(),
+        "tuf_metadata" => "TUF metadata".into(),
         _ => ui::humanize(kind),
     }
 }
@@ -196,6 +193,6 @@ mod tests {
     #[test]
     fn unreadable_descriptions_say_what_to_do() {
         let message = read_candidate("{", "acme/tools", None).err();
-        assert!(message.is_some_and(|text| text.contains("Copy the whole file")));
+        assert!(message.is_some_and(|text| text.contains("Paste the complete file")));
     }
 }

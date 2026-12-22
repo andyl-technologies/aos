@@ -35,19 +35,18 @@ header.masthead .session .theme-toggle { margin: 0.5rem 0.25rem 0.25rem; }
   rotate: 45deg; transform-origin: left center;
 }
 
-.managed .hub-frame { display: grid; grid-template-columns: 14rem minmax(0, 1fr); gap: 2.5rem; align-items: start; }
+.managed .hub-frame { display: grid; grid-template-columns: 13.5rem minmax(0, 1fr); gap: 2.25rem; align-items: start; }
 .hub-frame main:focus { outline: none; }
-.hub-side { position: sticky; top: 1rem; max-height: calc(100vh - 2rem); overflow-y: auto; }
-.hub-side summary { padding: 0 0.6rem 0.8rem; list-style: none; pointer-events: none; }
+.hub-side { position: sticky; top: 1rem; }
+.hub-side summary { padding: 0 0.6rem 0.65rem; list-style: none; pointer-events: none; }
 .hub-side summary::-webkit-details-marker { display: none; }
 .hub-side-kind { display: block; color: var(--dim); font-size: 0.75rem; }
 .hub-side-name { font-weight: 600; overflow-wrap: anywhere; }
-.hub-side-group { display: flex; flex-direction: column; margin-bottom: 1rem; }
-.hub-side-label { padding: 0.2rem 0.6rem; color: var(--dim); font-size: 0.75rem; }
-.hub-side a { padding: 0.32rem 0.6rem; border-radius: 6px; color: var(--ink); font-size: 0.88rem; }
+.hub-side-group { display: flex; flex-direction: column; margin-bottom: 0.65rem; }
+.hub-side-label { padding: 0.15rem 0.6rem; color: var(--dim); font-size: 0.72rem; text-transform: uppercase; letter-spacing: 0.04em; }
+.hub-side a { padding: 0.24rem 0.6rem; border-radius: 6px; color: var(--ink); font-size: 0.86rem; }
 .hub-side a:hover { background: var(--surface); text-decoration: none; }
 .hub-side a[aria-current="page"] { background: var(--accent-soft); color: var(--accent); font-weight: 500; }
-.hub-side-out { display: block; margin-bottom: 0.6rem; }
 
 @media (max-width: 60rem) {
   .managed .hub-frame { grid-template-columns: minmax(0, 1fr); gap: 1.25rem; }
@@ -155,8 +154,8 @@ table.data td small, table.data th small { display: block; color: var(--dim); fo
 .notice-good { background: var(--accent-soft); color: var(--accent); }
 .notice-detail { font-size: 0.9rem; }
 
-.copyable { display: flex; align-items: center; gap: 0.5rem; padding: 0.4rem 0.4rem 0.4rem 0.8rem; border: 1px solid var(--rule); border-radius: 8px; background: var(--surface); }
-.copyable code { flex: 1; border: 0; min-width: 0; padding: 0; overflow-x: auto; background: none; white-space: pre; }
+.copyable { display: flex; align-items: flex-start; gap: 0.5rem; padding: 0.4rem 0.4rem 0.4rem 0.8rem; border: 1px solid var(--rule); border-radius: 8px; background: var(--surface); }
+.copyable code { flex: 1; border: 0; min-width: 0; padding: 0.2rem 0; background: none; white-space: pre-wrap; overflow-wrap: anywhere; }
 .copy { padding: 0.3rem 0.6rem; font-size: 0.8rem; }
 .hash { display: inline-flex; align-items: center; gap: 0.4rem; }
 
@@ -354,8 +353,8 @@ td.nowrap, th.nowrap { white-space: nowrap; }
 :where(body:not(.managed)) .steps h3 { margin: 0 0 0.3rem; }
 
 /* The button sits beside the text, never over the end of a long command. */
-.command { display: flex; align-items: flex-start; gap: 0.5rem; margin: 0.5rem 0; padding: 0.4rem 0.4rem 0.4rem 0.8rem; border: 1px solid var(--rule); border-radius: 8px; background: var(--surface); }
-.command pre { flex: 1; min-width: 0; margin: 0; padding: 0.3rem 0; border: 0; background: none; overflow-x: auto; }
+.command { display: flex; align-items: flex-start; gap: 0.5rem; margin: 0.5rem 0; padding: 0.45rem 0.45rem 0.45rem 0.8rem; border: 1px solid var(--rule); border-radius: 8px; background: var(--surface); }
+.command pre { flex: 1; min-width: 0; margin: 0; padding: 0.25rem 0; border: 0; background: none; white-space: pre-wrap; overflow-wrap: anywhere; }
 
 .command-list { display: grid; gap: 0.4rem; margin: 0.6rem 0; }
 .container-pull-command { display: grid; grid-template-columns: 5rem minmax(0, 1fr); align-items: center; gap: 0.5rem; }

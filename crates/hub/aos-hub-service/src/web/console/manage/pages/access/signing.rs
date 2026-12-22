@@ -338,30 +338,16 @@ async fn usage_of(cx: &Cx, entry: &Use) -> Result<Option<pb::SigningKeyUsage>, R
 /// Renders keys, what they verify, and any unfinished rotation.
 pub(super) async fn page(cx: &Cx) -> Result<Page, PageError> {
     let signing = load(cx).await?;
-    let add = ui::button("Add a key", &cx.action_href("signing-enroll"));
+    let add = ui::button("Add key", &cx.action_href("signing-enroll"));
     let body = html! {
         @for key in signing.keys.iter().filter(|key| is_active(key)) { (rotation(cx, &signing, key)) }
-        (ui::section("What gets checked", html! {
+        (ui::section("Assignments", html! {
             (use_table(cx, &signing))
-            @if signing.truncated { p.dim { "Only the first " (USE_LIMIT) " are shown. Open a registry or cache to see all of its own." } }
+            @if signing.truncated { p.dim { "Showing first " (USE_LIMIT) " targets. Open a registry or cache to view all." } }
         }))
         (ui::section("Keys", key_table(cx, &signing)))
-        (ui::section("How replacing a key works", html! {
-            ol {
-                li { "Create a new key pair on the machine that signs." }
-                li { "Replace the key here, using the new public key. The old version keeps verifying what it already covers." }
-                li { "Move each use to the new version, at the moment you start signing with the new private key." }
-                @if matches!(cx.route.scope, ConsoleScope::Cache { .. }) {
-                    li { "Ask people who use this cache to add the new public key to trusted-public-keys. They should keep the old one for objects it signed." }
-                } @else {
-                    li { "Keep the old public key among the registry's trusted keys while releases it signed are still published." }
-                }
-                li { "Destroy the old private key." }
-            }
-            p { "If a private key has leaked, do all of this straight away, then check recently published content for anything that isn't yours." }
-        }))
     };
-    Ok(Page::new("Signing keys", body).action_if(!signing.keys.is_empty(), add))
+    Ok(Page::new("Signing keys", body).action(add))
 }
 
 /// Shows the remaining steps while some uses rely on an older key version.
@@ -383,7 +369,7 @@ fn rotation(cx: &Cx, signing: &Signing, key: &pb::SigningKey) -> Html {
 
     let mut tasks = vec![Task {
         title: format!("Replace {}", key.name),
-        about: format!("Version {current} is ready to use."),
+        about: format!("Version {current} ready."),
         done: true,
         action: None,
     }];
@@ -392,23 +378,23 @@ fn rotation(cx: &Cx, signing: &Signing, key: &pb::SigningKey) -> Html {
         Task {
             title: entry.label.clone(),
             about: if behind {
-                "Still checked against the old key. Move it when you start signing with the new one."
+                "Still verifying with old key version."
             } else {
-                "Checked against the new key."
+                "Verified with current key version."
             }
             .to_string(),
             done: !behind,
             action: behind.then(|| {
                 let id = entry.id();
                 (
-                    "Move to new version".to_string(),
+                    "Update key".to_string(),
                     cx.action_href_with("signing-use", &[("for", &id), ("key", &key.stable_id)]),
                 )
             }),
         }
     }));
     ui::section(
-        &format!("Finish replacing {}", key.name),
+        &format!("Pending rotation: {}", key.name),
         viz::checklist(&tasks),
     )
 }
@@ -425,31 +411,32 @@ fn use_table(cx: &Cx, signing: &Signing) -> Html {
                 html! { (entry.label) },
                 html! { (assigned_key(signing, assigned)) },
                 html! {
-                    @if assigned.is_some() { (ui::badge(Tone::Good, "Checked")) } @else { (ui::badge(Tone::Quiet, "No key assigned")) }
+                    @if assigned.is_some() { (ui::badge(Tone::Good, "Active")) } @else { (ui::badge(Tone::Quiet, "Unset")) }
                 },
                 html! {
                     @if can_assign {
-                        a href=(cx.action_href_with("signing-use", &[("for", &id)])) {
-                            @if assigned.is_some() { "Change key" } @else { "Assign a key" }
-                            span.sr-only { " for " (entry.label) }
+                        a href=(cx.action_href_with("signing-use", &[("for", &id)]))
+                            aria-label=(format!("{} key for {}", if assigned.is_some() { "Change" } else { "Assign" }, entry.label)) {
+                            @if assigned.is_some() { "Change" } @else { "Assign" }
                         }
                     }
                     @if assigned.is_some() {
                         " "
-                        a href=(cx.action_href_with("signing-stop", &[("for", &id)])) { "Stop checking" span.sr-only { " " (entry.label) } }
+                        a href=(cx.action_href_with("signing-stop", &[("for", &id)]))
+                            aria-label=(format!("Remove key assignment for {}", entry.label)) { "Remove" }
                     }
                 },
             ]
         })
         .collect();
     ui::filterable(
-        "uses",
+        "targets",
         rows.len(),
         ui::table(
-            "What gets checked",
-            &["What", "Key", "Status", "Actions"],
+            "Assignments",
+            &["Target", "Key", "Status", "Actions"],
             &rows,
-            ui::empty("Nothing here can be signed yet", None),
+            ui::empty("No signable targets", None),
         ),
     )
 }
@@ -462,12 +449,12 @@ fn assigned_key(signing: &Signing, usage: Option<&pb::SigningKeyUsage>) -> Html 
     let key = signing.key(&usage.signing_key_stable_id);
     let version = usage.signing_key_generation;
     html! {
-        @if let Some(key) = key { (key.name) } @else { "A key you can't view" }
+        @if let Some(key) = key { (key.name) } @else { "External key" }
         small {
-            "Version " (version)
+            "v" (version)
             @if let Some(key) = key {
-                @if version < latest(key).generation { ", replaced by version " (latest(key).generation) }
-                @else if !is_active(key) { ", retired" }
+                @if version < latest(key).generation { " (superseded by v" (latest(key).generation) ")" }
+                @else if !is_active(key) { " (retired)" }
             }
         }
     }
@@ -487,14 +474,14 @@ fn key_table(cx: &Cx, signing: &Signing) -> Html {
             vec![
                 html! {
                     (key.name)
-                    small { (signing.owner(key)) ", version " (version.generation) }
+                    small { (signing.owner(key)) " · v" (version.generation) }
                 },
                 html! {
                     @if version.state == ACTIVE { (ui::badge(Tone::Good, "Active")) small { "Added " (ui::time(version.created_at)) } }
                     @else { (ui::badge(Tone::Quiet, "Retired")) small { "Retired " (ui::time(version.retired_at)) } }
                 },
                 html! {
-                    @if uses.is_empty() { span.dim { "Nothing here" } }
+                    @if uses.is_empty() { span.dim { "Unassigned" } }
                     @for entry in &uses { div { (entry.label) } }
                 },
                 html! {
@@ -502,16 +489,17 @@ fn key_table(cx: &Cx, signing: &Signing) -> Html {
                     details {
                         summary { "Public key" }
                         (ui::copyable(&public_line(cx, key)))
-                        p.dim { (version.algorithm.to_uppercase()) ", private key held outside the Hub" }
-                        p.dim { "Record version " (key.resource_version) ". Owned by " code { (key.scope_key) } }
+                        p.dim { (version.algorithm.to_uppercase()) " · External custody · v" (key.resource_version) " · " code { (key.scope_key) } }
                     }
                 },
                 html! {
                     @if version.state == ACTIVE {
                         @let subject = [("scope", key.scope_key.as_str()), ("name", key.name.as_str())];
-                        a href=(cx.action_href_with("signing-rotate", &subject)) { "Replace" span.sr-only { " " (key.name) } }
+                        a href=(cx.action_href_with("signing-rotate", &subject))
+                            aria-label=(format!("Replace {}", key.name)) { "Replace" }
                         " "
-                        a href=(cx.action_href_with("signing-retire", &subject)) { "Retire" span.sr-only { " " (key.name) } }
+                        a href=(cx.action_href_with("signing-retire", &subject))
+                            aria-label=(format!("Retire {}", key.name)) { "Retire" }
                     }
                 },
             ]
@@ -521,10 +509,7 @@ fn key_table(cx: &Cx, signing: &Signing) -> Html {
         "Signing keys",
         &["Key", "Status", "Verifies", "Fingerprint", "Actions"],
         &rows,
-        ui::empty(
-            "No signing keys yet",
-            Some(ui::button("Add a key", &cx.action_href("signing-enroll"))),
-        ),
+        ui::empty("No signing keys", None),
     )
 }
 
