@@ -72,6 +72,10 @@ test-worker-do-e2e:
 test-hub-e2e:
     bin=`nix-build -A pkgs.aos-hub-e2e --no-out-link`; exec "$bin/bin/aos-hub-e2e"
 
+# Run the production hybrid Hub e2e (Worker + strict proxy + Native + PostgreSQL)
+test-hub-hybrid-e2e:
+    bin=`nix-build -A pkgs.aos-hub-hybrid-e2e --no-out-link`; exec "$bin/bin/aos-hub-hybrid-e2e"
+
 # ===========================================================================
 # Worker (serverless) deployment
 # ===========================================================================
