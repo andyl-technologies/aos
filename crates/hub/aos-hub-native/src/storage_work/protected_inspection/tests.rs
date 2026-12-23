@@ -11,19 +11,13 @@ use aos_hub_db::storage_authority::lease::LeaseInteger;
 use aos_hub_db::storage_authority::GuardIncarnation;
 use aos_hub_db::storage_authority::StorageGuardStamp;
 use aos_hub_db::storage_work::StorageCredentialSelector;
-use aos_hub_db::tree_projection::GitTreeCursor;
 
 use super::*;
-use crate::direct_upload::authority::{external_acceptance_fixture, NativeDirectUploadAcceptances};
+use crate::direct_upload::authority::external_profile_fixture;
 
 const ORIGIN: &str = "https://localhost:4673";
 
-async fn fixture() -> (
-    Arc<Database>,
-    BindingRecord,
-    NativeDirectUploadAcceptances,
-    DirectProtectedProfile,
-) {
+async fn fixture() -> (Arc<Database>, BindingRecord, DirectProtectedProfile) {
     let db = Arc::new(Database::open_in_memory().await.unwrap());
     let org = db.create_org("inspection", "Inspection").await.unwrap();
     let owner = db.org_by_id(org).await.unwrap().unwrap();
@@ -70,9 +64,8 @@ async fn fixture() -> (
         .unwrap();
     }
     let binding = db.binding(id).await.unwrap().unwrap();
-    let now = u64::try_from(aos_hub_model::clock::now_unix_secs()).unwrap();
-    let (accepted, profile) = external_acceptance_fixture(ORIGIN, now, now + 600, &binding);
-    (db, binding, accepted, profile)
+    let profile = external_profile_fixture(&binding);
+    (db, binding, profile)
 }
 
 fn plan(binding: &BindingRecord) -> StorageWorkPlan {
@@ -138,43 +131,8 @@ fn source(
 }
 
 #[tokio::test]
-async fn retained_binding_cannot_fall_back_after_executor_audience_changes() {
-    let (_, binding, accepted, profile) = fixture().await;
-    let now = u64::try_from(aos_hub_model::clock::now_unix_secs()).unwrap();
-
-    assert_eq!(
-        select_external_profile(&accepted, "deployment-1", ORIGIN, &binding, now).unwrap(),
-        Some(profile)
-    );
-    assert!(select_external_profile(
-        &accepted,
-        "deployment-1",
-        "https://localhost:4679",
-        &binding,
-        now,
-    )
-    .is_err());
-    assert!(
-        select_external_profile(&accepted, "another-deployment", ORIGIN, &binding, now).is_err()
-    );
-
-    let mut unrelated = binding.clone();
-    unrelated.id += 1;
-    unrelated.stable_id = "unconfigured-binding".into();
-    assert!(select_external_profile(
-        &accepted,
-        "another-deployment",
-        "https://localhost:4679",
-        &unrelated,
-        now,
-    )
-    .unwrap()
-    .is_none());
-}
-
-#[tokio::test]
 async fn source_requires_exact_accepted_domain_and_never_synthesizes_a_version() {
-    let (_, binding, _, selected) = fixture().await;
+    let (_, binding, selected) = fixture().await;
     let DirectProtectedProfile::External { profile, .. } = selected else {
         panic!("External fixture");
     };
@@ -219,7 +177,7 @@ async fn source_requires_exact_accepted_domain_and_never_synthesizes_a_version()
 
 #[tokio::test]
 async fn snapshot_rejects_read_credential_and_binding_drift() {
-    let (db, binding, _, selected) = fixture().await;
+    let (db, binding, selected) = fixture().await;
     let DirectProtectedProfile::External { profile, .. } = selected else {
         panic!("External fixture");
     };
@@ -254,42 +212,8 @@ async fn snapshot_rejects_read_credential_and_binding_drift() {
 }
 
 #[tokio::test]
-async fn final_observation_cannot_reuse_an_earlier_validity_window() {
-    let (db, binding, accepted, selected) = fixture().await;
-    let now = aos_hub_model::clock::now_unix_secs();
-    let snapshot = StorageBindingSnapshot::from_binding(
-        "deployment-1".into(),
-        &binding,
-        &db.list_current_binding_credentials(binding.id)
-            .await
-            .unwrap(),
-        now,
-        now + 120,
-    )
-    .unwrap();
-    let mut plan = plan(&binding);
-    plan.binding_snapshot_revision = Some(snapshot.revision().unwrap());
-    validate_window(&accepted, ORIGIN, &selected, &snapshot, Some(&plan), now).unwrap();
-
-    let deadline_error = validate_window(
-        &accepted,
-        ORIGIN,
-        &selected,
-        &snapshot,
-        Some(&plan),
-        plan.expires_at - 2,
-    )
-    .unwrap_err();
-    assert!(deadline_error.to_string().contains("original expired"));
-    assert!(validate_window(&accepted, ORIGIN, &selected, &snapshot, None, now + 120).is_err());
-    let acceptance_error =
-        validate_window(&accepted, ORIGIN, &selected, &snapshot, None, now + 600).unwrap_err();
-    assert!(acceptance_error.to_string().contains("acceptance"));
-}
-
-#[tokio::test]
 async fn accepted_profile_without_actual_sql_authority_cannot_qualify_stored_reads() {
-    let (db, binding, accepted, _) = fixture().await;
+    let (db, binding, _) = fixture().await;
     let cache = db
         .create_binary_cache(
             binding.org_id,
@@ -330,7 +254,6 @@ async fn accepted_profile_without_actual_sql_authority_cannot_qualify_stored_rea
     .unwrap();
     let work = super::super::RemoteStorageWorkClient::new(ORIGIN, "deployment-1".into(), &[11; 32])
         .unwrap();
-    let _ = accepted;
     // This private acknowledgement fixture establishes no SQL publication.
     work.published_bindings
         .write()
@@ -347,7 +270,7 @@ async fn accepted_profile_without_actual_sql_authority_cannot_qualify_stored_rea
 
 #[tokio::test]
 async fn bare_provider_version_never_substitutes_for_authenticated_installed_read_evidence() {
-    let (_, binding, _, accepted) = fixture().await;
+    let (_, binding, accepted) = fixture().await;
     let DirectProtectedProfile::External { profile, .. } = &accepted else {
         panic!("External");
     };
@@ -409,7 +332,7 @@ async fn bare_provider_version_never_substitutes_for_authenticated_installed_rea
 
 #[tokio::test]
 async fn versioned_read_selection_keeps_frozen_hash_interval_and_signed_semantic_paths() {
-    let (_, binding, _, accepted) = fixture().await;
+    let (_, binding, accepted) = fixture().await;
     let DirectProtectedProfile::External { profile, .. } = &accepted else {
         panic!("External");
     };
@@ -444,7 +367,7 @@ async fn versioned_read_selection_keeps_frozen_hash_interval_and_signed_semantic
 
 #[tokio::test]
 async fn bounded_versioned_content_must_match_its_completed_read_digest() {
-    let (_, binding, _, accepted) = fixture().await;
+    let (_, binding, accepted) = fixture().await;
     let DirectProtectedProfile::External { profile, .. } = &accepted else {
         panic!("External");
     };
@@ -473,7 +396,7 @@ async fn bounded_versioned_content_must_match_its_completed_read_digest() {
 
 #[tokio::test]
 async fn prepared_index_result_requires_the_exact_complete_companion() {
-    let (_, binding, _, accepted) = fixture().await;
+    let (_, binding, accepted) = fixture().await;
     let DirectProtectedProfile::External { profile, .. } = &accepted else {
         panic!("External");
     };

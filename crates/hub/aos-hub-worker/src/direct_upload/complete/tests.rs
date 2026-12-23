@@ -653,9 +653,6 @@ async fn lost_http_commit_reply_holds_guards_and_replays_exact_old_complete() {
     let store = Rc::clone(&runtime.store);
     drop(runtime);
     let mut runtime = PhysicalFixture::reopen(store, server.transport());
-    let expired =
-        crate::direct_upload::acceptance_window::AcceptedProducerWindow::new(100, 110, 1).unwrap();
-    assert!(expired.latest_now(110).is_err());
     runtime.metadata_only = true;
     // A fresh broker invocation receives Native originals again over HTTP;
     // its physical ports reload retained proof bytes from the durable fixture.

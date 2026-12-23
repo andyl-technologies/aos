@@ -13,31 +13,48 @@ PACKAGE = aos_rust_package(
     description = "External final-byte assembly and verification for AOS release images",
 )
 
+LIB_SRCS = glob(
+    ["src/**/*.rs"],
+    exclude = ["src/bin/**"],
+)
+
+COMMON_DEPS = [
+    "//crates/boot/aos-boot-identity:aos_boot_identity",
+    "//crates/core/aos-core:aos_core",
+    "//crates/core/aos-fs:aos_fs",
+    "//crates/core/aos-proc:aos_proc_tokio",
+    "//crates/packages/aos-deployment-format:aos_deployment_format",
+    "@aos_crates//:anyhow",
+    "@aos_crates//:base64",
+    "@aos_crates//:rustix",
+    "@aos_crates//:serde",
+    "@aos_crates//:serde_json",
+    "@aos_crates//:sha2",
+    "@aos_crates//:tempfile",
+    "@aos_crates//:tokio",
+]
+
 rust_library(
     name = "aos_image_finalizer",
     crate_name = "aos_image_finalizer",
-    srcs = glob(
-        ["src/**/*.rs"],
-        exclude = ["src/bin/**"],
-    ),
+    srcs = LIB_SRCS,
     crate_root = "src/lib.rs",
     package = PACKAGE,
     proc_macro_deps = ["@aos_crates//:async-trait"],
-    deps = [
-        "//crates/boot/aos-boot-identity:aos_boot_identity",
-        "//crates/core/aos-core:aos_core",
-        "//crates/core/aos-fs:aos_fs",
-        "//crates/core/aos-proc:aos_proc_tokio",
-        "//crates/packages/aos-deployment-format:aos_deployment_format",
+    deps = COMMON_DEPS + [
         "//crates/release/aos-release-format:aos_release_format",
-        "@aos_crates//:anyhow",
-        "@aos_crates//:base64",
-        "@aos_crates//:rustix",
-        "@aos_crates//:serde",
-        "@aos_crates//:serde_json",
-        "@aos_crates//:sha2",
-        "@aos_crates//:tempfile",
-        "@aos_crates//:tokio",
+    ],
+)
+
+rust_library(
+    name = "aos_image_finalizer_test_support",
+    crate_name = "aos_image_finalizer",
+    srcs = LIB_SRCS,
+    crate_root = "src/lib.rs",
+    package = PACKAGE,
+    proc_macro_deps = ["@aos_crates//:async-trait"],
+    deps = COMMON_DEPS + [
+        "//crates/release/aos-release-format:aos_release_format_test_support",
     ],
 )
 

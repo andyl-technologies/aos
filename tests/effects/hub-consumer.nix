@@ -119,15 +119,12 @@ let
         };
     });
   hybridDeclarativeDirectService = builtins.head (builtins.filter (node: node.input ? service && node.input.service == "aos-hub") (builtins.attrValues hybridDeclarativeDirect.config.aos.activation.graph.nodes));
-  hybridMixedDirect = evaluate (hybridConfiguration
+  hybridPartialDirect = evaluate (hybridConfiguration
     // {
       credentials =
         hybridConfiguration.credentials
         // {
           directUploadProfile = "hub-direct-profile";
-          directUploadAcceptance = "hub-direct-acceptance";
-          directUploadReviewKeys = "hub-direct-review-keys";
-          directUploadGuardKey = "hub-direct-guard-key";
         };
     });
   hybridWithoutDatabase = evaluate {
@@ -210,7 +207,7 @@ let
       && builtins.length hybridDeclarativeDirectService.input.credentials.views == 9
       && builtins.any (view: view.environment_variable == "HUB_DIRECT_UPLOAD_PROFILE_FILE") hybridDeclarativeDirectService.input.credentials.views
       && builtins.any (view: view.environment_variable == "HUB_DIRECT_UPLOAD_GUARD_KEY_FILE") hybridDeclarativeDirectService.input.credentials.views;
-    hubHybridRejectsMixedDirectConfig = !(assertionsPass hybridMixedDirect);
+    hubHybridRejectsPartialDirectConfig = !(assertionsPass hybridPartialDirect);
     hubHybridUsesRemoteWork =
       builtins.elem "hybrid" (builtins.head hybridService.input.lifecycle.start).executable.arguments
       && hybridService.input.environment.variables.HUB_HYBRID_WORKER_URL == "https://storage.example.test"

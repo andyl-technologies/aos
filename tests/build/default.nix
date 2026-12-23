@@ -38,16 +38,19 @@
     pkgs = buildPackages;
   };
   aos-dev-cli = import ./aos-dev-cli.nix {inherit pkgs;};
+  crossAarch64 =
+    if crossSystem == null && buildPlatform.system == "x86_64-linux"
+    then
+      import ../.. {
+        inherit system;
+        crossSystem = "aarch64-linux";
+      }
+    else null;
   bazel = import ./bazel.nix {
     pkgs = buildPackages;
     crossAarch64Pkgs =
-      if crossSystem == null && buildPlatform.system == "x86_64-linux"
-      then
-        (import ../.. {
-          inherit system;
-          crossSystem = "aarch64-linux";
-        })
-        .pkgs
+      if crossAarch64 != null
+      then crossAarch64.pkgs
       else null;
     inherit sharedBazelCacheDir;
   };
@@ -220,6 +223,47 @@
       ''
     else builtins.removeAttrs discoverSystems imageBudgetExemptSystemNames;
   golden-image-budgets = lib.mapAttrs (_: sys: sys.checks.image-budget) imageBudgetSystems;
+
+  aarch64-signed-image-budget =
+    if crossAarch64 != null
+    then
+      import ./signed-image-budget.nix {
+        inherit lib buildPackages;
+        targetPackages = crossAarch64.pkgs;
+        targetModules = crossAarch64.modules;
+        systemModule = ../../systems/server.nix;
+        systemName = "server";
+        targetSystem = "aarch64-linux";
+        expectedElfMachine = 183;
+        expectedElfMachineName = "EM_AARCH64";
+      }
+    else if hostPlatform.system == "aarch64-linux"
+    then
+      import ./signed-image-budget.nix {
+        inherit lib buildPackages;
+        targetPackages = pkgs;
+        targetModules = import ../../modules;
+        systemModule = ../../systems/server.nix;
+        systemName = "server";
+        targetSystem = "aarch64-linux";
+        expectedElfMachine = 183;
+        expectedElfMachineName = "EM_AARCH64";
+      }
+    else null;
+  x86_64-signed-image-budget =
+    if hostPlatform.system == "x86_64-linux"
+    then
+      import ./signed-image-budget.nix {
+        inherit lib buildPackages;
+        targetPackages = pkgs;
+        targetModules = import ../../modules;
+        systemModule = ../../systems/aos-experimental.nix;
+        systemName = "aos-experimental";
+        targetSystem = "x86_64-linux";
+        expectedElfMachine = 62;
+        expectedElfMachineName = "EM_X86_64";
+      }
+    else null;
 in
   {
     inherit
@@ -267,6 +311,8 @@ in
       structured-attrs-export
       systemd-verity
       golden-image-budgets
+      aarch64-signed-image-budget
+      x86_64-signed-image-budget
       ;
     # These checks inspect realized closures, so keep them out of the pure
     # evaluation layer.
@@ -334,7 +380,9 @@ in
         ++ builtins.attrValues linux-hosted-llvm
         ++ builtins.attrValues linux-hosted-rust
         ++ builtins.attrValues golden-image-budgets
-        ++ builtins.attrValues system-structure-variants;
+        ++ builtins.attrValues system-structure-variants
+        ++ lib.optional (aarch64-signed-image-budget != null) aarch64-signed-image-budget
+        ++ lib.optional (x86_64-signed-image-budget != null) x86_64-signed-image-budget;
       extraCheck = ''
         # Retain the cross-built AArch64 smoke output without treating it as
         # an executable build tool for this x86_64 aggregate.

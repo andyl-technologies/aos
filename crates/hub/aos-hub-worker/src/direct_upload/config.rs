@@ -24,17 +24,8 @@ pub(crate) struct QualifiedConfig {
 }
 
 impl QualifiedConfig {
-    /// Loads direct-upload configuration for new `BeginBatch` admissions.
+    /// Loads declarative direct-upload configuration from Worker bindings.
     pub(crate) async fn load(env: &Env) -> Result<Self> {
-        Self::load_inner(env).await
-    }
-
-    /// Loads direct-upload configuration for already-admitted in-flight sessions.
-    pub(crate) async fn load_for_in_flight(env: &Env) -> Result<Self> {
-        Self::load_inner(env).await
-    }
-
-    async fn load_inner(env: &Env) -> Result<Self> {
         let _deployment = env.var("HUB_DEPLOYMENT_ID")?.to_string();
         let uncertainty = optional_integer(env, "HUB_DIRECT_UPLOAD_CLOCK_UNCERTAINTY_SECONDS")?
             .unwrap_or(DEFAULT_CLOCK_UNCERTAINTY_SECONDS);
@@ -126,10 +117,6 @@ impl QualifiedConfig {
             runtime,
             policy,
         })
-    }
-
-    pub(crate) fn acceptance_bounds(&self) -> (u64, u64) {
-        (0, u64::MAX)
     }
 
     pub(crate) fn latest_now(&self) -> Result<u64> {

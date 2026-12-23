@@ -1,7 +1,7 @@
 //! Strict admission after bounded waiting for authenticated metadata originals.
 //!
 //! Whole-second sender timestamps can briefly lead a qualified receiver clock.
-//! Waiting changes neither signed bounds nor the accepted producer window. No
+//! Waiting changes neither signed bounds nor the configured clock bounds. No
 //! profile, durable original, or guard is accessed until fresh validation passes.
 
 use std::future::Future;

@@ -12,7 +12,7 @@ use aos_hub_db::db::BindingRecord;
 use aos_hub_db::direct_upload::DirectExternalStorageCapabilities;
 use aos_hub_db::direct_upload::DirectProtectedProfile;
 use aos_hub_db::storage_authority::lease::LeaseEffect;
-use aos_hub_db::storage_authority::lease::LeasePurpose;
+#[cfg(test)]
 use aos_hub_db::storage_work::StorageBindingSnapshot;
 use aos_hub_db::storage_work::StorageObjectIdentity;
 use aos_hub_db::storage_work::StorageWorkOperation;
@@ -48,72 +48,7 @@ async fn current_external_profile(
     Ok(None)
 }
 
-fn select_external_profile(
-    acceptances: &crate::direct_upload::authority::NativeDirectUploadAcceptances,
-    deployment: &str,
-    origin: &str,
-    binding: &BindingRecord,
-    now: u64,
-) -> Result<Option<DirectProtectedProfile>> {
-    // Applicability survives audience and clock drift. Only current verified
-    // audience membership below can authorize the retained protected domain.
-    if !acceptances.protects_external_binding(binding.id, &binding.stable_id) {
-        return Ok(None);
-    }
-    let profiles = acceptances.profiles(deployment, origin, now)?;
-    let mut selected = profiles.into_iter().filter(|candidate| match candidate {
-        DirectProtectedProfile::External { profile, .. } => {
-            let association = &profile.selector.association;
-            association.binding_id.get() == binding.id
-                || association.binding_stable_id == binding.stable_id
-        }
-        _ => false,
-    });
-    let selected_profile = selected
-        .next()
-        .context("retained External inspection domain has no current accepted profile")?;
-    ensure!(
-        selected.next().is_none(),
-        "External inspection profile is ambiguous"
-    );
-    Ok(Some(selected_profile))
-}
-
-fn validate_window(
-    acceptances: &crate::direct_upload::authority::NativeDirectUploadAcceptances,
-    origin: &str,
-    selected: &DirectProtectedProfile,
-    snapshot: &StorageBindingSnapshot,
-    plan: Option<&StorageWorkPlan>,
-    now: i64,
-) -> Result<()> {
-    let DirectProtectedProfile::External { profile, .. } = selected else {
-        anyhow::bail!("External inspection profile changed kind");
-    };
-    let latest = now
-        .checked_add(profile.clock_uncertainty.get())
-        .context("inspection clock bound overflowed")?;
-    ensure!(
-        acceptances
-            .profiles(&snapshot.deployment_id, origin, u64::try_from(latest)?)?
-            .contains(selected),
-        "External inspection acceptance expired"
-    );
-    validate_snapshot(profile, snapshot, latest)?;
-    if let Some(plan) = plan {
-        snapshot.authorizes(plan, &snapshot.deployment_id, latest)?;
-        ensure!(
-            latest < plan.expires_at,
-            "protected inspection original expired"
-        );
-    }
-    ensure!(
-        latest < profile.read_cohort.attestation_valid_until.get(),
-        "External inspection read attestation expired"
-    );
-    Ok(())
-}
-
+#[cfg(test)]
 fn validate_snapshot(
     profile: &DirectExternalStorageCapabilities,
     snapshot: &StorageBindingSnapshot,

@@ -5,10 +5,6 @@ load("//tools/bazel/rules:rust_package.bzl", "aos_rust_package")
 
 package(default_visibility = ["//visibility:public"])
 
-exports_files([
-    "src/direct_upload/worker_qualification/fixtures.rs",
-])
-
 PACKAGE = aos_rust_package(
     name = "aos-hub-db",
     version = "0.1.0",

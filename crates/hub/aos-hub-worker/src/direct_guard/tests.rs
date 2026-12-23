@@ -15,7 +15,6 @@ use crate::direct_upload::journal::Effect;
 #[tokio::test]
 async fn expired_stage_journal_requires_all_exact_positive_effects_after_restart() {
     use super::state::positive_effect_terminal;
-    use crate::direct_upload::acceptance_window::AcceptedProducerWindow;
 
     let path = std::env::temp_dir().join(format!("direct-stage-{}.sqlite", uuid::Uuid::new_v4()));
     let owner = fixture::reservation("fixture-deployment", "fixture/final");
@@ -66,8 +65,6 @@ async fn expired_stage_journal_requires_all_exact_positive_effects_after_restart
     }
     drop(first);
 
-    let producer = AcceptedProducerWindow::new(100, 130, 1).unwrap();
-    assert!(producer.latest_now(200).is_err());
     let restarted = SqlxBackend::connect_sqlite(path.to_str().unwrap())
         .await
         .unwrap();
@@ -199,20 +196,9 @@ async fn expired_stage_journal_requires_all_exact_positive_effects_after_restart
 }
 
 #[test]
-fn expired_producer_cannot_dispatch_but_exact_fresh_native_commit_releases_positive() {
+fn exact_fresh_native_commit_releases_positive() {
     use super::state::authenticate_native_commit;
-    use crate::direct_upload::acceptance_window::AcceptedProducerWindow;
     use sha2::{Digest as _, Sha256};
-
-    let producer = AcceptedProducerWindow::new(100, 130, 1).unwrap();
-    let mut dispatches = 0;
-    let attempted = (|| -> anyhow::Result<()> {
-        producer.latest_now(200)?;
-        dispatches += 1;
-        Ok(())
-    })();
-    assert!(attempted.is_err());
-    assert_eq!(dispatches, 0);
 
     let original = fixture::reservation("fixture-deployment", "fixture/final");
     let record = fixture::final_record(&original);

@@ -555,17 +555,13 @@ impl NativeDirectUploadAuthority {
             !rows.is_empty() && rows.len() <= MAX_DIRECT_PLACEMENTS,
             "direct capability target has no bounded qualified placements"
         );
+        self.trust.ensure_deployment(&self.deployment)?;
         let issue = WireInteger::new(u64::try_from(now)?);
         let expiry = WireInteger::new(
             issue
                 .get()
                 .checked_add(25)
-                .context("direct capability clock overflow")?
-                .min(self.trust.valid_until(
-                    &self.deployment,
-                    &self.executor_origin,
-                    self.latest_now()?,
-                )?),
+                .context("direct capability clock overflow")?,
         );
         let context = DirectRequestContext {
             deployment_id: self.deployment.clone(),

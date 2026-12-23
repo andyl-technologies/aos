@@ -7,7 +7,6 @@ use aos_hub_db::storage_work::StorageWorkKey;
 
 use super::*;
 use crate::direct_guard::fixture;
-use crate::direct_upload::acceptance_window::AcceptedProducerWindow;
 
 const DEPLOYMENT: &str = "fixture-deployment";
 const ORIGIN: &str = "https://executor.example";
@@ -167,11 +166,14 @@ async fn metadata_wait_rechecks_clock_rollback_and_original_acceptance() {
         .is_err());
     }
 
-    let acceptance = AcceptedProducerWindow::new(90, 101, 1).unwrap();
-    let raw_clock = Cell::new(98);
+    let raw_clock = Cell::new(98_u64);
     assert!(validate_when_current(
         challenge.issued_at.get(),
-        || acceptance.latest_now(raw_clock.get()),
+        || {
+            let now = raw_clock.get();
+            anyhow::ensure!(now < 100, "clock qualification unavailable");
+            Ok(now + 1)
+        },
         |now| challenge.validate(DEPLOYMENT, ORIGIN, now),
         |_| async { raw_clock.set(100) },
     )

@@ -253,7 +253,6 @@ rust_test(
     timeout = "long",
     srcs = LIB_SRCS,
     compile_data = COMPILE_DATA + glob(["src/snapshot/scratch/fixtures/**"]) + [
-        "//crates/hub/aos-hub-db:src/direct_upload/worker_qualification/fixtures.rs",
         "//crates/registry/aos-registry-format:pack_index_fixtures",
     ],
     data = [

@@ -69,8 +69,7 @@ async fn sixty_four_real_admissions_share_one_signed_discovery_and_new_invocatio
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let origin = format!("https://localhost:{}", address.port());
-    let now = current_time().unwrap();
-    let (acceptances, profile) = acceptance::tests::managed_fixture(&origin, now, now + 600);
+    let (trust, profile) = acceptance::tests::managed_declarative_fixture();
     let DirectProtectedProfile::Managed {
         profile: managed,
         private_stage_policy,
@@ -261,7 +260,7 @@ async fn sixty_four_real_admissions_share_one_signed_discovery_and_new_invocatio
         deployment: "deployment-1".into(),
         storage_key,
         guard_key,
-        trust: NativeDirectUploadTrust::SignedAcceptances(Arc::new(acceptances)),
+        trust: Arc::new(trust),
         http,
         clock_uncertainty_seconds: 1,
         discovery: Arc::new(tokio::sync::OnceCell::new()),
@@ -324,15 +323,10 @@ async fn sixty_four_real_admissions_share_one_signed_discovery_and_new_invocatio
             .is_err()
     );
     assert_eq!(calls.load(Ordering::SeqCst), 3);
-    let (expired, _) = acceptance::tests::managed_fixture(
-        &origin,
-        current_time().unwrap() - 2,
-        current_time().unwrap(),
-    );
-    let mut expired_authority = authority;
-    expired_authority.trust = NativeDirectUploadTrust::SignedAcceptances(Arc::new(expired));
+    let mut mismatched_authority = authority;
+    mismatched_authority.deployment = "deployment-2".into();
     assert!(
-        expired_authority
+        mismatched_authority
             .current_profiles(&context(&origin, 3), current_time().unwrap() as i64)
             .await
             .is_err()

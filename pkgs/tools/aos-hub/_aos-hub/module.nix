@@ -95,14 +95,6 @@
       handle = "direct-upload-profile";
       environment = "HUB_DIRECT_UPLOAD_PROFILE_FILE";
     };
-    directUploadAcceptance = {
-      handle = "direct-upload-acceptance";
-      environment = "HUB_DIRECT_UPLOAD_ACCEPTANCE_FILE";
-    };
-    directUploadReviewKeys = {
-      handle = "direct-upload-review-keys";
-      environment = "HUB_DIRECT_UPLOAD_REVIEW_KEYS_FILE";
-    };
     directUploadGuardKey = {
       handle = "direct-upload-guard-key";
       environment = "HUB_DIRECT_UPLOAD_GUARD_KEY_FILE";
@@ -124,24 +116,13 @@
   releaseEvidenceComplete = builtins.all (value: value != null) releaseEvidenceValues;
   directUploadCredentialValues = [
     cfg.credentials.directUploadProfile
-    cfg.credentials.directUploadAcceptance
-    cfg.credentials.directUploadReviewKeys
     cfg.credentials.directUploadGuardKey
   ];
   directUploadConfigured = builtins.any (value: value != null) directUploadCredentialValues;
-  directUploadDeclarativeComplete =
+  directUploadComplete =
     cfg.credentials.directUploadProfile
     != null
-    && cfg.credentials.directUploadGuardKey != null
-    && cfg.credentials.directUploadAcceptance == null
-    && cfg.credentials.directUploadReviewKeys == null;
-  directUploadAcceptanceComplete =
-    cfg.credentials.directUploadAcceptance
-    != null
-    && cfg.credentials.directUploadReviewKeys != null
-    && cfg.credentials.directUploadGuardKey != null
-    && cfg.credentials.directUploadProfile == null;
-  directUploadComplete = directUploadDeclarativeComplete || directUploadAcceptanceComplete;
+    && cfg.credentials.directUploadGuardKey != null;
   boolToEnv = value:
     if value
     then "true"
@@ -483,7 +464,7 @@ in {
         }
         {
           assertion = !serviceEnabled || !directUploadConfigured || (cfg.hybrid.enable && directUploadComplete);
-          message = "direct upload credentials require hybrid mode with either (directUploadProfile, directUploadGuardKey) or (directUploadAcceptance, directUploadReviewKeys, directUploadGuardKey)";
+          message = "direct upload credentials require hybrid mode with both directUploadProfile and directUploadGuardKey";
         }
         {
           assertion = !serviceEnabled || cfg.releaseReceiptKeyId == null || cfg.channelReceiptKeyId == null || cfg.releaseReceiptKeyId != cfg.channelReceiptKeyId;

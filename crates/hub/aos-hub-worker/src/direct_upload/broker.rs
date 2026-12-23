@@ -63,17 +63,10 @@ async fn execute(request: &mut Request, env: &Env) -> Result<DirectUploadRespons
         .ok_or_else(|| anyhow::anyhow!("direct public control exceeds bound"))?;
     let public = decode_public(request.url()?.path(), &bytes)?;
     public.validate()?;
-    // New BeginBatch admissions require an active producer acceptance window
-    // (< valid_until). Already-admitted in-flight sessions receive a bounded
-    // rotation grace window capped by their original session expiry.
-    let loaded = match &public {
-        DirectUploadRequest::BeginBatch(_) => QualifiedConfig::load(env).await,
-        DirectUploadRequest::StatusBatch(_)
-        | DirectUploadRequest::GrantPartsBatch(_)
-        | DirectUploadRequest::ReportPartsBatch(_)
-        | DirectUploadRequest::CompleteBatch(_)
-        | DirectUploadRequest::Abort(_) => QualifiedConfig::load_for_in_flight(env).await,
-    };
+    // Load declarative direct-upload bindings. If the Worker's producer
+    // configuration is unavailable, CompleteBatch still enters historical
+    // readback to settle already-retained positive guard evidence.
+    let loaded = QualifiedConfig::load(env).await;
     let qualified = match loaded {
         Ok(qualified) => qualified,
         Err(error) => {

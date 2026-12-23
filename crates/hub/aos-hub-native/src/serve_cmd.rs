@@ -48,8 +48,6 @@ pub(crate) async fn run_serve(
         storage_work_previous_key_file,
         secret_key_file,
         direct_upload_profile_file,
-        direct_upload_acceptance_file,
-        direct_upload_review_keys_file,
         direct_upload_guard_key_file,
         tls_certificate_file,
         tls_private_key_file,
@@ -178,8 +176,6 @@ pub(crate) async fn run_serve(
             &deployment_id,
             &storage_key,
             direct_upload_profile_file.as_deref(),
-            direct_upload_acceptance_file.as_deref(),
-            direct_upload_review_keys_file.as_deref(),
             direct_upload_guard_key_file.as_deref(),
         )?;
         let work = aos_hub_native::storage_work::RemoteStorageWorkClient::new(
@@ -203,10 +199,7 @@ pub(crate) async fn run_serve(
         Some((deployment_id, Arc::new(ingress_key), work))
     } else {
         anyhow::ensure!(
-            direct_upload_profile_file.is_none()
-                && direct_upload_acceptance_file.is_none()
-                && direct_upload_review_keys_file.is_none()
-                && direct_upload_guard_key_file.is_none(),
+            direct_upload_profile_file.is_none() && direct_upload_guard_key_file.is_none(),
             "direct upload profile and guard configuration require hybrid topology"
         );
         None
@@ -1246,23 +1239,10 @@ pub(crate) fn build_hybrid_direct_upload_runtime(
     deployment_id: &str,
     storage_key: &[u8],
     profile_file: Option<&Path>,
-    acceptance_file: Option<&Path>,
-    review_keys_file: Option<&Path>,
     guard_key_file: Option<&Path>,
 ) -> Result<DirectRuntime> {
-    if profile_file.is_some() && (acceptance_file.is_some() || review_keys_file.is_some()) {
-        anyhow::bail!(
-            "configure either HUB_DIRECT_UPLOAD_PROFILE_FILE or HUB_DIRECT_UPLOAD_ACCEPTANCE_FILE with HUB_DIRECT_UPLOAD_REVIEW_KEYS_FILE, not both"
-        );
-    }
-
-    match (
-        profile_file,
-        acceptance_file,
-        review_keys_file,
-        guard_key_file,
-    ) {
-        (Some(profile_file), None, None, Some(guard_key_file)) => {
+    match (profile_file, guard_key_file) {
+        (Some(profile_file), Some(guard_key_file)) => {
             let profile =
                 aos_hub_native::cloudflare::HybridDirectUploadDeployConfig::from_file(profile_file)?;
             let raw_guard_key = aos_hub_native::auth::seal::read_secret_file(guard_key_file)
@@ -1284,48 +1264,17 @@ pub(crate) fn build_hybrid_direct_upload_runtime(
                 )?,
             )))
         }
-        (None, Some(acceptance_file), Some(review_keys_file), Some(guard_key_file)) => {
-            let acceptances =
-                aos_hub_native::direct_upload::authority::NativeDirectUploadAcceptances::from_files_for_positive_recovery(
-                    acceptance_file,
-                    review_keys_file,
-                )?;
-            let raw_guard_key = aos_hub_native::auth::seal::read_secret_file(guard_key_file)
-                .with_context(|| {
-                    format!(
-                        "reading direct upload guard key at {}",
-                        guard_key_file.display()
-                    )
-                })?;
-            let guard_key = serve_helpers::trim_utf8_secret(&raw_guard_key);
-            Ok(Some(Arc::new(
-                aos_hub_native::direct_upload::authority::NativeDirectUploadRuntime::new_for_positive_recovery(
-                    worker_url,
-                    deployment_id,
-                    storage_key,
-                    guard_key,
-                    acceptances,
-                )?,
-            )))
-        }
-        (None, None, None, None) => {
+        (None, None) => {
             anyhow::ensure!(
                 hybrid_upload_mode != aos_hub_db::hybrid_upload::HybridUploadMode::Direct,
                 "hybrid direct upload mode (HUB_HYBRID_UPLOAD_MODE=direct) requires \
-                 HUB_DIRECT_UPLOAD_PROFILE_FILE and HUB_DIRECT_UPLOAD_GUARD_KEY_FILE \
-                 (or HUB_DIRECT_UPLOAD_ACCEPTANCE_FILE, HUB_DIRECT_UPLOAD_REVIEW_KEYS_FILE, \
-                 and HUB_DIRECT_UPLOAD_GUARD_KEY_FILE); set HUB_HYBRID_UPLOAD_MODE=worker_proxy \
-                 to use Worker proxy uploads instead"
+                 HUB_DIRECT_UPLOAD_PROFILE_FILE and HUB_DIRECT_UPLOAD_GUARD_KEY_FILE; \
+                 set HUB_HYBRID_UPLOAD_MODE=worker_proxy to use Worker proxy uploads instead"
             );
             Ok(None)
         }
-        (Some(_), None, None, None) => anyhow::bail!(
+        (Some(_), None) | (None, Some(_)) => anyhow::bail!(
             "HUB_DIRECT_UPLOAD_PROFILE_FILE and HUB_DIRECT_UPLOAD_GUARD_KEY_FILE must be configured together"
-        ),
-        _ => anyhow::bail!(
-            "direct upload requires either HUB_DIRECT_UPLOAD_PROFILE_FILE and \
-             HUB_DIRECT_UPLOAD_GUARD_KEY_FILE, or HUB_DIRECT_UPLOAD_ACCEPTANCE_FILE, \
-             HUB_DIRECT_UPLOAD_REVIEW_KEYS_FILE, and HUB_DIRECT_UPLOAD_GUARD_KEY_FILE together"
         ),
     }
 }
@@ -2136,8 +2085,6 @@ mod direct_upload_startup_tests {
             "deployment-1",
             b"fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210",
             Some(&profile),
-            None,
-            None,
             Some(&guard_key),
         )
         .unwrap();
@@ -2154,13 +2101,12 @@ mod direct_upload_startup_tests {
             b"fedcba9876543210fedcba9876543210",
             None,
             None,
-            None,
-            None,
         ) {
             Ok(_) => panic!("expected fail-fast error"),
             Err(err) => err.to_string(),
         };
         assert!(err.contains("HUB_DIRECT_UPLOAD_PROFILE_FILE"), "{err}");
+        assert!(err.contains("HUB_DIRECT_UPLOAD_GUARD_KEY_FILE"), "{err}");
         assert!(err.contains("HUB_HYBRID_UPLOAD_MODE=worker_proxy"), "{err}");
     }
 
@@ -2174,21 +2120,20 @@ mod direct_upload_startup_tests {
             b"fedcba9876543210fedcba9876543210",
             None,
             None,
-            None,
-            None,
         )
         .unwrap();
         assert!(runtime.is_none());
     }
 
     #[test]
-    fn rejects_partial_conflicting_reused_key_or_mismatched_deployment_configs() {
+    fn rejects_partial_malformed_reused_key_or_mismatched_deployment_configs() {
         let dir = tempfile::tempdir().unwrap();
         let profile = write_private_file(
             dir.path(),
             "profile.json",
             sample_profile("deployment-1").as_bytes(),
         );
+        let malformed_profile = write_private_file(dir.path(), "malformed.json", b"{not-json");
         let wrong_deployment_profile = write_private_file(
             dir.path(),
             "wrong.json",
@@ -2205,7 +2150,6 @@ mod direct_upload_startup_tests {
             "reused.key",
             b"fedcba9876543210fedcba9876543210\n",
         );
-        let dummy = write_private_file(dir.path(), "dummy.json", b"{}");
 
         // Profile without guard key.
         assert!(
@@ -2216,8 +2160,6 @@ mod direct_upload_startup_tests {
                 "deployment-1",
                 storage_key,
                 Some(&profile),
-                None,
-                None,
                 None,
             )
             .is_err()
@@ -2232,14 +2174,12 @@ mod direct_upload_startup_tests {
                 "deployment-1",
                 storage_key,
                 None,
-                None,
-                None,
                 Some(&guard_key),
             )
             .is_err()
         );
 
-        // Mixing declarative profile with acceptance file.
+        // Malformed JSON in profile.
         assert!(
             build_hybrid_direct_upload_runtime(
                 HybridUploadMode::Direct,
@@ -2247,9 +2187,7 @@ mod direct_upload_startup_tests {
                 "https://hub.example.test",
                 "deployment-1",
                 storage_key,
-                Some(&profile),
-                Some(&dummy),
-                Some(&dummy),
+                Some(&malformed_profile),
                 Some(&guard_key),
             )
             .is_err()
@@ -2264,8 +2202,6 @@ mod direct_upload_startup_tests {
                 "deployment-1",
                 storage_key,
                 Some(&profile),
-                None,
-                None,
                 Some(&reused_guard_key),
             )
             .is_err()
@@ -2280,8 +2216,6 @@ mod direct_upload_startup_tests {
                 "deployment-1",
                 storage_key,
                 Some(&wrong_deployment_profile),
-                None,
-                None,
                 Some(&guard_key),
             )
             .is_err()

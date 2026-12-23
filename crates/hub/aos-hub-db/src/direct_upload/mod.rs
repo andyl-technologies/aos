@@ -56,8 +56,5 @@ pub use wire::*;
 pub use worker_deployment::*;
 pub use worker_qualification::*;
 
-#[cfg(feature = "test-fixtures")]
-pub use worker_qualification::fixtures::direct_worker_qualification_fixture;
-
 #[cfg(test)]
 mod tests;
