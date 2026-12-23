@@ -295,8 +295,10 @@ assert !sharedBazelRemoteExec || sharedBazelRemoteSocket != null; let
       downstreamLib
       nativeAdapterMatrix
       nativeOperationSpec
+      releaseQualification
       releaseQualificationScenarios
       releaseQualificationCaseScenarios
+      releaseTooling
       ;
   };
 in {

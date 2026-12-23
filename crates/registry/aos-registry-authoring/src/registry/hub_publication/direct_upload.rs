@@ -440,6 +440,94 @@ mod tests {
         let populated = with_default_authentication(&access, DirectUploadOptions::default());
         assert!(populated.authentication.is_some());
     }
+
+    #[tokio::test]
+    async fn with_default_authentication_preserves_direct_upload_options_and_renewable_provider() {
+        #[derive(Debug)]
+        struct CustomAuthentication;
+
+        #[async_trait::async_trait]
+        impl aos_hub_client::DirectHubAuthentication for CustomAuthentication {
+            async fn authenticate(
+                &self,
+                canonical_hub: &str,
+            ) -> Result<HubClient, aos_transfer::direct_upload::DirectClientError> {
+                HubClient::connect_with_token(canonical_hub, "custom-token")
+                    .map_err(|_| aos_transfer::direct_upload::DirectClientError::Denied)
+            }
+        }
+
+        let (server, captured) = aos_http::test_server::TestHttpServer::serve_sequence([
+            aos_http::test_server::TestResponse::json(
+                200,
+                &hub_types::WhoAmIResponse {
+                    deployment_id: "hub-v1".into(),
+                    principal_id: "aa".repeat(32),
+                    ..Default::default()
+                },
+            )
+            .unwrap(),
+        ])
+        .await
+        .unwrap();
+        let access = PublicationAccess {
+            hub: Some(server.base_url()),
+            token: Some("renewable-fixture-token".into()),
+        };
+        let explicit = DirectUploadOptions {
+            journal: Some(std::path::PathBuf::from("/tmp/direct-upload.sqlite")),
+            provider_policy: Some(std::path::PathBuf::from("/tmp/provider-policy.toml")),
+            new_run: true,
+            authentication: None,
+            ..DirectUploadOptions::default()
+        };
+
+        let resolved = with_default_authentication(&access, explicit);
+        assert_eq!(
+            resolved.journal.as_deref(),
+            Some(std::path::Path::new("/tmp/direct-upload.sqlite"))
+        );
+        assert_eq!(
+            resolved.provider_policy.as_deref(),
+            Some(std::path::Path::new("/tmp/provider-policy.toml"))
+        );
+        assert!(resolved.new_run);
+        let auth = resolved
+            .authentication
+            .as_ref()
+            .expect("explicit direct-upload options must retain renewable authentication");
+        assert_eq!(format!("{auth:?}"), "PublicationAuthentication([redacted])");
+
+        let client = auth
+            .authenticate(&server.base_url())
+            .await
+            .expect("renewable authentication resolves pinned Hub client");
+        let whoami = client
+            .call_topology(
+                aos_hub_client::hub_rpc::WhoAmI,
+                &hub_types::WhoAmIRequest {},
+            )
+            .await
+            .expect("authenticated client calls pinned Hub origin");
+        assert_eq!(whoami.deployment_id, "hub-v1");
+        let requests = captured.await.unwrap();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(
+            requests[0].header("authorization"),
+            Some("Bearer renewable-fixture-token")
+        );
+
+        let with_custom = DirectUploadOptions {
+            authentication: Some(Arc::new(CustomAuthentication)),
+            ..DirectUploadOptions::default()
+        };
+        let preserved = with_default_authentication(&access, with_custom);
+        let preserved_auth = preserved
+            .authentication
+            .as_ref()
+            .expect("custom authentication provider must be preserved");
+        assert_eq!(format!("{preserved_auth:?}"), "CustomAuthentication");
+    }
 }
 
 #[cfg(test)]

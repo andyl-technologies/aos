@@ -22,6 +22,7 @@
   darling-harness,
   config-manifest,
   system-structure-variants,
+  release-eval ? null,
 }: let
   toolchain-boundaries = import ./toolchain-boundaries.nix {
     pkgs = buildPackages;
@@ -126,6 +127,14 @@
     platform = pkgs.stdenv.hostPlatform.system;
     releasePackageInventory = pkgs.platformSupport.releaseInventory pkgs.allPackageNames;
   };
+  release-schema-contract =
+    if release-eval != null
+    then
+      import ./release-schema-contract.nix {
+        inherit pkgs;
+        releaseEval = release-eval;
+      }
+    else null;
   runtime-python-outputs = import ./runtime-python-outputs.nix {
     pkgs = buildPackages;
   };
@@ -273,6 +282,7 @@ in
       buildDeps =
         lib.optional (bootstrap-seed != null) bootstrap-seed
         ++ lib.optional (artifact-consumption != null) artifact-consumption
+        ++ lib.optional (release-schema-contract != null) release-schema-contract
         ++ [
           vm-artifacts
           toolchain-boundaries.all
@@ -333,3 +343,4 @@ in
     };
   }
   // lib.optionalAttrs (bootstrap-seed != null) {inherit bootstrap-seed;}
+  // lib.optionalAttrs (release-schema-contract != null) {inherit release-schema-contract;}

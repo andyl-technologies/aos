@@ -21,6 +21,16 @@ pub use manifest_chunking::begin_registry_publication_chunked;
 #[cfg(test)]
 use manifest_chunking::publication_manifest_digest;
 
+/// Resolves direct-upload options for Hub publication while retaining renewable
+/// Hub authentication when the caller did not supply a custom provider.
+#[must_use]
+pub fn direct_upload_options(
+    access: &PublicationAccess,
+    options: aos_hub_client::DirectUploadOptions,
+) -> aos_hub_client::DirectUploadOptions {
+    direct_upload::with_default_authentication(access, options)
+}
+
 /// Identifies a Hub and optional explicit credentials for shared publication adapters.
 #[derive(Clone, Debug, Default)]
 pub struct PublicationAccess {

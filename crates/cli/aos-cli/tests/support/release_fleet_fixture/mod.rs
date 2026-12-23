@@ -7,7 +7,7 @@
 //!
 //! - `contract`: the qualification contract the fixture plans with, for the
 //!   work directory of `aos maintain release new --request-only`;
-//! - `prepare`: a finalized `aos-2026.9.0-rc.1` candidate bundle on
+//! - `prepare`: a finalized `release-2026.9.0-rc.1` candidate bundle on
 //!   `andyl/main` planned for `staging/candidate` and `production/candidate`
 //!   on the fleet's two Hubs from the first-release request `new` derived, its
 //!   qualification-snapshot predecessor, public keys, and a `finalized`
@@ -30,6 +30,7 @@ mod initrd_contract_fixture;
 #[path = "../native_deployment_fixture.rs"]
 mod native_deployment_fixture;
 
+mod contract_check;
 mod evidence;
 mod plan;
 mod proxy;
@@ -60,7 +61,7 @@ pub(crate) const RELEASE_KEY_ID: &str = "release-evidence-v1";
 pub(crate) const QUALIFICATION_KEY_ID: &str = "qualification-v1";
 pub(crate) const PROVIDER_REVISION: &str = "fleet-provider-v1";
 pub(crate) const QUALIFICATION_IDENTITY: &str = "fleet-qualification-authority";
-pub(crate) const RELEASE_ID: &str = "aos-2026.9.0-rc.1";
+pub(crate) const RELEASE_ID: &str = "release-2026.9.0-rc.1";
 pub(crate) const RELEASE_VERSION: &str = "2026.9.0-rc.1";
 pub(crate) const STAGING_ORIGIN: &str = "https://aos.staging.andyl.org";
 pub(crate) const STAGING_DEPLOYMENT: &str = "fleet-staging-v1";
@@ -97,6 +98,9 @@ async fn main() -> Result<()> {
             initrd_contract_fixture::verify_assembly_attachments(&arguments[1..])
         }
         Some("validate-package-inventory") => validate_package_inventory(&arguments[1..]),
+        Some("validate-release-contracts") => {
+            contract_check::validate_release_contracts(&arguments[1..])
+        }
         Some("bootstrap-intent") => evidence::bootstrap_intent(&arguments[1..]),
         Some("sign-exchange-v1") => evidence::signer_exchange(),
         Some("review") => evidence::review(&arguments[1..]),

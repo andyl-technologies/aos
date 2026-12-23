@@ -65,4 +65,5 @@ in
       chmod +x "$out/bin/aos-delivery"
     '';
     meta.description = "Typed API-only application staging delivery client";
+    meta.license = "Apache-2.0";
   }
