@@ -10,8 +10,8 @@ use aos_hub_native::server::AppState;
 use aos_hub_service::service::RouteReservationKeyring as _;
 
 use crate::cli_args::ServeArgs;
-use aos_hub_model::clock::now_unix_secs as now_secs;
 use crate::{resolve_root, serve_helpers, signing_input};
+use aos_hub_model::clock::now_unix_secs as now_secs;
 
 type HybridRuntime = (
     String,
@@ -322,11 +322,11 @@ pub(crate) async fn run_serve(
                         })?;
                     let publication_keys_source = std::fs::read_to_string(&publication_keys_path)
                         .with_context(|| {
-                            format!(
-                                "reading publication keys at {}",
-                                publication_keys_path.display()
-                            )
-                        })?;
+                        format!(
+                            "reading publication keys at {}",
+                            publication_keys_path.display()
+                        )
+                    })?;
                     let publication_keys = serde_json::from_str(&publication_keys_source)
                         .context("parsing publication public-key map")?;
                     let qualification_keys_source =
@@ -390,7 +390,9 @@ pub(crate) async fn run_serve(
     };
 
     let secret_versions = if let Some(path) = secret_version_manifest_file {
-        Some(aos_hub_native::coreports::load_secret_version_manifest(&path)?)
+        Some(aos_hub_native::coreports::load_secret_version_manifest(
+            &path,
+        )?)
     } else {
         None
     };
@@ -476,9 +478,7 @@ pub(crate) async fn run_serve(
             .local_addr()
             .context("reading bound listen address")?;
         if seed {
-            let root_dir = root
-                .as_deref()
-                .context("demo seed requires --root")?;
+            let root_dir = root.as_deref().context("demo seed requires --root")?;
             maybe_seed_dev(
                 &db,
                 root_dir,
@@ -1472,13 +1472,12 @@ async fn build_router(
             .await
         }
         None => {
-            let transport = tls_server_name.map(|server_name| {
-                aos_hub_service::connect::VerifiedTransport {
+            let transport =
+                tls_server_name.map(|server_name| aos_hub_service::connect::VerifiedTransport {
                     scheme: "https".to_owned(),
                     ingress_kind: "hub".to_owned(),
                     tls_identity: Some(aos_hub_db::db::InboundEndpointHost::Domain(server_name)),
-                }
-            });
+                });
             aos_hub_native::server::try_router_with_transport(state, transport).await
         }
     }

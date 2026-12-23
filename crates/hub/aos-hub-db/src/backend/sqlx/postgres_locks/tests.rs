@@ -37,9 +37,11 @@ fn groups_stop_at_mutations_and_keep_parameter_and_statement_bounds() {
 
     let set_lock =
         CheckedStatement::row_lock("counters", "value", "value = ?1", vec![Value::Int(1)], 1);
-    assert!(compile(&[lock.clone(), set_lock, lock.clone()])
-        .unwrap()
-        .is_none());
+    assert!(
+        compile(&[lock.clone(), set_lock, lock.clone()])
+            .unwrap()
+            .is_none()
+    );
 
     let mut oversized = lock.clone();
     oversized.statement.params = vec![Value::Int(1); MAX_PARAMETERS];
@@ -125,7 +127,7 @@ async fn measure_point_lock_groups(
             })
             .collect::<Vec<_>>();
         let before: Vec<String> = sqlx::query_scalar(&versions_sql).fetch_all(pool).await?;
-        let started = std::time::Instant::now();
+        let started = tokio::time::Instant::now();
         for _ in 0..64 {
             backend.checked_batch(&plan).await?;
         }
@@ -133,7 +135,9 @@ async fn measure_point_lock_groups(
         let after: Vec<String> = sqlx::query_scalar(&versions_sql).fetch_all(pool).await?;
         let changed = before.iter().zip(&after).filter(|(a, b)| a != b).count();
         assert_eq!(changed, if mode == "legacy_updates" { 32 } else { 0 });
-        println!("point_lock_benchmark mode={mode} transactions=64 locks_per_transaction=32 elapsed_micros={micros} changed_tuple_versions={changed}");
+        println!(
+            "point_lock_benchmark mode={mode} transactions=64 locks_per_transaction=32 elapsed_micros={micros} changed_tuple_versions={changed}"
+        );
     }
     Ok(())
 }

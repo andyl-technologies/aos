@@ -796,27 +796,42 @@ pub async fn rewrite_for_route(
         let Ok(canonical_trimmed) = canonical_request_path(trimmed) else {
             return Err(StatusCode::BAD_REQUEST.into_response());
         };
-        let segment_count = canonical_trimmed
-            .trim_start_matches('/')
-            .split('/')
-            .filter(|segment| !segment.is_empty())
-            .count();
-        let is_browse_marker_home =
-            matches!(segment_count, 2 | 3) && canonical_trimmed.ends_with("/-");
-        let is_browse_home_shape = is_browse_marker_home
-            || (matches!(segment_count, 1 | 2)
-                && !is_reserved_control_path(&canonical_trimmed)
-                && !canonical_trimmed.starts_with("/v2"));
-        if is_browse_home_shape {
-            return if is_control_authority {
-                Ok(admit_to_control_plane(request, &routes))
-            } else if host_is_delivery {
+        if routes
+            .iter()
+            .any(|route| route.base_path == canonical_trimmed)
+        {
+            canonical_trimmed
+        } else if routes.iter().any(|route| {
+            !route.base_path.is_empty()
+                && route.base_path != "/"
+                && strip_route_base_path(&route.base_path, &canonical_trimmed).is_some()
+        }) || canonical_trimmed.starts_with("/v2")
+        {
+            // Non-root trailing slashes inside a matched delivery route (or
+            // non-spec `/v2/.../` paths) fail closed with 400 Bad Request.
+            return Err(StatusCode::BAD_REQUEST.into_response());
+        } else {
+            let segment_count = canonical_trimmed
+                .trim_start_matches('/')
+                .split('/')
+                .filter(|segment| !segment.is_empty())
+                .count();
+            let is_browse_marker_home = segment_count >= 2 && canonical_trimmed.ends_with("/-");
+            if is_browse_marker_home || !is_reserved_control_path(&canonical_trimmed) {
+                return if is_control_authority {
+                    Ok(admit_to_control_plane(request, &routes))
+                } else if host_is_delivery {
+                    Err(StatusCode::NOT_FOUND.into_response())
+                } else {
+                    Err(StatusCode::MISDIRECTED_REQUEST.into_response())
+                };
+            }
+            return if is_control_authority || host_is_delivery {
                 Err(StatusCode::NOT_FOUND.into_response())
             } else {
                 Err(StatusCode::MISDIRECTED_REQUEST.into_response())
             };
         }
-        return Err(StatusCode::BAD_REQUEST.into_response());
     } else {
         match canonical_request_path(raw_path) {
             Ok(path) => path,

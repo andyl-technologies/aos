@@ -103,10 +103,10 @@ impl Infrastructure {
     pub(super) fn origin(&self, topology: &Topology, endpoint: &pb::Endpoint) -> Option<String> {
         let name = match host(endpoint)? {
             Host::DomainId(id) => self.hostnames.get(id).cloned(),
-            Host::Ipv4(bytes) => <[u8; 4]>::try_from(bytes.as_ref())
+            Host::Ipv4(bytes) => <[u8; 4]>::try_from(bytes.as_slice())
                 .ok()
                 .map(|octets| std::net::Ipv4Addr::from(octets).to_string()),
-            Host::Ipv6(bytes) => <[u8; 16]>::try_from(bytes.as_ref())
+            Host::Ipv6(bytes) => <[u8; 16]>::try_from(bytes.as_slice())
                 .ok()
                 .map(|octets| format!("[{}]", std::net::Ipv6Addr::from(octets))),
         };

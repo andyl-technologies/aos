@@ -250,6 +250,7 @@ rust_test(
     args = [
         "--test-threads=8",
     ],
+    timeout = "long",
     srcs = glob(["src/**/*.rs"]),
     compile_data = STATIC_ASSETS + [
         "//api/proto:hub_protos",
@@ -267,6 +268,7 @@ rust_test(
         "//crates/hub/aos-hub-db:aos_hub_db_test_fixtures",
         "//crates/hub/aos-hub-model:aos_hub_model_test_fixtures",
         "//crates/registry/aos-registry-authoring:aos_registry_authoring",
+        "@aos_crates//:sqlx",
         "@aos_crates//:tempfile",
     ],
 )

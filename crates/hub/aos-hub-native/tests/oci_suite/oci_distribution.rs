@@ -1010,7 +1010,7 @@ async fn anonymous_container_browse_discovers_public_tags_and_manifests_only() {
     assert!(tag.contains("aos:latest"), "{tag}");
     assert!(tag.contains(&public.image.root.digest.to_string()), "{tag}");
     assert!(tag.contains("linux/amd64"), "{tag}");
-    assert!(tag.contains("Pull immutably"), "{tag}");
+    assert!(tag.contains("Pull by digest"), "{tag}");
 
     let response = public
         .http

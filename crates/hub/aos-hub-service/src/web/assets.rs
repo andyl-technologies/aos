@@ -320,7 +320,11 @@ fn decompress(compressed: &[u8]) -> Result<Vec<u8>, std::io::Error> {
 
 #[cfg(feature = "embedded-assets")]
 fn upload_engine_response(headers: &HeaderMap) -> Response {
-    if accepts_gzip(headers) {
+    // On wasm32 Workers, `worker::Response` leaves `encodeBody` at its default
+    // `"automatic"`, so returning pre-gzipped bytes with `Content-Encoding:
+    // gzip` causes workerd to compress the payload a second time. Return raw
+    // WebAssembly bytes on wasm32 and let the edge runtime negotiate encoding.
+    if !cfg!(target_arch = "wasm32") && accepts_gzip(headers) {
         let mut response = immutable_asset("application/wasm", UPLOAD_ENGINE_WASM_GZ);
         response.headers_mut().insert(
             header::CONTENT_ENCODING,

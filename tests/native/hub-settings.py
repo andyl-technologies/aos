@@ -218,6 +218,11 @@ def exercise(hub, require_assets, serve_only=False):
         "visibility": "private", "nixPriority": 40, "compression": "zstd",
         "wantMassQuery": False,
     }}, "cache")
+    hub.reviewed("BinaryCacheService", "CreateBinaryCache", {"desired": {
+        "slug": "shared", "name": "shared", "ownerScopeKey": scope,
+        "visibility": "private", "nixPriority": 40, "compression": "zstd",
+        "wantMassQuery": False,
+    }}, "global-cache")
     surface = {"registrySlug": "workflow-test/main"}
     hub.reviewed("BindingService", "GrantBindingScope", {
         "resourceKind": "binding", "resourceStableId": "instance-default",

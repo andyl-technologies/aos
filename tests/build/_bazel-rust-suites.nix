@@ -251,6 +251,11 @@ in rec {
   hub-and-web-tests = pkgs.mkAosBazelCheck {
     pname = "aos-bazel-hub-and-web-tests";
     workspace = hubAndWebWorkspace;
+    bazelFlags = [
+      "-c"
+      "opt"
+      "--@rules_rust//rust/settings:extra_rustc_flag=-Cdebug-assertions=on"
+    ];
     targets = [
       "//crates/hub/aos-hub-upload:aos_hub_upload_test"
       "//crates/hub/aos-hub-db:aos_hub_db_test"

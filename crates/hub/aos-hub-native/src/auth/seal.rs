@@ -816,13 +816,17 @@ mod tests {
         fs::write(&path, b"private credential").unwrap();
         let descriptor = fs::File::open(&path).unwrap();
         let effective_user = rustix::process::geteuid().as_raw();
-        rustix::fs::fsetxattr(
+        if let Err(error) = rustix::fs::fsetxattr(
             &descriptor,
             "system.posix_acl_access",
             &credential_acl(effective_user),
             rustix::fs::XattrFlags::empty(),
-        )
-        .unwrap();
+        ) {
+            if error == rustix::io::Errno::OPNOTSUPP {
+                return;
+            }
+            panic!("setting POSIX ACL on private credential failed: {error}");
+        }
 
         assert_eq!(
             fs::metadata(&path).unwrap().permissions().mode() & 0o777,

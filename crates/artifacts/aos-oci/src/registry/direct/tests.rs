@@ -846,8 +846,7 @@ async fn local_stage_paths_refuses_fifo_before_any_control_or_provider_effect() 
         ..Default::default()
     };
     let opened = options.open(&hub, capabilities()).await;
-    let root_owner = std::fs::metadata("/").unwrap().uid();
-    if ![0, rustix::process::geteuid().as_raw()].contains(&root_owner) {
+    if !aos_fs::is_root_ancestor_trusted() {
         // Custody must refuse a foreign sandbox root before opening any source.
         assert_eq!(opened.unwrap_err(), DirectClientError::Checkpoint);
         assert!(!directory.path().join("direct.sqlite").exists());

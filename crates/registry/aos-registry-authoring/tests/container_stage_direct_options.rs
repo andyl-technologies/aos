@@ -189,8 +189,7 @@ async fn upload(
 }
 
 fn foreign_absolute_root_owner() -> bool {
-    let root_owner = fs::metadata("/").unwrap().uid();
-    ![0, rustix::process::geteuid().as_raw()].contains(&root_owner)
+    !aos_fs::is_root_ancestor_trusted()
 }
 
 #[tokio::test]

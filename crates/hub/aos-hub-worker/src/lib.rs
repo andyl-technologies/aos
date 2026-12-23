@@ -164,8 +164,6 @@ mod maintenance;
 ))]
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 pub(crate) mod binding_custody;
-#[cfg(any(test, all(target_arch = "wasm32", any(not(feature = "worker-only"), feature = "do-e2e"))))]
-pub(crate) mod upload_gate;
 #[cfg(all(target_arch = "wasm32", feature = "worker-only"))]
 pub mod bridge;
 #[cfg(target_arch = "wasm32")]
@@ -175,7 +173,10 @@ pub mod consoleports;
 mod coordinator_protocol;
 #[cfg(all(target_arch = "wasm32", feature = "worker-only"))]
 pub mod coordinatorobj;
-#[cfg(all(target_arch = "wasm32", any(not(feature = "worker-only"), feature = "do-e2e")))]
+#[cfg(all(
+    target_arch = "wasm32",
+    any(not(feature = "worker-only"), feature = "do-e2e")
+))]
 pub(crate) mod direct_digest;
 #[cfg(any(
     test,
@@ -195,6 +196,14 @@ mod direct_guard;
 ))]
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 mod direct_upload;
+#[cfg(any(
+    test,
+    all(
+        target_arch = "wasm32",
+        any(not(feature = "worker-only"), feature = "do-e2e")
+    )
+))]
+pub(crate) mod upload_gate;
 #[cfg(all(
     target_arch = "wasm32",
     any(not(feature = "worker-only"), feature = "do-e2e")
@@ -209,7 +218,10 @@ pub mod edgeratelimit;
 mod frozen_surface_access;
 #[cfg(all(target_arch = "wasm32", feature = "worker-only"))]
 pub mod handlers;
-#[cfg(all(target_arch = "wasm32", any(not(feature = "worker-only"), feature = "do-e2e")))]
+#[cfg(all(
+    target_arch = "wasm32",
+    any(not(feature = "worker-only"), feature = "do-e2e")
+))]
 mod hybrid;
 
 #[cfg(any(test, target_arch = "wasm32"))]

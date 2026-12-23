@@ -15,7 +15,7 @@ in
     rootfsDeps = [pkgs.aos pkgs.aos-hub pkgs.python3 pkgs.coreutils pkgs.iproute2 script];
     testScript = ''
       ${pkgs.iproute2}/sbin/ip link set lo up
-      ${pkgs.coreutils}/bin/chroot --userspec=65534:65534 / \
+      ${pkgs.coreutils}/bin/chroot --userspec=1000:1000 / \
         ${pkgs.python3}/bin/python3 ${script}/hub-settings.py \
           --hub-binary ${pkgs.aos-hub}/bin/aos-hub \
           --aos-binary ${pkgs.aos}/bin/aos \

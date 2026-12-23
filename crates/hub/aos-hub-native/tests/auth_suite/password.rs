@@ -296,7 +296,7 @@ async fn account_set_password_flow() {
     // The account page offers to set a password and states the rule first.
     let page = send(&app, "GET", "/-/account", Some(&cookie), None).await;
     assert!(page.body.contains("Set password"), "{}", page.body);
-    assert!(page.body.contains("at least 12 characters"));
+    assert!(page.body.contains("Minimum 12 characters."));
 
     // Set a password (CSRF-protected). The magic-link session is fresh, so it
     // is within the sudo window and the change is allowed.
@@ -817,7 +817,7 @@ async fn opening_a_magic_link_changes_nothing_until_it_is_confirmed() {
         let review = send(&app, "GET", &link, None, None).await;
         assert_eq!(review.status, StatusCode::OK);
         assert!(review.set_cookie.is_none());
-        assert!(review.body.contains("Continue signing in"));
+        assert!(review.body.contains("Create account"));
         assert!(review.body.contains("new@acme.com"));
         assert!(review.body.contains("name=\"next\" value=\"/-/account\""));
     }
@@ -1206,11 +1206,7 @@ async fn activate_preserves_user_code_and_rejects_reflected_message_and_bad_deci
     )
     .await;
     assert_eq!(unknown.status, StatusCode::OK);
-    assert!(
-        unknown
-            .body
-            .contains("That code is unknown, already used, or expired.")
-    );
+    assert!(unknown.body.contains("Code unknown, used, or expired."));
 
     // Invalid decision returns 400 Bad Request.
     let bad_decision = send(

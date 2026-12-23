@@ -389,6 +389,39 @@ fn inspect_ancestor(
     Ok(())
 }
 
+/// Returns whether the current process trusts `/` as an ancestor directory
+/// under [`open_private_dir`].
+///
+/// Outside an unprivileged user namespace, `/` must be owned by UID `0` or the
+/// effective UID and must not be group- or world-writable. Inside a Linux user
+/// namespace where both UID `0` and `65534` are unmapped, host-root
+/// directories project as `65534` and remain trusted when not group- or
+/// world-writable.
+#[must_use]
+pub fn is_root_ancestor_trusted() -> bool {
+    let euid = rustix::process::geteuid().as_raw();
+    let Ok(fd) = openat(
+        CWD,
+        "/",
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) else {
+        return false;
+    };
+    let Ok(stat) = fstat(&fd) else {
+        return false;
+    };
+    let mode = u32::from(stat.st_mode) & 0o7777;
+    if mode & 0o022 != 0 {
+        return false;
+    }
+    if stat.st_uid == euid {
+        return true;
+    }
+    let unmapped_host_root = unmapped_host_root_in_user_namespace(euid);
+    is_trusted_root_ancestor_owner(stat.st_uid, mode, euid, true, unmapped_host_root)
+}
+
 /// Checks whether an ancestor directory's UID represents root (UID `0`) or an
 /// unmapped host-root projection inside an unprivileged Linux user namespace.
 ///

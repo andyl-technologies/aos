@@ -55,7 +55,10 @@ pub use atomic::{
     write_atomic, write_atomic_at, write_new, write_new_at,
 };
 pub use lock::{FileLock, LockMode};
-pub use private::{CustodyPolicy, open_private_dir, open_private_parent, verify_private_regular};
+pub use private::{
+    CustodyPolicy, is_root_ancestor_trusted, open_private_dir, open_private_parent,
+    verify_private_regular,
+};
 pub use read::{
     OpenRegularOptions, RegularReadOptions, open_regular, open_regular_at, read_regular,
     read_regular_at, read_regular_optional, read_regular_to_string,

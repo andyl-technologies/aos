@@ -83,7 +83,7 @@ rust_library(
 
 rust_shared_library(
     name = "aos_hub_worker_wasm_hybrid",
-    crate_name = "aos_hub_worker",
+    crate_name = "aos_hub_worker_hybrid",
     srcs = LIB_SRCS,
     crate_root = "src/lib.rs",
     package = PACKAGE,
@@ -110,7 +110,7 @@ rust_shared_library(
 
 rust_shared_library(
     name = "aos_hub_worker_wasm_do_e2e",
-    crate_name = "aos_hub_worker",
+    crate_name = "aos_hub_worker_do_e2e",
     crate_features = [
         "worker-only",
         "do-e2e",
@@ -130,7 +130,7 @@ rust_shared_library(
 
 rust_shared_library(
     name = "aos_hub_worker_wasm_query_timing",
-    crate_name = "aos_hub_worker",
+    crate_name = "aos_hub_worker_query_timing",
     crate_features = [
         "worker-only",
         "query-timing",
@@ -202,7 +202,9 @@ aos_package(
 
 rust_test(
     name = "aos_hub_worker_test",
+    compile_data = ["wrangler.toml"],
     crate = ":aos_hub_worker",
+    crate_features = ["worker-only"],
     deps = [
         "//crates/hub/aos-hub-api:aos_hub_api",
         "//crates/hub/aos-hub-native:aos_hub_native_test_support",

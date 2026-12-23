@@ -85,13 +85,45 @@ if (bootstrapState.gc_root_count !== 0) {
 }
 const token = bootstrapState.token;
 const headers = { authorization: `Bearer ${token}` };
+function orderedProducerCachePaths(surfaceObjects) {
+  const archives = Object.keys(surfaceObjects)
+    .filter((objectPath) => objectPath.startsWith("nar/"))
+    .sort();
+  const narinfos = Object.keys(surfaceObjects)
+    .filter((objectPath) => objectPath.endsWith(".narinfo"))
+    .sort();
+
+  const narinfoByHash = new Map(
+    narinfos.map((objectPath) => [objectPath.slice(0, -".narinfo".length), objectPath]),
+  );
+  const visited = new Set();
+  const orderedNarinfos = [];
+
+  function visitNarinfo(objectPath) {
+    if (visited.has(objectPath)) return;
+    visited.add(objectPath);
+
+    const text = Buffer.from(surfaceObjects[objectPath], "base64").toString("utf8");
+    const refsLine = text.split("\n").find((line) => line.startsWith("References:"));
+    if (refsLine) {
+      const refs = refsLine.slice("References:".length).trim().split(/\s+/).filter(Boolean);
+      for (const ref of refs) {
+        const dep = narinfoByHash.get(ref.slice(0, 32));
+        if (dep && dep !== objectPath) visitNarinfo(dep);
+      }
+    }
+    orderedNarinfos.push(objectPath);
+  }
+
+  for (const objectPath of narinfos) visitNarinfo(objectPath);
+  return [...archives, ...orderedNarinfos];
+}
+
 // Store-backed system images are delivered by an advertised binary cache,
 // not by an untracked read from their source registry placement. Admit the
 // exact producer closure through the ordinary cache upload surface so this
 // qualification covers catalog identity, quota accounting, and presence.
-for (const objectPath of Object.keys(objects)
-  .filter((path) => path.endsWith(".narinfo") || path.startsWith("nar/"))
-  .sort()) {
+for (const objectPath of orderedProducerCachePaths(objects)) {
   const bytes = Buffer.from(objects[objectPath], "base64");
   const uploadUrl = await createSingleUpload("flat-cache", objectPath, bytes.length);
   const uploaded = await fetch(uploadUrl, { method: "PUT", headers, body: bytes });
@@ -605,9 +637,9 @@ if (imagesPage.status !== 200
     || !imagesHtml.includes("QEMU/KVM")
     || !imagesHtml.includes(humanSize(rawBytes.length))
     || !imagesHtml.includes(rawSha256)
-    || !imagesHtml.includes("release verified")
-    || !imagesHtml.includes("provider contract")
-    || !imagesHtml.includes("aos.hub-test.image-artifacts/v2")
+    || !imagesHtml.includes("aos-e2e.img.zst")
+    || !imagesHtml.includes("aos-e2e.qcow2")
+    || !imagesHtml.includes("sha256sum --check")
     || !imagesHtml.includes('href="/failure/images-public/-/images?release=2026.3.0"')
     || !imagesHtml.includes('aria-current="page">Images')) {
   throw new Error(`Worker Images page: ${imagesPage.status} ${imagesHtml}`);

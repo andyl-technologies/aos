@@ -881,14 +881,19 @@ impl Database {
                                AND (idx.state <> 'empty'
                                  OR idx.indexed_at IS NOT NULL
                                  OR idx.last_indexed_commit IS NOT NULL))
-                          OR (EXISTS (
+                          OR EXISTS (
                                 SELECT 1 FROM registry_index idx
-                                 WHERE idx.registry_id = ?1 AND idx.state = 'fresh')
-                              AND EXISTS (
-                                SELECT 1 FROM releases r
-                                 WHERE r.registry_id = ?1
-                                   AND r.semver = bundle.release_id
-                                   AND r.commit_oid = bundle.registry_base_commit)))
+                                 WHERE idx.registry_id = ?1
+                                   AND idx.state = 'fresh'
+                                   AND (EXISTS (
+                                          SELECT 1 FROM releases r
+                                           WHERE r.registry_id = ?1
+                                             AND r.semver = bundle.release_id
+                                             AND r.commit_oid = bundle.registry_base_commit)
+                                        OR (idx.last_indexed_commit = bundle.registry_base_commit
+                                            AND NOT EXISTS (
+                                              SELECT 1 FROM releases r
+                                               WHERE r.registry_id = ?1)))))
                         AND ?6 = COALESCE((SELECT MAX(new_generation)
                             FROM release_channel_advances
                             WHERE registry_id = ?1 AND channel = ?2), 0)"

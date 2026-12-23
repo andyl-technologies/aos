@@ -77,8 +77,12 @@ pub fn verify_narinfo_signature(narinfo: &str, trusted_keys: &[String]) -> Resul
             let Ok(verifying_key) = aos_crypto::ed25519::parse_verifying_key_bytes(&raw_key) else {
                 continue;
             };
-            if aos_crypto::ed25519::verify_strict(&verifying_key, fingerprint.as_bytes(), &signature)
-                .is_ok()
+            if aos_crypto::ed25519::verify_strict(
+                &verifying_key,
+                fingerprint.as_bytes(),
+                &signature,
+            )
+            .is_ok()
             {
                 return Ok(());
             }
@@ -177,6 +181,14 @@ fn decompress_nar_bounded(
             decompress_with_archive_codec(bytes, aos_archive::Codec::None, limits)
         }
         NarCompression::Zstd => {
+            // Bound the zstd back-reference window independently of the signed
+            // output size before ruzstd allocates its decode buffer.
+            let window_size = zstd_frame_window_size(bytes)?;
+            if window_size > memory_limit {
+                anyhow::bail!(
+                    "zstd NAR frame window size {window_size} exceeds the {memory_limit}-byte memory limit"
+                );
+            }
             let decoder = ruzstd::decoding::StreamingDecoder::new(bytes)
                 .context("opening zstd NAR decoder")?;
             read_to_end_bounded(decoder, output_limit)
@@ -205,6 +217,71 @@ fn decompress_nar_bounded(
             decompress_with_archive_codec(bytes, aos_archive::Codec::Gzip, limits)
         }
     }
+}
+
+fn zstd_frame_window_size(bytes: &[u8]) -> Result<u64> {
+    const ZSTD_MAGIC: u32 = 0xFD2F_B528;
+
+    let Some(magic_bytes) = bytes.get(..4) else {
+        anyhow::bail!("zstd NAR frame is truncated before magic header");
+    };
+    let magic = u32::from_le_bytes([
+        magic_bytes[0],
+        magic_bytes[1],
+        magic_bytes[2],
+        magic_bytes[3],
+    ]);
+    if magic != ZSTD_MAGIC {
+        anyhow::bail!("invalid zstd NAR frame magic");
+    }
+
+    let Some(&descriptor) = bytes.get(4) else {
+        anyhow::bail!("zstd NAR frame is truncated before header descriptor");
+    };
+    if descriptor & 0x08 != 0 {
+        anyhow::bail!("zstd NAR frame sets reserved header bit");
+    }
+    let single_segment = descriptor & 0x20 != 0;
+    if !single_segment {
+        let Some(&window_descriptor) = bytes.get(5) else {
+            anyhow::bail!("zstd NAR frame is truncated before window descriptor");
+        };
+        let exponent = u32::from(window_descriptor >> 3);
+        let mantissa = u64::from(window_descriptor & 0x07);
+        let window_log = 10 + exponent;
+        if window_log >= u64::BITS {
+            anyhow::bail!("zstd NAR frame window size overflows u64");
+        }
+        let base = 1_u64 << window_log;
+        return base
+            .checked_add((base >> 3) * mantissa)
+            .ok_or_else(|| anyhow::anyhow!("zstd NAR frame window size overflows u64"));
+    }
+
+    let dict_id_len = match descriptor & 0x03 {
+        0 => 0,
+        1 => 1,
+        2 => 2,
+        _ => 4,
+    };
+    let fcs_len = match descriptor >> 6 {
+        0 => 1,
+        1 => 2,
+        2 => 4,
+        _ => 8,
+    };
+    let fcs_start = 5 + dict_id_len;
+    let Some(fcs_bytes) = bytes.get(fcs_start..fcs_start + fcs_len) else {
+        anyhow::bail!("zstd NAR frame is truncated before content size");
+    };
+    let mut content_size = 0_u64;
+    for (index, &byte) in fcs_bytes.iter().enumerate() {
+        content_size |= u64::from(byte) << (8 * index);
+    }
+    if fcs_len == 2 {
+        content_size += 256;
+    }
+    Ok(content_size)
 }
 
 fn decompress_with_archive_codec(

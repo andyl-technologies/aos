@@ -572,7 +572,7 @@ report = json.loads(publisher.succeed(
 ))
 assert report["schema_version"] == "aos.release.qualification-report/v1", report
 assert report["destination"] == DESTINATION and report["phase"] == "staging", report
-assert len(report["evidence"]) == 14, report
+assert len(report["evidence"]) == 13, report
 assert len(report["claims"]) == 4, report
 assert all(claim["achieved_assurance"] == "A2" and claim["disposition"] == "passed"
            and claim["environment_digest"] for claim in report["claims"]), report

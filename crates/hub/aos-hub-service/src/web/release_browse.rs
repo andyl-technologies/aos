@@ -802,9 +802,10 @@ mod tests {
             .unwrap()
             .bar("org/main", "docs", "/org/main/-/docs", &[])
             .into_string();
-        assert!(current.contains(
-            "<strong>1.100.0</strong> <span class=\"release-channel\">stable</span>"
-        ));
+        assert!(
+            current
+                .contains("<strong>1.100.0</strong> <span class=\"release-channel\">stable</span>")
+        );
     }
 
     #[test]

@@ -772,6 +772,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "worker-only")]
     fn oci_affinity_is_registry_and_repository_specific() {
         let repository = oci_repository_from_path(
             "/v2/team/runtime/manifests/sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",

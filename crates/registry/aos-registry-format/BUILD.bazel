@@ -5,6 +5,11 @@ load("//tools/bazel/rules:rust_package.bzl", "aos_rust_package")
 
 package(default_visibility = ["//visibility:public"])
 
+filegroup(
+    name = "pack_index_fixtures",
+    srcs = glob(["src/pack_index/fixtures/**"]),
+)
+
 PACKAGE = aos_rust_package(
     name = "aos-registry-format",
     version = "0.1.0",

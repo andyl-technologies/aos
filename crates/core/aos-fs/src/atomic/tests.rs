@@ -3,7 +3,7 @@
 use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::io::{Cursor, Write};
-use std::os::unix::fs::{MetadataExt as _, symlink};
+use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _, symlink};
 use std::path::Path;
 
 use rustix::fs::Mode;
@@ -88,11 +88,23 @@ fn write_atomic_applies_ownership_before_permissions() {
     let uid = rustix::process::getuid().as_raw();
     let gid = rustix::process::getgid().as_raw();
 
+    // Unprivileged user namespaces without CAP_FSETID can refuse S_ISGID on
+    // chmod even for the file owner's own primary group; fall back to 0o640
+    // when the kernel itself rejects setgid on a fresh probe file.
+    let probe = dir.path().join("setgid-probe");
+    fs::write(&probe, b"").unwrap();
+    let requested_mode = match fs::set_permissions(&probe, fs::Permissions::from_mode(0o2640)) {
+        Ok(()) => 0o2640,
+        Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => 0o640,
+        Err(error) => panic!("probing setgid support failed: {error}"),
+    };
+    fs::remove_file(&probe).unwrap();
+
     write_atomic(
         &target,
         b"secret",
         AtomicWriteOptions::new()
-            .mode(0o2640)
+            .mode(requested_mode)
             .ownership(Some(uid), Some(gid)),
     )
     .unwrap();
@@ -100,7 +112,7 @@ fn write_atomic_applies_ownership_before_permissions() {
     let meta = fs::symlink_metadata(&target).unwrap();
     assert_eq!(meta.uid(), uid);
     assert_eq!(meta.gid(), gid);
-    assert_eq!(meta.mode() & 0o7777, 0o2640);
+    assert_eq!(meta.mode() & 0o7777, requested_mode);
 }
 
 #[test]

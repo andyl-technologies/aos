@@ -736,15 +736,12 @@ fn relative_source_custody_rechecks_private_ancestors_and_absolute_identity() {
 
 #[test]
 fn absolute_source_keeps_full_ancestor_custody_when_root_is_foreign() {
-    use std::os::unix::fs::MetadataExt;
-
     let f = fixture();
     let source = private_file(f.directory.path(), "source.db", b"original-source");
     let relative = SourceAdmission::open(&source).unwrap();
     relative.check_identity().unwrap();
-    let root_owner = fs::metadata("/").unwrap().uid();
     let absolute = std::env::current_dir().unwrap().join(&source);
-    if root_owner != 0 && root_owner != rustix::process::geteuid().as_raw() {
+    if !aos_fs::is_root_ancestor_trusted() {
         assert!(SourceAdmission::open(&absolute).is_err());
     }
 }

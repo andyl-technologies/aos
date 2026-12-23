@@ -66,7 +66,7 @@ async fn disabled_container_browser_pages_render_configuration_state() {
         assert_eq!(headers[header::CONTENT_TYPE], "text/html; charset=utf-8");
         assert_eq!(headers[header::CACHE_CONTROL], "private, no-store");
         assert!(body.contains("Container browsing is not enabled for this Hub."));
-        assert!(body.contains("return to the Hub"));
+        assert!(body.contains("Return to registries"));
         assert!(!body.contains("No containers match"));
     }
 
