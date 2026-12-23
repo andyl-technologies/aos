@@ -1,8 +1,8 @@
 //! Strong conditional full-object signing for an acknowledged private stage.
 
-use anyhow::{ensure, Result};
+use anyhow::{Result, ensure};
 
-use super::{presign_url_with_headers, DirectSignedProviderRequest, PresignParams};
+use super::{DirectSignedProviderRequest, PresignParams, presign_url_with_headers};
 use aos_hub_db::direct_upload::DirectRequiredHeader;
 
 /// Signs a full-object GET with the original strong ETag and actual optional version.
@@ -73,9 +73,11 @@ mod tests {
     #[test]
     fn full_read_binds_condition_and_only_an_actual_supplied_version() {
         let versionless = presign_closed_stage_read(&parameters(), "\"closed\"", None, 30).unwrap();
-        assert!(versionless
-            .url
-            .contains("X-Amz-SignedHeaders=host%3Bif-match"));
+        assert!(
+            versionless
+                .url
+                .contains("X-Amz-SignedHeaders=host%3Bif-match")
+        );
         assert!(!versionless.url.contains("versionId="));
         assert_eq!(versionless.required_headers.len(), 1);
         assert_eq!(versionless.required_headers[0].value, "\"closed\"");

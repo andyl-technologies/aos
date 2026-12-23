@@ -23,8 +23,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use aos_hub_db::backend::CheckedStatement;
 use aos_hub_db::db::{
-    direct_inline_receipts_match, DirectInlineAuthorization, DirectInlineCommit,
-    DirectInlineObjectRecord, DirectInlineState, DirectSqlOwner,
+    DirectInlineAuthorization, DirectInlineCommit, DirectInlineObjectRecord, DirectInlineState,
+    DirectSqlOwner, direct_inline_receipts_match,
 };
 use aos_hub_db::storage_work::StorageWorkKey;
 use aos_hub_model::domain::Permission;

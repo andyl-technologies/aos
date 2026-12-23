@@ -723,6 +723,7 @@ async fn public_route_admission_enforces_surface_visibility() {
     .await
     .unwrap();
 
+    let access_policy_json = |kind: &str| format!(r#"{{"kind":"{kind}"}}"#);
     let make_spec = |base_path: &str,
                      access_policy_kind: &str,
                      placement_id: i64,
@@ -735,8 +736,8 @@ async fn public_route_admission_enforces_surface_visibility() {
         base_path: base_path.into(),
         mode: "hub_proxy".into(),
         access_policy_kind: access_policy_kind.into(),
-        access_policy_json: "{}".into(),
-        access_policy_digest: hex::encode(Sha256::digest(b"{}")),
+        access_policy_json: access_policy_json(access_policy_kind),
+        access_policy_digest: hex::encode(Sha256::digest(access_policy_json(access_policy_kind))),
         access_boundary_id: None,
         access_boundary_revision: None,
         external_provider_kind: None,
@@ -918,6 +919,33 @@ async fn public_route_admission_enforces_surface_visibility() {
     )
     .await
     .unwrap();
+
+    // Changing who may use a route replaces its access policy digest, which
+    // the route head references.
+    let disabled = db.route(&pub_reg_route.id).await.unwrap().unwrap();
+    let signed_in = db
+        .update_route(
+            &disabled.id,
+            &make_spec("/pub-reg", "hub_auth", pub_reg_placement.id, false, false),
+            "https://ker3.example.test/pub-reg",
+            disabled.resource_version,
+            "test",
+        )
+        .await
+        .unwrap();
+    let row = db
+        .backend
+        .query_opt(
+            "SELECT access_policy_digest FROM route_heads WHERE route_id = ?1",
+            &vals![signed_in.id],
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        row.get::<String>(0).unwrap(),
+        hex::encode(Sha256::digest(access_policy_json("hub_auth")))
+    );
     assert!(
         db.apply_registry_configuration_change(
             public_reg,

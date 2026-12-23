@@ -133,21 +133,37 @@ mod tests {
 
     #[test]
     fn ownership_is_applied_before_permissions_and_rename() {
-        use std::os::unix::fs::MetadataExt as _;
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 
         let root = TempDir::new().unwrap();
         let destination = root.path().join("secret");
         let uid = rustix::process::getuid().as_raw();
         let gid = rustix::process::getgid().as_raw();
 
+        let probe = root.path().join("setgid-probe");
+        fs::write(&probe, b"").unwrap();
+        let requested_mode = match fs::set_permissions(&probe, fs::Permissions::from_mode(0o2640)) {
+            Ok(()) => 0o2640,
+            Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => 0o640,
+            Err(error) => panic!("probing setgid support failed: {error}"),
+        };
+        fs::remove_file(&probe).unwrap();
+
         // Requesting the setgid bit verifies fchown happens before fchmod:
         // Linux clears setuid/setgid bits if fchown runs after chmod.
-        write(&destination, b"top-secret", 0o2640, Some(uid), Some(gid)).unwrap();
+        write(
+            &destination,
+            b"top-secret",
+            requested_mode,
+            Some(uid),
+            Some(gid),
+        )
+        .unwrap();
 
         let metadata = fs::symlink_metadata(&destination).unwrap();
         assert_eq!(metadata.uid(), uid);
         assert_eq!(metadata.gid(), gid);
-        assert_eq!(metadata.mode() & 0o7777, 0o2640);
+        assert_eq!(metadata.mode() & 0o7777, requested_mode);
         assert_eq!(fs::read(&destination).unwrap(), b"top-secret");
     }
 }

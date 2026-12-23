@@ -1,12 +1,12 @@
 # Use the AOS Hub web interface
 
-The Hub has two browser surfaces. Public registry browsing and the login,
-account-security, invitation, and device-approval ceremonies are rendered on
-the server. Authenticated resource management uses the first-party AOS Hub
-console, called "the console" throughout these guides, and requires
-JavaScript. Public registry pages can be read anonymously.
-Account, organization, project, registry, and instance changes require a
-signed-in account with permission on the relevant scope.
+Every Hub page is rendered on the server: public registry browsing, sign-in and
+account security, and the management pages, called "the console" throughout
+these guides. Pages work without JavaScript, except for the features that only
+a script can offer: passkeys, browser uploads, live suggestions, and the search
+palette. Public registry pages can be read anonymously. Account, organization,
+project, registry, and instance changes require a signed-in account with
+permission on the relevant scope.
 
 ## Browse published data
 
@@ -24,7 +24,12 @@ named `cdn` in the `acme` organization:
 | Channel detail | `/acme/cdn/-/channels/<name>` |
 | Releases | `/acme/cdn/-/releases` |
 | System images | `/acme/cdn/-/images` |
-| Registry health | `/acme/cdn/-/health` |
+| Release comparison | `/acme/cdn/-/releases?from=<release>&to=<release>` |
+
+**Search** in the page header, or `/-/search?q=<text>`, finds registries,
+packages, caches, and organizations across the Hub by name. Results include only
+what you may open, so sign in to search private resources. Type at least two
+characters.
 
 Packages, Docs, Images, and Containers show one exact release at a time. The
 release selector offers each channel's current target, the newest releases,
@@ -89,6 +94,10 @@ required and achieved assurance, and provenance digests. The Hub shows the
 section only after verifying the record's signed qualification envelope
 against its trusted keys; the served registry remains the authority.
 
+To see which packages were added, removed, or updated between two releases, use
+**Compare releases** on the Releases page. A release page also links to its
+changes since the previous release.
+
 A channel page shows the target release, the minimum allowed release, and the
 share of the 256 rollout partitions assigned, then the rollout bar and a
 colour-coded map. The page labels partitions as buckets. Enter a host's bucket
@@ -127,101 +136,115 @@ for the common APR, Hub, and filesystem contracts.
 
 ## Sign in and administer a Hub
 
-Open `/login`. A deployment may offer password, passkey, magic-link, or OIDC
-sign-in depending on its configuration. Settings pages keep their headings
-short; the `?` mark beside a section title opens its explanation on hover,
-focus, or click. The browser session is separate from
-the bearer tokens used by API clients.
+Open `/login`. The page leads with a password where the Hub allows one and with
+an email link otherwise. It also offers a passkey, and your organization's own
+sign-in when any organization has set one up. If you followed a link to a
+page that needs an account, you go there after signing in. A `?` mark beside a
+term opens its explanation. The browser session is separate from the bearer
+tokens used by API clients.
 
 After signing in, use:
 
-- `/-/account` for the current account;
+- `/-/account` for the current account: how you can sign in, what could make
+  the account safer, your password, sessions, tokens, and roles;
+- `/-/account/passkeys` to add, rename, or remove passkeys;
 - the organization and instance settings under `/-/` for administrative work;
 - `/<org>/<registry>/-/settings` for registry configuration.
 
+Press `/` on any page to search registries, packages, caches, organizations,
+and settings pages. Without JavaScript, use `/-/search`.
+
+### Make a change
+
+Every change follows the same steps:
+
+1. Open the change from the page it affects. The form explains each field, and
+   fields that name an existing resource suggest matching ones as you type.
+2. Choose **Review**. The Hub checks the values, marks each problem beside its
+   field, and shows what will change, what else is affected, and whether the
+   change can be undone.
+3. Apply the change. The Hub applies exactly what you reviewed. If somebody
+   else changed the same resource in the meantime, it asks you to review again
+   instead of overwriting their work.
+
+Changes that are small and easy to undo skip the review page. Changes that
+delete data or interrupt clients also ask you to type the name of the affected
+resource. A long task, such as setting up a registry with storage and an
+address, is split into steps, and you can go back without losing your answers.
+
 ### Registry settings
 
-The registry settings overview includes **Registry details** for its committed
-name, description, homepage introduction, default browser release, and release
-support policy. The registry needs an indexed publication before these fields
-can be edited. Changing the committed name does not rename its URL or move it
-to another organization or project.
+The registry **Overview** shows the committed name, description, homepage
+introduction, default browser release, and release support policy. The registry
+needs an indexed publication and a main copy before these can be edited.
+Changing the committed name does not rename its URL or move it to another
+organization or project.
 
-Choose **Review metadata draft** to inspect the exact `registry.toml` diff,
-then **Create draft**. The console shows the `apr change merge` command a
-maintainer runs with a registry signing key. The published details change only
-after that merge is published and indexed. Editing a field invalidates an
-earlier review; if another publication changes the indexed commit, reload the
-settings before creating a new draft.
+**Edit details** prepares a change to `registry.toml` and shows the exact
+difference. Applying it creates a draft, not a published change: the page shows
+the `apr change merge` command a maintainer runs with a registry signing key.
+The published details change only after that merge is published and indexed. If
+another publication changes the indexed commit first, start the change again.
 
 An empty introduction or description removes that text. An empty default
 browser release restores automatic selection without changing package-manager
-tracking. The advanced support-policy editor accepts TOML with `[default]` and
-`[trains]` tables; keep it consistent with the release qualification contract.
-Clearing it removes the explicit support policy.
+tracking. The support policy accepts TOML with `[default]` and `[trains]`
+tables; keep it consistent with the release qualification contract. Clearing it
+removes the explicit support policy.
 
-**Edit registry policy** manages visibility, crawler policy, `llms.txt`, and
-pinned trust anchors. Enter one public anchor per line as
-`name:Ed25519:base64-public-key`. Review lists the anchors being added or
-removed; applying these operational settings takes effect directly. Trust
-anchors can also be supplied when creating a registry.
+Visibility, search-engine access and `llms.txt`, and trusted signing keys are
+separate changes that take effect directly. Enter one public key per line as
+`name:Ed25519:base64-public-key`. The review lists the keys being added or
+removed. Trusted keys can also be supplied when creating a registry.
 
 ### Create resources
 
-Organization resource inventories keep creation separate from browsing:
-`/-/org/<org>/projects/new`, `registries/new`, `caches/new`,
-`bindings/new`, `domains/new`, `network-policies/new`,
-`endpoints/new`, and `gateways/new` open focused reviewed-
-creation workflows below the same organization root. The inventory pages link
-to those routes and do not mix full create forms into the resource list.
-A guided **Registry & Frontend Setup Wizard** walks through creating a registry,
-attaching storage/placement, and configuring a delivery destination in one
-reviewed sequence while still enforcing immutable `plan`/`apply` review at each
-step. Deployment-wide domain, network-policy, delivery-endpoint, and
-storage-gateway inventories use the same pattern below `/-/instance`, with a
-`new` route below each collection. A create action is shown only when the live
-scope grants the API permission required by that resource; organization
-creation remains governed by the instance signup policy.
+Resource lists show a create button when your role allows it. **Guided setup**
+in the organization sidebar walks through creating a registry or cache, giving
+it storage, and publishing it at an address. Deployment-wide storage, domains,
+network policies, endpoints, and gateways are created the same way from the
+instance settings at `/-/instance`. Who may create an organization is set by the
+instance sign-up policy.
 
-### Permissions and the console session
+### Permissions
 
-The console uses the same `aos.hub.v1` Connect API, reviewed
-plan/apply mutations, and IAM checks as the CLI. It exchanges the HttpOnly
-browser session and page CSRF proof for a five-minute bearer held only in
-memory; it never stores that bearer in local storage or IndexedDB. Canonical
-management deep links therefore load the same client application, while login
-and account-security ceremonies remain ordinary server-rendered pages.
+The console uses the same `aos.hub.v1` API operations, reviewed plan and apply
+steps, and permission checks as the CLI. The sidebar lists only the pages your
+role can use, and opening another page's address directly does not reveal it. An
+organization you cannot read looks exactly like one that does not exist.
 
-The console uses the same IAM roles and scope inheritance as the API. Its
-navigation is filtered using live permissions evaluated by the Hub for the
-exact current resource; typing a sensitive deep link directly does not reveal
-the page when that permission is absent.
 Permissions inherit down the scope tree, from the instance to an organization,
 project, and registry. Roles are task-oriented rather than a simple ladder:
 Admin manages organization settings, while Maintainer owns publishing,
 channels, and keys. Owner has both sets of permissions; Developer and Viewer
 are narrower roles.
 
-### Delivery, storage, and cache objects
+The organization **Audit log** records membership, sign-in, visibility, and
+similar changes. Some changes, such as creating access tokens, signing keys, or
+storage credentials, are not recorded there.
 
-Registry and cache settings start with effective configuration. **Delivery**
-shows selected client destinations and offers a [coordinated setup workflow](delivery.md).
-**Storage & replicas** shows effective read and write locations before offering
-storage setup and replication. Advanced policies and diagnostics load when
-opened; per-location controls retain desired state, controller observations,
-and reviewed promotion, drain, and deletion. The request
-explainer tests an absolute URL, optional machine-path override, and `web`,
-`git`, or `nix_cache` access class against the live simultaneous route set. The
-object-presence lookup shows the reported digest, size, and state at every
-placement. Cache administrators with GC execution authority can review a
-physical placement eviction from the placement card; this is distinct from
-logical cache garbage collection and starts a durable evacuation operation.
+### Delivery and storage
 
-The cache **Objects** page accepts a canonical machine path and exact file. The
-Hub admits either a short-lived direct-origin upload or an authenticated
-same-origin proxy upload. Large files automatically use the Hub's multipart
-protocol, and a failed part aborts the durable upload. The browser never sends
-its Hub bearer to a direct storage URL.
+**Delivery** shows the address each kind of client currently uses and offers a
+[guided setup](delivery.md). Its request explainer takes an address, an optional
+machine path, and a client kind, and shows how the Hub would answer.
+
+**Storage & replicas** draws where the content is stored, which copy accepts
+writes, and the order in which copies are read. From there you can add a copy,
+make another copy the main one, retire a copy, or delete it. Retiring and
+deleting are separate steps, so a mistake can be corrected before data is
+removed. Making another copy the main one requires that copy to be complete.
+
+### Upload from the browser
+
+A cache's **Objects** page and a registry's **Staged releases** page accept
+files dragged from your computer. The browser checks and hashes the files
+before sending them, shows progress for each one, and uploads large files in
+parts. It never sends its Hub credential to a direct storage address. Keep the
+page open until the upload finishes. An interrupted registry upload can be
+continued by choosing the same files again; an interrupted cache upload starts
+over. The panel also shows the equivalent command, which suits large or
+automated uploads better.
 
 ### Members and invitations
 
@@ -234,14 +257,17 @@ email. The invitee signs in as the exact matching address. The first visit
 exchanges the URL credential for a short-lived, HttpOnly browser handoff and
 redirects to a clean URL before showing navigation or login. Password,
 magic-link, passkey, and SSO login all return to that clean acceptance page.
-The invitee reviews and accepts it; the Hub then consumes the invitation and
+The page shows the role, where it applies, and when the invitation expires. If
+the invitee is signed in with another address, or the invitation was used,
+cancelled, or expired, the page lists the possible reasons and offers to switch
+accounts. The invitee reviews and accepts it; the Hub then consumes the invitation and
 creates the membership atomically. Member managers can cancel a pending
 invitation from the same page. Accepted, cancelled, and expired invitations
 remain visible as history.
 
 ### Single sign-on
 
-The organization **SSO** page manages one OIDC identity provider and its email
+The organization **Single sign-on** page manages one OIDC identity provider and its email
 domains. Provider reads are redacted to a “client secret configured” state.
 Saving or removing a provider first shows an immutable effects review and then
 applies the exact reviewed revision. Leaving the client-secret field blank
@@ -294,7 +320,9 @@ visibility, writes, and typed service methods.
   settings.
 - Passkeys provide usernameless WebAuthn sign-in. They require JavaScript on
   the otherwise server-rendered sign-in page.
-- Magic links are single-use and expire after 15 minutes. Native deployments
+- Magic links are single-use and expire after 15 minutes. Opening one only
+  shows which account it signs in; choose **Continue signing in** to finish.
+  Mail scanners that open links therefore do not use them up. Native deployments
   currently log them; Worker deployments need Email Service or an HTTP relay
   for delivery.
 - OIDC is configured per organization and uses authorization code with PKCE.

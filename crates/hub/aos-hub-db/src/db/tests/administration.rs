@@ -265,6 +265,33 @@ async fn list_audit_is_bounded_and_newest_first() {
         assert!(pair[0].id > pair[1].id, "ids strictly descending");
     }
 
+    // Pages continue below the last entry seen, and filters are literal.
+    let filter = AuditFilter {
+        actor_contains: "ALICE@".into(),
+        action_contains: "action.4".into(),
+        ..AuditFilter::default()
+    };
+    let first = db
+        .list_audit_page(&org_scope, &filter, None, 6)
+        .await
+        .unwrap();
+    assert_eq!(first.len(), 6);
+    let rest = db
+        .list_audit_page(&org_scope, &filter, Some(first[5].id), 6)
+        .await
+        .unwrap();
+    assert_eq!(rest.len(), 5, "action.4 and action.40 to action.49");
+    let wildcard = AuditFilter {
+        action_contains: "a%n".into(),
+        ..AuditFilter::default()
+    };
+    assert!(
+        db.list_audit_page(&org_scope, &wildcard, None, 6)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
     // Scope filtering still works over the bounded read.
     assert_eq!(db.list_audit(&org_scope).await.unwrap().len(), rows);
     assert!(db.list_audit(&other_scope).await.unwrap().is_empty());

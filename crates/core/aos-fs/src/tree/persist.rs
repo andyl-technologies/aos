@@ -104,11 +104,17 @@ pub fn persist_tree_at(
 
     let result = (|| -> Result<(), FsError> {
         for (segments, bytes) in parsed_entries {
-            write_nested_staged_file(&staged_fd, &segments, bytes, dir_mode, file_mode, durability)?;
+            write_nested_staged_file(
+                &staged_fd, &segments, bytes, dir_mode, file_mode, durability,
+            )?;
         }
 
         if durability == Durability::Full {
-            sync_dir_fd(&staged_fd, Path::new(&staged_name), SyncTreeOptions::new(false))?;
+            sync_dir_fd(
+                &staged_fd,
+                Path::new(&staged_name),
+                SyncTreeOptions::new(false),
+            )?;
         }
 
         drop(staged_fd);

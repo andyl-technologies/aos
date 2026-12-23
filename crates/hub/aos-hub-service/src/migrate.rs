@@ -23,7 +23,7 @@
 //! new location; it does not delete the old), so a failed or partial migration
 //! never destroys the source.
 
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 use futures_util::TryStreamExt as _;
 
 use crate::fetch::SurfaceFetch;

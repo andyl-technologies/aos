@@ -3,7 +3,7 @@
 Hub hosts package registries and binary caches, manages access and credentials,
 and coordinates artifact publication and delivery. It runs as a native service
 or a Cloudflare Worker. Both deployments use the same application code and
-database schema; the browser console calls the Hub API.
+database schema; the service also renders the web pages.
 
 ## Crates
 
@@ -14,10 +14,10 @@ database schema; the browser console calls the Hub API.
 | [`aos-hub-service`](aos-hub-service/) | Authorization, publication and indexing, authentication flows, API handlers, and server-rendered pages |
 | [`aos-hub-api`](aos-hub-api/) | Generated messages, ProtoJSON codecs, and Connect descriptors from the canonical [`api/proto`](../../api/proto/) schemas |
 | [`aos-hub-client`](aos-hub-client/) | Native API client and OAuth login, device authorization, and token refresh |
-| [`aos-hub-ui`](aos-hub-ui/) | Navigation, routes, and presentation types shared by the console and service |
+| [`aos-hub-ui`](aos-hub-ui/) | Navigation, routes, and presentation types used by the server-rendered pages |
 | [`aos-hub-native`](aos-hub-native/) | The `aos-hub` executable and native database, network, and filesystem adapters |
 | [`aos-hub-worker`](aos-hub-worker/) | Cloudflare Worker deployment, Durable Object database bridge, and platform adapters |
-| [`aos-hub-console`](aos-hub-console/) | WebAssembly browser console |
+| [`aos-hub-upload`](aos-hub-upload/) | WebAssembly engine behind the upload panels for binary caches and registries |
 
 ## How the pieces fit together
 

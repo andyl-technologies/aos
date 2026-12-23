@@ -233,11 +233,23 @@ pub(crate) fn origin_class(
                 false,
             )
             .is_some());
-    if page {
+    if page && has_session_cookie(headers) {
+        super::OriginClass::SignedIn
+    } else if page {
         super::OriginClass::Browse
     } else {
         super::OriginClass::Control
     }
+}
+
+/// Returns whether a request carries a browser session, without verifying it.
+fn has_session_cookie(headers: &HeaderMap) -> bool {
+    headers
+        .get_all("cookie")
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(';'))
+        .any(|pair| pair.trim_start().starts_with("__Host-aos_session="))
 }
 
 /// Addresses small immutable bytes only after an exact fresh delivery grant.

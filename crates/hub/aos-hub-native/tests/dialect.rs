@@ -633,20 +633,21 @@ async fn exercise_topology_inventory_and_gc(
     )
     .await
     .unwrap();
-    assert!(
-        db.complete_cache_gc_generation(cache_id, "dialect-gc-incomplete", 51)
+    // CACHE-6: a mark with recorded coverage errors completes in an unclean
+    // state without advancing `cache_gc_heads`, so it never publishes as the
+    // active mark generation.
+    db.complete_cache_gc_generation(cache_id, "dialect-gc-incomplete", 51)
+        .await
+        .unwrap();
+    assert_eq!(
+        db.cache_gc_topology_state(cache_id)
             .await
-            .is_err(),
+            .unwrap()
+            .unwrap()
+            .current_mark_generation_id,
+        None,
         "coverage failure must prevent a GC mark generation from publishing"
     );
-    db.fail_cache_gc_generation(
-        cache_id,
-        "dialect-gc-incomplete",
-        "expected coverage failure",
-        52,
-    )
-    .await
-    .unwrap();
 
     db.begin_cache_gc_generation(&BeginCacheGcGeneration {
         generation_id: "dialect-gc-complete".to_string(),
@@ -1181,6 +1182,9 @@ async fn exercise(db: &Database) {
     );
 
     // -- webhooks --------------------------------------------------------------
+    // Drain any topology events emitted by earlier sections before registering
+    // the webhook so the assertions below count only the two webhook events.
+    db.materialize_topology_events().await.unwrap();
     let hook = db
         .seed_webhook_for_test(
             org,

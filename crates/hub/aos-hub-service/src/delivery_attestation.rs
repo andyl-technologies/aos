@@ -176,19 +176,17 @@ impl IngressAssertionVerifier {
         path_and_query: &str,
         now: i64,
     ) -> Result<VerifiedIngressAssertion, IngressAssertionError> {
-        let payload =
-            aos_crypto::envelope::verify_hmac_sha256_compact(&self.key, compact).map_err(|err| {
-                match err {
-                    aos_crypto::EnvelopeError::InvalidKey => IngressAssertionError::WeakKey,
-                    aos_crypto::EnvelopeError::InvalidSignature => {
-                        IngressAssertionError::InvalidSignature
-                    }
-                    aos_crypto::EnvelopeError::InvalidFormat
-                    | aos_crypto::EnvelopeError::InvalidEncoding
-                    | aos_crypto::EnvelopeError::InvalidMacLength { .. }
-                    | aos_crypto::EnvelopeError::PayloadTooLarge { .. } => {
-                        IngressAssertionError::Malformed
-                    }
+        let payload = aos_crypto::envelope::verify_hmac_sha256_compact(&self.key, compact)
+            .map_err(|err| match err {
+                aos_crypto::EnvelopeError::InvalidKey => IngressAssertionError::WeakKey,
+                aos_crypto::EnvelopeError::InvalidSignature => {
+                    IngressAssertionError::InvalidSignature
+                }
+                aos_crypto::EnvelopeError::InvalidFormat
+                | aos_crypto::EnvelopeError::InvalidEncoding
+                | aos_crypto::EnvelopeError::InvalidMacLength { .. }
+                | aos_crypto::EnvelopeError::PayloadTooLarge { .. } => {
+                    IngressAssertionError::Malformed
                 }
             })?;
         let assertion: IngressAssertion =

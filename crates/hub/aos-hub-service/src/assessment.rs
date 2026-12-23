@@ -10,7 +10,7 @@
 use std::collections::BTreeSet;
 
 use anyhow::{Context as _, Result};
-use aos_assessment::evaluator::{evaluate, AssessmentInput, DEFAULT_FRESHNESS_TTL_SECONDS};
+use aos_assessment::evaluator::{AssessmentInput, DEFAULT_FRESHNESS_TTL_SECONDS, evaluate};
 use aos_assessment::model::{
     AdvisoryObservation, AdvisoryProvider, AdvisoryRecord, AssessmentProfile, ObservationStatus,
     SecurityIdentity, SubjectDeclaration, Timestamp, UpstreamCandidate, UpstreamObservation,
@@ -511,32 +511,34 @@ pub async fn dispatch_due_assessment_schedules(
             continue;
         };
         if let Some(org_id) = registry.org_id
-            && !db.org_is_active(org_id).await? {
-                let _ = db
-                    .advance_assessment_schedule_due(
-                        &schedule.schedule_id,
-                        schedule.revision,
-                        None,
-                        next_due,
-                        now,
-                    )
-                    .await?;
-                continue;
-            }
+            && !db.org_is_active(org_id).await?
+        {
+            let _ = db
+                .advance_assessment_schedule_due(
+                    &schedule.schedule_id,
+                    schedule.revision,
+                    None,
+                    next_due,
+                    now,
+                )
+                .await?;
+            continue;
+        }
 
         if let Some(sa_id) = schedule.service_account_id
-            && !service_account_authorized_for_scan(db, sa_id, &registry.scope_key).await? {
-                let _ = db
-                    .advance_assessment_schedule_due(
-                        &schedule.schedule_id,
-                        schedule.revision,
-                        None,
-                        next_due,
-                        now,
-                    )
-                    .await?;
-                continue;
-            }
+            && !service_account_authorized_for_scan(db, sa_id, &registry.scope_key).await?
+        {
+            let _ = db
+                .advance_assessment_schedule_due(
+                    &schedule.schedule_id,
+                    schedule.revision,
+                    None,
+                    next_due,
+                    now,
+                )
+                .await?;
+            continue;
+        }
 
         let Some(inventory) = db.latest_assessment_inventory(schedule.registry_id).await? else {
             let _ = db

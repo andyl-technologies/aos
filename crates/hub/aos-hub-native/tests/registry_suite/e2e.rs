@@ -533,9 +533,8 @@ async fn signed_system_images_work_end_to_end_for_public_and_private_registries(
     assert!(page.contains("qemu-kvm"));
     assert!(page.contains(&format!("{} B", public_fixture.raw.len())));
     assert!(page.contains(&raw_sha256));
-    assert!(page.contains("provider contract"));
-    assert!(page.contains("aos.test.boot-artifacts/v1"));
-    assert!(page.contains("verified"));
+    assert!(page.contains("Verify &amp; details"));
+    assert!(page.contains("sha256sum --check"));
     assert!(page.contains("aos image download"));
 
     let private_uri = format!("/images/private/{}", private_fixture.qcow2_key);
@@ -776,8 +775,9 @@ async fn signed_system_images_work_end_to_end_for_public_and_private_registries(
     .unwrap();
     assert_eq!(db.list_system_images(public_id).await.unwrap().len(), 2);
 
-    // A successful authoritative read with no publication pointer is an empty
-    // catalog, not a reason to retain stale release roots or presence.
+    // PUB-I1: a missing publication pointer while a committed publication head
+    // exists must fail closed rather than silently marking the catalog empty or
+    // touching physical image objects.
     let preserved_image_objects = [
         public_fixture.registry.root.join(&public_fixture.raw_key),
         public_fixture
@@ -794,7 +794,7 @@ async fn signed_system_images_work_end_to_end_for_public_and_private_registries(
         (path, bytes)
     });
     std::fs::remove_file(public_fixture.registry.root.join("info/refs")).unwrap();
-    index_and_record_from_placement(
+    let empty_err = index_and_record_from_placement(
         &db,
         &LocalFsFetch::new(&public_fixture.registry.root)
             .with_image_snapshots(Arc::clone(&image_snapshots))
@@ -803,25 +803,33 @@ async fn signed_system_images_work_end_to_end_for_public_and_private_registries(
         public_placement_id,
     )
     .await
-    .unwrap();
+    .unwrap_err();
+    assert!(
+        format!("{empty_err:#}").contains("committed publication head exists"),
+        "unexpected error: {empty_err:#}"
+    );
+    assert_eq!(
+        db.index_status(public_id).await.unwrap().unwrap().state,
+        "failed"
+    );
     assert!(db.list_system_images(public_id).await.unwrap().is_empty());
     assert!(
-        db.list_system_image_root_keys(public_id)
+        !db.list_system_image_root_keys(public_id)
             .await
             .unwrap()
             .is_empty()
     );
-    assert!(!db.has_system_image_catalog(public_id).await.unwrap());
+    assert!(db.has_system_image_catalog(public_id).await.unwrap());
     for (path, original_bytes) in preserved_image_objects {
         assert!(
             path.exists(),
-            "empty indexing deleted physical image object {}",
+            "failed empty indexing deleted physical image object {}",
             path.display()
         );
         assert_eq!(
             std::fs::read(&path).unwrap(),
             original_bytes,
-            "empty indexing rewrote physical image object {}",
+            "failed empty indexing rewrote physical image object {}",
             path.display()
         );
     }

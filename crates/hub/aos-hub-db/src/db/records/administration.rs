@@ -67,6 +67,19 @@ pub struct InstanceSettings {
     pub max_upload_bytes: Option<i64>,
 }
 
+/// Narrows an audit listing. The default matches every entry.
+#[derive(Clone, Debug, Default)]
+pub struct AuditFilter {
+    /// Case-insensitive text the actor label must contain.
+    pub actor_contains: String,
+    /// Case-insensitive text the action must contain.
+    pub action_contains: String,
+    /// Inclusive lower bound in Unix seconds.
+    pub created_since: Option<i64>,
+    /// Exclusive upper bound in Unix seconds.
+    pub created_before: Option<i64>,
+}
+
 /// One append-only audit-log row (system-of-record).
 ///
 /// Records a single mutating action: the actor, the action verb, the

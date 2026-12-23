@@ -1,19 +1,21 @@
-//! Authenticated native operation declarations across one completed release.
+//! The abilities page: what a release's packages offer to and need from a system.
 
-use super::browse_pages::{registry_crumbs, state_line};
-use super::console_render::{page_with_session, urlencode, SessionIndicator};
-use super::release_browse::ReleaseContext;
-use super::render::escape;
 use anyhow::Result;
-use aos_hub_db::db::IndexStatus;
-use aos_hub_db::db::RegistryRecord;
+use aos_hub_db::db::{IndexStatus, RegistryRecord};
 use aos_hub_model::clock::Instant;
+use aos_module_docs::runtime::RuntimeDocument;
 use aos_module_docs::runtime::deployment::NativeReleaseGraph;
-use std::fmt::Write as _;
+use maud::{Html, html};
 
-/// Renders exact native references and links their package/operation declarations.
+use super::browse_pages::{crumb, document, hash, query_string, registry_crumbs, state_line};
+use super::console::manage::ui;
+use super::console_render::{SessionIndicator, urlencode};
+use super::release_browse::ReleaseContext;
+
+/// Renders every declaration in a release's reference graph for one platform.
 ///
 /// # Errors
+///
 /// Returns an error if a retained reference fails its checked identity.
 #[allow(clippy::too_many_arguments)]
 pub fn page(
@@ -27,51 +29,70 @@ pub fn page(
     session: &SessionIndicator,
 ) -> Result<String> {
     let slug = &registry.slug;
-    let mut body = context.nav(slug, "abilities");
-    body.push_str("<h1>Native ability declarations</h1><p>Authenticated release declarations describe desired operation contracts. They do not establish observed live state.</p>");
-    body.push_str(&context.selector(slug, &format!("/{slug}/-/abilities"), &[]));
-    for platform in platforms {
-        let _ = write!(
-            body,
-            "<a href=\"/{}/-/abilities?release={}&amp;platform={}\">{}</a> ",
-            escape(slug),
-            urlencode(&graph.release),
-            urlencode(platform),
-            escape(platform)
-        );
-    }
-    let _ = write!(
-        body,
-        "<p>Commit <code>{}</code>; reference graph digest <code>{}</code>.</p>",
-        escape(&graph.registry_commit),
-        escape(digest)
-    );
-    for reference in &graph.references {
-        let document = reference.check()?;
-        let _ = write!(
-            body,
-            "<p><a href=\"/{}/-/docs/{}/{}/{}?release={}&amp;digest={}\">Exact package reference</a></p>",
-            escape(slug),
-            urlencode(&reference.identity.package),
-            urlencode(&reference.identity.version),
-            urlencode(&reference.identity.platform),
-            urlencode(&graph.release),
-            urlencode(&reference.identity.document_sha256.to_string())
-        );
-        body.push_str(&document.render_html());
-    }
-    Ok(page_with_session(
-        "Native ability declarations",
-        &registry_crumbs(slug, &[(String::new(), "abilities".into())]),
-        &body,
-        &state_line(status, started),
-        session,
-    ))
+    let references = graph
+        .references
+        .iter()
+        .map(|reference| {
+            let identity = &reference.identity;
+            let href = format!(
+                "/{slug}/-/docs/{}/{}/{}?{}",
+                urlencode(&identity.package),
+                urlencode(&identity.version),
+                urlencode(&identity.platform),
+                query_string(&[
+                    ("release", Some(&graph.release)),
+                    ("digest", Some(&identity.document_sha256.to_string())),
+                ])
+            );
+            Ok((identity, href, reference.check()?))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    // The graph covers one platform, so its first reference names it.
+    let shown_platform = references
+        .first()
+        .map(|(identity, _, _)| identity.platform.as_str());
+
+    let content = html! {
+        @if platforms.len() > 1 {
+            nav.target-picker aria-label="Platform" {
+                span { "Platform" }
+                @for platform in platforms {
+                    a href=(format!("/{slug}/-/abilities?{}", query_string(&[
+                        ("release", Some(&graph.release)),
+                        ("platform", Some(platform)),
+                    ]))) aria-current=[(shown_platform == Some(platform)).then_some("true")] { (platform) }
+                }
+            }
+        }
+        @if references.len() > 1 {
+            nav.ability-index aria-label="Packages on this page" {
+                h2 { "Packages" }
+                ul.deps { @for (index, (identity, _, _)) in references.iter().enumerate() {
+                    li { a href=(format!("#reference-{index}")) { (identity.package) } " " span.dim { (identity.version) } }
+                } }
+            }
+        }
+        @for (index, (identity, href, reference)) in references.iter().enumerate() {
+            section id=(format!("reference-{index}")) {
+                h2 { (identity.package) " " span.dim { (identity.version) } }
+                p { a href=(href) { "Exact package reference" } }
+                (rendered(reference))
+            }
+        }
+        details {
+            summary { "Source" }
+            (ui::facts(&[
+                ("Commit", hash(&graph.registry_commit)),
+                ("Reference graph digest", hash(digest)),
+            ]))
+        }
+    };
+    Ok(frame(registry, status, context, content, started, session))
 }
 
-/// Renders the native ability declarations page when a registry has no
-/// published releases yet or when the selected release contains no native
-/// ability documents.
+/// Renders the page when there are no declarations to show.
+///
+/// `release` is the selected release, or `None` when the registry has none.
 #[must_use]
 pub fn empty_page(
     registry: &RegistryRecord,
@@ -81,21 +102,38 @@ pub fn empty_page(
     started: Instant,
     session: &SessionIndicator,
 ) -> String {
-    let slug = &registry.slug;
-    let mut body = context.nav(slug, "abilities");
-    body.push_str(
-        "<h1>Native ability declarations</h1><p>Authenticated release declarations describe desired operation contracts. They do not establish observed live state.</p>",
-    );
-    body.push_str(&context.selector(slug, &format!("/{slug}/-/abilities"), &[]));
-    let message = match release {
+    let title = match release {
         Some(_) => "No native ability declarations have been published in this release.",
         None => "No native ability declarations have been published in this registry yet.",
     };
-    let _ = write!(body, "<p class=\"dim\">{message}</p>");
-    page_with_session(
+    let content = ui::empty(title, None);
+    frame(registry, status, context, content, started, session)
+}
+
+/// Embeds a reference, whose renderer escapes published text itself.
+fn rendered(reference: &RuntimeDocument) -> Html {
+    Html::from_already_escaped(reference.render_html())
+}
+
+/// Wraps `content` in the heading and release selector.
+fn frame(
+    registry: &RegistryRecord,
+    status: Option<&IndexStatus>,
+    context: &ReleaseContext,
+    content: Html,
+    started: Instant,
+    session: &SessionIndicator,
+) -> String {
+    let slug = &registry.slug;
+    let body = html! {
+        (context.bar(slug, "abilities", &format!("/{slug}/-/abilities"), &[]))
+        h1 { "Native ability declarations" }
+        (content)
+    };
+    document(
         "Native ability declarations",
-        &registry_crumbs(slug, &[(String::new(), "abilities".into())]),
-        &body,
+        &registry_crumbs(slug, &[crumb("Abilities")]),
+        body,
         &state_line(status, started),
         session,
     )

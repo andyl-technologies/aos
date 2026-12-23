@@ -422,9 +422,8 @@ mod tests {
 
     #[test]
     fn extracts_retry_after_from_rate_limit_messages_and_explicit_details() {
-        let legacy = RpcError::ResourceExhausted(
-            "org creation rate limit exceeded; retry after 42s".into(),
-        );
+        let legacy =
+            RpcError::ResourceExhausted("org creation rate limit exceeded; retry after 42s".into());
         assert_eq!(legacy.reason(), Some(RpcErrorReason::RateLimited));
         assert_eq!(legacy.retry_after_secs(), Some(42));
 

@@ -39,8 +39,7 @@ impl RpcService {
                 operation.state.as_str(),
                 "succeeded" | "failed" | "cancelled"
             );
-            let changed =
-                after_version.is_none_or(|version| operation.resource_version > version);
+            let changed = after_version.is_none_or(|version| operation.resource_version > version);
             if changed || terminal || started.elapsed() >= timeout {
                 return Ok(pb::WatchOperationResponse {
                     operation: Some(self.operation_detail(&operation).await?),

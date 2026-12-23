@@ -7,7 +7,7 @@ use aos_hub_db::storage_work::STORAGE_CAPABILITIES_PATH;
 use aos_hub_db::storage_work::STORAGE_WORK_SIGNATURE_HEADER;
 use aos_hub_model::domain::Permission;
 use aos_hub_model::domain::Principal;
-use axum::{body::Bytes, http::HeaderMap, routing::post, Router};
+use axum::{Router, body::Bytes, http::HeaderMap, routing::post};
 
 use super::*;
 use sha2::Digest as _;
@@ -128,7 +128,14 @@ async fn sixty_four_real_admissions_share_one_signed_discovery_and_new_invocatio
             }
         }),
     );
-    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../tests/fixtures");
+    let fixture = {
+        let runfiles = std::path::PathBuf::from("tests/fixtures");
+        if runfiles.join("hub-hybrid-fleet-server.crt").exists() {
+            runfiles
+        } else {
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../tests/fixtures")
+        }
+    };
     let tls = crate::native_tls::NativeTlsListener::new(
         listener,
         &fixture.join("hub-hybrid-fleet-server.crt"),
@@ -145,6 +152,7 @@ async fn sixty_four_real_admissions_share_one_signed_discovery_and_new_invocatio
     .unwrap();
     let http = reqwest::Client::builder()
         .no_proxy()
+        .resolve("localhost", address)
         .add_root_certificate(ca)
         .redirect(reqwest::redirect::Policy::none())
         .build()
@@ -305,10 +313,12 @@ async fn sixty_four_real_admissions_share_one_signed_discovery_and_new_invocatio
         .unwrap();
     let mut changed_context = first.context.clone();
     changed_context.request_nonce = "ab".repeat(32);
-    assert!(scoped
-        .current_profiles(&changed_context, current_time().unwrap() as i64)
-        .await
-        .is_err());
+    assert!(
+        scoped
+            .current_profiles(&changed_context, current_time().unwrap() as i64)
+            .await
+            .is_err()
+    );
     assert_eq!(calls.load(Ordering::SeqCst), 3);
     let (expired, _) = acceptance::tests::managed_fixture(
         &origin,
@@ -317,10 +327,12 @@ async fn sixty_four_real_admissions_share_one_signed_discovery_and_new_invocatio
     );
     let mut expired_authority = authority;
     expired_authority.acceptances = Arc::new(expired);
-    assert!(expired_authority
-        .current_profiles(&context(&origin, 3), current_time().unwrap() as i64)
-        .await
-        .is_err());
+    assert!(
+        expired_authority
+            .current_profiles(&context(&origin, 3), current_time().unwrap() as i64)
+            .await
+            .is_err()
+    );
     assert_eq!(calls.load(Ordering::SeqCst), 3);
     let mut empty = intents[0].clone();
     if let DirectUploadTarget::CacheObject { path, .. } = &mut empty.target {

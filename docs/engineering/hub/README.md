@@ -44,8 +44,8 @@ earlier one defines. Terms used across pages are collected in the
 | `crates/hub/aos-hub-service` | Runtime-neutral application services: authorization, indexing, storage coordination, authentication flows, Connect handlers, and server-rendered pages. |
 | `crates/hub/aos-hub-api` | Generated messages, ProtoJSON codecs, and Connect descriptors from `api/proto/aos/hub/v1/hub.proto`, plus the checked API and capability manifests in `contracts/`. |
 | `crates/hub/aos-hub-client` | Native API client and OAuth login, device authorization, and token refresh, used by `aos hub`. |
-| `crates/hub/aos-hub-ui` | Navigation, canonical settings routes, and presentation types shared by the console and service. |
-| `crates/hub/aos-hub-console` | The WebAssembly browser console. |
+| `crates/hub/aos-hub-ui` | Navigation, canonical settings routes, and presentation types used by the server-rendered pages. |
+| `crates/hub/aos-hub-upload` | The WebAssembly engine behind the upload panels for binary caches and registries. |
 | `crates/hub/aos-hub-native` | The `aos-hub` executable and native database, network, and filesystem adapters. |
 | `crates/hub/aos-hub-worker` | The Cloudflare Worker deployment, Durable Object database bridge, and platform adapters. |
 
@@ -67,8 +67,8 @@ serves three classes of request:
 - machine delivery for registries and caches at their configured endpoints and
   routes, through the shared streaming serve paths
   ([delivery.md](delivery.md)); and
-- the no-JS browse pages and JSON read API under `/{slug}/-/...`, the
-  authentication ceremonies, and the console shell for management deep links
+- the browse pages and JSON read API under `/{slug}/-/...`, the
+  authentication ceremonies, and the management pages
   ([control-plane.md](control-plane.md)).
 
 Because the same code serves every request class on both runtimes, the native

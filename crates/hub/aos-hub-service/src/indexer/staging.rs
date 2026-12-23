@@ -7,7 +7,7 @@
 
 use std::collections::BTreeMap;
 
-use anyhow::{ensure, Context as _, Result};
+use anyhow::{Context as _, Result, ensure};
 use aos_registry_format::keymap;
 use aos_registry_format::object::{self, ObjectKind, Oid};
 use aos_registry_format::object_bundle;
@@ -18,7 +18,7 @@ use aos_registry_format::tag::verify_signed_tag;
 use aos_registry_format::tagobject::TagTarget;
 use sha2::{Digest as _, Sha256};
 
-use super::load::{load_release_tree_with_reader, ObjectReader};
+use super::load::{ObjectReader, load_release_tree_with_reader};
 use crate::fetch::SurfaceFetch;
 use aos_hub_db::db::Database;
 use aos_hub_db::db::RegistryRecord;
@@ -257,12 +257,13 @@ pub(crate) async fn validate_candidate(
     }
 
     if let Some(head) = surface.fetch_bounded("HEAD", 4096).await?
-        && let Some(default) = parse_head(std::str::from_utf8(&head)?) {
-            ensure!(
-                default != revision.source_branch,
-                "stage source branch cannot be the reserved default channel"
-            );
-        }
+        && let Some(default) = parse_head(std::str::from_utf8(&head)?)
+    {
+        ensure!(
+            default != revision.source_branch,
+            "stage source branch cannot be the reserved default channel"
+        );
+    }
 
     // An existing non-default channel is reserved too. Probe the complete
     // bounded namespace because a partially rolled out channel may occupy any

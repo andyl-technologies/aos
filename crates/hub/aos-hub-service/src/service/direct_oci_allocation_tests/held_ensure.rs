@@ -141,11 +141,13 @@ async fn original_registry_identity_changes_after_live_auth_before_ensure_withou
 
     let response = pending.await.unwrap();
     assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
-    assert!(original_db
-        .oci_repository(fixture.registry.id, &name)
-        .await
-        .unwrap()
-        .is_none());
+    assert!(
+        original_db
+            .oci_repository(fixture.registry.id, &name)
+            .await
+            .unwrap()
+            .is_none()
+    );
     let current_epoch = original_db
         .fixture_backend()
         .query_opt(

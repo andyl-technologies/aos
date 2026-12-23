@@ -15,7 +15,7 @@ use aos_hub_db::hybrid_ingress::HybridPublicationUploadPlacement;
 use aos_hub_db::hybrid_ingress::MAX_HYBRID_PUBLICATION_PLACEMENTS;
 use aos_hub_model::keymap;
 
-use super::{clock, pb, RegistryPublicationMultipartBackend, RpcError, RpcService};
+use super::{RegistryPublicationMultipartBackend, RpcError, RpcService, clock, pb};
 
 impl RpcService {
     /// Authorizes one exact publication object and its required R2 placements.
@@ -478,22 +478,26 @@ mod tests {
         let shape = publication_part_shape(&upload, &object, 2).unwrap();
         assert_eq!(shape.expected_part_size, 13);
         assert!(shape.final_part);
-        assert!(validate_publication_part_request(
-            &shape,
-            13,
-            &"c".repeat(64),
-            part_size as u64,
-            &object.expected_hash,
-        )
-        .is_ok());
-        assert!(validate_publication_part_request(
-            &shape,
-            13,
-            &"c".repeat(64),
-            part_size as u64,
-            &"d".repeat(64),
-        )
-        .is_err());
+        assert!(
+            validate_publication_part_request(
+                &shape,
+                13,
+                &"c".repeat(64),
+                part_size as u64,
+                &object.expected_hash,
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_publication_part_request(
+                &shape,
+                13,
+                &"c".repeat(64),
+                part_size as u64,
+                &"d".repeat(64),
+            )
+            .is_err()
+        );
         assert!(publication_part_shape(&upload, &object, 1).is_err());
     }
 }

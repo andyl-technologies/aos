@@ -37,22 +37,24 @@ missing interface is never treated as an implicit exclusion.
 The Connect API is the sole management authority:
 
 ```text
-browser session --CSRF exchange--> five-minute access JWT --+
-                                                            |
-aos hub login --> access JWT + refresh credential ----------+--> aos.hub.v1
-                                                            |
-service account --> access token --> access JWT ------------+
+management page --session bearer, in process------------+
+                                                        |
+aos hub login --> access JWT + refresh credential ------+--> aos.hub.v1
+                                                        |
+service account --> access token --> access JWT --------+
 ```
 
 The credential terms (access token, access JWT, refresh credential) are
 defined in [tenancy-and-auth.md](tenancy-and-auth.md#credentials).
 
-The Web application does not submit management forms to bespoke HTTP handlers.
-The CLI does not inspect Hub storage or invoke hidden operator endpoints. Both
-clients serialize the generated ProtoJSON request types and consume the same
-response and error contracts.
+Management pages call the same service methods as the Connect API, inside the
+Hub process and with a bearer minted from the signed-in session. Those methods
+check access, plan, and apply. The pages add presentation: they turn a form
+into the generated request types and turn plans and failures into plain
+language. The CLI does not inspect Hub storage or invoke hidden operator
+endpoints; it serializes the generated ProtoJSON request types.
 
-Every browser and CLI unary request sends the shared
+Every unary request over the network sends the shared
 `connect-protocol-version: 1` contract exported by `aos-hub-api`; the
 native and Worker dispatchers reject a missing, repeated, or different value.
 This is one protocol constant used by all clients and servers, not parallel
@@ -65,29 +67,14 @@ page. The API remains the sole authority for live invite-only and signup-domain
 policy when the user plans creation; route visibility does not duplicate or
 bypass that policy.
 
-A Web route's organization slug is only a locator. Before an organization page
-lists or creates scoped infrastructure, the client calls `GetOrganization` and
-uses the returned immutable `authorization_scope_key`. It carries the slug
-separately only for API references whose declared identity is a human-facing
-organization name. Constructing `org:{slug}` or parsing a stable scope back
-into a slug is forbidden.
+A Web route's organization slug is only a locator. The request resolves it once
+to the immutable authorization scope, and every permission on the page is
+evaluated against that scope from live grants. Constructing `org:{slug}` or
+parsing a stable scope back into a slug is forbidden.
 
-Web inventory is complete rather than viewport-sized: every paginated list
-follows opaque `next_page_token` values to exhaustion. The shared browser
-transport rejects a repeated non-empty token, so a server pagination cycle
-fails visibly instead of spinning or silently truncating the resource graph.
-Malformed tokens are rejected even when the selected inventory is empty.
-
-The browser exchanges its short-lived management session when client-side
-history crosses a canonical settings-scope root. Sibling pages under one
-instance, organization, registry, or cache root share the same permission set
-and retain the mounted shell during navigation. Route permissions therefore
-always describe the exact current scope; a permission union obtained for a
-global inventory is never reused to render an organization, registry, or cache
-editor. When a scope crossing does require a new session, the application
-retains the previous shell through the transition instead of replacing the
-viewport with a loading page. Destination workflows own localized loading
-states for their panels.
+Long lists are paged with the API's opaque `next_page_token`, carried in the
+address so that a page can be linked and reloaded. Malformed tokens are
+rejected even when the selected inventory is empty.
 
 Every durable desired-state mutation follows one interaction:
 
@@ -131,76 +118,139 @@ account, invitation, and public browsing routes listed below. The service
 authorization implementation is the authority for each method's permission and
 scope.
 
-The native console integration suite exercises a zero-membership session
-exchange. The real-workerd deployment fixture (`pkgs/tools/aos-hub-worker-do-e2e.nix`)
-exchanges a browser session and completes an authenticated read plus one
-reviewed plan/apply mutation through the production Worker route stack.
+The native console integration suite renders management pages, checks that they
+reveal nothing to people without access, and checks that changes require the
+form token. The real-workerd deployment fixture
+(`pkgs/tools/aos-hub-worker-do-e2e.nix`) completes an authenticated read plus
+one reviewed plan/apply mutation through the production Worker route stack.
 
-## Browser application boundary
+## Management pages
 
-The management application (`crates/hub/aos-hub-console`) is a Rust/Leptos
-workspace member rendered entirely in the browser (client-side rendering). It
-imports
-the wasm-clean messages and generated Connect paths from `aos-hub-api` and
-uses a typed transport over browser `fetch`. It does not maintain handwritten
-wire structs or method URLs.
+Management pages are rendered on the server with [Maud](https://maud.lambda.xyz)
+templates in `crates/hub/aos-hub-service/src/web/console/manage`. That crate
+compiles for native and `wasm32`, so the native, hybrid, and Worker deployments
+serve the same pages from the same code. There is no client application:
 
-The bundle is compiled with the repository Rust toolchain for
-`wasm32-unknown-unknown`, processed by the version-matched `wasm-bindgen`, and
-installed as content-addressed JavaScript, WebAssembly, and CSS. Native and
-Worker packages consume that same derivation. The application shell is not
-cached; content-addressed assets are immutable. The generated module exports
-the application mount entry point, and both runtime bootstrap modules call it
-explicitly after WebAssembly initialization. Packaging and Worker E2E gates
-reject a bootstrap that initializes the library without mounting the console.
+- the first response already contains the content and only what the caller may
+  see;
+- a page works before, or without, its script; and
+- the browser holds a bearer only while uploading files.
 
-The server shell loads the Hub's established `style.css` and `app.js` before
-the content-addressed console assets. The client renders the same masthead,
-session links, settings navigation, page measure, controls, forms, tables,
-badges, attached-help behavior, focus behavior, responsive disclosure, and
-version statline with configured legal links used by the server-rendered
-pages. The management shell does not expose transport implementation labels.
-Console CSS is strictly additive: packaging fails if it declares a root theme,
-forces a color scheme, selects a replacement font, or introduces
-dashboard-style elevation, so public, login, account, and other
-server-rendered pages keep their appearance.
+### Cross-mode runtime behavior
 
-The client owns:
+- **Native-only (`aos-hub`)**: serves embedded static assets, renders pages
+  in-process against local SQLite or PostgreSQL, and uses zero external proxies.
+- **Hybrid (Cloudflare Worker + Native origin)**: the lean hybrid Worker does
+  not link `aos-hub-service` HTML rendering (`index.wasm` stays well below 2 MiB
+  gzipped); Cloudflare `[assets]` serves `/_assets/*` directly at the edge,
+  anonymous browse HTML is edge-cached, and signed-in management GET/POST
+  requests proxy to Native under a dedicated `SignedIn` origin-shield class.
+- **Worker-only (Cloudflare Worker + `HubDb` / request-shard DOs)**: runs the
+  same Maud templates inside resource-affine Durable Objects (`Control`,
+  `Tenant`, `Registry`, `Cache` shards). Per-request scope memoization in `Cx`,
+  concurrent RPC joins, client-side rule validation in `hub.js` before server
+  checks, and gentle live-region backoff keep DO round-trips bounded while
+  keeping `worker-only` `index.wasm` well below the 9 MiB gzipped CI budget.
+  Committed management actions stamp an internal signal stripped by the outer
+  Worker to invalidate the browse directory KV revision immediately, including
+  on `303 See Other` redirects.
 
-- scoped navigation and deep-link routing;
-- API reads, pagination, and permission-aware rendering;
-- typed editors and semantic plan review;
-- operation status, cancellation, and retry;
-- direct/proxy and multipart cache-object and publication uploads.
+### Directive copy standard
 
-Bearer credentials, secret values, and upload authorization material are never
-persisted by the application. Secret inputs are one-way fields or references,
-and a newly issued secret is shown exactly once.
+All Hub pages follow an engineer-to-engineer, directive copy standard: no
+explanatory page ledes, section intros, concept tutorials, or reassuring filler.
+Copy is retained only for dynamic object identity, required syntax/limits,
+irreversible/security consequences, unimplemented-feature limitations, or
+actionable error recovery.
 
-## Browser authentication
+First-party scripts under `/_assets/` only enhance the page: client-side and
+server-assisted field checks, suggestions, form steps, copy buttons, and the
+command palette. They are plain JavaScript, and the content security policy
+forbids inline and third-party scripts. File uploads are the one management
+feature that requires a script.
 
-`POST /-/auth/session-token` is the only bridge from a browser session to the
-Connect API. It requires:
+### Guided changes
 
-- a valid HttpOnly session cookie;
-- an allowed same-origin request;
-- the session's CSRF proof; and
-- an unexpired user and membership state.
+Every change implements the `Action` trait and lives at
+`{scope}/actions/{key}` below its settings scope. The framework in `action.rs`
+and `serve.rs` owns the parts that must behave the same everywhere:
 
-The request names the current canonical deep link in `x-aos-console-route`.
-The Hub resolves that route to its immutable authorization scope and evaluates
-permissions from live grants; an unknown or mismatched route produces an empty
-permission set. The `no-store` response contains a five-minute access JWT,
-principal summary, effective grants, and the evaluated route permissions. The
-application holds it only in memory and filters navigation from those
-server-evaluated capabilities. After one API `401`, the application may
-exchange once and retry once. A second failure navigates to
-`/login?next=<current-deep-link>`.
+```text
+GET  form ---> POST check    live field corrections (JSON)
+          |--> GET  suggest  choices for a field (JSON)
+          `--> POST review -> plan -> what will change -> POST apply -> outcome
+                    ^                        |                 |
+                    `---- edit, draft kept --+-- expired, stale'
+```
+
+- **Review carries the plan, not trust.** Hidden fields hold the plan ID,
+  confirmation hash, and idempotency key. The service checks all three again
+  when the plan is applied, so changing them can only cause a refusal.
+- **Drafts survive.** Validation errors, stale plans, and expired reviews return
+  to the form with the values still filled in.
+- **Ceremony follows risk.** `Quick` changes apply directly unless the plan has a
+  warning. `Review` changes show their effects first. `Destructive` changes also
+  require typing the resource's name, which the server checks. No level skips
+  planning.
+- **Links never change anything.** A link can prefill a form and, when nothing is
+  left to ask, open its review. It never does this for a `Quick` change, because
+  opening the link would then apply it.
+- **Writes require the form token.** Every POST carries the session's CSRF token.
+
+A newly issued secret is rendered once, in the response that created it, and is
+never stored by the page.
+
+### Server-side access
+
+A page resolves the session, scope, and live permissions once per request.
+Navigation and buttons follow those permissions, and the service checks them
+again for every call. A person without access gets the same not-found page as
+for an address that does not exist.
+
+Some pages also read facts that no API method exposes, such as an
+organization's storage limit. These reads stay behind the page's own permission
+check and never decide whether a change is allowed.
+
+## Browser uploads
+
+Management pages are server-rendered, but an upload needs to hash files, keep
+several requests in flight, and continue after a reload. That work lives in
+`crates/hub/aos-hub-upload`, a WebAssembly module without a user interface.
+`static_assets/upload.js` and its cache and registry modules own the panel and
+its queue, and call the engine for validation, hashing, checkpoints, and every
+Hub request. The panel's markup comes from the server, with the equivalent
+command line for browsers without JavaScript or WebAssembly.
+
+`pkgs.aos-hub-upload-dist` builds the engine, and the Native and Worker
+packages serve the same bytes under content-addressed names. A Hub built
+without the engine says so and shows the command instead of a panel.
+
+The engine exchanges the page's session for a bearer through
+`POST /-/auth/session-token`, holds it only in memory, and exchanges again
+after a `401`. IndexedDB holds upload checkpoints, never credentials or signed
+URLs. When a Hub lets browsers send parts to storage, the page's
+Content-Security-Policy lists exactly the storage origins of the bindings that
+the cache or registry can write to. All other uploads pass through the Hub and
+need no extra origin.
+
+Files are stored in dependency order: archives first, then the descriptions
+that refer to them, because the Hub refuses a description whose archive is
+missing. Registry files stay invisible until the person publishes them in a
+separate last step.
+
+## Browser session exchange
+
+`POST /-/auth/session-token` exchanges a browser session for a five-minute
+access JWT. Page rendering does not use it. It serves browser uploads, and
+scripts and tests that sign in like a browser and then call the Connect API. It requires a valid
+HttpOnly session cookie, an allowed same-origin request, the session's CSRF
+proof, and an unexpired user and membership state. The request may name a
+management address in `x-aos-console-route`; the response then lists the
+permissions evaluated for that address, or none when it is unknown.
 
 Login, account password and passkey management, session revocation, OIDC
-callbacks, invitation redemption, and device approval are server-rendered.
-They establish or alter authentication state and are not management API
-shortcuts. The sign-in methods themselves are described in
+callbacks, invitation redemption, and device approval establish or alter
+authentication state. The sign-in methods are described in
 [tenancy-and-auth.md](tenancy-and-auth.md#credentials).
 
 ## CLI authentication and profiles
@@ -321,26 +371,32 @@ group. The remaining pages are grouped as follows:
 
 | Scope | Group | Pages |
 | --- | --- | --- |
-| Organization | Resources | Projects, Registries, Binary caches |
-| Organization | Infrastructure | Bindings, Domains, Network policies, Endpoints, Gateways, Topology defaults |
-| Organization | Access & trust | Identity & access, Members, SSO, Signing keys, Access tokens |
+| Instance | Infrastructure | Storage, Domains, Network policies, Endpoints, Gateways, Defaults, Container routes |
+| Instance | Access | Sign-in, Tokens |
+| Instance | Policy | Resource defaults |
+| Instance | Appearance | Branding |
+| Instance | Activity | Operations |
+| Organization | Resources | Projects, Registries, Binary caches, Setup |
+| Organization | Infrastructure | Storage, Domains, Network policies, Endpoints, Gateways, Defaults |
+| Organization | Access | Service accounts, Members, SSO, Signing keys, Tokens |
 | Organization | Automation | Webhooks |
 | Organization | Activity | Operations, Audit log |
 | Organization | Danger zone | Danger zone |
-| Registry | Topology | Storage & replicas, Delivery, Binary caches |
-| Registry | Access & trust | Identity & access, Signing keys, Access tokens |
-| Registry | Publishing | Staged releases, Containers, Upstream mirror |
-| Registry | Activity | Configuration history, Change requests, Publications, Assessments, Operations & health |
+| Registry | Storage & delivery | Replicas, Delivery, Binary caches |
+| Registry | Access | Access, Signing keys, Tokens |
+| Registry | Publishing | Staged releases, Containers, Mirror |
+| Registry | Activity | Configuration history, Change requests, Publications, Assessments, Operations |
 | Registry | Danger zone | Danger zone |
-| Binary cache | Topology | Storage & replicas, Delivery |
-| Binary cache | Content | Objects & closures, Integrations |
-| Binary cache | Access & trust | Identity & access, Signing keys, Access tokens |
-| Binary cache | Policy | Retention, Garbage collection |
-| Binary cache | Activity | Operations & health |
+| Binary cache | Storage & delivery | Replicas, Delivery |
+| Binary cache | Content | Objects, Registries |
+| Binary cache | Access | Access, Signing keys, Tokens |
+| Binary cache | Retention | Retention, Cleanup |
+| Binary cache | Activity | Operations |
 | Binary cache | Danger zone | Danger zone |
 
-Registry and cache scopes share the Topology, Access & trust, Activity, and
-Danger zone groups. Routes are edited on a surface's Delivery page.
+Sidebar labels use canonical, terse nouns. Page keys, routes, and API names
+keep the resource nouns the CLI uses, so "Storage" lists bindings and "Cleanup"
+runs garbage collection.
 
 Pages have one primary mutation domain. Topological context appears as links
 and backlinks instead of duplicated editors: a placement page edits storage
@@ -355,7 +411,7 @@ Connect requests are bounded control messages. Large NAR (Nix archive), blob,
 and disk image bytes use upload tickets and direct or multipart object
 transfers. The publication and upload protocols are specified in
 [delivery.md](delivery.md#writes).
-The Web application begins a publication, uploads immutable objects, and
+The upload panel begins a publication, uploads immutable objects, and
 commits only after every required object and placement verifies. Cache-object
 uploads use `CreateCacheObjectUploads`; a direct-origin capability receives no
 Hub bearer, while a typed same-origin proxy receives the in-memory access
@@ -371,15 +427,17 @@ upload ticket.
 
 ## Server-rendered routes
 
-Canonical management GET URLs are application deep links that return the
-console shell. Management has no server-rendered POST routes, redirects,
-aliases, dual-write paths, or feature flags; every management mutation is an
-`aos.hub.v1` call. The server-rendered route classes are limited to:
+All pages are rendered on the server. The route classes are:
 
+- management pages, and their guided changes under `/actions/`;
 - login, logout, OIDC, magic-link, and passkey authentication;
 - account password, passkey, and session management;
 - invitation and device-code activation; and
 - public registry, package, release, channel, image, and byte-delivery pages.
+
+A management POST is a form around an `aos.hub.v1` plan and apply. It has no
+write path of its own, so the audit, idempotency, and concurrency rules are the
+API's.
 
 ## Public browser
 
@@ -400,10 +458,24 @@ release, marks trains within ninety days of their end date, and lists older
 trains as end of life. Without the table, the browser applies the default rule
 alone.
 
-Docs combines the release's configuration paths into one tree. Any path may be
-opened as a subtree. Child lists, variant lists, and indexed search results use
-50-item cursor pages. Expanding a branch fetches only its immediate children;
-selecting an option loads its exact verified documentation object. Search covers
-the entire release unless the reader chooses the current subtree. Typed path
-segments preserve literal dots and dynamic attributes without confusing them
-with hierarchy separators.
+Docs lists the entries of the release's verified package references: packages,
+options, and operations. Search matches whole indexed words, and a page shows at
+most 1,000 entries. Each entry links to an exact package version and platform,
+with the document digest in the address.
+
+Public pages are rendered on the server and work without JavaScript. Scripts
+only add conveniences such as copy buttons, filter suggestions, and live
+filtering.
+
+`GET /-/search?q=` searches registries, packages, caches, and organizations. It
+answers with a page, or with a JSON list of at most 20 results for the command
+palette when the client accepts only JSON. The handler first decides which
+registries the caller may read, using the same checks as the registry pages, and
+then runs the package query over those registries alone. Private names therefore
+cannot be inferred from results or counts. Organizations have no public
+directory, so only signed-in callers search them; visitors find caches only when
+the instance lists caches publicly. Responses are never stored in shared caches.
+One search looks up access for at most 200 non-public resources of each kind.
+
+A page that cannot read its data says so instead of showing an empty list. The
+Hub's home page and search also answer 503 in that case, so monitoring notices.

@@ -43,6 +43,7 @@
 //! `serve --dev --seed` is safe to leave on across restarts.
 
 mod publication;
+pub mod showcase;
 
 use std::net::SocketAddr;
 use std::path::Path;
@@ -100,7 +101,8 @@ const SEED_WHEN: i64 = 1_770_000_000;
 /// Emits a valid RFC 8878 single-segment raw-block Zstandard frame so the
 /// production server binary needs no native C `libzstd` runtime dependency.
 fn demo_raw_delivery() -> Result<Vec<u8>> {
-    let len = u8::try_from(DEMO_LOGICAL_RAW.len()).context("seeded raw image exceeds 1-byte FCS")?;
+    let len =
+        u8::try_from(DEMO_LOGICAL_RAW.len()).context("seeded raw image exceeds 1-byte FCS")?;
     let block_header = (u32::from(len) << 3) | 1;
     let mut frame = Vec::with_capacity(9 + DEMO_LOGICAL_RAW.len());
     // RFC 8878 magic number (0xFD2FB528 LE), Single_Segment_Flag=1 with 1-byte FCS.

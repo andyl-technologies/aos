@@ -251,8 +251,13 @@ in rec {
   hub-and-web-tests = pkgs.mkAosBazelCheck {
     pname = "aos-bazel-hub-and-web-tests";
     workspace = hubAndWebWorkspace;
+    bazelFlags = [
+      "-c"
+      "opt"
+      "--@rules_rust//rust/settings:extra_rustc_flag=-Cdebug-assertions=on"
+    ];
     targets = [
-      "//crates/hub/aos-hub-console:aos_hub_console_test"
+      "//crates/hub/aos-hub-upload:aos_hub_upload_test"
       "//crates/hub/aos-hub-db:aos_hub_db_test"
       "//crates/hub/aos-hub-model:aos_hub_model_test"
       "//crates/hub/aos-hub-model:formal_conformance_vectors"
@@ -287,10 +292,23 @@ in rec {
   hub-and-web-wasm = pkgs.mkAosBazelBuild {
     pname = "aos-bazel-hub-and-web-wasm";
     workspace = hubAndWebWorkspace;
-    bazelFlags = ["--platforms=//tools/bazel/toolchains:wasm32"];
+    bazelFlags = [
+      "-c"
+      "opt"
+      "--platforms=//tools/bazel/toolchains:wasm32"
+      "--@rules_rust//rust/settings:lto=fat"
+      "--@rules_rust//rust/settings:codegen_units=1"
+      "--@rules_rust//rust/settings:extra_rustc_flag=-Copt-level=z"
+      "--@rules_rust//rust/settings:extra_rustc_flag=-Cpanic=abort"
+      "--@rules_rust//rust/settings:extra_rustc_flag=-Cstrip=symbols"
+    ];
     targets = [
-      "//crates/hub/aos-hub-console:aos_hub_console_wasm"
+      "//crates/hub/aos-hub-upload:aos_hub_upload_wasm"
+      "//crates/hub/aos-hub-upload:wasm_size_budget"
+      "//crates/hub/aos-hub-worker:aos_hub_worker_wasm_hybrid"
+      "//crates/hub/aos-hub-worker:wasm_hybrid_size_budget"
       "//crates/hub/aos-hub-worker:aos_hub_worker_wasm"
+      "//crates/hub/aos-hub-worker:wasm_size_budget"
       "//crates/registry/aos-registry-web:aos_registry_web_wasm"
     ];
   };

@@ -5,13 +5,13 @@
 //! Independent current SQL, installed purpose and provider evidence is still
 //! required. No raw account, token, key or request body is logged.
 
-use anyhow::{ensure, Result};
+use anyhow::{Result, ensure};
 use aos_oci_types::Sha256Digest;
 use serde::Serialize;
 
 use crate::oci::OciRequest;
-use aos_hub_db::hybrid_ingress::HybridOciFinalAdmission;
 use aos_hub_db::hybrid_ingress::HYBRID_OCI_FINAL_AUTHORIZATION_PHASE;
+use aos_hub_db::hybrid_ingress::HybridOciFinalAdmission;
 
 #[cfg(test)]
 mod tests;
@@ -123,8 +123,8 @@ pub fn decode_hybrid_oci_upload_control_observation(
 }
 
 use aos_hub_db::storage_authority::canonical_digest;
-use aos_hub_db::storage_authority::external_object::oci::admission::ExternalOciStagePermit;
 use aos_hub_db::storage_authority::external_object::oci::OciActorOriginal;
+use aos_hub_db::storage_authority::external_object::oci::admission::ExternalOciStagePermit;
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -166,7 +166,8 @@ pub(super) fn external_admission(
         Ok(serde_json::to_string(&observation)?)
     })();
     if let Ok(encoded) = encoded
-        && encoded.len() <= 4096 {
-            tracing::info!("external_oci_admission_actor_checked {encoded}");
-        }
+        && encoded.len() <= 4096
+    {
+        tracing::info!("external_oci_admission_actor_checked {encoded}");
+    }
 }

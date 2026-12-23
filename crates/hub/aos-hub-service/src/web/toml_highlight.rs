@@ -168,11 +168,15 @@ mod tests {
             highlight_toml_line("[registry]"),
             "<span class=\"t-h\">[registry]</span>"
         );
-        assert!(highlight_toml_line("name = \"acme\"")
-            .contains("<span class=\"t-s\">&quot;acme&quot;</span>"));
+        assert!(
+            highlight_toml_line("name = \"acme\"")
+                .contains("<span class=\"t-s\">&quot;acme&quot;</span>")
+        );
         assert!(highlight_toml_line("priority = 40").contains("<span class=\"t-n\">40</span>"));
-        assert!(highlight_toml_line("content_addressed = true")
-            .contains("<span class=\"t-b\">true</span>"));
+        assert!(
+            highlight_toml_line("content_addressed = true")
+                .contains("<span class=\"t-b\">true</span>")
+        );
     }
 
     #[test]

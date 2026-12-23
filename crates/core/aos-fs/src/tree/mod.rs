@@ -63,7 +63,10 @@ pub(super) fn open_dir_nofollow(
                 kind: "symlink or non-directory",
             })
         }
-        Err(error) => Err(io_err("opening directory without following symlinks", error)),
+        Err(error) => Err(io_err(
+            "opening directory without following symlinks",
+            error,
+        )),
     }
 }
 

@@ -5,7 +5,7 @@
 
 use std::collections::BTreeMap;
 
-use anyhow::{ensure, Context, Result};
+use anyhow::{Context, Result, ensure};
 use aos_module_docs::runtime::RuntimeDocument;
 use aos_registry_format::manifest::{NativeArtifactMeta, PackageToml};
 use sha2::{Digest, Sha256};
@@ -356,15 +356,11 @@ mod tests {
         assert_eq!(document.reference().unwrap().packages[0].version, "1");
         let mut changed_references = artifact.clone();
         changed_references.references = vec!["3".repeat(32)];
-        assert!(fetch_native_documentation(
-            &fetch,
-            "sample",
-            "1",
-            "x86_64-linux",
-            &changed_references,
-        )
-        .await
-        .is_err());
+        assert!(
+            fetch_native_documentation(&fetch, "sample", "1", "x86_64-linux", &changed_references,)
+                .await
+                .is_err()
+        );
         assert!(
             fetch_native_documentation(&fetch, "sample", "2", "x86_64-linux", &artifact)
                 .await

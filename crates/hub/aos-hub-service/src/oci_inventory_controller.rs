@@ -17,24 +17,24 @@ use futures_util::Future;
 use serde::{Deserialize, Serialize};
 use sha2::Digest as _;
 
-use crate::fetch::SurfaceFetch;
-use crate::fetch::SurfaceListingBudget;
-use crate::fetch::SurfaceProvider;
 use crate::fetch::MAX_SURFACE_LIST_CURSOR_BYTES;
 use crate::fetch::MAX_SURFACE_LIST_OBJECTS;
 use crate::fetch::MAX_SURFACE_LIST_PATH_BYTES;
+use crate::fetch::SurfaceFetch;
+use crate::fetch::SurfaceListingBudget;
+use crate::fetch::SurfaceProvider;
 use crate::fetch::WORKER_MAX_SURFACE_LIST_OBJECTS;
 use crate::fetch::WORKER_MAX_SURFACE_LIST_PATH_BYTES;
 use aos_hub_db::db::AppendOciProviderInventoryPage;
 use aos_hub_db::db::BeginOciProviderInventory;
 use aos_hub_db::db::CompleteOciProviderInventory;
 use aos_hub_db::db::Database;
-use aos_hub_db::db::OciProviderInventoryEntryInput;
-use aos_hub_db::db::OciProviderInventoryGenerationRecord;
-use aos_hub_db::db::ReusableOciInventoryEntry;
 use aos_hub_db::db::OCI_GC_INVENTORY_BATCH_SIZE;
 use aos_hub_db::db::OCI_GC_MAX_INVENTORY_KEY_BYTES;
 use aos_hub_db::db::OCI_GC_MAX_INVENTORY_OBJECTS;
+use aos_hub_db::db::OciProviderInventoryEntryInput;
+use aos_hub_db::db::OciProviderInventoryGenerationRecord;
+use aos_hub_db::db::ReusableOciInventoryEntry;
 use aos_hub_model::keymap::OCI_BLOB_KEY_PREFIX;
 use aos_hub_model::storage::WORKER_MAX_SURFACE_LIST_CURSOR_BYTES;
 
@@ -982,11 +982,12 @@ impl OciProviderInventoryController {
                             require_provider_version,
                             reusable_entries.get(path),
                             dispatch,
-                        )? {
-                            dispatch.record_object()?;
-                            page_entries.push(reused);
-                            continue;
-                        }
+                        )?
+                    {
+                        dispatch.record_object()?;
+                        page_entries.push(reused);
+                        continue;
+                    }
 
                     let Some(head) =
                         before_dispatch_deadline(dispatch, fetch.inventory_head(path)).await?
@@ -1480,21 +1481,22 @@ impl InventoryContinuation {
         if let Some(progress) = &generation.object_progress {
             progress.validate_for(generation)?;
             if let Some(hint) = &self.object
-                && hint.checkpoint_ordinal == generation.checkpoint_ordinal {
-                    hint.validate_for(generation, generation.provider_cursor.as_deref())?;
+                && hint.checkpoint_ordinal == generation.checkpoint_ordinal
+            {
+                hint.validate_for(generation, generation.provider_cursor.as_deref())?;
+                anyhow::ensure!(
+                    hint.next_offset <= progress.object.next_offset,
+                    "OCI inventory queue hint is ahead of durable progress"
+                );
+                if hint.next_offset == progress.object.next_offset {
+                    let mut expected = progress.object.clone();
+                    expected.guarded_source = None;
                     anyhow::ensure!(
-                        hint.next_offset <= progress.object.next_offset,
-                        "OCI inventory queue hint is ahead of durable progress"
+                        *hint == expected,
+                        "OCI inventory queue hint differs from durable progress"
                     );
-                    if hint.next_offset == progress.object.next_offset {
-                        let mut expected = progress.object.clone();
-                        expected.guarded_source = None;
-                        anyhow::ensure!(
-                            *hint == expected,
-                            "OCI inventory queue hint differs from durable progress"
-                        );
-                    }
                 }
+            }
             return Ok(Some(progress.object.clone()));
         }
         let Some(object) = &self.object else {
@@ -2723,10 +2725,12 @@ mod tests {
         let tampered = serde_json::to_string(&decoded).unwrap();
         let ranges_before = provider.fetch.requested_ranges.lock().unwrap().clone();
 
-        assert!(controller
-            .run_due_bounded("worker", "ignored", now + 1, 1, Some(&tampered), budget,)
-            .await
-            .is_err());
+        assert!(
+            controller
+                .run_due_bounded("worker", "ignored", now + 1, 1, Some(&tampered), budget,)
+                .await
+                .is_err()
+        );
         assert_eq!(
             *provider.fetch.requested_ranges.lock().unwrap(),
             ranges_before
@@ -2757,17 +2761,19 @@ mod tests {
         let generation_id = decoded.generation_id.clone();
         let tampered = serde_json::to_string(&decoded).unwrap();
 
-        assert!(controller
-            .run_due_bounded(
-                "worker",
-                "ignored",
-                now + 1,
-                1,
-                Some(&tampered),
-                test_dispatch_budget(1, 1, 1024, Duration::from_secs(5)),
-            )
-            .await
-            .is_err());
+        assert!(
+            controller
+                .run_due_bounded(
+                    "worker",
+                    "ignored",
+                    now + 1,
+                    1,
+                    Some(&tampered),
+                    test_dispatch_budget(1, 1, 1024, Duration::from_secs(5)),
+                )
+                .await
+                .is_err()
+        );
         let current = db
             .oci_provider_inventory_generation(&generation_id)
             .await
@@ -2775,11 +2781,12 @@ mod tests {
             .unwrap();
         assert_eq!(current.state, "collecting");
         assert_eq!(current.object_progress.unwrap().object.next_offset, 8);
-        assert!(db
-            .active_oci_provider_inventory(placement.id)
-            .await
-            .unwrap()
-            .is_some());
+        assert!(
+            db.active_oci_provider_inventory(placement.id)
+                .await
+                .unwrap()
+                .is_some()
+        );
     }
 
     #[tokio::test]
@@ -2820,11 +2827,12 @@ mod tests {
             *provider.fetch.requested_ranges.lock().unwrap(),
             vec![(0, 7)]
         );
-        assert!(db
-            .active_oci_provider_inventory(placement.id)
-            .await
-            .unwrap()
-            .is_none());
+        assert!(
+            db.active_oci_provider_inventory(placement.id)
+                .await
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[tokio::test]
@@ -2863,11 +2871,12 @@ mod tests {
             *provider.fetch.requested_ranges.lock().unwrap(),
             vec![(0, 7)]
         );
-        assert!(db
-            .active_oci_provider_inventory(placement.id)
-            .await
-            .unwrap()
-            .is_none());
+        assert!(
+            db.active_oci_provider_inventory(placement.id)
+                .await
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[tokio::test]
@@ -3077,8 +3086,8 @@ mod tests {
         db.claim_oci_provider_inventory(&generation.id, "worker", &resume_token, now + 2, 1)
             .await
             .unwrap();
-        assert!(db
-            .append_oci_provider_inventory_page(&AppendOciProviderInventoryPage {
+        assert!(
+            db.append_oci_provider_inventory_page(&AppendOciProviderInventoryPage {
                 generation_id: generation.id.clone(),
                 collector_id: "crashed".into(),
                 collector_claim_token: "old-token".into(),
@@ -3091,7 +3100,8 @@ mod tests {
                 lease_seconds: 1,
             })
             .await
-            .is_err());
+            .is_err()
+        );
         provider.fetch.requested_cursors.lock().unwrap().clear();
 
         let controller = OciProviderInventoryController::new(db.clone(), provider.clone());
@@ -3113,11 +3123,12 @@ mod tests {
                 .state,
             "complete"
         );
-        assert!(db
-            .active_oci_provider_inventory(placement.id)
-            .await
-            .unwrap()
-            .is_none());
+        assert!(
+            db.active_oci_provider_inventory(placement.id)
+                .await
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[tokio::test]
@@ -3272,11 +3283,12 @@ mod tests {
             "failed"
         );
         assert!(provider.fetch.requested_cursors.lock().unwrap().is_empty());
-        assert!(db
-            .active_oci_provider_inventory(placement.id)
-            .await
-            .unwrap()
-            .is_none());
+        assert!(
+            db.active_oci_provider_inventory(placement.id)
+                .await
+                .unwrap()
+                .is_none()
+        );
 
         let fresh = controller
             .run_due("worker", "fresh", now + 5, 1)

@@ -1,12 +1,12 @@
 //! Closed version-and-condition signing for bounded external copy source ranges.
 
-use anyhow::{ensure, Result};
+use anyhow::{Result, ensure};
 
 use aos_hub_db::direct_upload::DirectRequiredHeader;
 use aos_hub_db::direct_upload::MAX_DIRECT_PART_BYTES;
 use aos_hub_db::storage_authority::external_object::copy::CopySourceObject;
 
-use super::{presign_url_with_headers, DirectSignedProviderRequest, PresignParams};
+use super::{DirectSignedProviderRequest, PresignParams, presign_url_with_headers};
 
 /// Signs one exact immutable version, strong condition and bounded source range.
 ///
@@ -91,9 +91,11 @@ mod tests {
         let source = source();
         let signed = presign_versioned_conditional_range(&parameters, &source, 2, 5, 30).unwrap();
         assert!(signed.url.contains("versionId=version%2Fone%2B"));
-        assert!(signed
-            .url
-            .contains("X-Amz-SignedHeaders=host%3Bif-match%3Brange"));
+        assert!(
+            signed
+                .url
+                .contains("X-Amz-SignedHeaders=host%3Bif-match%3Brange")
+        );
         assert_eq!(signed.required_headers[0].value, source.etag);
         assert_eq!(signed.required_headers[1].value, "bytes=2-6");
         let signature = |request: DirectSignedProviderRequest| {

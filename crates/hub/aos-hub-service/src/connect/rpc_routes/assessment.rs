@@ -6,7 +6,7 @@ use axum::body::Bytes;
 
 use crate::service::RpcService;
 
-use super::super::transport::{rpc_dispatch, rpc_known, RpcFuture};
+use super::super::transport::{RpcFuture, rpc_dispatch, rpc_known};
 
 macro_rules! routes {
     ($macro:ident $(, $arg:expr)*) => {

@@ -20,7 +20,7 @@
 
 use std::sync::Mutex;
 
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
@@ -250,9 +250,9 @@ impl JobEnvelope {
             && (continuation.sequence == 0
                 || continuation.cursor.is_empty()
                 || continuation.cursor.len() > 2_048)
-            {
-                bail!("job continuation is invalid");
-            }
+        {
+            bail!("job continuation is invalid");
+        }
         Ok(())
     }
 
@@ -376,7 +376,7 @@ impl Queue for InMemoryQueue {
 #[cfg(test)]
 mod tests {
     use super::{
-        redacted_job_failure, redacted_operation_failure, InMemoryQueue, Job, JobEnvelope, Queue,
+        InMemoryQueue, Job, JobEnvelope, Queue, redacted_job_failure, redacted_operation_failure,
     };
 
     #[test]

@@ -30,6 +30,7 @@ rsa = { workspace = true }
 # toolchain.
 jwt-rustcrypto = "0.2"
 async-trait = { workspace = true }
+maud = { workspace = true }
 ed25519-dalek = { workspace = true }
 # Decompresses the pre-gzipped embedded console WASM for clients that do not
 # advertise `Accept-Encoding: gzip` (pure-Rust backend, no native zlib dep).
@@ -109,8 +110,12 @@ test-fixtures = ["full-service", "aos-hub-db/test-fixtures"]
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 tokio = { workspace = true }
 
-[dev-dependencies]
+# Drives the maintainer client in one contract test. It supervises processes
+# with pidfds, so it builds only on Linux.
+[target.'cfg(target_os = "linux")'.dev-dependencies]
 aos-registry-authoring = { workspace = true }
+
+[dev-dependencies]
 aos-hub-model = { workspace = true, features = ["test-fixtures"] }
 aos-hub-db = { workspace = true, features = ["test-fixtures"] }
 # Native tests use Tokio, including controlled time for provider deadlines.

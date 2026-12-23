@@ -1,6 +1,6 @@
 //! Field-level review effects for operational registry policy changes.
 
-use super::{pb, RegistryRecord};
+use super::{RegistryRecord, pb};
 
 /// Describes normalized policy updates, including each added or removed anchor.
 pub(super) fn effects(

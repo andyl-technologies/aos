@@ -6,7 +6,7 @@ use axum::body::Bytes;
 
 use crate::service::RpcService;
 
-use super::super::transport::{rpc_dispatch, rpc_known, RpcFuture};
+use super::super::transport::{RpcFuture, rpc_dispatch, rpc_known};
 
 macro_rules! routes {
     ($macro:ident $(, $arg:expr)*) => {
@@ -160,16 +160,18 @@ pub(super) fn dispatch(
 }
 
 /// Mounts streaming publication upload PUT routes onto `r`.
-pub(super) fn mount_uploads(mut r: axum::Router<super::super::transport::SharedState>) -> axum::Router<super::super::transport::SharedState> {
-    use axum::extract::{Path, Request, State};
-    use axum::http::{HeaderMap, StatusCode};
-    use axum::response::IntoResponse as _;
-    use axum::routing::put;
-    use axum::Json;
+pub(super) fn mount_uploads(
+    mut r: axum::Router<super::super::transport::SharedState>,
+) -> axum::Router<super::super::transport::SharedState> {
     use super::super::CONNECT_REQUEST_BODY_LIMIT_BYTES;
     use super::super::transport::{
         SharedState, auth_header, error_response, from_state, send_bridge,
     };
+    use axum::Json;
+    use axum::extract::{Path, Request, State};
+    use axum::http::{HeaderMap, StatusCode};
+    use axum::response::IntoResponse as _;
+    use axum::routing::put;
 
     r = r.route(
         "/aos.hub.v1.PublishService/UploadObject/{publication_id}/{object_id}",

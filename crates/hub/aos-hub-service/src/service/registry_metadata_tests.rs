@@ -11,7 +11,7 @@ use aos_hub_db::db::SurfacePlacementRecord;
 use aos_hub_model::domain::Permission;
 use aos_hub_model::domain::Principal;
 use aos_hub_model::domain::Scope;
-use aos_registry_format::object::{encode_loose, encode_tree, hash_object, ObjectKind, TreeEntry};
+use aos_registry_format::object::{ObjectKind, TreeEntry, encode_loose, encode_tree, hash_object};
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
@@ -98,12 +98,14 @@ fn invalid_metadata_is_rejected_before_a_plan_is_created() {
     ] {
         assert!(edit_metadata(ORIGINAL, &pb::RegistryMetadata::default(), &mask).is_err());
     }
-    assert!(edit_metadata(
-        ORIGINAL,
-        &metadata_from_toml(ORIGINAL).unwrap(),
-        &["name".into()]
-    )
-    .is_err());
+    assert!(
+        edit_metadata(
+            ORIGINAL,
+            &metadata_from_toml(ORIGINAL).unwrap(),
+            &["name".into()]
+        )
+        .is_err()
+    );
 }
 
 #[test]
@@ -426,11 +428,13 @@ async fn metadata_apply_checks_confirmation_and_current_permission_before_writin
             .await,
         Err(RpcError::PermissionDenied(_))
     ));
-    assert!(storage
-        .fetch(&format!("refs/hub/changes/{}", plan.plan_id))
-        .await
-        .unwrap()
-        .is_none());
+    assert!(
+        storage
+            .fetch(&format!("refs/hub/changes/{}", plan.plan_id))
+            .await
+            .unwrap()
+            .is_none()
+    );
 
     service
         .update_registry_metadata(Some(&auth), apply.clone())

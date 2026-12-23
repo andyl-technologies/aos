@@ -90,7 +90,7 @@ contract. Examples:
 - `aos-native-release-and-test` for the `aos`, `apm`, and `apr` package and
   its test derivations;
 - `aos-hub-native-postgres-release`, `aos-hub-worker-wasm-release`, and
-  `aos-hub-console-wasm-release` for Hub;
+  `aos-hub-upload-wasm-release` for Hub;
 - one static family per native provider, such as
   `aos-nix-store-provider-static-release-and-test`.
 
