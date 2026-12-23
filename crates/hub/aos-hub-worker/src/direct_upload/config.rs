@@ -7,7 +7,6 @@
 
 use anyhow::{ensure, Result};
 use aos_hub_db::direct_upload::*;
-use sha2::{Digest as _, Sha256};
 use worker::Env;
 
 const DEFAULT_CLOCK_UNCERTAINTY_SECONDS: u64 = 2;
@@ -100,17 +99,13 @@ impl QualifiedConfig {
             maximum_parallel_provider_requests as u32,
         )?;
 
-        let qualification_digest = hex::encode(Sha256::digest(
-            format!(
-                "aos.direct-runtime.v1:{}:{}:{}:{}:{}",
-                maximum_object_bytes,
-                maximum_verification_seconds,
-                settlement_reserve_seconds,
-                maximum_parallel_objects,
-                maximum_parallel_provider_requests,
-            )
-            .as_bytes(),
-        ));
+        let qualification_digest = direct_runtime_qualification_digest(
+            maximum_object_bytes,
+            maximum_verification_seconds,
+            settlement_reserve_seconds,
+            maximum_parallel_objects,
+            maximum_parallel_provider_requests,
+        );
         let runtime = DirectRuntimeQualification {
             version: 1,
             qualification_digest,

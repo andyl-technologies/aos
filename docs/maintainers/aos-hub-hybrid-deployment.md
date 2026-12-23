@@ -54,12 +54,29 @@ installs its retained metadata before advertising release refs. The CLI gives
 this operation a ten-minute deadline; ordinary API calls retain their shorter
 request deadline.
 
-Signed direct uploads are the default. For a storage binding without a
-presigning endpoint, explicitly set `HUB_HYBRID_UPLOAD_MODE=worker_proxy` on
-Native, or `aos.registry-hub.hybrid.uploadMode = "worker_proxy"` in the Nix
-module. Clients then send upload bytes to the Worker; only bounded controls
-reach Native. A failed direct upload never switches modes automatically.
-Keep `direct` for deployments with signed upload URLs.
+Signed direct uploads are the default (`HUB_HYBRID_UPLOAD_MODE=direct`).
+Hybrid Native startup fails fast in `direct` mode unless the direct-upload
+runtime is configured with:
+
+- `HUB_DIRECT_UPLOAD_PROFILE_FILE` (`--direct-upload-profile-file`, or
+  `aos.registry-hub.credentials.directUploadProfile` in the Nix module):
+  secret-free `HybridDirectUploadDeployConfig` JSON matching the Worker's
+  managed R2 profile, and
+- `HUB_DIRECT_UPLOAD_GUARD_KEY_FILE` (`--direct-upload-guard-key-file`, or
+  `aos.registry-hub.credentials.directUploadGuardKey`): owner-private HMAC key
+  shared with the Worker's `HUB_DIRECT_UPLOAD_GUARD_KEY` secret and distinct
+  from `HUB_STORAGE_WORK_KEY_FILE`.
+
+See [configure hybrid direct uploads](../users/aos-hub/direct-upload.md) for
+the full profile JSON schema and Worker queue/secret setup. Native never
+receives the Worker's R2 S3 key pair or `HUB_DIRECT_UPLOAD_JOURNAL_KEY`.
+
+For a storage binding without a presigning endpoint, explicitly set
+`HUB_HYBRID_UPLOAD_MODE=worker_proxy` on Native, or
+`aos.registry-hub.hybrid.uploadMode = "worker_proxy"` in the Nix module.
+Clients then send upload bytes to the Worker; only bounded controls reach
+Native. A failed direct upload never switches modes automatically. Keep
+`direct` for deployments with signed upload URLs.
 
 Configure `aos.registry-hub` on the Native host with `hybrid.enable = true`,
 `externalUrl` set to the public Worker origin, `hybrid.originUrl` set to the
@@ -137,12 +154,15 @@ new instance has no custom domains.
 Mount credentials as read-only regular files with private permissions, owned
 by root or the workload user, beneath a directory that is not writable by
 other users. Set `HUB_JWT_SECRET_FILE` and `AOS_HUB_SECRET_KEY_FILE` to stable
-external keys, along with the two paired HMAC key-file variables. The temporary
-root is disposable in hybrid because PostgreSQL and the Worker own state; the
-sealing key must not live there. Run `init` as a separate operator operation
-against the same PostgreSQL URL before admitting requests. Native-only
-containers explicitly set `HUB_TOPOLOGY=native` and mount a persistent
-owner-private `HUB_ROOT` for SQLite and local object storage.
+external keys, along with the paired HMAC key-file variables
+(`HUB_HYBRID_INGRESS_KEY_FILE`, `HUB_STORAGE_WORK_KEY_FILE`, and for the
+default `HUB_HYBRID_UPLOAD_MODE=direct`, `HUB_DIRECT_UPLOAD_GUARD_KEY_FILE`
+paired with `HUB_DIRECT_UPLOAD_PROFILE_FILE`). The temporary root is disposable
+in hybrid because PostgreSQL and the Worker own state; the sealing key must not
+live there. Run `init` as a separate operator operation against the same
+PostgreSQL URL before admitting requests. Native-only containers explicitly set
+`HUB_TOPOLOGY=native` and mount a persistent owner-private `HUB_ROOT` for
+SQLite and local object storage.
 
 The GCP application registration must bind the service artifact, listener,
 private credential files, and Cloud SQL connection. These platform resources

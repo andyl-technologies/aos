@@ -12,6 +12,9 @@ use axum::{Router, body::Bytes, http::HeaderMap, routing::post};
 use super::*;
 use sha2::Digest as _;
 
+#[path = "declarative_tests.rs"]
+mod declarative_tests;
+
 #[path = "empty_tests.rs"]
 mod empty_tests;
 
@@ -253,11 +256,12 @@ async fn sixty_four_real_admissions_share_one_signed_discovery_and_new_invocatio
     let authority = NativeDirectUploadAuthority {
         db: db.clone(),
         rpc: rpc(db.clone(), http.clone()).await,
-        origin: origin.clone(),
+        worker_origin: origin.clone(),
+        executor_origin: origin.clone(),
         deployment: "deployment-1".into(),
         storage_key,
         guard_key,
-        acceptances: Arc::new(acceptances),
+        trust: NativeDirectUploadTrust::SignedAcceptances(Arc::new(acceptances)),
         http,
         clock_uncertainty_seconds: 1,
         discovery: Arc::new(tokio::sync::OnceCell::new()),
@@ -326,7 +330,7 @@ async fn sixty_four_real_admissions_share_one_signed_discovery_and_new_invocatio
         current_time().unwrap(),
     );
     let mut expired_authority = authority;
-    expired_authority.acceptances = Arc::new(expired);
+    expired_authority.trust = NativeDirectUploadTrust::SignedAcceptances(Arc::new(expired));
     assert!(
         expired_authority
             .current_profiles(&context(&origin, 3), current_time().unwrap() as i64)

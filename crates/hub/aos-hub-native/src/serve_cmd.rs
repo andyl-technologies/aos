@@ -47,6 +47,7 @@ pub(crate) async fn run_serve(
         storage_work_key_file,
         storage_work_previous_key_file,
         secret_key_file,
+        direct_upload_profile_file,
         direct_upload_acceptance_file,
         direct_upload_review_keys_file,
         direct_upload_guard_key_file,
@@ -167,25 +168,20 @@ pub(crate) async fn run_serve(
             )?;
         let raw_storage_key = aos_hub_native::auth::seal::read_secret_file(&storage_key_file)?;
         let storage_key = serve_helpers::trim_utf8_secret(&raw_storage_key).to_vec();
-        match (
-            direct_upload_acceptance_file,
-            direct_upload_review_keys_file,
-            direct_upload_guard_key_file,
-        ) {
-            (Some(acceptance_file), Some(review_keys_file), Some(guard_key_file)) => {
-                let acceptances = aos_hub_native::direct_upload::authority::NativeDirectUploadAcceptances::from_files_for_positive_recovery(
-                    &acceptance_file, &review_keys_file,
-                )?;
-                let guard_key = aos_hub_native::auth::seal::read_secret_file(&guard_key_file)?;
-                direct_runtime = Some(Arc::new(aos_hub_native::direct_upload::authority::NativeDirectUploadRuntime::new_for_positive_recovery(
-                    &worker_url, &deployment_id, &storage_key, &guard_key, acceptances,
-                )?));
-            }
-            (None, None, None) => {}
-            _ => anyhow::bail!(
-                "direct acceptance, review keys and independent guard key files must be configured together"
-            ),
-        }
+        let configured_external_url = external_url
+            .as_deref()
+            .context("hybrid serving requires an HTTPS external URL")?;
+        direct_runtime = build_hybrid_direct_upload_runtime(
+            hybrid_upload_mode,
+            &worker_url,
+            configured_external_url,
+            &deployment_id,
+            &storage_key,
+            direct_upload_profile_file.as_deref(),
+            direct_upload_acceptance_file.as_deref(),
+            direct_upload_review_keys_file.as_deref(),
+            direct_upload_guard_key_file.as_deref(),
+        )?;
         let work = aos_hub_native::storage_work::RemoteStorageWorkClient::new(
             &worker_url,
             deployment_id.clone(),
@@ -207,10 +203,11 @@ pub(crate) async fn run_serve(
         Some((deployment_id, Arc::new(ingress_key), work))
     } else {
         anyhow::ensure!(
-            direct_upload_acceptance_file.is_none()
+            direct_upload_profile_file.is_none()
+                && direct_upload_acceptance_file.is_none()
                 && direct_upload_review_keys_file.is_none()
                 && direct_upload_guard_key_file.is_none(),
-            "direct runtime qualification requires hybrid topology"
+            "direct upload profile and guard configuration require hybrid topology"
         );
         None
     };
@@ -1241,6 +1238,98 @@ pub(crate) async fn run_serve(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_hybrid_direct_upload_runtime(
+    hybrid_upload_mode: aos_hub_db::hybrid_upload::HybridUploadMode,
+    worker_url: &str,
+    external_url: &str,
+    deployment_id: &str,
+    storage_key: &[u8],
+    profile_file: Option<&Path>,
+    acceptance_file: Option<&Path>,
+    review_keys_file: Option<&Path>,
+    guard_key_file: Option<&Path>,
+) -> Result<DirectRuntime> {
+    if profile_file.is_some() && (acceptance_file.is_some() || review_keys_file.is_some()) {
+        anyhow::bail!(
+            "configure either HUB_DIRECT_UPLOAD_PROFILE_FILE or HUB_DIRECT_UPLOAD_ACCEPTANCE_FILE with HUB_DIRECT_UPLOAD_REVIEW_KEYS_FILE, not both"
+        );
+    }
+
+    match (
+        profile_file,
+        acceptance_file,
+        review_keys_file,
+        guard_key_file,
+    ) {
+        (Some(profile_file), None, None, Some(guard_key_file)) => {
+            let profile =
+                aos_hub_native::cloudflare::HybridDirectUploadDeployConfig::from_file(profile_file)?;
+            let raw_guard_key = aos_hub_native::auth::seal::read_secret_file(guard_key_file)
+                .with_context(|| {
+                    format!(
+                        "reading direct upload guard key at {}",
+                        guard_key_file.display()
+                    )
+                })?;
+            let guard_key = serve_helpers::trim_utf8_secret(&raw_guard_key);
+            Ok(Some(Arc::new(
+                aos_hub_native::direct_upload::authority::NativeDirectUploadRuntime::from_managed_profile(
+                    worker_url,
+                    external_url,
+                    deployment_id,
+                    storage_key,
+                    guard_key,
+                    profile,
+                )?,
+            )))
+        }
+        (None, Some(acceptance_file), Some(review_keys_file), Some(guard_key_file)) => {
+            let acceptances =
+                aos_hub_native::direct_upload::authority::NativeDirectUploadAcceptances::from_files_for_positive_recovery(
+                    acceptance_file,
+                    review_keys_file,
+                )?;
+            let raw_guard_key = aos_hub_native::auth::seal::read_secret_file(guard_key_file)
+                .with_context(|| {
+                    format!(
+                        "reading direct upload guard key at {}",
+                        guard_key_file.display()
+                    )
+                })?;
+            let guard_key = serve_helpers::trim_utf8_secret(&raw_guard_key);
+            Ok(Some(Arc::new(
+                aos_hub_native::direct_upload::authority::NativeDirectUploadRuntime::new_for_positive_recovery(
+                    worker_url,
+                    deployment_id,
+                    storage_key,
+                    guard_key,
+                    acceptances,
+                )?,
+            )))
+        }
+        (None, None, None, None) => {
+            anyhow::ensure!(
+                hybrid_upload_mode != aos_hub_db::hybrid_upload::HybridUploadMode::Direct,
+                "hybrid direct upload mode (HUB_HYBRID_UPLOAD_MODE=direct) requires \
+                 HUB_DIRECT_UPLOAD_PROFILE_FILE and HUB_DIRECT_UPLOAD_GUARD_KEY_FILE \
+                 (or HUB_DIRECT_UPLOAD_ACCEPTANCE_FILE, HUB_DIRECT_UPLOAD_REVIEW_KEYS_FILE, \
+                 and HUB_DIRECT_UPLOAD_GUARD_KEY_FILE); set HUB_HYBRID_UPLOAD_MODE=worker_proxy \
+                 to use Worker proxy uploads instead"
+            );
+            Ok(None)
+        }
+        (Some(_), None, None, None) => anyhow::bail!(
+            "HUB_DIRECT_UPLOAD_PROFILE_FILE and HUB_DIRECT_UPLOAD_GUARD_KEY_FILE must be configured together"
+        ),
+        _ => anyhow::bail!(
+            "direct upload requires either HUB_DIRECT_UPLOAD_PROFILE_FILE and \
+             HUB_DIRECT_UPLOAD_GUARD_KEY_FILE, or HUB_DIRECT_UPLOAD_ACCEPTANCE_FILE, \
+             HUB_DIRECT_UPLOAD_REVIEW_KEYS_FILE, and HUB_DIRECT_UPLOAD_GUARD_KEY_FILE together"
+        ),
+    }
+}
+
 fn validate_hybrid_origin_host(
     hybrid: bool,
     hybrid_origin_url: Option<&str>,
@@ -1986,6 +2075,216 @@ mod publish_lease_wiring_tests {
         assert!(
             validate_startup_mechanism_manifest(DeploymentTopologyMode::Hybrid, &optimization_only)
                 .is_ok()
+        );
+    }
+}
+
+#[cfg(test)]
+mod direct_upload_startup_tests {
+    use std::path::Path;
+
+    use aos_hub_db::hybrid_upload::HybridUploadMode;
+
+    use super::build_hybrid_direct_upload_runtime;
+
+    fn write_private_file(dir: &Path, name: &str, contents: &[u8]) -> std::path::PathBuf {
+        let path = dir.join(name);
+        std::fs::write(&path, contents).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        path
+    }
+
+    fn sample_profile(deployment_id: &str) -> String {
+        format!(
+            r#"{{
+  "deployment_id": "{deployment_id}",
+  "bucket_namespace": "r2-ns-1",
+  "account_id": "0123456789abcdef0123456789abcdef",
+  "bucket_name": "aos-hub-surfaces",
+  "credential_id": "cred-1",
+  "credential_generation": 1,
+  "secret_version_ref": "v1",
+  "checksum_algorithm": "sha256",
+  "private_policy_id": "deployment-r2-private-stage",
+  "clock_uncertainty_seconds": 2
+}}"#
+        )
+    }
+
+    #[test]
+    fn direct_mode_accepts_declarative_profile_and_trims_guard_key_newline() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = write_private_file(
+            dir.path(),
+            "profile.json",
+            sample_profile("deployment-1").as_bytes(),
+        );
+        let guard_key = write_private_file(
+            dir.path(),
+            "guard.key",
+            b"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n",
+        );
+
+        let runtime = build_hybrid_direct_upload_runtime(
+            HybridUploadMode::Direct,
+            "https://probe.hub.example.test",
+            "https://hub.example.test",
+            "deployment-1",
+            b"fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210",
+            Some(&profile),
+            None,
+            None,
+            Some(&guard_key),
+        )
+        .unwrap();
+        assert!(runtime.is_some());
+    }
+
+    #[test]
+    fn direct_mode_fails_fast_when_no_direct_upload_config_is_supplied() {
+        let err = match build_hybrid_direct_upload_runtime(
+            HybridUploadMode::Direct,
+            "https://probe.hub.example.test",
+            "https://hub.example.test",
+            "deployment-1",
+            b"fedcba9876543210fedcba9876543210",
+            None,
+            None,
+            None,
+            None,
+        ) {
+            Ok(_) => panic!("expected fail-fast error"),
+            Err(err) => err.to_string(),
+        };
+        assert!(err.contains("HUB_DIRECT_UPLOAD_PROFILE_FILE"), "{err}");
+        assert!(err.contains("HUB_HYBRID_UPLOAD_MODE=worker_proxy"), "{err}");
+    }
+
+    #[test]
+    fn worker_proxy_mode_allows_omitting_direct_upload_files() {
+        let runtime = build_hybrid_direct_upload_runtime(
+            HybridUploadMode::WorkerProxy,
+            "https://probe.hub.example.test",
+            "https://hub.example.test",
+            "deployment-1",
+            b"fedcba9876543210fedcba9876543210",
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(runtime.is_none());
+    }
+
+    #[test]
+    fn rejects_partial_conflicting_reused_key_or_mismatched_deployment_configs() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = write_private_file(
+            dir.path(),
+            "profile.json",
+            sample_profile("deployment-1").as_bytes(),
+        );
+        let wrong_deployment_profile = write_private_file(
+            dir.path(),
+            "wrong.json",
+            sample_profile("deployment-2").as_bytes(),
+        );
+        let storage_key = b"fedcba9876543210fedcba9876543210";
+        let guard_key = write_private_file(
+            dir.path(),
+            "guard.key",
+            b"0123456789abcdef0123456789abcdef",
+        );
+        let reused_guard_key = write_private_file(
+            dir.path(),
+            "reused.key",
+            b"fedcba9876543210fedcba9876543210\n",
+        );
+        let dummy = write_private_file(dir.path(), "dummy.json", b"{}");
+
+        // Profile without guard key.
+        assert!(
+            build_hybrid_direct_upload_runtime(
+                HybridUploadMode::Direct,
+                "https://probe.hub.example.test",
+                "https://hub.example.test",
+                "deployment-1",
+                storage_key,
+                Some(&profile),
+                None,
+                None,
+                None,
+            )
+            .is_err()
+        );
+
+        // Guard key alone.
+        assert!(
+            build_hybrid_direct_upload_runtime(
+                HybridUploadMode::Direct,
+                "https://probe.hub.example.test",
+                "https://hub.example.test",
+                "deployment-1",
+                storage_key,
+                None,
+                None,
+                None,
+                Some(&guard_key),
+            )
+            .is_err()
+        );
+
+        // Mixing declarative profile with acceptance file.
+        assert!(
+            build_hybrid_direct_upload_runtime(
+                HybridUploadMode::Direct,
+                "https://probe.hub.example.test",
+                "https://hub.example.test",
+                "deployment-1",
+                storage_key,
+                Some(&profile),
+                Some(&dummy),
+                Some(&dummy),
+                Some(&guard_key),
+            )
+            .is_err()
+        );
+
+        // Reused storage key as guard key (even with trailing newline).
+        assert!(
+            build_hybrid_direct_upload_runtime(
+                HybridUploadMode::Direct,
+                "https://probe.hub.example.test",
+                "https://hub.example.test",
+                "deployment-1",
+                storage_key,
+                Some(&profile),
+                None,
+                None,
+                Some(&reused_guard_key),
+            )
+            .is_err()
+        );
+
+        // Deployment ID mismatch in profile.
+        assert!(
+            build_hybrid_direct_upload_runtime(
+                HybridUploadMode::Direct,
+                "https://probe.hub.example.test",
+                "https://hub.example.test",
+                "deployment-1",
+                storage_key,
+                Some(&wrong_deployment_profile),
+                None,
+                None,
+                Some(&guard_key),
+            )
+            .is_err()
         );
     }
 }

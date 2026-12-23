@@ -674,6 +674,9 @@ pub(crate) struct ServeArgs {
     /// Owner-private file containing the at-rest AES-GCM sealing key or JSON keyring.
     #[arg(long, env = "AOS_HUB_SECRET_KEY_FILE")]
     pub(crate) secret_key_file: Option<PathBuf>,
+    /// Read secret-free managed R2 direct upload coordinates from JSON.
+    #[arg(long, env = "HUB_DIRECT_UPLOAD_PROFILE_FILE")]
+    pub(crate) direct_upload_profile_file: Option<PathBuf>,
     /// Read independently signed direct provider/runtime acceptance entries.
     #[arg(long, env = "HUB_DIRECT_UPLOAD_ACCEPTANCE_FILE")]
     pub(crate) direct_upload_acceptance_file: Option<PathBuf>,

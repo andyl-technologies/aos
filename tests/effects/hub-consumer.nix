@@ -109,6 +109,27 @@ let
       hybrid = hybridConfiguration.hybrid // {uploadMode = "worker_proxy";};
     });
   hybridProxyService = builtins.head (builtins.filter (node: node.input ? service && node.input.service == "aos-hub") (builtins.attrValues hybridProxy.config.aos.activation.graph.nodes));
+  hybridDeclarativeDirect = evaluate (hybridConfiguration
+    // {
+      credentials =
+        hybridConfiguration.credentials
+        // {
+          directUploadProfile = "hub-direct-profile";
+          directUploadGuardKey = "hub-direct-guard-key";
+        };
+    });
+  hybridDeclarativeDirectService = builtins.head (builtins.filter (node: node.input ? service && node.input.service == "aos-hub") (builtins.attrValues hybridDeclarativeDirect.config.aos.activation.graph.nodes));
+  hybridMixedDirect = evaluate (hybridConfiguration
+    // {
+      credentials =
+        hybridConfiguration.credentials
+        // {
+          directUploadProfile = "hub-direct-profile";
+          directUploadAcceptance = "hub-direct-acceptance";
+          directUploadReviewKeys = "hub-direct-review-keys";
+          directUploadGuardKey = "hub-direct-guard-key";
+        };
+    });
   hybridWithoutDatabase = evaluate {
     enable = true;
     hybrid.enable = true;
@@ -184,6 +205,12 @@ let
     hubHybridConfigurationPasses = assertionsPass hybrid;
     hubHybridDefaultsToSignedDirect = hybridService.input.environment.variables.HUB_HYBRID_UPLOAD_MODE == "direct";
     hubHybridExplicitWorkerProxy = assertionsPass hybridProxy && hybridProxyService.input.environment.variables.HUB_HYBRID_UPLOAD_MODE == "worker_proxy";
+    hubHybridDeclarativeDirectPasses =
+      assertionsPass hybridDeclarativeDirect
+      && builtins.length hybridDeclarativeDirectService.input.credentials.views == 9
+      && builtins.any (view: view.environment_variable == "HUB_DIRECT_UPLOAD_PROFILE_FILE") hybridDeclarativeDirectService.input.credentials.views
+      && builtins.any (view: view.environment_variable == "HUB_DIRECT_UPLOAD_GUARD_KEY_FILE") hybridDeclarativeDirectService.input.credentials.views;
+    hubHybridRejectsMixedDirectConfig = !(assertionsPass hybridMixedDirect);
     hubHybridUsesRemoteWork =
       builtins.elem "hybrid" (builtins.head hybridService.input.lifecycle.start).executable.arguments
       && hybridService.input.environment.variables.HUB_HYBRID_WORKER_URL == "https://storage.example.test"
