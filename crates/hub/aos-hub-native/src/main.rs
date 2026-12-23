@@ -338,6 +338,30 @@ mod production_vm_coverage {
         assert!(
             Cli::try_parse_from(["aos-hub", "serve", "--hybrid-upload-mode", "fallback"]).is_err()
         );
+
+        let Command::Serve(serve) = Cli::try_parse_from([
+            "aos-hub",
+            "serve",
+            "--topology",
+            "hybrid",
+            "--direct-upload-profile-file",
+            "/etc/aos-hub/direct-profile.json",
+            "--direct-upload-guard-key-file",
+            "/run/secrets/direct-guard.key",
+        ])
+        .unwrap()
+        .command
+        else {
+            panic!("expected serve command");
+        };
+        assert_eq!(
+            serve.direct_upload_profile_file.as_deref(),
+            Some(Path::new("/etc/aos-hub/direct-profile.json"))
+        );
+        assert_eq!(
+            serve.direct_upload_guard_key_file.as_deref(),
+            Some(Path::new("/run/secrets/direct-guard.key"))
+        );
     }
 
     #[test]

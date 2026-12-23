@@ -30,14 +30,17 @@ mod targets;
 mod transport;
 
 pub use acceptance::NativeDirectUploadAcceptances;
+use acceptance::{DeclarativeManagedR2Trust, NativeDirectUploadTrust};
 
-/// Configured Native runtime using independently accepted protected profiles.
+/// Configured Native runtime using either a declarative managed R2 profile or
+/// independently accepted protected profiles.
 pub struct NativeDirectUploadRuntime {
-    origin: String,
+    worker_origin: String,
+    executor_origin: String,
     deployment: String,
     storage_key: StorageWorkKey,
     guard_key: StorageWorkKey,
-    acceptances: Arc<NativeDirectUploadAcceptances>,
+    trust: NativeDirectUploadTrust,
     clock_uncertainty_seconds: u64,
 }
 
@@ -47,6 +50,49 @@ enum RuntimeFacts {
 }
 
 impl NativeDirectUploadRuntime {
+    /// Constructs a runtime from a declarative secret-free managed R2 profile.
+    ///
+    /// Native never holds the Worker's R2 S3 credentials; it validates every
+    /// secret-free coordinate, private-stage policy commitment, and runtime
+    /// ceiling against the Worker's signed capability reply on each invocation.
+    ///
+    /// `worker_origin` is the HTTPS endpoint Native calls for internal Worker
+    /// endpoints (`/_internal/storage/v1/*`, i.e. `HUB_HYBRID_WORKER_URL`).
+    /// `public_origin` is the canonical public HTTPS origin embedded in
+    /// `DirectRequestContext.executor_public_origin` (`HUB_EXTERNAL_URL` /
+    /// `HUB_DIRECT_UPLOAD_PUBLIC_ORIGIN`). They may be equal or distinct when
+    /// a dedicated probe hostname is used.
+    ///
+    /// # Errors
+    /// Returns an error for invalid origins, invalid or mismatched deployment
+    /// identity, malformed profile coordinates, or reused broker/guard keys.
+    pub fn from_managed_profile(
+        worker_origin: &str,
+        public_origin: &str,
+        deployment: &str,
+        storage_key: &[u8],
+        guard_key: &[u8],
+        profile: crate::cloudflare::HybridDirectUploadDeployConfig,
+    ) -> Result<Self> {
+        let canonical_worker = canonical_https_origin(worker_origin)?;
+        let canonical_public = canonical_https_origin(public_origin)?;
+        ensure!(
+            valid_direct_identity(deployment) && storage_key != guard_key,
+            "invalid direct Native runtime configuration"
+        );
+        let trust = DeclarativeManagedR2Trust::new(profile, deployment)?;
+        let uncertainty = trust.clock_uncertainty_seconds();
+        Ok(Self {
+            worker_origin: canonical_worker,
+            executor_origin: canonical_public,
+            deployment: deployment.to_owned(),
+            storage_key: StorageWorkKey::new(storage_key)?,
+            guard_key: StorageWorkKey::new(guard_key)?,
+            trust: NativeDirectUploadTrust::DeclarativeManagedR2(Arc::new(trust)),
+            clock_uncertainty_seconds: uncertainty,
+        })
+    }
+
     /// Constructs a runtime whose independent guard key differs from the broker key.
     ///
     /// # Errors
@@ -103,18 +149,9 @@ impl NativeDirectUploadRuntime {
         acceptances: NativeDirectUploadAcceptances,
         facts: RuntimeFacts,
     ) -> Result<Self> {
-        let url = url::Url::parse(origin)?;
-        let canonical = url.origin().ascii_serialization();
+        let canonical = canonical_https_origin(origin)?;
         ensure!(
-            url.scheme() == "https"
-                && url.host_str().is_some()
-                && url.path() == "/"
-                && url.username().is_empty()
-                && url.password().is_none()
-                && url.query().is_none()
-                && url.fragment().is_none()
-                && valid_direct_identity(deployment)
-                && storage_key != guard_key,
+            valid_direct_identity(deployment) && storage_key != guard_key,
             "invalid direct Native runtime configuration"
         );
         let profiles = match facts {
@@ -142,11 +179,12 @@ impl NativeDirectUploadRuntime {
             "direct accepted clock policies differ"
         );
         Ok(Self {
-            origin: canonical,
+            worker_origin: canonical.clone(),
+            executor_origin: canonical,
             deployment: deployment.to_owned(),
             storage_key: StorageWorkKey::new(storage_key)?,
             guard_key: StorageWorkKey::new(guard_key)?,
-            acceptances: Arc::new(acceptances),
+            trust: NativeDirectUploadTrust::SignedAcceptances(Arc::new(acceptances)),
             clock_uncertainty_seconds: uncertainty,
         })
     }
@@ -177,11 +215,12 @@ impl super::DirectUploadTransportFactory for NativeDirectUploadRuntime {
         let authority = NativeDirectUploadAuthority {
             db: Arc::clone(&db),
             rpc,
-            origin: self.origin.clone(),
+            worker_origin: self.worker_origin.clone(),
+            executor_origin: self.executor_origin.clone(),
             deployment: self.deployment.clone(),
             storage_key: self.storage_key.clone(),
             guard_key: self.guard_key.clone(),
-            acceptances: Arc::clone(&self.acceptances),
+            trust: self.trust.clone(),
             http,
             clock_uncertainty_seconds: self.clock_uncertainty_seconds,
             discovery: Arc::new(tokio::sync::OnceCell::new()),
@@ -192,7 +231,7 @@ impl super::DirectUploadTransportFactory for NativeDirectUploadRuntime {
             jwt_keys,
             self.storage_key.clone(),
             self.deployment.clone(),
-            self.origin.clone(),
+            self.executor_origin.clone(),
             self.clock_uncertainty_seconds,
         )?;
         // Inline pointer receipts are authenticated by the same independent
@@ -203,16 +242,9 @@ impl super::DirectUploadTransportFactory for NativeDirectUploadRuntime {
     }
 
     fn managed_upload_origin(&self) -> Option<String> {
-        let profiles = self
-            .acceptances
-            .retained_profiles(&self.deployment, &self.origin)
-            .ok()?;
-        profiles.iter().find_map(|profile| match profile {
-            DirectProtectedProfile::Managed { profile, .. } => {
-                Some(managed_storage_origin(&profile.account_id))
-            }
-            DirectProtectedProfile::External { .. } => None,
-        })
+        self.trust
+            .managed_account_id(&self.deployment, &self.executor_origin)
+            .map(|account_id| managed_storage_origin(&account_id))
     }
 }
 
@@ -220,11 +252,12 @@ impl super::DirectUploadTransportFactory for NativeDirectUploadRuntime {
 struct NativeDirectUploadAuthority {
     db: Arc<Database>,
     rpc: Arc<RpcService>,
-    origin: String,
+    worker_origin: String,
+    executor_origin: String,
     deployment: String,
     storage_key: StorageWorkKey,
     guard_key: StorageWorkKey,
-    acceptances: Arc<NativeDirectUploadAcceptances>,
+    trust: NativeDirectUploadTrust,
     http: reqwest::Client,
     discovery: Arc<tokio::sync::OnceCell<transport::VerifiedDiscovery>>,
     lookup_slots: Arc<tokio::sync::Semaphore>,
@@ -493,8 +526,8 @@ impl DirectUploadAuthority for NativeDirectUploadAuthority {
             stage.validate_against(&record.admission, &self.deployment)?;
             let recovering_positive = u64::try_from(now)? >= record.admission.expires_at.get()
                 || self
-                    .acceptances
-                    .profiles(&self.deployment, &self.origin, u64::try_from(now)?)
+                    .trust
+                    .ensure_active(&self.deployment, &self.executor_origin, u64::try_from(now)?)
                     .is_err();
             if recovering_positive {
                 self.lookup_stage(context, record, stage, now).await?;
@@ -625,9 +658,9 @@ impl DirectUploadAuthority for NativeDirectUploadAuthority {
                 request_nonce: context.request_nonce.clone(),
                 expires_at: WireInteger::new(
                     context.expires_at.get().min(witness.expires_at.get()).min(
-                        self.acceptances.valid_until(
+                        self.trust.valid_until(
                             &self.deployment,
-                            &self.origin,
+                            &self.executor_origin,
                             self.latest_now()?,
                         )?,
                     ),
@@ -673,7 +706,11 @@ impl DirectUploadAuthority for NativeDirectUploadAuthority {
             .await?;
 
         let fresh_now = self.current_time()?;
-        context.validate(&self.deployment, &self.origin, u64::try_from(fresh_now)?)?;
+        context.validate(
+            &self.deployment,
+            &self.executor_origin,
+            u64::try_from(fresh_now)?,
+        )?;
         for (baseline, witness) in evidence.iter().zip(witnesses) {
             witness.validate_for(baseline, context, u64::try_from(fresh_now)?)?;
         }
@@ -822,7 +859,11 @@ impl DirectUploadAuthority for NativeDirectUploadAuthority {
             .try_collect::<Vec<_>>()
             .await?;
         let fresh_now = self.current_time()?;
-        context.validate(&self.deployment, &self.origin, u64::try_from(fresh_now)?)?;
+        context.validate(
+            &self.deployment,
+            &self.executor_origin,
+            u64::try_from(fresh_now)?,
+        )?;
         self.final_statements(record, evidence, fresh_now).await
     }
 
@@ -851,7 +892,11 @@ impl DirectUploadAuthority for NativeDirectUploadAuthority {
         )
         .await?;
         let fresh_now = self.current_time()?;
-        context.validate(&self.deployment, &self.origin, u64::try_from(fresh_now)?)?;
+        context.validate(
+            &self.deployment,
+            &self.executor_origin,
+            u64::try_from(fresh_now)?,
+        )?;
         let mut statements = Vec::new();
         match &record.owner {
             DirectSqlOwner::Cache { ticket_id, .. } => {
@@ -913,9 +958,9 @@ impl NativeDirectUploadAuthority {
         mutation_now: i64,
     ) -> Result<u64> {
         let now = u64::try_from(mutation_now)?;
-        context.validate(&self.deployment, &self.origin, now)?;
-        self.acceptances
-            .profiles(&self.deployment, &self.origin, now)?;
+        context.validate(&self.deployment, &self.executor_origin, now)?;
+        self.trust
+            .ensure_active(&self.deployment, &self.executor_origin, now)?;
         for (baseline, witness) in &preparation.witnessed {
             witness.validate_for(baseline, context, now)?;
         }
@@ -990,6 +1035,21 @@ impl NativeDirectUploadAuthority {
             now,
         )
     }
+}
+
+fn canonical_https_origin(raw: &str) -> Result<String> {
+    let url = url::Url::parse(raw)?;
+    ensure!(
+        url.scheme() == "https"
+            && url.host_str().is_some()
+            && url.path() == "/"
+            && url.username().is_empty()
+            && url.password().is_none()
+            && url.query().is_none()
+            && url.fragment().is_none(),
+        "invalid direct Native runtime configuration"
+    );
+    Ok(url.origin().ascii_serialization())
 }
 
 fn current_time() -> Result<u64> {

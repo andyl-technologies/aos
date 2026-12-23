@@ -562,16 +562,16 @@ impl NativeDirectUploadAuthority {
                 .get()
                 .checked_add(25)
                 .context("direct capability clock overflow")?
-                .min(self.acceptances.valid_until(
+                .min(self.trust.valid_until(
                     &self.deployment,
-                    &self.origin,
+                    &self.executor_origin,
                     self.latest_now()?,
                 )?),
         );
         let context = DirectRequestContext {
             deployment_id: self.deployment.clone(),
-            executor_public_origin: self.origin.clone(),
-            public_authority: url::Url::parse(&self.origin)?
+            executor_public_origin: self.executor_origin.clone(),
+            public_authority: url::Url::parse(&self.executor_origin)?
                 .host_str()
                 .context("direct origin host absent")?
                 .to_owned(),
