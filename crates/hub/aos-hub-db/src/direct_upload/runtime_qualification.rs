@@ -13,8 +13,27 @@
 
 use anyhow::{ensure, Result};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest as _, Sha256};
 
 use super::{valid_direct_digest, WireInteger, MAX_DIRECT_OBJECT_BYTES};
+
+/// Computes the deterministic runtime qualification digest for declarative
+/// managed R2 direct-upload bounds shared by Worker and Native.
+#[must_use]
+pub fn direct_runtime_qualification_digest(
+    maximum_object_bytes: u64,
+    maximum_verification_seconds: u64,
+    settlement_reserve_seconds: u64,
+    maximum_parallel_objects: u64,
+    maximum_parallel_provider_requests: u64,
+) -> String {
+    hex::encode(Sha256::digest(
+        format!(
+            "aos.direct-runtime.v1:{maximum_object_bytes}:{maximum_verification_seconds}:{settlement_reserve_seconds}:{maximum_parallel_objects}:{maximum_parallel_provider_requests}",
+        )
+        .as_bytes(),
+    ))
+}
 
 /// Mandatory original-baseline policy for every new cache destination mutation.
 ///
@@ -157,7 +176,21 @@ pub const fn direct_bulk_class_limit(maximum: u64) -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use super::direct_bulk_class_limit;
+    use super::{direct_bulk_class_limit, direct_runtime_qualification_digest};
+
+    #[test]
+    fn runtime_qualification_digest_is_deterministic_and_domain_separated() {
+        let digest = direct_runtime_qualification_digest(5 * 1024 * 1024 * 1024, 15, 5, 4, 8);
+        assert_eq!(digest.len(), 64);
+        assert_eq!(
+            digest,
+            direct_runtime_qualification_digest(5 * 1024 * 1024 * 1024, 15, 5, 4, 8)
+        );
+        assert_ne!(
+            digest,
+            direct_runtime_qualification_digest(5 * 1024 * 1024 * 1024, 15, 5, 4, 9)
+        );
+    }
 
     #[test]
     fn bulk_share_keeps_small_pools_and_reserves_half_of_larger_pools() {
