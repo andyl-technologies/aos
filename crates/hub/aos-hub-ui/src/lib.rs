@@ -536,6 +536,30 @@ impl ConsoleRoute {
         resolve_registry(&segments)
     }
 
+    /// Resolves the URL of one guided change below a management scope.
+    ///
+    /// Changes live at `{scope root}/actions/{key}`. The returned route selects
+    /// the scope overview, and the returned key is only syntactically valid: the
+    /// server still decides whether that action exists for the scope.
+    #[must_use]
+    pub fn resolve_action(path: &str) -> Option<(Self, String)> {
+        let (root, key) = path.rsplit_once("/actions/")?;
+        if key.contains('/') || !canonical_segment(key) {
+            return None;
+        }
+
+        // Inventory pages have no single resource, so only creation actions
+        // reach them; the caller's action table enforces that distinction.
+        let route = Self::resolve(root)?;
+        (route.page.key == "overview").then(|| (route, key.to_string()))
+    }
+
+    /// Constructs the URL of one guided change in this scope.
+    #[must_use]
+    pub fn action_href(&self, key: &str) -> String {
+        format!("{}/actions/{key}", self.base_path)
+    }
+
     /// Returns the deterministic navigation for the resolved scope.
     #[must_use]
     pub fn navigation(&self) -> &'static [PageSpec] {
@@ -664,18 +688,12 @@ pub const INSTANCE_PAGES: &[PageSpec] = &[
     PageSpec::new("overview", "Overview", "", "", "instance-settings"),
     PageSpec::new(
         "storage",
-        "Bindings",
+        "Storage",
         "Infrastructure",
         "bindings",
         "bindings",
     ),
-    PageSpec::new(
-        "storage-new",
-        "Create binding",
-        "",
-        "bindings/new",
-        "bindings",
-    ),
+    PageSpec::new("storage-new", "Add storage", "", "bindings/new", "bindings"),
     PageSpec::new("domains", "Domains", "Infrastructure", "domains", "domains"),
     PageSpec::new("domains-new", "Add domain", "", "domains/new", "domains"),
     PageSpec::new(
@@ -722,25 +740,26 @@ pub const INSTANCE_PAGES: &[PageSpec] = &[
     ),
     PageSpec::new(
         "defaults",
-        "Topology defaults",
+        "Defaults",
         "Infrastructure",
         "topology-defaults",
         "topology-defaults",
     ),
     PageSpec::new(
-        "identity",
-        "Identity & signup",
-        "Access & trust",
-        "identity-and-signup",
+        "container-routes",
+        "Container routes",
+        "Infrastructure",
+        "container-routes",
         "instance-settings",
     ),
     PageSpec::new(
-        "tokens",
-        "Access tokens",
-        "Access & trust",
-        "tokens",
-        "access-tokens",
+        "identity",
+        "Sign-in",
+        "Access",
+        "identity-and-signup",
+        "instance-settings",
     ),
+    PageSpec::new("tokens", "Tokens", "Access", "tokens", "access-tokens"),
     PageSpec::new(
         "resource-defaults",
         "Resource defaults",
@@ -836,27 +855,15 @@ pub const ORGANIZATION_PAGES: &[PageSpec] = &[
         "caches/new",
         "cache-overview",
     ),
-    PageSpec::new(
-        "setup",
-        "Setup wizard",
-        "Resources",
-        "setup",
-        "registry-inventory",
-    ),
+    PageSpec::new("setup", "Setup", "Resources", "setup", "registry-inventory"),
     PageSpec::new(
         "storage",
-        "Bindings",
+        "Storage",
         "Infrastructure",
         "bindings",
         "bindings",
     ),
-    PageSpec::new(
-        "storage-new",
-        "Create binding",
-        "",
-        "bindings/new",
-        "bindings",
-    ),
+    PageSpec::new("storage-new", "Add storage", "", "bindings/new", "bindings"),
     PageSpec::new("domains", "Domains", "Infrastructure", "domains", "domains"),
     PageSpec::new("domains-new", "Add domain", "", "domains/new", "domains"),
     PageSpec::new(
@@ -903,40 +910,28 @@ pub const ORGANIZATION_PAGES: &[PageSpec] = &[
     ),
     PageSpec::new(
         "defaults",
-        "Topology defaults",
+        "Defaults",
         "Infrastructure",
         "topology-defaults",
         "topology-defaults",
     ),
     PageSpec::new(
         "identity",
-        "Identity & access",
-        "Access & trust",
+        "Service accounts",
+        "Access",
         "identity-and-access",
         "organization-overview",
     ),
-    PageSpec::new(
-        "members",
-        "Members",
-        "Access & trust",
-        "members",
-        "memberships",
-    ),
-    PageSpec::new("sso", "SSO", "Access & trust", "sso", "organization-sso"),
+    PageSpec::new("members", "Members", "Access", "members", "memberships"),
+    PageSpec::new("sso", "SSO", "Access", "sso", "organization-sso"),
     PageSpec::new(
         "signing",
         "Signing keys",
-        "Access & trust",
+        "Access",
         "signing-keys",
         "signing-keys",
     ),
-    PageSpec::new(
-        "tokens",
-        "Access tokens",
-        "Access & trust",
-        "tokens",
-        "access-tokens",
-    ),
+    PageSpec::new("tokens", "Tokens", "Access", "tokens", "access-tokens"),
     PageSpec::new("webhooks", "Webhooks", "Automation", "webhooks", "webhooks"),
     PageSpec::new(
         "operations",
@@ -960,40 +955,34 @@ pub const REGISTRY_PAGES: &[PageSpec] = &[
     PageSpec::new("overview", "Overview", "", "", "registry-overview"),
     PageSpec::new(
         "placements",
-        "Storage & replicas",
-        "Topology",
+        "Replicas",
+        "Storage & delivery",
         "placements",
         "placements",
     ),
-    PageSpec::new("delivery", "Delivery", "Topology", "delivery", "routes"),
+    PageSpec::new(
+        "delivery",
+        "Delivery",
+        "Storage & delivery",
+        "delivery",
+        "routes",
+    ),
     PageSpec::new(
         "caches",
         "Binary caches",
-        "Topology",
+        "Storage & delivery",
         "caches",
         "registry-cache-stack",
     ),
-    PageSpec::new(
-        "access",
-        "Identity & access",
-        "Access & trust",
-        "access",
-        "registry-overview",
-    ),
+    PageSpec::new("access", "Access", "Access", "access", "registry-overview"),
     PageSpec::new(
         "signing",
         "Signing keys",
-        "Access & trust",
+        "Access",
         "signing-keys",
         "signing-keys",
     ),
-    PageSpec::new(
-        "tokens",
-        "Access tokens",
-        "Access & trust",
-        "tokens",
-        "access-tokens",
-    ),
+    PageSpec::new("tokens", "Tokens", "Access", "tokens", "access-tokens"),
     PageSpec::new(
         "staged-releases",
         "Staged releases",
@@ -1010,7 +999,7 @@ pub const REGISTRY_PAGES: &[PageSpec] = &[
     ),
     PageSpec::new(
         "mirror",
-        "Upstream mirror",
+        "Mirror",
         "Publishing",
         "mirror",
         "registry-mirror",
@@ -1045,7 +1034,7 @@ pub const REGISTRY_PAGES: &[PageSpec] = &[
     ),
     PageSpec::new(
         "operations",
-        "Operations & health",
+        "Operations",
         "Activity",
         "operations",
         "operations",
@@ -1064,64 +1053,52 @@ pub const CACHE_PAGES: &[PageSpec] = &[
     PageSpec::new("overview", "Overview", "", "", "cache-overview"),
     PageSpec::new(
         "placements",
-        "Storage & replicas",
-        "Topology",
+        "Replicas",
+        "Storage & delivery",
         "placements",
         "placements",
     ),
-    PageSpec::new("delivery", "Delivery", "Topology", "delivery", "routes"),
     PageSpec::new(
-        "objects",
-        "Objects & closures",
-        "Content",
-        "objects",
-        "cache-objects",
+        "delivery",
+        "Delivery",
+        "Storage & delivery",
+        "delivery",
+        "routes",
     ),
+    PageSpec::new("objects", "Objects", "Content", "objects", "cache-objects"),
     PageSpec::new(
         "integrations",
-        "Integrations",
+        "Registries",
         "Content",
         "integrations",
         "cache-integrations",
     ),
-    PageSpec::new(
-        "access",
-        "Identity & access",
-        "Access & trust",
-        "access",
-        "cache-overview",
-    ),
+    PageSpec::new("access", "Access", "Access", "access", "cache-overview"),
     PageSpec::new(
         "signing",
         "Signing keys",
-        "Access & trust",
+        "Access",
         "signing-keys",
         "signing-keys",
     ),
-    PageSpec::new(
-        "tokens",
-        "Access tokens",
-        "Access & trust",
-        "tokens",
-        "access-tokens",
-    ),
+    PageSpec::new("tokens", "Tokens", "Access", "tokens", "access-tokens"),
     PageSpec::new(
         "retention",
         "Retention",
-        "Policy",
+        "Retention",
         "retention",
         "cache-retention",
     ),
     PageSpec::new(
         "gc",
-        "Garbage collection",
-        "Policy",
+        "Cleanup",
+        "Retention",
         "garbage-collection",
         "cache-gc",
     ),
     PageSpec::new(
         "operations",
-        "Operations & health",
+        "Operations",
         "Activity",
         "operations",
         "operations",
@@ -1161,6 +1138,36 @@ mod tests {
             "/acme/../main/-/settings/packages",
         ] {
             assert!(registry_catalog_redirect(path).is_none(), "{path}");
+        }
+    }
+
+    #[test]
+    fn guided_changes_resolve_only_below_a_scope_root() {
+        for (path, base) in [
+            ("/-/instance/actions/branding", "/-/instance"),
+            ("/-/orgs/actions/organization-create", "/-/orgs"),
+            ("/-/org/acme/actions/webhook-create", "/-/org/acme"),
+            (
+                "/-/org/acme/caches/build/actions/gc-run",
+                "/-/org/acme/caches/build",
+            ),
+            (
+                "/acme/tools/main/-/settings/actions/visibility",
+                "/acme/tools/main/-/settings",
+            ),
+        ] {
+            let (route, key) = ConsoleRoute::resolve_action(path).expect(path);
+            assert_eq!(route.base_path, base);
+            assert_eq!(route.action_href(&key), path);
+        }
+        for path in [
+            "/-/org/acme/members/actions/invite",
+            "/-/org/acme/actions/a/b",
+            "/-/org/acme/actions/",
+            "/-/org/acme/actions/..",
+            "/actions/visibility",
+        ] {
+            assert!(ConsoleRoute::resolve_action(path).is_none(), "{path}");
         }
     }
 
@@ -1239,6 +1246,7 @@ mod tests {
                     "gateways",
                     "gateways-new",
                     "defaults",
+                    "container-routes",
                     "identity",
                     "tokens",
                     "resource-defaults",

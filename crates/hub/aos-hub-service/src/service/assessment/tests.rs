@@ -12,16 +12,16 @@ use aos_assessment::model::{
 };
 use aos_hub_api::{CONNECT_PROTOCOL_VERSION, CONNECT_PROTOCOL_VERSION_HEADER};
 use aos_hub_db::db::Database;
-use aos_hub_model::domain::{role_grants, Principal, Role};
-use serde::de::DeserializeOwned;
+use aos_hub_model::domain::{Principal, Role, role_grants};
 use serde::Serialize;
+use serde::de::DeserializeOwned;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
 use crate::assessment::AssessmentProviderPort;
 use crate::connect::rpc_router;
 use crate::service::cache_upload_tests::delivery_test_service;
 
-use super::super::{clock, pb, RpcService};
+use super::super::{RpcService, clock, pb};
 
 struct MockProvider;
 

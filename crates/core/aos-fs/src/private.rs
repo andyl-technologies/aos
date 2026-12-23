@@ -225,8 +225,9 @@ pub fn open_private_dir(path: &Path, policy: CustodyPolicy) -> Result<OwnedFd, F
                         return Err(io_err("creating private directory component", error));
                     }
                 }
-                let fd = openat(&current, *segment, dir_flags, Mode::empty())
-                    .map_err(|error| io_err("opening created private directory component", error))?;
+                let fd = openat(&current, *segment, dir_flags, Mode::empty()).map_err(|error| {
+                    io_err("opening created private directory component", error)
+                })?;
                 fsync(&current)
                     .map_err(|error| io_err("syncing parent directory after creation", error))?;
                 fd
@@ -243,7 +244,8 @@ pub fn open_private_dir(path: &Path, policy: CustodyPolicy) -> Result<OwnedFd, F
 
     inspect_or_enforce_leaf(&current, path, euid, policy)?;
     if created_leaf {
-        fsync(&current).map_err(|error| io_err("syncing newly created private directory", error))?;
+        fsync(&current)
+            .map_err(|error| io_err("syncing newly created private directory", error))?;
     }
 
     Ok(current)
@@ -299,14 +301,19 @@ pub fn verify_private_regular(
     fd: &impl AsFd,
     require_single_link: bool,
 ) -> Result<Metadata, FsError> {
-    let cloned = fd.as_fd().try_clone_to_owned().map_err(|source| FsError::Io {
-        operation: "duplicating file descriptor for metadata inspection",
-        source,
-    })?;
-    let metadata = File::from(cloned).metadata().map_err(|source| FsError::Io {
-        operation: "statting opened file descriptor",
-        source,
-    })?;
+    let cloned = fd
+        .as_fd()
+        .try_clone_to_owned()
+        .map_err(|source| FsError::Io {
+            operation: "duplicating file descriptor for metadata inspection",
+            source,
+        })?;
+    let metadata = File::from(cloned)
+        .metadata()
+        .map_err(|source| FsError::Io {
+            operation: "statting opened file descriptor",
+            source,
+        })?;
     verify_private_regular_metadata(&metadata, "<fd>", require_single_link)?;
     Ok(metadata)
 }
@@ -380,6 +387,39 @@ fn inspect_ancestor(
     }
 
     Ok(())
+}
+
+/// Returns whether the current process trusts `/` as an ancestor directory
+/// under [`open_private_dir`].
+///
+/// Outside an unprivileged user namespace, `/` must be owned by UID `0` or the
+/// effective UID and must not be group- or world-writable. Inside a Linux user
+/// namespace where both UID `0` and `65534` are unmapped, host-root
+/// directories project as `65534` and remain trusted when not group- or
+/// world-writable.
+#[must_use]
+pub fn is_root_ancestor_trusted() -> bool {
+    let euid = rustix::process::geteuid().as_raw();
+    let Ok(fd) = openat(
+        CWD,
+        "/",
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) else {
+        return false;
+    };
+    let Ok(stat) = fstat(&fd) else {
+        return false;
+    };
+    let mode = u32::from(stat.st_mode) & 0o7777;
+    if mode & 0o022 != 0 {
+        return false;
+    }
+    if stat.st_uid == euid {
+        return true;
+    }
+    let unmapped_host_root = unmapped_host_root_in_user_namespace(euid);
+    is_trusted_root_ancestor_owner(stat.st_uid, mode, euid, true, unmapped_host_root)
 }
 
 /// Checks whether an ancestor directory's UID represents root (UID `0`) or an
@@ -509,11 +549,12 @@ mod tests {
     fn open_private_dir_rejects_dotdot_and_relative_when_required() {
         let dir = TempDir::new().unwrap();
         let traversal = dir.path().join("child/../leaf");
-        let err = open_private_dir(&traversal, CustodyPolicy::system_or_user_private()).unwrap_err();
+        let err =
+            open_private_dir(&traversal, CustodyPolicy::system_or_user_private()).unwrap_err();
         assert!(matches!(err, FsError::UnsafeCustody { .. }));
 
-        let err = open_private_dir(Path::new("relative/dir"), CustodyPolicy::user_private())
-            .unwrap_err();
+        let err =
+            open_private_dir(Path::new("relative/dir"), CustodyPolicy::user_private()).unwrap_err();
         assert!(matches!(err, FsError::UnsafeCustody { .. }));
     }
 
@@ -553,8 +594,8 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let leaf = dir.path().join("nested/private");
 
-        let fd = open_private_dir(&leaf, CustodyPolicy::user_private().create_missing(true))
-            .unwrap();
+        let fd =
+            open_private_dir(&leaf, CustodyPolicy::user_private().create_missing(true)).unwrap();
         let stat = fstat(&fd).unwrap();
         assert_eq!(stat.st_mode & 0o7777, 0o700);
         assert_eq!(
@@ -573,8 +614,8 @@ mod tests {
         let err = open_private_dir(&leaf, CustodyPolicy::user_private()).unwrap_err();
         assert!(matches!(err, FsError::UnsafeCustody { .. }));
 
-        let fd = open_private_dir(&leaf, CustodyPolicy::user_private().enforce_leaf_mode(true))
-            .unwrap();
+        let fd =
+            open_private_dir(&leaf, CustodyPolicy::user_private().enforce_leaf_mode(true)).unwrap();
         assert_eq!(fstat(&fd).unwrap().st_mode & 0o7777, 0o700);
     }
 

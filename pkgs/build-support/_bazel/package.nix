@@ -29,7 +29,7 @@
     sharedBuildCache ? true,
     bazelFlags ? [],
     extraRuntimeEnv ? {},
-    hubConsoleDist ? null,
+    hubUploadDist ? null,
     workspace ? null,
     sourceDirectories ? null,
     extraFiles ? [],
@@ -63,7 +63,7 @@
         assert bazelFlags
         == []
         && extraRuntimeEnv == {}
-        && hubConsoleDist == null
+        && hubUploadDist == null
         && workspace == null
         && sourceDirectories == null
         && extraFiles == []
@@ -103,21 +103,21 @@
         resolvedRepositories =
           if repositories != null
           then repositories
-          else if extraRuntimeEnv != {} || hubConsoleDist != null
+          else if extraRuntimeEnv != {} || hubUploadDist != null
           then
             defaultRepos
             // {
               aos_runtime_tools = mkAosBazelRuntimeTools {
                 runtimePkgs = pkgs;
                 extraEnvFiles = extraRuntimeEnv;
-                inherit hubConsoleDist;
+                inherit hubUploadDist;
               };
             }
           else defaultRepos;
         resolvedWorkspace =
           if workspace != null
           then workspace
-          else if sourceDirectories == null && extraFiles == [] && repositories == null && extraRuntimeEnv == {} && hubConsoleDist == null
+          else if sourceDirectories == null && extraFiles == [] && repositories == null && extraRuntimeEnv == {} && hubUploadDist == null
           then defaultWorkspace
           else
             workspaceBuilder ({

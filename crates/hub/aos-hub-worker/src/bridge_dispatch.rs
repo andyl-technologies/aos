@@ -575,7 +575,8 @@ mod tests {
             .await,
         );
         let svc = worker_rpc_service(&state);
-        let deps = aos_hub_native::server::console_deps_for_worker_test(&state);
+        let mut deps = aos_hub_native::server::console_deps_for_worker_test(&state);
+        deps.control = Some(Arc::new(worker_rpc_service(&state)));
         let router = console_router(deps.clone());
         writer
             .execute("DROP TABLE instance_config", &[])
@@ -591,7 +592,7 @@ mod tests {
             )
             .await;
 
-            assert_eq!(response.status(), StatusCode::OK, "{path}");
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE, "{path}");
             assert_eq!(response.headers()["cache-control"], "private, no-store");
             let body = axum::body::to_bytes(response.into_body(), 1 << 20)
                 .await
@@ -646,7 +647,8 @@ mod tests {
         let token_authority = state.db.validate_token(&secret).await.unwrap().unwrap();
         let token = state.auth.jwt_keys.mint(&token_authority, 900).unwrap();
         let bearer = format!("Bearer {token}");
-        let deps = aos_hub_native::server::console_deps_for_worker_test(&state);
+        let mut deps = aos_hub_native::server::console_deps_for_worker_test(&state);
+        deps.control = Some(Arc::new(worker_rpc_service(&state)));
         let router = console_router(deps.clone());
         let original = svc
             .get_instance_settings(Some(&bearer), pb::GetInstanceSettingsRequest {})
@@ -780,20 +782,17 @@ mod tests {
                 .to_vec(),
         )
         .unwrap();
-        assert!(html.contains("<title>Other isolate</title>"));
+        assert!(html.contains("— Other isolate</title>"));
         assert_eq!(html.matches("<title>").count(), 1);
-        for (name, value) in [
-            ("brand", "Other isolate"),
-            ("tagline", "Packages &amp; images"),
-            ("announcement", "Maintenance &lt;notice&gt;"),
-            ("tos-url", "https://example.test/terms"),
-            ("privacy-url", "https://example.test/privacy"),
-            ("support-url", "https://example.test/support"),
+        for expected in [
+            "Other isolate",
+            "Packages &amp; images",
+            "Maintenance &lt;notice&gt;",
+            "https://example.test/terms",
+            "https://example.test/privacy",
+            "https://example.test/support",
         ] {
-            assert!(
-                html.contains(&format!("name=\"aos-site-{name}\" content=\"{value}\"")),
-                "missing {name}"
-            );
+            assert!(html.contains(expected), "missing {expected}");
         }
 
         let stale = svc
@@ -1355,7 +1354,8 @@ mod tests {
         .await
         .unwrap();
 
-        let deps = aos_hub_native::server::console_deps_for_worker_test(&state);
+        let mut deps = aos_hub_native::server::console_deps_for_worker_test(&state);
+        deps.control = Some(Arc::new(worker_rpc_service(&state)));
         let router = console_router(deps.clone());
         let response =
             worker_console_request(router, &svc, deps, converted_request(Method::GET, "/login"))
@@ -1393,7 +1393,8 @@ mod tests {
             .await,
         );
         let svc = worker_rpc_service(&state);
-        let deps = aos_hub_native::server::console_deps_for_worker_test(&state);
+        let mut deps = aos_hub_native::server::console_deps_for_worker_test(&state);
+        deps.control = Some(Arc::new(worker_rpc_service(&state)));
         let router = console_router(deps.clone());
 
         let login = worker_console_request(
@@ -1408,7 +1409,8 @@ mod tests {
             .to_str()
             .unwrap();
         assert!(login_csp.contains("frame-ancestors 'none'"), "{login_csp}");
-        assert!(login_csp.contains("'nonce-"), "{login_csp}");
+        // The passkey script is a static file, so no page allows inline scripts.
+        assert!(!login_csp.contains("script-src"), "{login_csp}");
         assert_eq!(login.headers()[header::X_FRAME_OPTIONS], "DENY");
         assert_eq!(login.headers()[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
 

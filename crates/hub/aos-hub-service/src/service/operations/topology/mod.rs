@@ -6,6 +6,7 @@ mod bindings_helpers;
 mod bindings_mutations;
 mod bindings_plans;
 mod bindings_reads;
+mod browser_upload_origins;
 mod credentials_helpers;
 mod credentials_mutations;
 mod credentials_plans;

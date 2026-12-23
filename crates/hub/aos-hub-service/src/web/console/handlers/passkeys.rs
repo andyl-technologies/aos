@@ -4,32 +4,50 @@ use aos_hub_db::db::SessionAuthentication;
 use aos_hub_model::auth::session::set_cookie_header;
 use aos_hub_model::clock::Instant;
 use axum::Json;
-use axum::extract::Form;
+use axum::extract::{Form, Query};
 use axum::http::{HeaderMap, StatusCode, header};
-use axum::response::{Html, IntoResponse, Redirect, Response};
+use axum::response::{IntoResponse, Redirect, Response};
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64URL;
 
+use crate::web::account::passkeys::{self as pages, MAX_LABEL_CHARS, PasskeyPage};
 use crate::web::console::ports::ConsoleDeps;
-use crate::web::console_render as console;
 use crate::web::session::resolve_session_from_headers;
 
 use super::login_password::{
     AuthenticationPolicyDecision, current_authentication_policy, sso_start_path,
 };
 use super::session::{
-    RequestStart, check_csrf, effective_session_lifetime, internal, require_session,
-    require_session_with_return, require_sudo, require_sudo_json, resolved_client_ip,
-    too_many_requests,
+    RequestStart, Session, auth_html_response, check_csrf, effective_session_lifetime, internal,
+    internal_page, require_session, require_session_with_return, require_sudo, require_sudo_json,
+    resolved_client_ip, too_many_requests,
 };
+
+/// `GET /-/account/passkeys` query carrying closed confirmation tokens.
+#[derive(Default, serde::Deserialize)]
+pub(crate) struct PasskeysQuery {
+    #[serde(default)]
+    status: Option<String>,
+}
+
+/// Maps a status token to fixed copy; query text is never shown.
+fn passkeys_notice(status: Option<&str>) -> Option<&'static str> {
+    match status {
+        Some("added") => Some("Passkey added. You can use it the next time you sign in."),
+        Some("renamed") => Some("Passkey renamed."),
+        Some("removed") => Some("Passkey removed."),
+        _ => None,
+    }
+}
 
 /// `GET /-/account/passkeys` — list the user's passkeys and offer to add one.
 pub(crate) async fn passkeys(
     deps: ConsoleDeps,
     headers: HeaderMap,
     RequestStart(started): RequestStart,
+    Query(query): Query<PasskeysQuery>,
 ) -> Response {
-    passkeys_inner(deps, headers, started)
+    passkeys_inner(deps, headers, started, query)
         .await
         .unwrap_or_else(|resp| *resp)
 }
@@ -38,16 +56,118 @@ async fn passkeys_inner(
     deps: ConsoleDeps,
     headers: HeaderMap,
     started: Instant,
+    query: PasskeysQuery,
 ) -> Result<Response, Box<Response>> {
     let session = require_session_with_return(&deps, &headers, Some("/-/account/passkeys")).await?;
-    let creds = deps
+    let notice = passkeys_notice(query.status.as_deref());
+    passkeys_response(&deps, &session, StatusCode::OK, notice, None, started).await
+}
+
+async fn passkeys_response(
+    deps: &ConsoleDeps,
+    session: &Session,
+    status: StatusCode,
+    notice: Option<&str>,
+    error: Option<&str>,
+    started: Instant,
+) -> Result<Response, Box<Response>> {
+    let credentials = deps
         .db
         .list_user_credentials(session.auth.user_id)
         .await
-        .map_err(|err| Box::new(internal(err)))?;
-    let nonce = crate::auth::webauthn::new_challenge();
-    let html = console::passkeys_page(&session.email, &session.csrf(), &creds, &nonce, started);
-    Ok(passkey_html_response(html, &nonce))
+        .map_err(|err| Box::new(internal_page(err)))?;
+    let policy = current_authentication_policy(deps, &session.email, Some(session.auth.user_id))
+        .await
+        .map_err(|err| Box::new(internal_page(err)))?;
+    let allowed = matches!(
+        policy.decide(&SessionAuthentication::Passkey),
+        AuthenticationPolicyDecision::Allowed
+    );
+
+    let page = pages::page(
+        &PasskeyPage {
+            email: &session.email,
+            csrf: &session.csrf(),
+            credentials: &credentials,
+            allowed,
+            notice,
+            error,
+        },
+        started,
+    );
+    Ok(auth_html_response(status, page))
+}
+
+/// A `POST /-/account/passkeys/rename` body.
+#[derive(serde::Deserialize)]
+pub(crate) struct PasskeyRenameForm {
+    #[serde(default)]
+    csrf: String,
+    id: i64,
+    #[serde(default)]
+    label: String,
+}
+
+/// `POST /-/account/passkeys/rename` — rename one of the user's passkeys.
+///
+/// A name is only a reminder for its owner, so this needs no recent sign-in.
+pub(crate) async fn passkeys_rename(
+    deps: ConsoleDeps,
+    headers: HeaderMap,
+    Form(form): Form<PasskeyRenameForm>,
+) -> Response {
+    passkeys_rename_inner(deps, headers, form)
+        .await
+        .unwrap_or_else(|resp| *resp)
+}
+
+async fn passkeys_rename_inner(
+    deps: ConsoleDeps,
+    headers: HeaderMap,
+    form: PasskeyRenameForm,
+) -> Result<Response, Box<Response>> {
+    let started = Instant::now();
+    let session = require_session(&deps, &headers).await?;
+    check_csrf(&session, &form.csrf)?;
+
+    let Some(label) = passkey_label(&form.label) else {
+        let error = format!("Enter a name of up to {MAX_LABEL_CHARS} characters.");
+        return passkeys_response(
+            &deps,
+            &session,
+            StatusCode::BAD_REQUEST,
+            None,
+            Some(&error),
+            started,
+        )
+        .await;
+    };
+    let renamed = deps
+        .db
+        .rename_webauthn_credential(session.auth.user_id, form.id, label)
+        .await
+        .map_err(|err| Box::new(internal_page(err)))?;
+    if !renamed {
+        return passkeys_response(
+            &deps,
+            &session,
+            StatusCode::NOT_FOUND,
+            None,
+            Some("That passkey was already removed."),
+            started,
+        )
+        .await;
+    }
+    Ok(Redirect::to("/-/account/passkeys?status=renamed").into_response())
+}
+
+/// Accepts a visible, bounded, single-line passkey name.
+pub(super) fn passkey_label(label: &str) -> Option<&str> {
+    let label = label.trim();
+    let acceptable = !label.is_empty()
+        && label.chars().count() <= MAX_LABEL_CHARS
+        && !label.chars().any(char::is_control);
+    acceptable.then_some(label)
 }
 
 /// A `POST /-/account/passkeys/remove` body: a CSRF token and the passkey id.
@@ -81,35 +201,8 @@ async fn passkeys_remove_inner(
     deps.db
         .delete_webauthn_credential(session.auth.user_id, form.id)
         .await
-        .map_err(|err| Box::new(internal(err)))?;
-    Ok(Redirect::to("/-/account/passkeys").into_response())
-}
-
-/// Build an `Html` response carrying the per-request passkey CSP and security headers.
-pub(super) fn passkey_html_response(html: String, nonce: &str) -> Response {
-    passkey_html_response_with_status(StatusCode::OK, html, nonce)
-}
-
-/// Build an `Html` response carrying `status`, the per-request passkey CSP,
-/// clickjacking protection, and non-cacheable headers.
-pub(super) fn passkey_html_response_with_status(
-    status: StatusCode,
-    html: String,
-    nonce: &str,
-) -> Response {
-    let csp =
-        format!("default-src 'self'; script-src 'self' 'nonce-{nonce}'; frame-ancestors 'none'");
-    (
-        status,
-        [
-            (header::CONTENT_SECURITY_POLICY, csp),
-            (header::X_FRAME_OPTIONS, "DENY".to_string()),
-            (header::X_CONTENT_TYPE_OPTIONS, "nosniff".to_string()),
-            (header::CACHE_CONTROL, "private, no-store".to_string()),
-        ],
-        Html(html),
-    )
-        .into_response()
+        .map_err(|err| Box::new(internal_page(err)))?;
+    Ok(Redirect::to("/-/account/passkeys?status=removed").into_response())
 }
 
 /// A passkey registration `begin` body: a CSRF token.
@@ -233,7 +326,7 @@ async fn passkeys_finish_inner(
         client_data_json,
         attestation_object,
     };
-    let label = body.label.as_deref().filter(|s| !s.is_empty());
+    let label = body.label.as_deref().and_then(passkey_label);
     match crate::auth::webauthn::finish_registration(
         &deps.db,
         session.auth.user_id,
@@ -253,7 +346,7 @@ async fn passkeys_finish_inner(
             tracing::warn!(error = %format!("{err:#}"), "passkey registration rejected");
             Ok((
                 StatusCode::BAD_REQUEST,
-                Json(serde_json::json!({ "error": "passkey registration failed" })),
+                Json(serde_json::json!({ "error": "The passkey wasn't added. Reload this page and try again." })),
             )
                 .into_response())
         }
@@ -322,7 +415,7 @@ async fn passkey_login_finish_inner(
             tracing::warn!(error = %format!("{err:#}"), "passkey assertion rejected");
             return Ok((
                 StatusCode::UNAUTHORIZED,
-                Json(serde_json::json!({ "error": "passkey sign-in failed" })),
+                Json(serde_json::json!({ "error": "That passkey didn't work. Try again, or sign in another way." })),
             )
                 .into_response());
         }
@@ -336,7 +429,7 @@ async fn passkey_login_finish_inner(
         return Ok((
             StatusCode::FORBIDDEN,
             Json(serde_json::json!({
-                "error": "Sign out before signing in as a different account."
+                "error": "That passkey belongs to a different account. Sign out first, then use it."
             })),
         )
             .into_response());
@@ -344,7 +437,7 @@ async fn passkey_login_finish_inner(
     let Some(email) = deps.db.user_email(user_id).await? else {
         return Ok((
             StatusCode::UNAUTHORIZED,
-            Json(serde_json::json!({ "error": "passkey sign-in failed" })),
+            Json(serde_json::json!({ "error": "That passkey didn't work. Try again, or sign in another way." })),
         )
             .into_response());
     };
@@ -362,7 +455,7 @@ async fn passkey_login_finish_inner(
             return Ok((
                 StatusCode::FORBIDDEN,
                 Json(serde_json::json!({
-                    "error": "account sign-in policies are incompatible"
+                    "error": "This account belongs to organizations with incompatible sign-in policies. Ask an administrator for help."
                 })),
             )
                 .into_response());
@@ -379,7 +472,7 @@ async fn passkey_login_finish_inner(
             tracing::warn!(error = %format!("{err:#}"), "passkey assertion commit rejected");
             return Ok((
                 StatusCode::UNAUTHORIZED,
-                Json(serde_json::json!({ "error": "passkey sign-in failed" })),
+                Json(serde_json::json!({ "error": "That passkey didn't work. Try again, or sign in another way." })),
             )
                 .into_response());
         }

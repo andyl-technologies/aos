@@ -13,6 +13,12 @@ use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 
 use super::{Permission, RpcError, RpcService};
+use aos_hub_db::db::OCI_ADMIN_MAX_PAGE_SIZE;
+use aos_hub_db::db::OCI_GC_MAX_PAGE_SIZE;
+use aos_hub_db::db::OCI_RETENTION_DEFAULT_DELETED_TAG_HISTORY_SECONDS;
+use aos_hub_db::db::OCI_RETENTION_DEFAULT_RECENT_MANUAL_TAG_REVISIONS;
+use aos_hub_db::db::OCI_RETENTION_DEFAULT_RETAIN_REFERRERS;
+use aos_hub_db::db::OCI_RETENTION_DEFAULT_UNTAGGED_GRACE_SECONDS;
 use aos_hub_db::db::OciAdminLayerRecord;
 use aos_hub_db::db::OciAdminManifestRecord;
 use aos_hub_db::db::OciAdminPlatformRecord;
@@ -35,12 +41,6 @@ use aos_hub_db::db::OciUntrackedRepairOutcome;
 use aos_hub_db::db::OciUntrackedRepairPlanRecord;
 use aos_hub_db::db::RegistryRecord;
 use aos_hub_db::db::SurfaceTarget;
-use aos_hub_db::db::OCI_ADMIN_MAX_PAGE_SIZE;
-use aos_hub_db::db::OCI_GC_MAX_PAGE_SIZE;
-use aos_hub_db::db::OCI_RETENTION_DEFAULT_DELETED_TAG_HISTORY_SECONDS;
-use aos_hub_db::db::OCI_RETENTION_DEFAULT_RECENT_MANUAL_TAG_REVISIONS;
-use aos_hub_db::db::OCI_RETENTION_DEFAULT_RETAIN_REFERRERS;
-use aos_hub_db::db::OCI_RETENTION_DEFAULT_UNTAGGED_GRACE_SECONDS;
 
 const DEFAULT_CONTAINER_PAGE_SIZE: u32 = 50;
 
@@ -925,7 +925,11 @@ pub(super) fn publication_message(
         created_at: record.created_at,
         committed_at: record.committed_at.unwrap_or_default(),
         confirmation_hash: record.confirmation_hash.to_string(),
-        verified_release_root: if record.state == "ready" { record.root_digest.to_string() } else { Default::default() },
+        verified_release_root: if record.state == "ready" {
+            record.root_digest.to_string()
+        } else {
+            Default::default()
+        },
         topology_digest: record.topology_digest.to_string(),
         required_placement_count: i64::from(record.required_placement_count),
         source_kind: record.source_kind.clone(),

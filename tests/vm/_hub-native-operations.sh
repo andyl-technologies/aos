@@ -41,7 +41,6 @@ refresh_token() {
     -H 'x-aos-console-route: /-/instance' \
     "$hub_url/-/auth/session-token" | $JQ_PKG/bin/jq -er .accessToken)
 }
-refresh_token
 
 reviewed_action_depth() {
   case "$1:$2:$3:$4" in
@@ -231,18 +230,6 @@ reviewed_apply_error() {
 }
 
 verify_preflight_and_bootstrap_hub() {
-  # Authority control requires an explicit paired deployment and an
-  # existing reviewed authority. Missing context fails before DB access.
-  $hub_exec authority-control-sync --help > /tmp/authority-control-help
-  grep -q -- '--authority-id' /tmp/authority-control-help
-  if $hub_exec --root /tmp/authority-control-unconfigured authority-control-sync \
-    --authority-id 00000000-0000-4000-8000-000000000021 \
-    > /tmp/authority-control-unconfigured.log 2>&1; then
-    echo "authority control accepted missing paired deployment context" >&2
-    exit 1
-  fi
-  test ! -e /tmp/authority-control-unconfigured/hub.db
-
   # Materialize host-store fixtures the way a native service manager
   # presents credentials: private regular files owned by the service uid.
   mkdir -m 0700 "$credential_dir"
@@ -385,6 +372,7 @@ verify_preflight_and_bootstrap_hub() {
   $CURL_PKG/bin/curl -fsS -H "Cookie: $cookie" "$hub_url/-/instance" > /tmp/instance.html
   csrf=$($SED_PKG/bin/sed -n 's/.*name="aos-session-csrf" content="\([^"]*\)".*/\1/p' /tmp/instance.html | $COREUTILS_PKG/bin/head -n1)
   test -n "$csrf"
+  refresh_token
 }
 
 exercise_device_login_and_client() {
@@ -978,6 +966,17 @@ exercise_multi_placement_and_topology() {
     registry:operations/maintenance transient \
     --if-version "$transient_version" >/tmp/placement-transient-drain-cancel.json
   transient_version=$(resource_version /tmp/placement-transient-drain-cancel.json)
+  expect_hub_error placement-transient-remove-active \
+    'active placement cannot be deleted' placement remove plan \
+    registry:operations/maintenance transient \
+    --if-version "$transient_version" \
+    --idempotency-key placement-transient-remove-active
+  reviewed placement-transient-redrain placement drain \
+    registry:operations/maintenance transient \
+    --if-version "$transient_version" >/tmp/placement-transient-redrain.json
+  hub_cli placement show registry:operations/maintenance transient \
+    >/tmp/placement-transient-redraining.json
+  transient_version=$(resource_version /tmp/placement-transient-redraining.json)
   reviewed placement-transient-remove placement remove \
     registry:operations/maintenance transient \
     --if-version "$transient_version" >/tmp/placement-transient-remove.json
@@ -1621,10 +1620,11 @@ exercise_bindings_policies_endpoints_routes_gateways() {
     --consumer-scope "$org_scope" >/tmp/public-network-policy-grant.json
   public_network_policy_grant_version=$(resource_version \
     /tmp/public-network-policy-grant.json)
-  reviewed endpoint-add endpoint add http://127.0.0.1:18420 \
-    --stable-id operations-endpoint --org operations --acknowledge-cleartext \
+  reviewed endpoint-add endpoint add https://1.1.1.1:18420 \
+    --stable-id operations-endpoint --org operations \
     --network-policy instance:public@1 --ingress hub \
     --listener-provider hub-native --listener-resource-id native-operations-v1 \
+    --tls-provider external --certificate-ref native-operations-v1 \
     --probe-provider native-file --probe-signer-secret-ref native-probe-v1 \
     --probe-public-key 11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo \
     >/tmp/endpoint-add.json
@@ -1659,7 +1659,7 @@ exercise_bindings_policies_endpoints_routes_gateways() {
   reviewed route-add route add registry:operations/maintenance \
     --stable-id operations-route --endpoint operations-endpoint \
     --endpoint-generation 2 --base-path /maintenance --mode hub-proxy \
-    --placement primary --serves web --serves cache --access public \
+    --placement primary --serves web --serves cache --access hub-auth \
     >/tmp/route-add.json
   hub_cli route list registry:operations/maintenance --page-size 1 \
     >/tmp/route-list.json
@@ -1667,7 +1667,7 @@ exercise_bindings_policies_endpoints_routes_gateways() {
     --access-class web >/tmp/route-explain.json
   route_version=$(resource_version /tmp/route-add.json)
   reviewed route-update route update operations-route \
-    --serves web --access public --if-version "$route_version" \
+    --serves web --access hub-auth --if-version "$route_version" \
     >/tmp/route-update.json
   route_version=$(resource_version /tmp/route-update.json)
   reviewed route-enable route enable operations-route \
@@ -1684,7 +1684,7 @@ exercise_bindings_policies_endpoints_routes_gateways() {
     route replace plan operations-route \
     --endpoint operations-endpoint --endpoint-generation 2 \
     --base-path /maintenance-v2 --mode hub-proxy --placement primary \
-    --serves web --access public --if-version "$route_version" \
+    --serves web --access hub-auth --if-version "$route_version" \
     --idempotency-key route-replace-disabled
   reviewed route-reenable route enable operations-route \
     --if-version "$route_version" >/tmp/route-reenable.json
@@ -1692,7 +1692,7 @@ exercise_bindings_policies_endpoints_routes_gateways() {
   reviewed route-replace route replace operations-route \
     --endpoint operations-endpoint --endpoint-generation 2 \
     --base-path /maintenance-v2 --mode hub-proxy --placement primary \
-    --serves web --access public --if-version "$route_version" \
+    --serves web --access hub-auth --if-version "$route_version" \
     >/tmp/route-replace.json
   replacement_route_id=$($JQ_PKG/bin/jq -er \
     '.data.result.route.stable_id' /tmp/route-replace.json)

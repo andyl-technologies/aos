@@ -6,7 +6,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use anyhow::{ensure, Context as _, Result};
+use anyhow::{Context as _, Result, ensure};
 use aos_registry_format::{staging::StageObject, store};
 
 const MAX_NARINFO_BYTES: usize = 1024 * 1024;
@@ -202,13 +202,15 @@ mod tests {
         validate_narinfo(&path, None, &proposed, &inventory).unwrap();
         validate_narinfo(&path, Some(&old), &proposed, &inventory).unwrap();
         assert!(validate_narinfo(&path, None, &proposed, &BTreeMap::new()).is_err());
-        assert!(validate_narinfo(
-            &format!("{}.narinfo", "b".repeat(32)),
-            None,
-            &proposed,
-            &inventory
-        )
-        .is_err());
+        assert!(
+            validate_narinfo(
+                &format!("{}.narinfo", "b".repeat(32)),
+                None,
+                &proposed,
+                &inventory
+            )
+            .is_err()
+        );
 
         for changed in [
             String::from_utf8(proposed.clone())
@@ -241,15 +243,19 @@ mod tests {
         validate_cache_info(None, proposed).unwrap();
         validate_cache_info(Some(old), proposed).unwrap();
         assert!(validate_cache_info(Some(b"StoreDir: /other/store\n"), proposed).is_err());
-        assert!(validate_cache_info(
-            None,
-            b"StoreDir: /other/store\nWantMassQuery: 1\nPriority: 40\n"
-        )
-        .is_err());
-        assert!(validate_cache_info(
-            None,
-            b"StoreDir: /nix/store\nWantMassQuery: 1\nPriority: bad\n"
-        )
-        .is_err());
+        assert!(
+            validate_cache_info(
+                None,
+                b"StoreDir: /other/store\nWantMassQuery: 1\nPriority: 40\n"
+            )
+            .is_err()
+        );
+        assert!(
+            validate_cache_info(
+                None,
+                b"StoreDir: /nix/store\nWantMassQuery: 1\nPriority: bad\n"
+            )
+            .is_err()
+        );
     }
 }

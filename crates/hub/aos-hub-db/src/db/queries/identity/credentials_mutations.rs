@@ -274,6 +274,22 @@ impl Database {
             .transpose()
     }
 
+    /// Returns whether any organization has its own identity provider.
+    ///
+    /// The sign-in page uses this to offer single sign-on only where it exists.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error on database failure.
+    pub async fn has_idp_config(&self) -> Result<bool> {
+        let row = self
+            .backend
+            .query_opt("SELECT 1 FROM org_idp_configs LIMIT 1", &[])
+            .await
+            .context("checking for identity providers")?;
+        Ok(row.is_some())
+    }
+
     /// Lists all `org_idp_configs` rows carrying a sealed `client_secret_enc`.
     ///
     /// Returns `(org_id, client_secret_enc, resource_version)` tuples ordered by

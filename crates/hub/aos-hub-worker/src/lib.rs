@@ -48,14 +48,14 @@
 //! why the RPC transport is **Connect-JSON** (plain JSON over HTTP) over
 //! ordinary `axum` handlers, with no `connectrpc` runtime on the registry path.
 //!
-//! Browser authentication and the management application shell are served by
+//! Browser authentication and the management pages are served by
 //! the same shared router too: the Worker builds a
 //! [`ConsoleDeps`](aos_hub_service::web::console::ConsoleDeps) over its console
 //! ports ([`consoleports`]) and merges
 //! [`console_router`](aos_hub_service::web::console::console_router) onto the
-//! RPC/facade/browse router. The identical hermetic Leptos bundle performs all
-//! resource reads and reviewed mutations through `aos.hub.v1` on both
-//! runtimes. Registries whose canonical paths contain slashes are offered to
+//! RPC/facade/browse router. Management pages perform all resource reads and
+//! reviewed mutations through the `aos.hub.v1` operations on both runtimes.
+//! Registries whose canonical paths contain slashes are offered to
 //! the shared nested dispatcher before delivery-route and facade routing.
 //!
 //! The outer `fetch` handler assigns public requests to deterministic control,
@@ -164,17 +164,6 @@ mod maintenance;
 ))]
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 pub(crate) mod binding_custody;
-#[cfg(any(
-    test,
-    all(
-        target_arch = "wasm32",
-        any(not(feature = "worker-only"), feature = "do-e2e")
-    )
-))]
-#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
-pub(crate) mod hybrid_control_stream;
-#[cfg(any(test, all(target_arch = "wasm32", any(not(feature = "worker-only"), feature = "do-e2e"))))]
-pub(crate) mod upload_gate;
 #[cfg(all(target_arch = "wasm32", feature = "worker-only"))]
 pub mod bridge;
 #[cfg(target_arch = "wasm32")]
@@ -184,7 +173,10 @@ pub mod consoleports;
 mod coordinator_protocol;
 #[cfg(all(target_arch = "wasm32", feature = "worker-only"))]
 pub mod coordinatorobj;
-#[cfg(all(target_arch = "wasm32", any(not(feature = "worker-only"), feature = "do-e2e")))]
+#[cfg(all(
+    target_arch = "wasm32",
+    any(not(feature = "worker-only"), feature = "do-e2e")
+))]
 pub(crate) mod direct_digest;
 #[cfg(any(
     test,
@@ -204,6 +196,23 @@ mod direct_guard;
 ))]
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 mod direct_upload;
+#[cfg(any(
+    test,
+    all(
+        target_arch = "wasm32",
+        any(not(feature = "worker-only"), feature = "do-e2e")
+    )
+))]
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+pub(crate) mod hybrid_control_stream;
+#[cfg(any(
+    test,
+    all(
+        target_arch = "wasm32",
+        any(not(feature = "worker-only"), feature = "do-e2e")
+    )
+))]
+pub(crate) mod upload_gate;
 #[cfg(all(
     target_arch = "wasm32",
     any(not(feature = "worker-only"), feature = "do-e2e")
@@ -218,7 +227,10 @@ pub mod edgeratelimit;
 mod frozen_surface_access;
 #[cfg(all(target_arch = "wasm32", feature = "worker-only"))]
 pub mod handlers;
-#[cfg(all(target_arch = "wasm32", any(not(feature = "worker-only"), feature = "do-e2e")))]
+#[cfg(all(
+    target_arch = "wasm32",
+    any(not(feature = "worker-only"), feature = "do-e2e")
+))]
 mod hybrid;
 
 #[cfg(any(test, target_arch = "wasm32"))]

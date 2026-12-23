@@ -7,21 +7,21 @@
 
 use aos_hub_api as pb;
 use aos_oci_types::{
-    to_canonical_json, ContainerRelease, Descriptor, RepositoryName, Sha256Digest, Tag,
+    ContainerRelease, Descriptor, RepositoryName, Sha256Digest, Tag, to_canonical_json,
 };
 
-use super::{clock, Permission, RpcError, RpcService};
-use aos_hub_db::db::oci_blob_object_key;
-use aos_hub_db::db::oci_catalog_declaration_digest;
-use aos_hub_db::db::oci_publication_confirmation_hash;
+use super::{Permission, RpcError, RpcService, clock};
 use aos_hub_db::db::AddOciPublicationObject;
 use aos_hub_db::db::BeginOciPublication;
 use aos_hub_db::db::ContainerReleaseDescriptorRole;
+use aos_hub_db::db::OCI_MAX_SESSION_SECONDS;
 use aos_hub_db::db::OciCatalogObject;
 use aos_hub_db::db::OciCatalogProjection;
 use aos_hub_db::db::OciPublicationRecord;
 use aos_hub_db::db::OciPublicationRequiredPlacement;
-use aos_hub_db::db::OCI_MAX_SESSION_SECONDS;
+use aos_hub_db::db::oci_blob_object_key;
+use aos_hub_db::db::oci_catalog_declaration_digest;
+use aos_hub_db::db::oci_publication_confirmation_hash;
 
 impl RpcService {
     /// Verifies staged OCI membership and every required placement without tags.
@@ -615,7 +615,11 @@ impl RpcService {
             created_at: publication.created_at,
             committed_at: publication.committed_at.unwrap_or_default(),
             confirmation_hash,
-            verified_release_root: if publication.state == "ready" { publication.root_digest.to_string() } else { Default::default() },
+            verified_release_root: if publication.state == "ready" {
+                publication.root_digest.to_string()
+            } else {
+                Default::default()
+            },
             topology_digest: publication.topology_digest.to_string(),
             required_placement_count: publication.required_placement_count,
             source_kind: publication.source_kind.clone(),
@@ -828,7 +832,7 @@ mod staging_tests {
     use super::*;
     use aos_oci_types::*;
     use aos_registry_format::staging::{
-        inventory_digest, StageContainerGraph, StageObject, StageRevision, STAGE_SCHEMA,
+        STAGE_SCHEMA, StageContainerGraph, StageObject, StageRevision, inventory_digest,
     };
 
     fn descriptor(media_type: MediaType, label: &str) -> Descriptor {
@@ -986,15 +990,18 @@ mod staging_tests {
         );
         assert_eq!(uploaded, 0);
         assert_eq!(missing.len(), revision.inventory.len());
-        assert!(service
-            .finalize_staged_container_publications(Some(&auth), &revision)
-            .await
-            .is_err());
-        assert!(db
-            .oci_repository(registry_id, &RepositoryName::parse("aos").unwrap())
-            .await
-            .unwrap()
-            .is_none());
+        assert!(
+            service
+                .finalize_staged_container_publications(Some(&auth), &revision)
+                .await
+                .is_err()
+        );
+        assert!(
+            db.oci_repository(registry_id, &RepositoryName::parse("aos").unwrap())
+                .await
+                .unwrap()
+                .is_none()
+        );
         assert!(db.list_releases(registry_id).await.unwrap().is_empty());
 
         let now = clock::now_unix_secs();

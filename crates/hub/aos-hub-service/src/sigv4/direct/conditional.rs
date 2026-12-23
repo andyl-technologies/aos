@@ -15,13 +15,13 @@
 //! `x-amz-checksum-sha256`, which the provider verifies against the received
 //! body before it applies the write.
 
-use anyhow::{ensure, Result};
+use anyhow::{Result, ensure};
 use base64::Engine as _;
 
-use aos_hub_db::direct_upload::valid_direct_etag;
 use aos_hub_db::direct_upload::MAX_DIRECT_OBJECT_BYTES;
+use aos_hub_db::direct_upload::valid_direct_etag;
 
-use super::{signed, validate, DirectSignedProviderRequest, PresignParams};
+use super::{DirectSignedProviderRequest, PresignParams, signed, validate};
 
 /// Destination identity a conditional write requires.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -181,14 +181,16 @@ mod tests {
     #[test]
     fn conditional_write_refuses_weak_etag_and_malformed_checksum() {
         for etag in ["W/\"weak\"", "unquoted", "\"\""] {
-            assert!(presign_direct_conditional_put(
-                &params(),
-                DirectWriteCondition::Match(etag),
-                1,
-                CHECKSUM,
-                30,
-            )
-            .is_err());
+            assert!(
+                presign_direct_conditional_put(
+                    &params(),
+                    DirectWriteCondition::Match(etag),
+                    1,
+                    CHECKSUM,
+                    30,
+                )
+                .is_err()
+            );
         }
         // The last value is a non-canonical encoding of the same 32 bytes.
         for checksum in [
@@ -197,14 +199,16 @@ mod tests {
             "not base64!",
             "47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFV=",
         ] {
-            assert!(presign_direct_conditional_put(
-                &params(),
-                DirectWriteCondition::Absent,
-                1,
-                checksum,
-                30,
-            )
-            .is_err());
+            assert!(
+                presign_direct_conditional_put(
+                    &params(),
+                    DirectWriteCondition::Absent,
+                    1,
+                    checksum,
+                    30,
+                )
+                .is_err()
+            );
         }
     }
 
@@ -212,9 +216,11 @@ mod tests {
     fn checksum_head_signs_checksum_mode() {
         let signed = presign_direct_checksum_head(&params(), 30).unwrap();
 
-        assert!(signed
-            .url
-            .contains("X-Amz-SignedHeaders=host%3Bx-amz-checksum-mode"));
+        assert!(
+            signed
+                .url
+                .contains("X-Amz-SignedHeaders=host%3Bx-amz-checksum-mode")
+        );
         assert_eq!(signed.required_headers[0].name, "x-amz-checksum-mode");
         assert_eq!(signed.required_headers[0].value, "ENABLED");
     }

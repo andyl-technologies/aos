@@ -152,6 +152,11 @@ impl NativeDirectUploadRuntime {
     }
 }
 
+/// Returns the storage origin of one managed object-store account.
+fn managed_storage_origin(account_id: &str) -> String {
+    format!("https://{account_id}.r2.cloudflarestorage.com")
+}
+
 impl super::DirectUploadTransportFactory for NativeDirectUploadRuntime {
     fn build(
         &self,
@@ -195,6 +200,19 @@ impl super::DirectUploadTransportFactory for NativeDirectUploadRuntime {
         Ok(Arc::new(
             transport.with_inline_guard_key(self.guard_key.clone())?,
         ))
+    }
+
+    fn managed_upload_origin(&self) -> Option<String> {
+        let profiles = self
+            .acceptances
+            .retained_profiles(&self.deployment, &self.origin)
+            .ok()?;
+        profiles.iter().find_map(|profile| match profile {
+            DirectProtectedProfile::Managed { profile, .. } => {
+                Some(managed_storage_origin(&profile.account_id))
+            }
+            DirectProtectedProfile::External { .. } => None,
+        })
     }
 }
 

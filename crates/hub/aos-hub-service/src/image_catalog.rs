@@ -6,7 +6,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 use aos_registry_format::manifest::{ImageCompression, ImageDelivery, ImageTarget, PackageToml};
 use serde::{Deserialize, Serialize};
 use url::Url;

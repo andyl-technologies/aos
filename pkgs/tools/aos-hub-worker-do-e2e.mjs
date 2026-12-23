@@ -85,13 +85,45 @@ if (bootstrapState.gc_root_count !== 0) {
 }
 const token = bootstrapState.token;
 const headers = { authorization: `Bearer ${token}` };
+function orderedProducerCachePaths(surfaceObjects) {
+  const archives = Object.keys(surfaceObjects)
+    .filter((objectPath) => objectPath.startsWith("nar/"))
+    .sort();
+  const narinfos = Object.keys(surfaceObjects)
+    .filter((objectPath) => objectPath.endsWith(".narinfo"))
+    .sort();
+
+  const narinfoByHash = new Map(
+    narinfos.map((objectPath) => [objectPath.slice(0, -".narinfo".length), objectPath]),
+  );
+  const visited = new Set();
+  const orderedNarinfos = [];
+
+  function visitNarinfo(objectPath) {
+    if (visited.has(objectPath)) return;
+    visited.add(objectPath);
+
+    const text = Buffer.from(surfaceObjects[objectPath], "base64").toString("utf8");
+    const refsLine = text.split("\n").find((line) => line.startsWith("References:"));
+    if (refsLine) {
+      const refs = refsLine.slice("References:".length).trim().split(/\s+/).filter(Boolean);
+      for (const ref of refs) {
+        const dep = narinfoByHash.get(ref.slice(0, 32));
+        if (dep && dep !== objectPath) visitNarinfo(dep);
+      }
+    }
+    orderedNarinfos.push(objectPath);
+  }
+
+  for (const objectPath of narinfos) visitNarinfo(objectPath);
+  return [...archives, ...orderedNarinfos];
+}
+
 // Store-backed system images are delivered by an advertised binary cache,
 // not by an untracked read from their source registry placement. Admit the
 // exact producer closure through the ordinary cache upload surface so this
 // qualification covers catalog identity, quota accounting, and presence.
-for (const objectPath of Object.keys(objects)
-  .filter((path) => path.endsWith(".narinfo") || path.startsWith("nar/"))
-  .sort()) {
+for (const objectPath of orderedProducerCachePaths(objects)) {
   const bytes = Buffer.from(objects[objectPath], "base64");
   const uploadUrl = await createSingleUpload("flat-cache", objectPath, bytes.length);
   const uploaded = await fetch(uploadUrl, { method: "PUT", headers, body: bytes });
@@ -605,9 +637,9 @@ if (imagesPage.status !== 200
     || !imagesHtml.includes("QEMU/KVM")
     || !imagesHtml.includes(humanSize(rawBytes.length))
     || !imagesHtml.includes(rawSha256)
-    || !imagesHtml.includes("release verified")
-    || !imagesHtml.includes("provider contract")
-    || !imagesHtml.includes("aos.hub-test.image-artifacts/v2")
+    || !imagesHtml.includes("aos-e2e.img.zst")
+    || !imagesHtml.includes("aos-e2e.qcow2")
+    || !imagesHtml.includes("sha256sum --check")
     || !imagesHtml.includes('href="/failure/images-public/-/images?release=2026.3.0"')
     || !imagesHtml.includes('aria-current="page">Images')) {
   throw new Error(`Worker Images page: ${imagesPage.status} ${imagesHtml}`);
@@ -621,42 +653,33 @@ const cookieHeaders = {
 };
 const managementShell = await fetch(BASE + "/-/instance", { headers: cookieHeaders });
 const managementHtml = await managementShell.text();
-const bootstrapPath = managementHtml.match(/src="(\/_assets\/hub-console-bootstrap-[a-f0-9]{8}\.js)"/)?.[1];
-const stylesheetPath = managementHtml.match(/href="(\/_assets\/hub-console-[a-f0-9]{8}\.css)"/)?.[1];
-if (managementShell.status !== 200 || !bootstrapPath || !stylesheetPath) {
-  throw new Error(`management shell omitted content-addressed assets: ${managementShell.status}`);
+const pageAssets = [...managementHtml.matchAll(/(?:src|href)="(\/_assets\/[^"]+)"/g)].map(match => match[1]);
+if (managementShell.status !== 200
+    || !managementHtml.includes("Instance settings")
+    || !pageAssets.some(asset => asset.startsWith("/_assets/hub.css?v="))
+    || !pageAssets.some(asset => asset.startsWith("/_assets/hub.js?v="))) {
+  throw new Error(`management page was not rendered by the Worker: ${managementShell.status}`);
 }
-const bootstrapAsset = await fetch(BASE + bootstrapPath);
-const bootstrapSource = await bootstrapAsset.text();
-const wasmName = bootstrapSource.match(/hub-console-[a-f0-9]{8}_bg\.wasm/)?.[0];
-const moduleName = bootstrapSource.match(/hub-console-[a-f0-9]{8}\.js/)?.[0];
-const stylesheetAsset = await fetch(BASE + stylesheetPath);
-if (bootstrapAsset.status !== 200
-    || !bootstrapAsset.headers.get("cache-control")?.includes("immutable")
-    || stylesheetAsset.status !== 200
-    || !wasmName
-    || !moduleName
-    || !bootstrapSource.includes("import init, { mount }")
-    || !bootstrapSource.includes("init({ module_or_path:")
-    || !bootstrapSource.includes("mount();")) {
-  throw new Error("management console bootstrap/CSS assets failed");
-}
-const [wasmAsset, moduleAsset] = await Promise.all([
-  fetch(BASE + "/_assets/" + wasmName),
-  fetch(BASE + "/_assets/" + moduleName),
-]);
-const wasmBytes = new Uint8Array(await wasmAsset.arrayBuffer());
-if (wasmAsset.status !== 200
-    || moduleAsset.status !== 200
-    || wasmBytes.length < 4
-    || wasmBytes[0] !== 0x00
-    || wasmBytes[1] !== 0x61
-    || wasmBytes[2] !== 0x73
-    || wasmBytes[3] !== 0x6d) {
-  throw new Error("management console JavaScript/WASM artifact failed");
+const assetVersion = pageAssets[0].split("?v=")[1];
+const engineAssets = [
+  `/_assets/hub-upload-${assetVersion}.js`,
+  `/_assets/hub-upload-${assetVersion}_bg.wasm`,
+];
+for (const asset of [...pageAssets, ...engineAssets]) {
+  const response = await fetch(BASE + asset);
+  const bytes = new Uint8Array(await response.arrayBuffer());
+  if (response.status !== 200 || bytes.length === 0) {
+    throw new Error(`management asset failed: ${asset} ${response.status}`);
+  }
+  if (engineAssets.includes(asset) && !response.headers.get("cache-control")?.includes("immutable")) {
+    throw new Error(`upload engine is not immutable: ${asset}`);
+  }
+  if (asset.endsWith(".wasm") && String(bytes.slice(0, 4)) !== "0,97,115,109") {
+    throw new Error("upload engine is not a WebAssembly module");
+  }
 }
 const csrf = managementHtml.match(/name="aos-session-csrf" content="([^"]+)"/)?.[1];
-if (!csrf) throw new Error("management shell omitted the browser CSRF proof");
+if (!csrf) throw new Error("management page omitted the browser CSRF proof");
 const sessionResponse = await fetch(BASE + "/-/auth/session-token", {
   method: "POST",
   headers: {
@@ -710,14 +733,12 @@ if (browserApply.response.status !== 200
     || browserApply.value?.organization?.slug !== "browser-e2e") {
   throw new Error(`browser API apply failed: ${browserApply.response.status} ${browserApply.text}`);
 }
-for (const legacyAsset of [
-  "/_assets/hub-console.js",
-  "/_assets/hub-console-bootstrap.js",
-  "/_assets/hub-console_bg.wasm",
-  "/_assets/hub-console.css",
+for (const unversionedAsset of [
+  "/_assets/hub-upload.js",
+  "/_assets/hub-upload_bg.wasm",
 ]) {
-  if ((await fetch(BASE + legacyAsset)).status !== 404) {
-    throw new Error(`legacy console asset remained deployed: ${legacyAsset}`);
+  if ((await fetch(BASE + unversionedAsset)).status !== 404) {
+    throw new Error(`unversioned upload engine was deployed: ${unversionedAsset}`);
   }
 }
 const privateImagesPage = await fetch(

@@ -44,12 +44,12 @@ members = [
 
     "hub/aos-hub-api",
     "hub/aos-hub-client",
-    "hub/aos-hub-console",
     "hub/aos-hub-db",
     "hub/aos-hub-model",
     "hub/aos-hub-native",
     "hub/aos-hub-service",
     "hub/aos-hub-ui",
+    "hub/aos-hub-upload",
     "hub/aos-hub-worker",
 
     "linux/aos-linux-fsverity",
@@ -196,6 +196,9 @@ zbus = { version = "5", default-features = false, features = ["tokio"] }
 
 # Server
 axum = { version = "0.8", features = ["macros"] }
+# Compile-time HTML templates with escaping by default; used by the Hub UI on
+# both the native and wasm32 targets.
+maud = "0.28"
 tower-http = { version = "0.6", features = ["cors", "trace"] }
 # Async SQL toolkit implementing aos-hub-db's native Backend over concrete pools.
 # SQLite is enabled by aos-hub-db; aos-hub-native selects optional PostgreSQL

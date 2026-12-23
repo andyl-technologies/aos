@@ -330,10 +330,7 @@ pub fn read_regular_optional(
 ///
 /// Returns [`FsError::InvalidUtf8`] if the file contains invalid UTF-8, or any
 /// [`FsError`] returned by [`read_regular`].
-pub fn read_regular_to_string(
-    path: &Path,
-    options: RegularReadOptions,
-) -> Result<String, FsError> {
+pub fn read_regular_to_string(path: &Path, options: RegularReadOptions) -> Result<String, FsError> {
     let bytes = read_regular(path, options)?;
     String::from_utf8(bytes).map_err(|source| FsError::InvalidUtf8 {
         path: path.display().to_string(),
@@ -356,14 +353,7 @@ mod tests {
     fn read_regular_rejects_fifo_without_blocking() {
         let dir = TempDir::new().unwrap();
         let fifo = dir.path().join("events.fifo");
-        rustix::fs::mknodat(
-            CWD,
-            &fifo,
-            FileType::Fifo,
-            Mode::RUSR | Mode::WUSR,
-            0,
-        )
-        .unwrap();
+        rustix::fs::mknodat(CWD, &fifo, FileType::Fifo, Mode::RUSR | Mode::WUSR, 0).unwrap();
 
         let err = read_regular(&fifo, RegularReadOptions::nofollow(64)).unwrap_err();
         assert!(matches!(err, FsError::NotRegularFile));
@@ -441,8 +431,8 @@ mod tests {
         fs::write(&secret, b"top-secret").unwrap();
 
         fs::set_permissions(&secret, fs::Permissions::from_mode(0o644)).unwrap();
-        let err = read_regular(&secret, RegularReadOptions::nofollow(64).require_private())
-            .unwrap_err();
+        let err =
+            read_regular(&secret, RegularReadOptions::nofollow(64).require_private()).unwrap_err();
         assert!(matches!(err, FsError::UnsafeCustody { .. }));
 
         fs::set_permissions(&secret, fs::Permissions::from_mode(0o600)).unwrap();

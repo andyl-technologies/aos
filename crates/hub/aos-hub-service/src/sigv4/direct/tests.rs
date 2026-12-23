@@ -39,9 +39,11 @@ fn upload_part_signature_binds_length_checksum_and_exact_provider_query() {
     assert!(original.url.ends_with(
         "X-Amz-Signature=9f47da74ad38e573440b2d153496a1c9b05303f7a837a045a8798d6bd55bd10d"
     ));
-    assert!(original
-        .url
-        .contains("X-Amz-SignedHeaders=content-length%3Bcontent-md5%3Bhost"));
+    assert!(
+        original
+            .url
+            .contains("X-Amz-SignedHeaders=content-length%3Bcontent-md5%3Bhost")
+    );
     assert!(original.url.contains("uploadId=retained%2B%2F%3Dupload"));
     assert_eq!(original.required_headers[0].value, "8388608");
     let mut changed = part();

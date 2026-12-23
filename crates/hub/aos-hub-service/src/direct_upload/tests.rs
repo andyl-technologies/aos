@@ -2,8 +2,8 @@
 
 use super::DirectUploadService;
 use std::sync::{
-    atomic::{AtomicUsize, Ordering},
     Arc,
+    atomic::{AtomicUsize, Ordering},
 };
 
 use async_trait::async_trait;
@@ -346,13 +346,14 @@ async fn signed_structural_stage_proof_cannot_advance_without_independent_readba
     let refused = expired.dispatch(&claims, &verified, 11).await.unwrap();
     assert_eq!(refused.errors.len(), 1);
     assert_eq!(expired_authority.stage_calls.load(Ordering::SeqCst), 0);
-    assert!(db
-        .direct_upload_session("deployment", &admitted.admission.session_id)
-        .await
-        .unwrap()
-        .unwrap()
-        .complete_intent
-        .is_none());
+    assert!(
+        db.direct_upload_session("deployment", &admitted.admission.session_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .complete_intent
+            .is_none()
+    );
 
     let authority = Arc::new(RefusedStorageAuthority::new(11));
     let service = DirectUploadService::new(Arc::clone(&db), authority.clone());

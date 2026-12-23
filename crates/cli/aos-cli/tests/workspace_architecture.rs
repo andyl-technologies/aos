@@ -91,6 +91,9 @@ fn collect_dependencies(
     for section in ["dependencies", "build-dependencies"] {
         if let Some(table) = manifest.get(section).and_then(Value::as_table) {
             for (alias, declaration) in table {
+                if declaration.get("optional").and_then(Value::as_bool) == Some(true) {
+                    continue;
+                }
                 let declaration =
                     if declaration.get("workspace").and_then(Value::as_bool) == Some(true) {
                         inherited.get(alias).unwrap_or(declaration)

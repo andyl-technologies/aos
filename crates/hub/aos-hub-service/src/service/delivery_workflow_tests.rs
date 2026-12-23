@@ -298,13 +298,15 @@ async fn shared_storage_workflow_resumes_child_plans_without_owner_authority() {
         "{:?}",
         prepared.blockers
     );
-    assert!(prepared
-        .steps
-        .iter()
-        .find(|step| step.key == "endpoint")
-        .unwrap()
-        .operation
-        .is_some());
+    assert!(
+        prepared
+            .steps
+            .iter()
+            .find(|step| step.key == "endpoint")
+            .unwrap()
+            .operation
+            .is_some()
+    );
     let persisted = service
         .db
         .delivery_workflow(&prepared.workflow_id)
@@ -313,12 +315,14 @@ async fn shared_storage_workflow_resumes_child_plans_without_owner_authority() {
         .unwrap();
     let before: serde_json::Value = serde_json::from_str(&persisted.progress_json).unwrap();
     assert_eq!(before["plans"].as_object().unwrap().len(), 3);
-    assert!(service
-        .db
-        .route(&prepared.route_id)
-        .await
-        .unwrap()
-        .is_none());
+    assert!(
+        service
+            .db
+            .route(&prepared.route_id)
+            .await
+            .unwrap()
+            .is_none()
+    );
     assert_eq!(
         service
             .apply_delivery_destination(Some(&auth), request)
@@ -412,23 +416,27 @@ async fn shared_storage_workflow_resumes_child_plans_without_owner_authority() {
         .readable_topology_surface(Some(&auth), intent.surface)
         .await
         .unwrap();
-    assert!(service
-        .db
-        .route_advertisement(surface, "nix_cache")
-        .await
-        .unwrap()
-        .is_none());
-    assert!(service
-        .plan_activate_delivery_destination(
-            Some(&auth),
-            pb::PlanActivateDeliveryDestinationRequest {
-                workflow_id: resumed.workflow_id,
-                expected_resource_version: resumed.resource_version,
-                idempotency_key: "premature-activation".into()
-            }
-        )
-        .await
-        .is_err());
+    assert!(
+        service
+            .db
+            .route_advertisement(surface, "nix_cache")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        service
+            .plan_activate_delivery_destination(
+                Some(&auth),
+                pb::PlanActivateDeliveryDestinationRequest {
+                    workflow_id: resumed.workflow_id,
+                    expected_resource_version: resumed.resource_version,
+                    idempotency_key: "premature-activation".into()
+                }
+            )
+            .await
+            .is_err()
+    );
 }
 
 #[tokio::test]
@@ -544,22 +552,28 @@ async fn changed_policy_blocks_preparation_before_creating_resources() {
         .workflow
         .unwrap();
     assert_eq!(result.state, "blocked");
-    assert!(result
-        .blockers
-        .iter()
-        .any(|blocker| blocker.contains("prerequisites changed")));
-    assert!(service
-        .db
-        .delivery_domain_by_hostname("cdn.workflow.example.test")
-        .await
-        .unwrap()
-        .is_none());
-    assert!(service
-        .db
-        .endpoint(&result.endpoint_id)
-        .await
-        .unwrap()
-        .is_none());
+    assert!(
+        result
+            .blockers
+            .iter()
+            .any(|blocker| blocker.contains("prerequisites changed"))
+    );
+    assert!(
+        service
+            .db
+            .delivery_domain_by_hostname("cdn.workflow.example.test")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        service
+            .db
+            .endpoint(&result.endpoint_id)
+            .await
+            .unwrap()
+            .is_none()
+    );
 }
 
 #[tokio::test]
@@ -598,16 +612,20 @@ async fn revoked_operator_cannot_apply_a_previously_reviewed_workflow() {
         .revoke_membership("user", user, &intent.owner_scope_key)
         .await
         .unwrap();
-    assert!(service
-        .apply_delivery_destination(Some(&auth), apply_request(plan, "revoke-apply"))
-        .await
-        .is_err());
-    assert!(service
-        .db
-        .delivery_domain_by_hostname("cdn.workflow.example.test")
-        .await
-        .unwrap()
-        .is_none());
+    assert!(
+        service
+            .apply_delivery_destination(Some(&auth), apply_request(plan, "revoke-apply"))
+            .await
+            .is_err()
+    );
+    assert!(
+        service
+            .db
+            .delivery_domain_by_hostname("cdn.workflow.example.test")
+            .await
+            .unwrap()
+            .is_none()
+    );
 }
 
 /// Drives a workflow until its gateway and direct route exist, returning the

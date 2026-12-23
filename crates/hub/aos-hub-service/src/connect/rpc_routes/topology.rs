@@ -6,24 +6,27 @@ use axum::body::Bytes;
 
 use crate::service::RpcService;
 
-use super::super::transport::{rpc_dispatch, rpc_known, RpcFuture};
+use super::super::transport::{RpcFuture, rpc_dispatch, rpc_known};
 
 /// Canonical Connect namespace for placement collection reads.
 pub(crate) const LIST_PLACEMENTS_PATH: &str = "/aos.hub.v1.TopologyService/ListPlacements";
 /// Canonical Connect namespace for one placement read.
 pub(crate) const GET_PLACEMENT_PATH: &str = "/aos.hub.v1.TopologyService/GetPlacement";
 /// Canonical Connect namespace for placement creation.
-pub(crate) const PLAN_CREATE_PLACEMENT_PATH: &str = "/aos.hub.v1.TopologyService/PlanCreatePlacement";
+pub(crate) const PLAN_CREATE_PLACEMENT_PATH: &str =
+    "/aos.hub.v1.TopologyService/PlanCreatePlacement";
 /// Canonical Connect namespace for placement creation-plan application.
 pub(crate) const CREATE_PLACEMENT_PATH: &str = "/aos.hub.v1.TopologyService/CreatePlacement";
 /// Canonical Connect namespace for mutable placement updates.
-pub(crate) const PLAN_UPDATE_PLACEMENT_PATH: &str = "/aos.hub.v1.TopologyService/PlanUpdatePlacement";
+pub(crate) const PLAN_UPDATE_PLACEMENT_PATH: &str =
+    "/aos.hub.v1.TopologyService/PlanUpdatePlacement";
 /// Canonical Connect namespace for placement update-plan application.
 pub(crate) const UPDATE_PLACEMENT_PATH: &str = "/aos.hub.v1.TopologyService/UpdatePlacement";
 /// Canonical Connect namespace for the desired/observed authority view.
 pub(crate) const GET_WRITE_AUTHORITY_PATH: &str = "/aos.hub.v1.TopologyService/GetWriteAuthority";
 /// Canonical Connect namespace for immutable promotion planning.
-pub(crate) const PLAN_PROMOTE_PLACEMENT_PATH: &str = "/aos.hub.v1.TopologyService/PlanPromotePlacement";
+pub(crate) const PLAN_PROMOTE_PLACEMENT_PATH: &str =
+    "/aos.hub.v1.TopologyService/PlanPromotePlacement";
 /// Canonical Connect namespace for promotion-plan application.
 pub(crate) const PROMOTE_PLACEMENT_PATH: &str = "/aos.hub.v1.TopologyService/PromotePlacement";
 /// Canonical Connect namespace for controller authority observations.
@@ -33,7 +36,8 @@ pub(crate) const REPORT_WRITE_AUTHORITY_PATH: &str =
 pub(crate) const PLAN_REMOVE_WRITE_AUTHORITY_PATH: &str =
     "/aos.hub.v1.TopologyService/PlanRemoveWriteAuthority";
 /// Canonical Connect namespace for explicit read-only plan application.
-pub(crate) const REMOVE_WRITE_AUTHORITY_PATH: &str = "/aos.hub.v1.TopologyService/RemoveWriteAuthority";
+pub(crate) const REMOVE_WRITE_AUTHORITY_PATH: &str =
+    "/aos.hub.v1.TopologyService/RemoveWriteAuthority";
 /// Canonical Connect namespace for placement drain planning.
 pub(crate) const PLAN_DRAIN_PLACEMENT_PATH: &str = "/aos.hub.v1.TopologyService/PlanDrainPlacement";
 /// Canonical Connect namespace for placement drain application.
@@ -42,9 +46,11 @@ pub(crate) const DRAIN_PLACEMENT_PATH: &str = "/aos.hub.v1.TopologyService/Drain
 pub(crate) const PLAN_CANCEL_PLACEMENT_DRAIN_PATH: &str =
     "/aos.hub.v1.TopologyService/PlanCancelPlacementDrain";
 /// Canonical Connect namespace for placement drain-cancellation application.
-pub(crate) const CANCEL_PLACEMENT_DRAIN_PATH: &str = "/aos.hub.v1.TopologyService/CancelPlacementDrain";
+pub(crate) const CANCEL_PLACEMENT_DRAIN_PATH: &str =
+    "/aos.hub.v1.TopologyService/CancelPlacementDrain";
 /// Canonical Connect namespace for placement deletion plans/applies.
-pub(crate) const PLAN_DELETE_PLACEMENT_PATH: &str = "/aos.hub.v1.TopologyService/PlanDeletePlacement";
+pub(crate) const PLAN_DELETE_PLACEMENT_PATH: &str =
+    "/aos.hub.v1.TopologyService/PlanDeletePlacement";
 /// Canonical Connect namespace for placement deletion-plan application.
 pub(crate) const DELETE_PLACEMENT_PATH: &str = "/aos.hub.v1.TopologyService/DeletePlacement";
 

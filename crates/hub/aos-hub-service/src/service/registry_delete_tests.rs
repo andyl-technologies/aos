@@ -17,7 +17,6 @@ use crate::oci_inventory_controller::NATIVE_OCI_INVENTORY_DISPATCH_BUDGET;
 use crate::registry_delete_controller::RegistryDeletionController;
 use crate::registry_delete_controller::RegistryDeletionPassStats;
 use aos_hub_db::backend::Statement;
-use aos_hub_db::db::oci_blob_object_key;
 use aos_hub_db::db::AppendOciProviderInventoryPage;
 use aos_hub_db::db::BeginOciProviderInventory;
 use aos_hub_db::db::CompleteOciProviderInventory;
@@ -28,6 +27,7 @@ use aos_hub_db::db::OciProviderInventoryEntryInput;
 use aos_hub_db::db::RegistryRecord;
 use aos_hub_db::db::SurfacePlacementRecord;
 use aos_hub_db::db::SurfaceTarget;
+use aos_hub_db::db::oci_blob_object_key;
 
 /// Binds SQL parameters like the database module's private `vals!`.
 macro_rules! values {
@@ -303,17 +303,21 @@ async fn empty_registry_without_inventory_deletes_with_one_apply() {
     assert!(readiness.blocking_reasons.is_empty());
     assert_eq!(blockers(Some(readiness)).placements_needing_inventory, 1);
     assert_eq!(readiness.placements[0].inventory_state, "needs_inventory");
-    assert!(readiness
-        .automatic_steps
-        .iter()
-        .any(|step| step.contains("collect a fresh provider inventory")));
-    assert!(planned
-        .plan
-        .as_ref()
-        .unwrap()
-        .effects
-        .iter()
-        .any(|effect| effect.contains("acquire the registry purge fence")));
+    assert!(
+        readiness
+            .automatic_steps
+            .iter()
+            .any(|step| step.contains("collect a fresh provider inventory"))
+    );
+    assert!(
+        planned
+            .plan
+            .as_ref()
+            .unwrap()
+            .effects
+            .iter()
+            .any(|effect| effect.contains("acquire the registry purge fence"))
+    );
 
     let started = fixture.apply(&planned).await.unwrap();
     assert_eq!(started.operation.as_ref().unwrap().kind, "delete_registry");
@@ -423,13 +427,15 @@ async fn repositories_fail_closed_with_the_blocker_breakdown() {
     assert_eq!(blockers(Some(readiness)).repositories, 2);
     assert!(readiness.automatic_steps.is_empty());
     assert!(readiness.blocking_reasons[0].contains("OCI repositories"));
-    assert!(planned
-        .plan
-        .as_ref()
-        .unwrap()
-        .warnings
-        .iter()
-        .any(|warning| warning.starts_with("blocked: ")));
+    assert!(
+        planned
+            .plan
+            .as_ref()
+            .unwrap()
+            .warnings
+            .iter()
+            .any(|warning| warning.starts_with("blocked: "))
+    );
 
     let refused = fixture.apply(&planned).await.unwrap_err();
     assert!(
@@ -633,11 +639,13 @@ async fn precondition_changed_while_running_fails_the_operation_with_the_breakdo
     assert!(fixture.registry_exists().await);
     let operation = fixture.operation(&started).await;
     assert_eq!(operation.state, "failed");
-    assert!(operation
-        .error
-        .as_deref()
-        .unwrap()
-        .starts_with("failed_precondition: registry deletion is blocked"));
+    assert!(
+        operation
+            .error
+            .as_deref()
+            .unwrap()
+            .starts_with("failed_precondition: registry deletion is blocked")
+    );
     let detail = detail(&operation);
     assert_eq!(detail["phase"], "blocked");
     assert_eq!(detail["readiness"]["blockers"]["activePublications"], "1");

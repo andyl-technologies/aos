@@ -1,6 +1,6 @@
 //! Small bounded XML reader for closed provider multipart response schemas.
 
-use anyhow::{ensure, Result};
+use anyhow::{Result, ensure};
 
 pub(super) struct Node<'a> {
     pub name: &'a str,

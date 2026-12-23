@@ -341,6 +341,9 @@ impl LocalStageStore {
 
     fn write_replace(&self, path: &Path, bytes: &[u8]) -> Result<()> {
         aos_registry_client::dry_run::refuse_mutation("persist candidate state")?;
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
         aos_fs::write_atomic(path, bytes, aos_fs::AtomicWriteOptions::default())?;
         Ok(())
     }

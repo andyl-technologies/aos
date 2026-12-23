@@ -1,0 +1,9 @@
+filegroup(
+    name = "hub_hybrid_fleet_tls",
+    srcs = [
+        "hub-hybrid-fleet-ca.crt",
+        "hub-hybrid-fleet-server.crt",
+        "hub-hybrid-fleet-server.key",
+    ],
+    visibility = ["//visibility:public"],
+)

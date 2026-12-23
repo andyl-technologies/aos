@@ -50,8 +50,9 @@ done
 [ "$ready" = 1 ] && pass "aos-hub serve is reachable" || die "server never became ready"
 pass "Hub kept staged bytes hidden until signed pointers published both encodings"
 curl -fsSL "$HUB/demo/cdn/-/images" -o "$work/images.html"
-if grep -q 'provider contract' "$work/images.html" \
-   && grep -q 'aos.hub-test.image-artifacts/v2' "$work/images.html"; then
+if grep -q 'aos-e2e.img.zst' "$work/images.html" \
+   && grep -q 'aos-e2e.qcow2' "$work/images.html" \
+   && grep -q 'sha256sum --check' "$work/images.html"; then
   pass "Web Images page renders the apr-produced catalog"
 else die "Web Images page omitted producer output"; fi
 api_list="$(curl -fsS -X POST \
@@ -183,7 +184,7 @@ resume_json="$(aos --json image download --hub "$LEGACY_HUB" --token "$legacy_ac
   --registry demo/private-images \
   --channel stable --format qcow2 --output "$qcow_out")"
 if cmp -s "$work/legacy.expected.qcow2" "$qcow_out" \
-   && printf '%s' "$resume_json" | grep -q '"resumedFrom":3'; then
+   && printf '%s' "$resume_json" | grep -q '"resumed_from":3'; then
   pass "aos image download resumes with Range and verifies exact QCOW2 bytes"
 else die "resumed QCOW2 download or JSON result is incorrect"; fi
 
@@ -197,7 +198,7 @@ corrupt_json="$(aos --json image download --hub "$LEGACY_HUB" --token "$legacy_a
   --registry demo/private-images \
   --channel stable --format qcow2 --output "$corrupt_out")"
 if cmp -s "$work/legacy.expected.qcow2" "$corrupt_out" \
-   && printf '%s' "$corrupt_json" | grep -q '"resumedFrom":0'; then
+   && printf '%s' "$corrupt_json" | grep -q '"resumed_from":0'; then
   pass "aos image download recovers from a corrupt resumable prefix"
 else die "corrupt resumable prefix was not recovered in one invocation"; fi
 

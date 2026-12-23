@@ -70,7 +70,7 @@ network-isolated Nix sandboxes and in direct host development builds.
   the `aos` / `apm` / `apr` CLIs, `accache`, `aos-reapi-local`, native
   activation and runtime providers (including static ELF providers and CO-RE
   eBPF programs), and Hub services (`aos-hub`, `aos-hub-dialect-tests`, and the
-  `wasm32` `aos-hub-console-dist` / `aos-hub-worker-dist` asset pipelines).
+  `wasm32` `aos-hub-upload-dist` / `aos-hub-worker-dist` asset pipelines).
   Darwin cross-compilation fallbacks (`aos`, `aos-hub`) and
   third-party Rust packages continue to use `mkCargoPackage` /
   `mkAosCargoPackage` (see [rust-builds.md](rust-builds.md)).

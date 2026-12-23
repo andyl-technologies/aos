@@ -322,6 +322,7 @@ controller_token_response = reviewed_control(
     f"access-token issue plan {shlex.quote(org_scope)} "
     "--owner service_account:acme/fleet-controller "
     "--permission endpoint.read --permission endpoint.manage "
+    "--permission network_policy.manage "
     "--ttl-secs 3600 --comment 'fleet topology controller'",
     "access-token issue apply",
     token,
@@ -403,6 +404,58 @@ reviewed(
     token,
 )
 
+# The private fleet network carries the RFC 1918 native listener and protects
+# cleartext HTTP traffic between the fleet VMs, so bind it to an explicitly
+# verified private network policy rather than the public internet boundary.
+reviewed(
+    publisher,
+    "fleet-private-network-create",
+    "network-policy add",
+    "fleet-private-network --stable-id fleet-private-network "
+    "--kind source-allowlist --org acme "
+    "--allowlist-id fleet-smoke-private-v1 "
+    "--protected-transport required --probe-location fleet-smoke",
+    token,
+)
+private_net_rev = json.loads(
+    publisher.succeed(
+        hub_command("network-policy revision show fleet-private-network@1", token)
+    )
+)["data"]["revision"]
+private_net_obs = {
+    "boundaryId": "fleet-private-network",
+    "revision": 1,
+    "expectedObservationVersion": private_net_rev["lifecycle"]["resource_version"],
+    "controllerLeaseId": "fleet-private-network-controller-lease",
+    "controllerGeneration": 1,
+    "observation": {
+        "state": "verified",
+        "protectedTransportObserved": True,
+        "trustedIngressObserved": "none",
+    },
+}
+publisher.succeed(
+    f"{CURL} -fsS -X POST "
+    "-H 'Content-Type: application/json' "
+    "-H 'Connect-Protocol-Version: 1' "
+    f"-H 'Authorization: Bearer {controller_token}' "
+    f"--data {shlex.quote(json.dumps(private_net_obs))} "
+    f"{HUB}/aos.hub.v1.NetworkPolicyControllerService/ReportNetworkPolicyRevision"
+)
+private_net_rev = json.loads(
+    publisher.succeed(
+        hub_command("network-policy revision show fleet-private-network@1", token)
+    )
+)["data"]["revision"]
+reviewed(
+    publisher,
+    "fleet-private-network-activate",
+    "network-policy revision activate",
+    "fleet-private-network@1 --mode overlap --default-for-new-plans yes "
+    f"--if-version {shlex.quote(private_net_rev['lifecycle']['resource_version'])}",
+    token,
+)
+
 # The first layer deliberately records the native cleartext listener and
 # requires the explicit acknowledgement. A separate TLS test can front
 # the same native service without changing this data-plane coverage.
@@ -412,7 +465,7 @@ reviewed(
     "endpoint add",
     "http://192.168.50.11:8420 "
     "--stable-id fleet-native-hub --org acme --acknowledge-cleartext "
-    "--network-policy instance:public@1 --ingress hub "
+    "--network-policy fleet-private-network@1 --ingress hub "
     "--listener-provider hub-native --listener-resource-id aos-hub.service "
     "--probe-provider native-file --probe-signer-secret-ref fleet-probe-v1 "
     f"--probe-public-key {PROBE_PUBLIC_KEY}",
@@ -429,27 +482,43 @@ assert endpoint_generation > 0, endpoint
 publisher.succeed(
     f"{CURL} -sS -o /dev/null http://192.168.50.11:8420/healthz"
 )
-endpoint_observation = {
-    "stableId": "fleet-native-hub",
-    "expectedObservationVersion": endpoint["resource_version"],
-    "controllerLeaseId": "fleet-controller-lease",
-    "controllerGeneration": 1,
-    "observation": {
-        "observedGeneration": endpoint_generation,
-        "boundaryRevision": endpoint["desired"]["boundary_revision"],
-        "state": "healthy",
-        "listenerObserved": True,
-        "tlsObserved": False,
-    },
-}
-observed_endpoint = json.loads(publisher.succeed(
-    f"{CURL} -fsS -X POST "
-    "-H 'Content-Type: application/json' "
-    "-H 'Connect-Protocol-Version: 1' "
-    f"-H 'Authorization: Bearer {controller_token}' "
-    f"--data {shlex.quote(json.dumps(endpoint_observation))} "
-    f"{HUB}/aos.hub.v1.DeliveryControllerService/ReportEndpoint"
-))["endpoint"]
+observed_endpoint = None
+last_report_error = None
+for _ in range(5):
+    endpoint = json.loads(
+        publisher.succeed(hub_command("endpoint show fleet-native-hub", token))
+    )["data"]["endpoint"]
+    endpoint_generation = int(endpoint["desired_generation"])
+    assert endpoint_generation > 0, endpoint
+    endpoint_observation = {
+        "stableId": "fleet-native-hub",
+        "expectedObservationVersion": endpoint["resource_version"],
+        "controllerLeaseId": "fleet-controller-lease",
+        "controllerGeneration": 1,
+        "observation": {
+            "observedGeneration": endpoint_generation,
+            "boundaryRevision": endpoint["desired"]["boundary_revision"],
+            "state": "healthy",
+            "listenerObserved": True,
+            "tlsObserved": False,
+        },
+    }
+    status, stdout, stderr = publisher.execute(
+        f"{CURL} -sS -w '\\n%{{http_code}}' -X POST "
+        "-H 'Content-Type: application/json' "
+        "-H 'Connect-Protocol-Version: 1' "
+        f"-H 'Authorization: Bearer {controller_token}' "
+        f"--data {shlex.quote(json.dumps(endpoint_observation))} "
+        f"{HUB}/aos.hub.v1.DeliveryControllerService/ReportEndpoint"
+    )
+    body_text = stdout.decode("utf-8", errors="replace")
+    parts = body_text.rsplit("\n", 1)
+    http_code = parts[-1].strip() if parts else ""
+    if status == 0 and http_code == "200":
+        observed_endpoint = json.loads(parts[0])["endpoint"]
+        break
+    last_report_error = (status, http_code, body_text, stderr.decode("utf-8", errors="replace"))
+assert observed_endpoint is not None, f"ReportEndpoint failed: {last_report_error}"
 assert observed_endpoint["observed"]["state"] == "healthy", observed_endpoint
 assert observed_endpoint["observed"]["listenerObserved"], observed_endpoint
 

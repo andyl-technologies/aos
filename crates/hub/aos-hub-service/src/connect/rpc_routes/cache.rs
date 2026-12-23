@@ -6,7 +6,7 @@ use axum::body::Bytes;
 
 use crate::service::RpcService;
 
-use super::super::transport::{rpc_dispatch, rpc_known, RpcFuture};
+use super::super::transport::{RpcFuture, rpc_dispatch, rpc_known};
 
 macro_rules! routes {
     ($macro:ident $(, $arg:expr)*) => {
@@ -107,13 +107,18 @@ pub(super) fn dispatch(
 }
 
 /// Mounts streaming binary-cache upload PUT routes onto `r`.
-pub(super) fn mount_uploads(mut r: axum::Router<super::super::transport::SharedState>) -> axum::Router<super::super::transport::SharedState> {
+pub(super) fn mount_uploads(
+    mut r: axum::Router<super::super::transport::SharedState>,
+) -> axum::Router<super::super::transport::SharedState> {
+    use super::super::transport::{
+        CONNECT_REQUEST_BODY_LIMIT_BYTES, SharedState, auth_header, error_response, from_state,
+        send_bridge,
+    };
+    use axum::Json;
     use axum::extract::{Path, Request, State};
     use axum::http::{HeaderMap, StatusCode};
     use axum::response::IntoResponse as _;
     use axum::routing::put;
-    use axum::Json;
-    use super::super::transport::{auth_header, error_response, from_state, send_bridge, SharedState, CONNECT_REQUEST_BODY_LIMIT_BYTES};
 
     r = r.route(
         "/aos.hub.v1.BinaryCacheService/UploadObject/{cache_id}/{ticket_id}/{encoded_path}",

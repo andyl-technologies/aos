@@ -35,6 +35,22 @@ struct Resp {
     body: String,
 }
 
+/// Origin the test Hub is reached at.
+const HUB_ORIGIN: &str = "http://127.0.0.1:8420";
+
+/// Finishes an email-link sign-in the way the confirmation page does.
+async fn confirm_magic_link(app: &axum::Router, secret: &str, origin: Option<&str>) -> Resp {
+    send_from(
+        app,
+        "POST",
+        "/auth/magic",
+        None,
+        Some(&format!("token={secret}")),
+        origin,
+    )
+    .await
+}
+
 /// Issue a request with an optional cookie and form body.
 async fn send(
     app: &axum::Router,
@@ -43,12 +59,27 @@ async fn send(
     cookie: Option<&str>,
     form: Option<&str>,
 ) -> Resp {
+    send_from(app, method, uri, cookie, form, None).await
+}
+
+/// Issues a request that also names the page origin it was sent from.
+async fn send_from(
+    app: &axum::Router,
+    method: &str,
+    uri: &str,
+    cookie: Option<&str>,
+    form: Option<&str>,
+    origin: Option<&str>,
+) -> Resp {
     let mut req = Request::builder()
         .method(method)
         .uri(uri)
         .header(header::HOST, "127.0.0.1:8420");
     if let Some(cookie) = cookie {
         req = req.header(header::COOKIE, cookie);
+    }
+    if let Some(origin) = origin {
+        req = req.header(header::ORIGIN, origin);
     }
     let body = match form {
         Some(form) => {
@@ -251,14 +282,7 @@ async fn account_set_password_flow() {
 
     // Log the user in via a magic link (no password yet).
     let secret = db.create_magic_link("dev@acme.com").await.unwrap();
-    let resp = send(
-        &app,
-        "GET",
-        &format!("/auth/magic?token={secret}"),
-        None,
-        None,
-    )
-    .await;
+    let resp = confirm_magic_link(&app, &secret, Some(HUB_ORIGIN)).await;
     let cookie = format!(
         "{COOKIE_NAME}={}",
         cookie_value(&resp.set_cookie.expect("magic sets cookie"))
@@ -269,9 +293,10 @@ async fn account_set_password_flow() {
         "no password yet"
     );
 
-    // The account page shows the "set password" affordance.
+    // The account page offers to set a password and states the rule first.
     let page = send(&app, "GET", "/-/account", Some(&cookie), None).await;
-    assert!(page.body.contains("set password"), "{}", page.body);
+    assert!(page.body.contains("Set password"), "{}", page.body);
+    assert!(page.body.contains("Minimum 12 characters."));
 
     // Set a password (CSRF-protected). The magic-link session is fresh, so it
     // is within the sudo window and the change is allowed.
@@ -760,7 +785,7 @@ async fn magic_link_rechecks_policy_when_consumed() {
     .unwrap();
     let app = router(app_state(Arc::clone(&db)).await).await;
 
-    let response = send(
+    let review = send(
         &app,
         "GET",
         &format!("/auth/magic?token={secret}"),
@@ -768,13 +793,88 @@ async fn magic_link_rechecks_policy_when_consumed() {
         None,
     )
     .await;
+    let confirmation = confirm_magic_link(&app, &secret, Some(HUB_ORIGIN)).await;
 
-    assert_eq!(response.status, StatusCode::SEE_OTHER, "{}", response.body);
-    assert_eq!(
-        response.location.as_deref(),
-        Some("/auth/oidc/start?org=acme")
-    );
-    assert!(response.set_cookie.is_none());
+    for response in [review, confirmation] {
+        assert_eq!(response.status, StatusCode::SEE_OTHER, "{}", response.body);
+        assert_eq!(
+            response.location.as_deref(),
+            Some("/auth/oidc/start?org=acme")
+        );
+        assert!(response.set_cookie.is_none());
+    }
+}
+
+#[tokio::test]
+async fn opening_a_magic_link_changes_nothing_until_it_is_confirmed() {
+    let db = Arc::new(Database::open_in_memory().await.unwrap());
+    let app = router(app_state(Arc::clone(&db)).await).await;
+    let secret = db.create_magic_link("new@acme.com").await.unwrap();
+    let link = format!("/auth/magic?token={secret}&next=%2F-%2Faccount");
+
+    // A mail scanner may open the link any number of times.
+    for _ in 0..3 {
+        let review = send(&app, "GET", &link, None, None).await;
+        assert_eq!(review.status, StatusCode::OK);
+        assert!(review.set_cookie.is_none());
+        assert!(review.body.contains("Create account"));
+        assert!(review.body.contains("new@acme.com"));
+        assert!(review.body.contains("name=\"next\" value=\"/-/account\""));
+    }
+    assert_eq!(db.user_by_email("new@acme.com").await.unwrap(), None);
+
+    let confirmed = confirm_magic_link(&app, &secret, Some(HUB_ORIGIN)).await;
+    assert_eq!(confirmed.status, StatusCode::SEE_OTHER);
+    assert_eq!(confirmed.location.as_deref(), Some("/"));
+    assert!(confirmed.set_cookie.is_some());
+
+    // The link works once.
+    let again = confirm_magic_link(&app, &secret, Some(HUB_ORIGIN)).await;
+    assert_eq!(again.status, StatusCode::OK);
+    assert!(again.set_cookie.is_none());
+    assert!(again.body.contains("expired or was already used"));
+}
+
+#[tokio::test]
+async fn magic_links_cannot_be_confirmed_from_another_site() {
+    let db = Arc::new(Database::open_in_memory().await.unwrap());
+    let app = router(app_state(Arc::clone(&db)).await).await;
+    let secret = db.create_magic_link("dev@acme.com").await.unwrap();
+
+    for origin in [None, Some("null"), Some("https://attacker.example")] {
+        let refused = confirm_magic_link(&app, &secret, origin).await;
+        assert_eq!(refused.status, StatusCode::FORBIDDEN, "{origin:?}");
+        assert!(refused.set_cookie.is_none());
+    }
+    assert_eq!(db.user_by_email("dev@acme.com").await.unwrap(), None);
+
+    // A refusal leaves the link usable.
+    let confirmed = confirm_magic_link(&app, &secret, Some(HUB_ORIGIN)).await;
+    assert!(confirmed.set_cookie.is_some());
+}
+
+#[tokio::test]
+async fn magic_link_confirmation_keeps_only_safe_destinations() {
+    let db = Arc::new(Database::open_in_memory().await.unwrap());
+    let app = router(app_state(Arc::clone(&db)).await).await;
+
+    for (next, expected) in [
+        ("%2F-%2Faccount", "/-/account"),
+        ("https%3A%2F%2Fattacker.example", "/"),
+        ("%2F%2Fattacker.example", "/"),
+    ] {
+        let secret = db.create_magic_link("dev@acme.com").await.unwrap();
+        let response = send_from(
+            &app,
+            "POST",
+            "/auth/magic",
+            None,
+            Some(&format!("token={secret}&next={next}")),
+            Some(HUB_ORIGIN),
+        )
+        .await;
+        assert_eq!(response.location.as_deref(), Some(expected), "{next}");
+    }
 }
 
 #[tokio::test]
@@ -1106,11 +1206,7 @@ async fn activate_preserves_user_code_and_rejects_reflected_message_and_bad_deci
     )
     .await;
     assert_eq!(unknown.status, StatusCode::OK);
-    assert!(
-        unknown
-            .body
-            .contains("That code is unknown, already resolved, or expired.")
-    );
+    assert!(unknown.body.contains("Code unknown, used, or expired."));
 
     // Invalid decision returns 400 Bad Request.
     let bad_decision = send(

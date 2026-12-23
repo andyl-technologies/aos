@@ -45,9 +45,9 @@ use axum::Router;
 use crate::service::RpcService;
 
 pub use routing::{
-    apply_delivery_attestation, attested_authority_host, hybrid_control_authority_matches,
-    resolve_hybrid_oci_path, rewrite_for_route, DeliveryAudience, ResolvedRoute, VerifiedAccess,
-    VerifiedTransport,
+    DeliveryAudience, ResolvedRoute, VerifiedAccess, VerifiedTransport, apply_delivery_attestation,
+    attested_authority_host, hybrid_control_authority_matches, resolve_hybrid_oci_path,
+    rewrite_for_route,
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use routing::{with_route_dispatch, with_route_dispatch_transport};

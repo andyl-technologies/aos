@@ -75,7 +75,7 @@ pub(super) fn effects(
             _ => {
                 return Err(RpcError::invalid(format!(
                     "unknown instance setting: {key}"
-                )))
+                )));
             }
         };
         let after = value.as_deref().unwrap_or(default);
@@ -108,11 +108,7 @@ pub(super) fn effects(
 }
 
 fn on_off(value: bool) -> &'static str {
-    if value {
-        "on"
-    } else {
-        "off"
-    }
+    if value { "on" } else { "off" }
 }
 
 #[cfg(test)]

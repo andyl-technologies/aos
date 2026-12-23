@@ -262,6 +262,7 @@ def run_bootstrap_and_publish(ctx: HubOciContext) -> dict:
         f"access-token issue plan {shlex.quote(org_scope)} "
         "--owner service_account:acme/oci-controller "
         "--permission endpoint.read --permission endpoint.manage "
+        "--permission network_policy.manage "
         "--ttl-secs 3600 --comment 'OCI topology controller'",
         "access-token issue apply",
         token,
@@ -431,18 +432,66 @@ def run_bootstrap_and_publish(ctx: HubOciContext) -> dict:
             last_error = (status, http_code, body_text, stderr.decode("utf-8", errors="replace"))
         raise AssertionError(f"ReportEndpoint failed for {stable_id}: {last_error}")
 
+    reviewed(
+        publisher,
+        "oci-private-network-create",
+        "network-policy add",
+        "oci-private-network --stable-id oci-private-network "
+        "--kind source-allowlist --org acme "
+        "--allowlist-id fleet-oci-private-v1 "
+        "--protected-transport required --probe-location fleet-oci",
+        token,
+    )
+    private_net_rev = json.loads(publisher.succeed(
+        hub_command("network-policy revision show oci-private-network@1", token)
+    ))["data"]["revision"]
+    private_net_obs = {
+        "boundaryId": "oci-private-network",
+        "revision": 1,
+        "expectedObservationVersion": private_net_rev["lifecycle"]["resource_version"],
+        "controllerLeaseId": "fleet-oci-controller-oci-private-network",
+        "controllerGeneration": 1,
+        "observation": {
+            "state": "verified",
+            "protectedTransportObserved": True,
+            "trustedIngressObserved": "none",
+        },
+    }
+    status, stdout, stderr = publisher.execute(
+        f"{CURL} -sS -w '\\n%{{http_code}}' -X POST "
+        "-H 'Content-Type: application/json' "
+        "-H 'Connect-Protocol-Version: 1' "
+        f"-H 'Authorization: Bearer {controller_token}' "
+        f"--data {shlex.quote(json.dumps(private_net_obs))} "
+        f"{HUB}/aos.hub.v1.NetworkPolicyControllerService/ReportNetworkPolicyRevision"
+    )
+    body_text = stdout.decode("utf-8", errors="replace")
+    http_code = body_text.rsplit("\n", 1)[-1].strip()
+    assert status == 0 and http_code == "200", (status, http_code, body_text, stderr)
+    private_net_rev = json.loads(publisher.succeed(
+        hub_command("network-policy revision show oci-private-network@1", token)
+    ))["data"]["revision"]
+    reviewed(
+        publisher,
+        "oci-private-network-activate",
+        "network-policy revision activate",
+        "oci-private-network@1 --mode overlap --default-for-new-plans yes "
+        f"--if-version {shlex.quote(private_net_rev['lifecycle']['resource_version'])}",
+        token,
+    )
+
     endpoints = [
-        ("oci-public", "https://hub:8443", "hub-oci-public"),
-        ("oci-private", "https://192.168.50.11:8443", "hub-oci-private"),
+        ("oci-public", "https://hub:8443", "hub-oci-public", "instance:public@1"),
+        ("oci-private", "https://192.168.50.11:8443", "hub-oci-private", "oci-private-network@1"),
     ]
     endpoint_generations = {}
-    for stable_id, origin, certificate_ref in endpoints:
+    for stable_id, origin, certificate_ref, network_policy in endpoints:
         reviewed(
             publisher,
             f"{stable_id}-endpoint-create",
             "endpoint add",
             f"{origin} --stable-id {stable_id} --org acme "
-            "--network-policy instance:public@1 --ingress layer7 "
+            f"--network-policy {network_policy} --ingress layer7 "
             "--listener-provider layer7 --listener-resource-id aos-hub-oci-tls.service "
             f"--tls-provider external --certificate-ref {certificate_ref} "
             "--probe-provider native-file --probe-signer-secret-ref fleet-probe-v1 "

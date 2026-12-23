@@ -6,9 +6,9 @@ use aos_hub_db::db::TokenAuth;
 use aos_hub_model::auth::jwt::JwtKeys;
 use aos_hub_model::domain::{Permission, Principal, Role, Scope};
 
+use super::HUB_JWT_SECRET;
 use super::durable_objects::HubDb;
 use super::jobs::now_for_worker;
-use super::HUB_JWT_SECRET;
 
 impl HubDb {
     /// Publishes a complete inventory for the cache populated by the live driver.
@@ -19,21 +19,17 @@ impl HubDb {
         let cache = db
             .binary_cache_by_slug("flat-cache")
             .await
-            .map_err(|error| {
-                worker::Error::RustError(format!("image cache inventory: {error:#}"))
-            })?
+            .map_err(|error| worker::Error::RustError(format!("image cache inventory: {error:#}")))?
             .ok_or_else(|| {
                 worker::Error::RustError("image cache fixture is missing".to_string())
             })?;
-        let provider =
-            crate::e2e_surface::DoE2eSurfaceProvider::new(self.state.storage().sql()).map_err(
-                |error| worker::Error::RustError(format!("image cache provider: {error:#}")),
-            )?;
+        let provider = crate::e2e_surface::DoE2eSurfaceProvider::new(self.state.storage().sql())
+            .map_err(|error| {
+                worker::Error::RustError(format!("image cache provider: {error:#}"))
+            })?;
         let stats = aos_hub_service::cache_scan::rescan_cache(&db, &provider, &cache)
             .await
-            .map_err(|error| {
-                worker::Error::RustError(format!("image cache rescan: {error:#}"))
-            })?;
+            .map_err(|error| worker::Error::RustError(format!("image cache rescan: {error:#}")))?;
         Response::ok(format!(
             "added={} removed={} unchanged={}",
             stats.added, stats.removed, stats.unchanged
@@ -59,9 +55,7 @@ impl HubDb {
         let db = Database::attach(Box::new(backend));
         db.install_do_e2e_topology_fixture()
             .await
-            .map_err(|error| {
-                worker::Error::RustError(format!("topology fixture: {error:#}"))
-            })?;
+            .map_err(|error| worker::Error::RustError(format!("topology fixture: {error:#}")))?;
         // The signed system-image fixture advertises this cache to
         // anonymous clients. Keep the topology fixture's write authority,
         // but qualify the public read policy before its route snapshot is
@@ -69,9 +63,7 @@ impl HubDb {
         let image_cache = db
             .binary_cache_by_slug("flat-cache")
             .await
-            .map_err(|error| {
-                worker::Error::RustError(format!("image cache fixture: {error:#}"))
-            })?
+            .map_err(|error| worker::Error::RustError(format!("image cache fixture: {error:#}")))?
             .ok_or_else(|| {
                 worker::Error::RustError("image cache fixture is missing".to_string())
             })?;
@@ -111,9 +103,7 @@ impl HubDb {
         ] {
             crate::e2e_surface::configure_hub_route(&db, surface, placement_id, slug)
                 .await
-                .map_err(|error| {
-                    worker::Error::RustError(format!("fixture route: {error:#}"))
-                })?;
+                .map_err(|error| worker::Error::RustError(format!("fixture route: {error:#}")))?;
         }
         for (registry_id, placement_id, port, access_policy_kind) in
             [(2, 4, 8799, "public"), (1, 2, 8800, "hub_auth")]
@@ -126,22 +116,18 @@ impl HubDb {
                 access_policy_kind,
             )
             .await
-            .map_err(|error| {
-                worker::Error::RustError(format!("fixture OCI route: {error:#}"))
-            })?;
+            .map_err(|error| worker::Error::RustError(format!("fixture OCI route: {error:#}")))?;
         }
-        let image_fixture = crate::e2e_surface::decode_producer_surface_fixture(
-            producer_surface,
-        )
-        .map_err(|error| worker::Error::RustError(format!("producer fixture: {error:#}")))?;
+        let image_fixture = crate::e2e_surface::decode_producer_surface_fixture(producer_surface)
+            .map_err(|error| {
+            worker::Error::RustError(format!("producer fixture: {error:#}"))
+        })?;
         let _image_fixture =
             crate::e2e_surface::DoE2eSurfaceProvider::new(self.state.storage().sql())
                 .map_err(|error| worker::Error::RustError(format!("image surface: {error:#}")))?
                 .install_signed_image_fixtures(&db, image_fixture)
                 .await
-                .map_err(|error| {
-                    worker::Error::RustError(format!("image fixture: {error:#}"))
-                })?;
+                .map_err(|error| worker::Error::RustError(format!("image fixture: {error:#}")))?;
         let public_registry = db
             .registry_by_slug("failure/images-public")
             .await
@@ -163,9 +149,7 @@ impl HubDb {
         // placement or image-publication notifications.
         loop {
             let materialized = db.materialize_topology_events().await.map_err(|error| {
-                worker::Error::RustError(format!(
-                    "fixture event pre-materialization: {error:#}"
-                ))
+                worker::Error::RustError(format!("fixture event pre-materialization: {error:#}"))
             })?;
             if materialized == 0 {
                 break;
@@ -198,17 +182,13 @@ impl HubDb {
             || db
                 .claim_due_deliveries(now_for_worker().saturating_add(60), 10, 30)
                 .await
-                .map_err(|error| {
-                    worker::Error::RustError(format!("webhook claims: {error:#}"))
-                })?
+                .map_err(|error| worker::Error::RustError(format!("webhook claims: {error:#}")))?
                 .len()
                 != 2
             || !db
                 .seed_delete_webhook_for_test(webhook_id)
                 .await
-                .map_err(|error| {
-                    worker::Error::RustError(format!("webhook delete: {error:#}"))
-                })?
+                .map_err(|error| worker::Error::RustError(format!("webhook delete: {error:#}")))?
         {
             return Err(worker::Error::RustError(
                 "Worker DO webhook lifecycle assertion failed".into(),

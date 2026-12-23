@@ -416,11 +416,13 @@ async fn cached_cookie_keeps_real_provenance_and_refuses_recycled_account_slot()
     )
     .await;
     assert_eq!(replacement, user);
-    assert!(service
-        .resolve_session_cached(&cookie)
-        .await
-        .unwrap()
-        .is_none());
+    assert!(
+        service
+            .resolve_session_cached(&cookie)
+            .await
+            .unwrap()
+            .is_none()
+    );
 }
 
 #[tokio::test]
@@ -450,17 +452,21 @@ async fn cached_and_cold_cookie_require_the_retained_original_pin() {
         .await
         .unwrap();
 
-    assert!(service
-        .resolve_session_cached(&cookie)
-        .await
-        .unwrap()
-        .is_none());
+    assert!(
+        service
+            .resolve_session_cached(&cookie)
+            .await
+            .unwrap()
+            .is_none()
+    );
     kv.delete(&key).await.unwrap();
-    assert!(service
-        .resolve_session_cached(&cookie)
-        .await
-        .unwrap()
-        .is_none());
+    assert!(
+        service
+            .resolve_session_cached(&cookie)
+            .await
+            .unwrap()
+            .is_none()
+    );
     let stored: Option<String> = service
         .db
         .fixture_backend()
@@ -486,11 +492,13 @@ async fn cached_and_cold_cookie_require_the_retained_original_pin() {
             .owner_incarnation,
         original.auth.owner_incarnation
     );
-    assert!(service
-        .resolve_session_cached(&cookie)
-        .await
-        .unwrap()
-        .is_none());
+    assert!(
+        service
+            .resolve_session_cached(&cookie)
+            .await
+            .unwrap()
+            .is_none()
+    );
 }
 
 #[tokio::test]
@@ -527,17 +535,21 @@ async fn replacement_uuid_in_cache_cannot_override_the_original_database_session
     kv.put(&key, &serde_json::to_vec(&stored).unwrap(), Some(60))
         .await
         .unwrap();
-    assert!(service
-        .resolve_session_cached(&cookie)
-        .await
-        .unwrap()
-        .is_none());
+    assert!(
+        service
+            .resolve_session_cached(&cookie)
+            .await
+            .unwrap()
+            .is_none()
+    );
     kv.delete(&key).await.unwrap();
-    assert!(service
-        .resolve_session_cached(&cookie)
-        .await
-        .unwrap()
-        .is_none());
+    assert!(
+        service
+            .resolve_session_cached(&cookie)
+            .await
+            .unwrap()
+            .is_none()
+    );
     let retained: String = service
         .db
         .fixture_backend()

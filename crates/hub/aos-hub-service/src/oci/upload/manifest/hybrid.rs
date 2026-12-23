@@ -7,14 +7,14 @@
 
 use aos_hub_db::oci_projection::manifest_original_digest;
 use aos_oci_types::{ManifestReference, Sha256Digest};
-use axum::body::{to_bytes, Body};
+use axum::body::{Body, to_bytes};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse as _, Response};
 use uuid::Uuid;
 
-use super::{manifest_invalid, now, unavailable_response, RpcService, MAX_MANIFEST_BYTES};
-use crate::oci::upload::exact_upload_placement;
+use super::{MAX_MANIFEST_BYTES, RpcService, manifest_invalid, now, unavailable_response};
 use crate::oci::upload::UPLOAD_SESSION_SECONDS;
+use crate::oci::upload::exact_upload_placement;
 use aos_hub_db::db::AppendOciUploadChunk;
 use aos_hub_db::db::BeginOciUpload;
 use aos_hub_db::db::OciRepositoryRecord;
@@ -23,10 +23,10 @@ use aos_hub_db::db::OciUploadRecord;
 use aos_hub_db::db::RegistryRecord;
 use aos_hub_db::db::SurfacePlacementRecord;
 use aos_hub_db::db::SurfaceTarget;
+use aos_hub_db::hybrid_ingress::HYBRID_OCI_MANIFEST_UPLOAD_QUERY;
 use aos_hub_db::hybrid_ingress::HybridOciManifestAdmission;
 use aos_hub_db::hybrid_ingress::HybridOciManifestCompletion;
 use aos_hub_db::hybrid_ingress::HybridOciManifestPreflight;
-use aos_hub_db::hybrid_ingress::HYBRID_OCI_MANIFEST_UPLOAD_QUERY;
 
 #[cfg(test)]
 mod tests;
@@ -366,10 +366,10 @@ impl RpcService {
             }
         };
         let external = if external {
-            use aos_hub_db::storage_authority::external_object::oci::admission::ExternalOciStagePreparation;
             use aos_hub_db::storage_authority::external_object::oci::OciBytes;
             use aos_hub_db::storage_authority::external_object::oci::OciUploadOriginal;
             use aos_hub_db::storage_authority::external_object::oci::OciWriterOriginal;
+            use aos_hub_db::storage_authority::external_object::oci::admission::ExternalOciStagePreparation;
             let authenticated = authenticated
                 .ok_or_else(|| unavailable_response("external OCI actor missing", false))?;
             let writer = OciWriterOriginal::from_records(

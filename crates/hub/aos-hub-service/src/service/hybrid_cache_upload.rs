@@ -17,7 +17,7 @@ use aos_hub_db::hybrid_ingress::HybridCacheUploadCompletionRequest;
 use aos_hub_db::hybrid_ingress::HybridCacheUploadPreflight;
 use aos_hub_model::keymap;
 
-use super::{clock, settle_cache_write_failure, write_object_identity, RpcError, RpcService};
+use super::{RpcError, RpcService, clock, settle_cache_write_failure, write_object_identity};
 
 impl RpcService {
     /// Checks cache write authority and the exact ticket before Worker reads bytes.

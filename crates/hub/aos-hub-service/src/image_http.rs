@@ -6,10 +6,9 @@
 
 use std::collections::BTreeMap;
 
-use anyhow::{bail, Result};
+use anyhow::{Result, bail};
 use base64::Engine as _;
 
-use aos_hub_model::delivery_http::evaluate_verified_representation;
 use aos_hub_model::delivery_http::ContentMutability;
 use aos_hub_model::delivery_http::DeliveryMethod;
 use aos_hub_model::delivery_http::EntityTag;
@@ -20,6 +19,7 @@ use aos_hub_model::delivery_http::RequestDecision;
 use aos_hub_model::delivery_http::RequestPreconditions;
 use aos_hub_model::delivery_http::SingleByteRange;
 use aos_hub_model::delivery_http::VerifiedRepresentation;
+use aos_hub_model::delivery_http::evaluate_verified_representation;
 
 /// Authorization visibility of the resolved registry image.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -246,9 +246,10 @@ fn parse_if_range(value: Option<&[u8]>, now: HttpTimestamp) -> (Option<IfRangeCo
         return (Some(IfRangeCondition::EntityTag(tag)), true);
     }
     if let Ok(value) = std::str::from_utf8(value)
-        && let Ok(date) = HttpTimestamp::parse_http_date(value, now) {
-            return (Some(IfRangeCondition::Date(date)), true);
-        }
+        && let Ok(date) = HttpTimestamp::parse_http_date(value, now)
+    {
+        return (Some(IfRangeCondition::Date(date)), true);
+    }
     (None, false)
 }
 
@@ -440,11 +441,13 @@ mod tests {
         .unwrap();
         assert_eq!(unsatisfied.status, 416);
         assert_eq!(unsatisfied.headers["content-range"], "bytes */10");
-        assert!(plan_image_response(
-            &image,
-            ImageAccess::Public,
-            request(DeliveryMethod::Get, Some(b"bytes=0-1,3-4")),
-        )
-        .is_err());
+        assert!(
+            plan_image_response(
+                &image,
+                ImageAccess::Public,
+                request(DeliveryMethod::Get, Some(b"bytes=0-1,3-4")),
+            )
+            .is_err()
+        );
     }
 }

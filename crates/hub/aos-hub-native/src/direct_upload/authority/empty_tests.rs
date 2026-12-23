@@ -136,10 +136,8 @@ async fn external_admission_checks_current_credentials_and_refuses_empty_before_
         .unwrap();
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let origin = format!(
-        "https://localhost:{}",
-        listener.local_addr().unwrap().port()
-    );
+    let address = listener.local_addr().unwrap();
+    let origin = format!("https://localhost:{}", address.port());
     let now = current_time().unwrap();
     let binding = db.binding(binding_id).await.unwrap().unwrap();
     let (acceptances, profile) =
@@ -192,10 +190,9 @@ async fn external_admission_checks_current_credentials_and_refuses_empty_before_
                             profile: None,
                             private_stage_policy: None,
                             runtime_qualification: None,
-                            external_profiles: vec![DirectProtectedExternalProfile::new(
-                                profile, runtime,
-                            )
-                            .unwrap()],
+                            external_profiles: vec![
+                                DirectProtectedExternalProfile::new(profile, runtime).unwrap(),
+                            ],
                         },
                     },
                 )
@@ -207,7 +204,14 @@ async fn external_admission_checks_current_credentials_and_refuses_empty_before_
             }
         }),
     );
-    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../tests/fixtures");
+    let fixture = {
+        let runfiles = std::path::PathBuf::from("tests/fixtures");
+        if runfiles.join("hub-hybrid-fleet-server.crt").exists() {
+            runfiles
+        } else {
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../tests/fixtures")
+        }
+    };
     let tls = crate::native_tls::NativeTlsListener::new(
         listener,
         &fixture.join("hub-hybrid-fleet-server.crt"),
@@ -224,6 +228,7 @@ async fn external_admission_checks_current_credentials_and_refuses_empty_before_
     .unwrap();
     let http = reqwest::Client::builder()
         .no_proxy()
+        .resolve("localhost", address)
         .add_root_certificate(ca)
         .build()
         .unwrap();
@@ -288,11 +293,12 @@ async fn external_admission_checks_current_credentials_and_refuses_empty_before_
         &intent.client_operation_id,
     )
     .unwrap();
-    assert!(db
-        .direct_upload_session("deployment-1", &session)
-        .await
-        .unwrap()
-        .is_none());
+    assert!(
+        db.direct_upload_session("deployment-1", &session)
+            .await
+            .unwrap()
+            .is_none()
+    );
     assert!(db.cache_write_ticket(&session).await.unwrap().is_none());
     assert_eq!(calls.load(Ordering::SeqCst), 2);
 

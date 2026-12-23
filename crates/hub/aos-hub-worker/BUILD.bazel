@@ -3,6 +3,7 @@ load("//tools/bazel/rules:compile.bzl", "rust_library", "rust_shared_library")
 load("//tools/bazel/rules:crates.bzl", "aos_crates_deps")
 load("//tools/bazel/rules:package.bzl", "aos_package")
 load("//tools/bazel/rules:rust_package.bzl", "aos_rust_package")
+load("//tools/bazel/rules:size_budget.bzl", "aos_size_budget")
 
 package(default_visibility = ["//visibility:public"])
 
@@ -82,7 +83,7 @@ rust_library(
 
 rust_shared_library(
     name = "aos_hub_worker_wasm_hybrid",
-    crate_name = "aos_hub_worker",
+    crate_name = "aos_hub_worker_hybrid",
     srcs = LIB_SRCS,
     crate_root = "src/lib.rs",
     package = PACKAGE,
@@ -109,7 +110,7 @@ rust_shared_library(
 
 rust_shared_library(
     name = "aos_hub_worker_wasm_do_e2e",
-    crate_name = "aos_hub_worker",
+    crate_name = "aos_hub_worker_do_e2e",
     crate_features = [
         "worker-only",
         "do-e2e",
@@ -129,7 +130,7 @@ rust_shared_library(
 
 rust_shared_library(
     name = "aos_hub_worker_wasm_query_timing",
-    crate_name = "aos_hub_worker",
+    crate_name = "aos_hub_worker_query_timing",
     crate_features = [
         "worker-only",
         "query-timing",
@@ -156,12 +157,28 @@ aos_package(
     target_compatible_with = ["@platforms//cpu:wasm32"],
 )
 
+aos_size_budget(
+    name = "wasm_hybrid_size_budget",
+    src = ":aos_hub_worker_wasm_hybrid",
+    # Cloudflare Workers Paid limit is 10 MiB compressed; enforce the 9 MiB
+    # headroom cap pre-wasm-opt so post-optimization artifacts stay well below.
+    max_gzip_bytes = 9437184,
+    target_compatible_with = ["@platforms//cpu:wasm32"],
+)
+
 aos_package(
     name = "wasm_package",
     package = PACKAGE,
     artifacts = {
         ":aos_hub_worker_wasm": "aos_hub_worker.wasm",
     },
+    target_compatible_with = ["@platforms//cpu:wasm32"],
+)
+
+aos_size_budget(
+    name = "wasm_size_budget",
+    src = ":aos_hub_worker_wasm",
+    max_gzip_bytes = 9437184,
     target_compatible_with = ["@platforms//cpu:wasm32"],
 )
 
@@ -185,7 +202,9 @@ aos_package(
 
 rust_test(
     name = "aos_hub_worker_test",
+    compile_data = ["wrangler.toml"],
     crate = ":aos_hub_worker",
+    crate_features = ["worker-only"],
     deps = [
         "//crates/hub/aos-hub-api:aos_hub_api",
         "//crates/hub/aos-hub-native:aos_hub_native_test_support",

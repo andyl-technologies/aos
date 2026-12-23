@@ -15,18 +15,18 @@ use aos_oci_types::{
     Annotations, Descriptor, ImageConfig, ImageManifest, ManifestReference, MediaType, Platform,
     Sha256Digest,
 };
-use axum::body::{to_bytes, Body};
-use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
+use axum::body::{Body, to_bytes};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse as _, Response};
 use uuid::Uuid;
 
 use super::{
+    COMPLETION_LEASE_HEARTBEAT_SECONDS, COMPLETION_LEASE_SECONDS, DistributionErrorCode,
+    OciRepositoryRecord, RpcService, SurfaceTarget, UPLOAD_SESSION_SECONDS,
     add_distribution_version, cleanup_upload_staging, completed_upload_response,
     distribution_error_response, exact_upload_placement, now, run_with_completion_lease_heartbeat,
-    unavailable_response, DistributionErrorCode, OciRepositoryRecord, RpcService, SurfaceTarget,
-    COMPLETION_LEASE_HEARTBEAT_SECONDS, COMPLETION_LEASE_SECONDS, UPLOAD_SESSION_SECONDS,
+    unavailable_response,
 };
-use aos_hub_db::db::oci_blob_object_key;
 use aos_hub_db::db::AppendOciUploadChunk;
 use aos_hub_db::db::BeginOciUpload;
 use aos_hub_db::db::ClaimOciUpload;
@@ -40,6 +40,7 @@ use aos_hub_db::db::OciLayerProjection;
 use aos_hub_db::db::OciUploadChunkRecord;
 use aos_hub_db::db::OciUploadCleanupRecord;
 use aos_hub_db::db::OciUploadRecord;
+use aos_hub_db::db::oci_blob_object_key;
 
 const MAX_MANIFEST_BYTES: usize = aos_hub_db::hybrid_ingress::MAX_HYBRID_OCI_MANIFEST_BYTES;
 const DIGEST_WAIT_BUDGET: Duration = Duration::from_secs(10);
@@ -154,9 +155,10 @@ impl RpcService {
             }
         };
         if let Some(authority) = &authority
-            && let Err(response) = authority.recheck(self, registry, repository).await {
-                return response;
-            }
+            && let Err(response) = authority.recheck(self, registry, repository).await
+        {
+            return response;
+        }
         // Exact terminal recovery reads the canonical stored original and must
         // not repeat materialization or transfer its quota a second time.
         let managed_effect = proofs.iter().find_map(|proof| {
@@ -250,12 +252,9 @@ impl RpcService {
                         } = proof.source()
                             && (original.actor.account != current_actor.account
                                 || original.actor.token_id != current_actor.token_id)
-                            {
-                                return unavailable_response(
-                                    "OCI retained root actor changed",
-                                    false,
-                                );
-                            }
+                        {
+                            return unavailable_response("OCI retained root actor changed", false);
+                        }
                     }
                     let statements = match authority.statements(self, registry, repository).await {
                         Ok(statements) => statements,
@@ -301,11 +300,12 @@ impl RpcService {
             );
         }
         if let Some(authority) = &authority
-            && let Err(response) = authority.recheck(self, registry, repository).await {
-                // The SQL outcome may be committed. A late reply never claims
-                // rollback; exact original completion can resolve it later.
-                return response;
-            }
+            && let Err(response) = authority.recheck(self, registry, repository).await
+        {
+            // The SQL outcome may be committed. A late reply never claims
+            // rollback; exact original completion can resolve it later.
+            return response;
+        }
         if proofs.iter().any(|proof| now() >= proof.deadline()) {
             return unavailable_response(
                 "manifest acknowledgement needs exact original requery",
@@ -739,16 +739,16 @@ impl RpcService {
                 .surface_write
                 .placement_writer_at_revision(&materialization, &materialization_revision)
                 .await
-                && let Err(error) = writer
-                    .settle_multipart(&oci_blob_object_key(digest), &provider_upload_id)
-                    .await
-                {
-                    tracing::warn!(
-                        provider_upload_id,
-                        %error,
-                        "failed to settle completed OCI manifest multipart upload"
-                    );
-                }
+            && let Err(error) = writer
+                .settle_multipart(&oci_blob_object_key(digest), &provider_upload_id)
+                .await
+        {
+            tracing::warn!(
+                provider_upload_id,
+                %error,
+                "failed to settle completed OCI manifest multipart upload"
+            );
+        }
         Ok(OciUploadCleanupRecord {
             upload: completed,
             chunks: chunks.to_vec(),
@@ -1231,11 +1231,12 @@ fn insert_object(
     object: OciCatalogObject,
 ) -> Result<(), Response> {
     if let Some(existing) = objects.insert(object.descriptor.digest, object.clone())
-        && existing != object {
-            return Err(manifest_invalid(
-                "manifest graph contains conflicting descriptor identities",
-            ));
-        }
+        && existing != object
+    {
+        return Err(manifest_invalid(
+            "manifest graph contains conflicting descriptor identities",
+        ));
+    }
     Ok(())
 }
 

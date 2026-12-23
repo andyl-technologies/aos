@@ -601,6 +601,12 @@ async fn fetch(mut req: Request, env: Env, ctx: Context) -> Result<Response> {
     // before adding edge timing and routing evidence, while preserving the
     // original response body, status, and encoding configuration.
     let headers = resp.headers().clone();
+    // Management form actions stamp an internal signal when a mutation commits
+    // (which may return 303 See Other or 200 OK). Strip it before replying.
+    let state_changed = headers.get("x-aos-state-changed")?.as_deref() == Some("1");
+    if state_changed {
+        let _ = headers.delete("x-aos-state-changed");
+    }
     headers.set("server-timing", &timing)?;
     headers.set("x-aos-hub-shard", shard_kind)?;
     let mut resp = resp.with_headers(headers);
@@ -630,7 +636,7 @@ async fn fetch(mut req: Request, env: Env, ctx: Context) -> Result<Response> {
             resp = resp.with_headers(response_headers);
         }
     }
-    if invalidates_browse && (200..300).contains(&resp.status_code()) {
+    if (invalidates_browse && (200..300).contains(&resp.status_code())) || state_changed {
         // Read the active visibility revision and await the KV bump + cache
         // invalidation BEFORE returning the 2xx mutation response so immediate
         // follow-up reads never observe stale pre-mutation public HTML.

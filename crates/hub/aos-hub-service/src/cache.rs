@@ -23,7 +23,7 @@
 use std::future::Future;
 
 use anyhow::Result;
-use serde::{de::DeserializeOwned, Serialize};
+use serde::{Serialize, de::DeserializeOwned};
 
 use crate::kv::KvStore;
 
@@ -72,10 +72,11 @@ where
     }
     let loaded = load().await?;
     if let Some(value) = &loaded
-        && let Ok(bytes) = serde_json::to_vec(value) {
-            // Best-effort write-through: a degraded cache must not fail a request.
-            let _ = kv.put(key, &bytes, ttl_secs).await;
-        }
+        && let Ok(bytes) = serde_json::to_vec(value)
+    {
+        // Best-effort write-through: a degraded cache must not fail a request.
+        let _ = kv.put(key, &bytes, ttl_secs).await;
+    }
     Ok(loaded)
 }
 
@@ -89,7 +90,7 @@ pub async fn invalidate(kv: &dyn KvStore, key: &str) {
 
 #[cfg(test)]
 mod tests {
-    use super::{invalidate, read_through, HOT_TTL_SECS};
+    use super::{HOT_TTL_SECS, invalidate, read_through};
     use crate::kv::InMemoryKv;
     use crate::kv::KvStore;
     use std::cell::Cell;

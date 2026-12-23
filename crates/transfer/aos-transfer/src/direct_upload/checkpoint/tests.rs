@@ -1,6 +1,6 @@
 //! Actual private-file retry, atomic rollback and restart-custody regressions.
 
-use std::os::unix::fs::{symlink, PermissionsExt as _};
+use std::os::unix::fs::{PermissionsExt as _, symlink};
 
 use aos_hub_api::direct_upload::*;
 use base64::Engine as _;
@@ -316,18 +316,24 @@ async fn private_modes_links_and_symlinks_are_not_adopted() {
     drop(store);
     let alias = directory.path().join("alias");
     symlink(&path, &alias).unwrap();
-    assert!(SqliteDirectCheckpoints::open(&alias, &namespace, false)
-        .await
-        .is_err());
+    assert!(
+        SqliteDirectCheckpoints::open(&alias, &namespace, false)
+            .await
+            .is_err()
+    );
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
-    assert!(SqliteDirectCheckpoints::open(&path, &namespace, false)
-        .await
-        .is_err());
+    assert!(
+        SqliteDirectCheckpoints::open(&path, &namespace, false)
+            .await
+            .is_err()
+    );
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
     std::fs::hard_link(&path, directory.path().join("hard")).unwrap();
-    assert!(SqliteDirectCheckpoints::open(&path, &namespace, false)
-        .await
-        .is_err());
+    assert!(
+        SqliteDirectCheckpoints::open(&path, &namespace, false)
+            .await
+            .is_err()
+    );
 }
 
 #[tokio::test]
@@ -335,9 +341,11 @@ async fn missing_unknown_and_wrong_namespace_never_initialize_or_migrate() {
     let directory = directory();
     let path = directory.path().join("direct.sqlite");
     let namespace = "11".repeat(32);
-    assert!(SqliteDirectCheckpoints::open(&path, &namespace, false)
-        .await
-        .is_err());
+    assert!(
+        SqliteDirectCheckpoints::open(&path, &namespace, false)
+            .await
+            .is_err()
+    );
     assert!(!path.exists());
     let store = SqliteDirectCheckpoints::open(&path, &namespace, true)
         .await
@@ -354,9 +362,11 @@ async fn missing_unknown_and_wrong_namespace_never_initialize_or_migrate() {
         .unwrap();
     drop(connection);
     let before = std::fs::read(&path).unwrap();
-    assert!(SqliteDirectCheckpoints::open(&path, &namespace, false)
-        .await
-        .is_err());
+    assert!(
+        SqliteDirectCheckpoints::open(&path, &namespace, false)
+            .await
+            .is_err()
+    );
     assert_eq!(std::fs::read(&path).unwrap(), before);
 }
 
@@ -418,9 +428,11 @@ async fn completion_pages_are_bounded_exact_and_exclusive_journal_custody_is_ret
     let store = SqliteDirectCheckpoints::open(&path, &namespace, true)
         .await
         .unwrap();
-    assert!(SqliteDirectCheckpoints::open(&path, &namespace, false)
-        .await
-        .is_err());
+    assert!(
+        SqliteDirectCheckpoints::open(&path, &namespace, false)
+            .await
+            .is_err()
+    );
     for number in 1..=65 {
         let status = admitted(&store, number).await;
         store.admit_complete(&complete(&status)).await.unwrap();
@@ -444,15 +456,19 @@ async fn completion_pages_are_bounded_exact_and_exclusive_journal_custody_is_ret
         .unwrap();
     assert_eq!(second.items.len(), 1);
     assert!(second.next_after.is_none());
-    assert!(!first
-        .items
-        .iter()
-        .any(|item| item.request.session == second.items[0].request.session));
+    assert!(
+        !first
+            .items
+            .iter()
+            .any(|item| item.request.session == second.items[0].request.session)
+    );
     assert!(store.completion_page(None, 65).await.is_err());
-    assert!(store
-        .completion_page(Some("https://private-canary"), 64)
-        .await
-        .is_err());
+    assert!(
+        store
+            .completion_page(Some("https://private-canary"), 64)
+            .await
+            .is_err()
+    );
 }
 
 #[tokio::test]
@@ -483,21 +499,20 @@ async fn retained_completion_lookup_preserves_original_identity_after_restart() 
     let mut changed = second.clone();
     changed.expected_sha256 = "aa".repeat(32);
     assert!(store.retained_completions(&[changed]).await.is_err());
-    assert!(store
-        .retained_completions(&[second.clone(), second])
-        .await
-        .is_err());
+    assert!(
+        store
+            .retained_completions(&[second.clone(), second])
+            .await
+            .is_err()
+    );
 }
 
 #[test]
 fn directory_admission_creates_private_levels_and_refuses_link_or_writable_ancestors() {
-    use std::os::unix::fs::MetadataExt as _;
-
     let directory = directory();
     let path = directory.path().join("run/state");
     let admitted = super::ensure_private_checkpoint_directory(&path);
-    let root_owner = std::fs::metadata("/").unwrap().uid();
-    if ![0, rustix::process::geteuid().as_raw()].contains(&root_owner) {
+    if !aos_fs::is_root_ancestor_trusted() {
         // A foreign sandbox root cannot establish trusted absolute ancestry.
         assert_eq!(admitted, Err(DirectClientError::Checkpoint));
         assert!(!path.exists());
@@ -600,8 +615,8 @@ async fn publication_before_effect_header_survives_restart_and_refuses_changed_i
 }
 
 #[tokio::test]
-async fn publication_admission_retains_exact_owner_monotonic_progress_private_lease_and_sealed_fence(
-) {
+async fn publication_admission_retains_exact_owner_monotonic_progress_private_lease_and_sealed_fence()
+ {
     let directory = directory();
     let path = directory.path().join("publication.sqlite");
     let namespace = "13".repeat(32);
@@ -653,8 +668,8 @@ async fn publication_admission_retains_exact_owner_monotonic_progress_private_le
 }
 
 #[tokio::test]
-async fn oci_logical_allocation_unknown_reply_reuses_operation_and_refuses_second_owner_or_changed_source(
-) {
+async fn oci_logical_allocation_unknown_reply_reuses_operation_and_refuses_second_owner_or_changed_source()
+ {
     let directory = directory();
     let path = directory.path().join("oci.sqlite");
     let namespace = "14".repeat(32);
@@ -678,10 +693,12 @@ async fn oci_logical_allocation_unknown_reply_reuses_operation_and_refuses_secon
         .await
         .unwrap();
     assert_eq!(admitted.upload_id.as_deref(), Some("original-upload"));
-    assert!(store
-        .retain_oci_allocation(&original, "second-upload")
-        .await
-        .is_err());
+    assert!(
+        store
+            .retain_oci_allocation(&original, "second-upload")
+            .await
+            .is_err()
+    );
     assert_eq!(
         store.prepare_oci_allocation(&sha, 123).await.unwrap(),
         admitted
@@ -690,10 +707,12 @@ async fn oci_logical_allocation_unknown_reply_reuses_operation_and_refuses_secon
         operation_id: "ff".repeat(32),
         ..original.clone()
     };
-    assert!(store
-        .retain_oci_allocation(&changed, "original-upload")
-        .await
-        .is_err());
+    assert!(
+        store
+            .retain_oci_allocation(&changed, "original-upload")
+            .await
+            .is_err()
+    );
 }
 
 #[tokio::test]

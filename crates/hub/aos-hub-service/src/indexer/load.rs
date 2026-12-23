@@ -18,13 +18,13 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 use aos_oci_types::{
-    limits::MAX_JSON_BYTES as MAX_OCI_JSON_BYTES, to_canonical_json, ContainerRelease,
-    CONTAINER_RELEASE_SIDECAR_PATH,
+    CONTAINER_RELEASE_SIDECAR_PATH, ContainerRelease, limits::MAX_JSON_BYTES as MAX_OCI_JSON_BYTES,
+    to_canonical_json,
 };
 use aos_registry_format::manifest::{
-    parse_package_file, KeysToml, PackageToml, ReferenceField, RegistryRootConfig,
+    KeysToml, PackageToml, ReferenceField, RegistryRootConfig, parse_package_file,
 };
 use aos_registry_format::object::{self, Commit, ObjectKind, Oid};
 use aos_registry_format::store::{self, StoreEntry};
@@ -803,9 +803,9 @@ fn parse_container_release(bytes: &[u8]) -> Result<LoadedContainerRelease> {
 mod container_release_tests {
     use super::*;
     use aos_oci_types::{
-        Annotations, ContainerNixProvenance, ContainerOciRelease, ContainerReferrers,
-        ContainerReleaseIdentity, Descriptor, MediaType, NixDefinitionIdentity, NixOutputIdentity,
-        Platform, Sha256Digest, CONTAINER_RELEASE_SCHEMA_VERSION,
+        Annotations, CONTAINER_RELEASE_SCHEMA_VERSION, ContainerNixProvenance, ContainerOciRelease,
+        ContainerReferrers, ContainerReleaseIdentity, Descriptor, MediaType, NixDefinitionIdentity,
+        NixOutputIdentity, Platform, Sha256Digest,
     };
 
     fn descriptor(media_type: MediaType, label: &str) -> Descriptor {
@@ -947,11 +947,13 @@ mod container_release_tests {
         let (fetch, commit) = ReleaseTreeFetch::release(None);
         let reader = ObjectReader::new(&fetch);
 
-        assert!(reader
-            .retained_container_release(commit)
-            .await
-            .unwrap()
-            .is_none());
+        assert!(
+            reader
+                .retained_container_release(commit)
+                .await
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[tokio::test]
@@ -1479,10 +1481,12 @@ mod bundle_tests {
             objects: BTreeMap::from([(first_oid, b"wrong".to_vec())]),
             calls: AtomicUsize::new(0),
         };
-        assert!(ObjectReader::new(&corrupted)
-            .preload_objects(&[first_oid])
-            .await
-            .is_err());
+        assert!(
+            ObjectReader::new(&corrupted)
+                .preload_objects(&[first_oid])
+                .await
+                .is_err()
+        );
     }
 
     #[async_trait::async_trait]

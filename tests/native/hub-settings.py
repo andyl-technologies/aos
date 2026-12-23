@@ -193,21 +193,18 @@ def exercise(hub, require_assets, serve_only=False):
     hub.login()
     if require_assets:
         _, shell, _ = hub.request("/-/instance")
-        assets = re.findall(rb'(?:src|href)="([^"]*hub-console[^\"]*)"', shell)
-        hub.check(bool(assets), "authenticated shell references console assets")
+        hub.check(b"Instance settings" in shell, "the server renders the management page")
+        assets = re.findall(rb'(?:src|href)="(/_assets/[^"]+)"', shell)
+        hub.check(any(b"/hub.js" in asset for asset in assets), "management page references its assets")
+        version = assets[0].split(b"?v=")[1]
+        assets += [b"/_assets/hub-upload-%s.js" % version, b"/_assets/hub-upload-%s_bg.wasm" % version]
         for asset in assets:
             status, content, _ = hub.request(asset.decode())
-            hub.check(status == 200 and b"asset is unavailable" not in content,
-                      f"built console asset is served: {asset.decode().split('?')[0]}")
-            if b"bootstrap" in asset:
-                assets.extend(b"/_assets/" + name for name in
-                              re.findall(rb"'\./(hub-console[^']+)'", content))
-            elif asset.endswith(b".wasm"):
+            hub.check(status == 200 and bool(content),
+                      f"built asset is served: {asset.decode().split('?')[0]}")
+            if asset.endswith(b".wasm"):
                 hub.check(content[:4] == b"\0asm" and len(content) > 8,
-                          "native server embeds the compiled console WebAssembly")
-            elif asset.endswith(b".js"):
-                hub.check(b"export function mount" in content,
-                          "native server embeds the matching wasm-bindgen JavaScript")
+                          "native server embeds the compiled upload engine")
 
     org = hub.reviewed("OrganizationService", "CreateOrganization", {
         "slug": "workflow-test", "displayName": "Workflow test",
@@ -221,6 +218,11 @@ def exercise(hub, require_assets, serve_only=False):
         "visibility": "private", "nixPriority": 40, "compression": "zstd",
         "wantMassQuery": False,
     }}, "cache")
+    hub.reviewed("BinaryCacheService", "CreateBinaryCache", {"desired": {
+        "slug": "shared", "name": "shared", "ownerScopeKey": scope,
+        "visibility": "private", "nixPriority": 40, "compression": "zstd",
+        "wantMassQuery": False,
+    }}, "global-cache")
     surface = {"registrySlug": "workflow-test/main"}
     hub.reviewed("BindingService", "GrantBindingScope", {
         "resourceKind": "binding", "resourceStableId": "instance-default",

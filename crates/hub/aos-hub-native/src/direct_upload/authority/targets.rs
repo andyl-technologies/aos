@@ -617,7 +617,7 @@ impl NativeDirectUploadAuthority {
                 .context("direct accepted profile absent")?;
             let provider_origin = match selected {
                 DirectProtectedProfile::Managed { profile, .. } => {
-                    format!("https://{}.r2.cloudflarestorage.com", profile.account_id)
+                    managed_storage_origin(&profile.account_id)
                 }
                 DirectProtectedProfile::External { profile, .. } => {
                     minimum_object_bytes = 1;

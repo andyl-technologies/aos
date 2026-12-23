@@ -14,36 +14,35 @@
 //! - [`login_password`] — email-first login, local password verification, and
 //!   SSO enforcement policy.
 //! - [`oidc`] — per-org OIDC authorization-code + PKCE start and callback.
-//! - [`magic_logout`] — magic-link consumption and CSRF-protected logout.
+//! - [`magic_logout`] — email-link confirmation and CSRF-protected sign-out.
 //! - [`account`] — account profile, password updates, and session revocation.
-//! - [`passkeys`] — WebAuthn enrollment, removal, and passwordless sign-in.
-//! - [`invitations`] — device-code approval and organization invitation handoff.
+//! - [`passkeys`] — WebAuthn enrollment, renaming, removal, and passwordless sign-in.
+//! - [`activate`] — approval of command-line sign-ins.
+//! - [`invitations`] — organization invitation handoff and acceptance.
 
 mod account;
+mod activate;
 mod invitations;
 mod login_password;
 mod magic_logout;
 mod oauth;
 mod oidc;
 mod passkeys;
-mod session;
+pub(in crate::web::console) mod session;
 
 pub(crate) use account::{account, account_revoke_all_sessions, account_set_password};
-pub(crate) use invitations::{
-    accept_invitation, activate_form, activate_submit, invitation_acceptance,
-};
-pub(crate) use login_password::{login_form, login_password, login_submit};
-pub(crate) use magic_logout::{logout, logout_form, magic_consume};
+pub(crate) use activate::{activate_form, activate_submit};
+pub(crate) use invitations::{accept_invitation, invitation_acceptance};
+pub(crate) use login_password::{login_form, login_password, login_submit, safe_return_path};
+pub(crate) use magic_logout::{logout, logout_form, magic_consume, magic_review};
 pub(crate) use oauth::{device_authorization, oauth_revoke, oauth_token};
 pub(crate) use oidc::{login_sso, oidc_callback, oidc_start};
 pub(crate) use passkeys::{
     passkey_login_begin, passkey_login_finish, passkeys, passkeys_begin, passkeys_finish,
-    passkeys_remove,
+    passkeys_remove, passkeys_rename,
 };
 pub use session::CLIENT_IP_HEADER;
-pub(crate) use session::{
-    RequestStart, management_app, reauth, reauth_form, resolved_client_ip, session_token,
-};
+pub(crate) use session::{RequestStart, reauth, reauth_form, resolved_client_ip, session_token};
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 use login_password::LoginQuery;
@@ -85,8 +84,8 @@ mod tests {
     };
     use super::oidc::{allows_oidc_session_transition, oidc_browser_binding_cookie};
     use super::session::{
-        CLIENT_IP_HEADER, Session, check_csrf, cookie_value, html_attribute,
-        request_has_exact_origin, resolved_client_ip, same_origin_return_to,
+        CLIENT_IP_HEADER, Session, check_csrf, cookie_value, request_has_exact_origin,
+        resolved_client_ip, same_origin_return_to,
     };
 
     fn test_session(secret: &str) -> Session {
@@ -381,14 +380,6 @@ mod tests {
         let mut headers = HeaderMap::new();
         headers.insert(CLIENT_IP_HEADER, HeaderValue::from_static("203.0.113.7"));
         assert_eq!(resolved_client_ip(&headers), "203.0.113.7");
-    }
-
-    #[test]
-    fn html_attribute_escapes_markup_delimiters() {
-        assert_eq!(
-            html_attribute("A & \"B\" <script>"),
-            "A &amp; &quot;B&quot; &lt;script&gt;"
-        );
     }
 
     #[test]

@@ -1510,6 +1510,9 @@ pub struct RpcService {
     pub hybrid_delivery: bool,
     /// Explicit client upload transport; independent of hybrid delivery guards.
     pub hybrid_upload_mode: aos_hub_db::hybrid_upload::HybridUploadMode,
+    /// Origin of the deployment's managed object store, when browsers send
+    /// file data to it directly.
+    pub(crate) managed_upload_origin: Option<String>,
     /// The placement surface-write port used by typed cache uploads and
     /// placement-aware registry publications.
     ///

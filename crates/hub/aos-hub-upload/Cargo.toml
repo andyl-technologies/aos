@@ -1,0 +1,69 @@
+[package]
+name = "aos-hub-upload"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+description = "Browser upload engine for AOS Hub binary caches and registries"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+aos-core.workspace = true
+aos-hub-api.workspace = true
+aos-registry-format.workspace = true
+async-lock = "3.4.2"
+hex = { workspace = true }
+md-5 = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+thiserror = { workspace = true }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+url = { workspace = true }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+futures = { workspace = true }
+js-sys = "0.3"
+wasm-bindgen = "0.2"
+wasm-bindgen-futures = "0.4"
+web-sys = { version = "0.3", features = [
+  "AbortController",
+  "AbortSignal",
+  "Blob",
+  "Crypto",
+  "DomException",
+  "DomStringList",
+  "Event",
+  "EventTarget",
+  "File",
+  "Headers",
+  "IdbDatabase",
+  "IdbFactory",
+  "IdbObjectStore",
+  "IdbOpenDbRequest",
+  "IdbRequest",
+  "IdbTransaction",
+  "IdbTransactionMode",
+  "Location",
+  "ProgressEvent",
+  "ReadableStream",
+  "ReadableStreamDefaultReader",
+  "Request",
+  "RequestCredentials",
+  "RequestInit",
+  "RequestMode",
+  "RequestRedirect",
+  "Response",
+  "Url",
+  "Window",
+  "XmlHttpRequest",
+  "XmlHttpRequestUpload",
+] }
+
+[dev-dependencies]
+futures = { workspace = true }
+
+[lints]
+workspace = true

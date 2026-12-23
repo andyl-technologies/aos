@@ -38,6 +38,14 @@ pub trait DirectUploadTransportFactory: Send + Sync {
         jwt_keys: JwtKeys,
         deployment: &str,
     ) -> Result<Arc<DirectUploadTransport>>;
+
+    /// Returns the origin of managed storage that browsers upload to directly.
+    ///
+    /// Pages name it in their content security policy. `None` keeps browsers
+    /// from contacting managed storage.
+    fn managed_upload_origin(&self) -> Option<String> {
+        None
+    }
 }
 
 /// Authenticated metadata transport with exact deployment and executor pins.
