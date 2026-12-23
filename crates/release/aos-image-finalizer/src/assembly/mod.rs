@@ -20,3 +20,4 @@ pub use schema::{
     ImageCommandLinesV1, ImageLayoutV1, ImageSignerRolesV1, PartitionGuidsV1, PartitionTypeGuidsV1,
     SbatPolicyV1, UNSIGNED_IMAGE_ASSEMBLY_V1, UNSIGNED_IMAGE_ASSEMBLY_V3, UnsignedImageAssemblyV1,
 };
+pub(crate) use validate::validate_tool_spec;

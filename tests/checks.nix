@@ -21,8 +21,10 @@
   downstreamLib,
   nativeAdapterMatrix,
   nativeOperationSpec,
+  releaseQualification,
   releaseQualificationScenarios,
   releaseQualificationCaseScenarios,
+  releaseTooling,
 }: let
   testingHelpers = import ../lib/testing/helpers.nix;
 
@@ -167,6 +169,7 @@ in rec {
   rust = {
     cargo-artifacts = import ./cargo-artifacts {inherit pkgs;};
     aos = pkgs.aos.passthru.tests;
+    aos-postgres = pkgs.aos.passthru.postgresTests;
     aos-test-targets = pkgs.aos.passthru.testTargets;
     systemd-native-unit-parser = import ./abilities/systemd-native-unit-parser.nix {inherit pkgs;};
   };
@@ -218,33 +221,39 @@ in rec {
     ];
   };
 
-  eval-suites = {
-    core = eval-core;
-    native-companion-coordinates = import ./packages/native-companion-coordinates.nix {inherit pkgs lib;};
-    # Design decisions live in docs/engineering/; the retired RFC series must
-    # not return as a directory, a path, or a record citation.
-    design-record-references = import ./docs/design-record-references.nix {inherit pkgs lib;};
-    # Relative markdown links, heading anchors, and literal repo paths in docs
-    # must resolve in the checked-in tree.
-    links-and-paths = import ./docs/links-and-paths.nix {inherit pkgs lib;};
-    abilities-package-services = ability-suites.package-services;
-    abilities-provider-realization = ability-suites.provider-realization;
-    abilities-native-resources = ability-suites.native-resources;
-    abilities-system-selection = ability-suites.system-selection;
-    abilities-system-packages = ability-suites.system-packages;
-    effects = effects;
-    baseline-policy = import ./abilities/baseline-policy.nix {inherit pkgs lib;};
-    downstream-api = downstream.api-docs;
-    downstream-fixture = downstream.fixture-eval;
-    downstream-toolchain-release = downstream.toolchain-release;
-    downstream-toolchain-cache-check = downstream.toolchain-cache-check;
-    config-provenance = configProvenanceChecks.suites;
-    rendered-evaluation = builtins.removeAttrs renderedEvalSuites ["rendered-system"];
-    system-images = import ../lib/testing/system-image-evaluation.nix {
-      inherit pkgs lib;
-      systems = discoverSystems;
+  eval-suites =
+    {
+      core = eval-core;
+      native-companion-coordinates = import ./packages/native-companion-coordinates.nix {inherit pkgs lib;};
+      # Design decisions live in docs/engineering/; the retired RFC series must
+      # not return as a directory, a path, or a record citation.
+      design-record-references = import ./docs/design-record-references.nix {inherit pkgs lib;};
+      # Relative markdown links, heading anchors, and literal repo paths in docs
+      # must resolve in the checked-in tree.
+      links-and-paths = import ./docs/links-and-paths.nix {inherit pkgs lib;};
+      abilities-package-services = ability-suites.package-services;
+      abilities-provider-realization = ability-suites.provider-realization;
+      abilities-native-resources = ability-suites.native-resources;
+      abilities-system-selection = ability-suites.system-selection;
+      abilities-system-packages = ability-suites.system-packages;
+      effects = effects;
+      baseline-policy = import ./abilities/baseline-policy.nix {inherit pkgs lib;};
+      downstream-api = downstream.api-docs;
+      downstream-fixture = downstream.fixture-eval;
+      downstream-toolchain-release = downstream.toolchain-release;
+      downstream-toolchain-cache-check = downstream.toolchain-cache-check;
+      config-provenance = configProvenanceChecks.suites;
+      rendered-evaluation = builtins.removeAttrs renderedEvalSuites ["rendered-system"];
+      system-images = import ../lib/testing/system-image-evaluation.nix {
+        inherit pkgs lib;
+        systems = discoverSystems;
+      };
+    }
+    // lib.optionalAttrs (!isCrossBuild) {
+      release-eval = import ./build/release-eval.nix {
+        inherit pkgs lib system discoverSystems releaseQualification releaseTooling;
+      };
     };
-  };
 
   eval = mkAggregateCheck {
     pname = "aos-native-evaluation-checks";
@@ -280,6 +289,7 @@ in rec {
       config-manifest
       system-structure-variants
       ;
+    release-eval = eval-suites.release-eval or null;
   };
 
   tla = import ../lib/testing/tla.nix {inherit pkgs lib;};

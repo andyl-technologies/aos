@@ -24,6 +24,7 @@
   coreutils,
   libssh2,
   pkg-config,
+  postgresql,
   protobuf,
   dbus,
   erofs-utils,
@@ -84,6 +85,10 @@
     if isCross
     then buildPackages.dbus
     else dbus;
+  buildPostgresql =
+    if isCross
+    then buildPackages.postgresql
+    else postgresql;
   repoRoot = ../../..;
   repoRootString = toString repoRoot;
   # The five command surfaces share Rust libraries and one Cargo build. Their
@@ -223,6 +228,30 @@
     installBins = false;
     doCheck = false;
   };
+  # Compiles and executes the Hub PostgreSQL integration suite against an
+  # ephemeral hermetic PostgreSQL server listening on a build-local Unix socket.
+  postgresTests = import ./_postgres-tests.nix {
+    inherit
+      mkAosCargoPackage
+      mkCargoArtifacts
+      mkCargoDummySource
+      version
+      cargoDeps
+      cargoEnv
+      bash
+      ca-certificates
+      buildPerl
+      buildPkgConfig
+      buildProtobuf
+      buildCmake
+      buildPostgresql
+      openssl
+      sqlite
+      libssh2
+      zlib
+      ;
+  };
+
   outputSelections = (import ./_outputs.nix).aos;
   cliProbe = command:
     lib.qualification.pythonScriptProbe {
@@ -329,7 +358,7 @@
     };
   commonPassthru =
     {
-      inherit cargoArtifacts cargoDeps cargoEnv testTargets;
+      inherit cargoArtifacts cargoDeps cargoEnv postgresTests testTargets;
       integrationSource = aosWorkspaceIntegrationSource;
     }
     // lib.optionalAttrs (!withTests) {

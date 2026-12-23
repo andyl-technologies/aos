@@ -306,6 +306,9 @@
       }
     ];
     meta.description = "Public-only unsigned AOS image assembly for ${targetPlatform.system}";
+    passthru = {
+      inherit assemblyRecipeTemplate;
+    };
   };
 
   imageDrv = pkgs.mkDerivation ({

@@ -401,3 +401,20 @@ fn rejects_a_link_substituted_for_an_input() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn validate_assembly_recipe_bytes_accepts_canonical_and_rejects_schema_drift() -> Result<()> {
+    let temporary = fixture(RECIPE_SCHEMA_V3)?;
+    let recipe_bytes = fs::read(temporary.path().join("assembly-recipe.json"))?;
+    validate_assembly_recipe_bytes(&recipe_bytes)?;
+
+    let mut string_sbat: serde_json::Value = serde_json::from_slice(&recipe_bytes)?;
+    string_sbat["sbat_generation"] = json!("1");
+    assert!(validate_assembly_recipe_bytes(&canonical::to_vec(&string_sbat)?).is_err());
+
+    let mut unknown_field: serde_json::Value = serde_json::from_slice(&recipe_bytes)?;
+    unknown_field["unexpected_field"] = json!(true);
+    assert!(validate_assembly_recipe_bytes(&canonical::to_vec(&unknown_field)?).is_err());
+
+    Ok(())
+}
