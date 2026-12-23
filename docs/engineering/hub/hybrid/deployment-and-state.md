@@ -75,4 +75,22 @@ exclusively by `aos-hub` (Native):
 | Native server | `crates/hub/aos-hub-native` | `aos-hub` binary, PostgreSQL/SQLite adapters, `RemoteStorageWorkClient`, supervisor. |
 | Cloudflare Worker | `crates/hub/aos-hub-worker` | Edge ingress, `OriginShield`, `HybridObjectGuard`, storage-work executor, `worker_only` DOs. |
 | Formal specification | `nix-build -A checks.formal.hub` | Machine-checked Lean proofs, axiom audit, and `hub-model` vector replay. |
-| Integration & E2E | `pkgs.aos-hub-e2e`, `pkgs.aos-hub-worker-do-e2e`, `checks.fleet.hub-oci` | End-to-end tests across Native, Worker-only DOs, and OCI distribution. |
+| Integration & E2E | `pkgs.aos-hub-e2e`, `pkgs.aos-hub-hybrid-e2e`, `pkgs.aos-hub-worker-do-e2e`, `checks.fleet.hub-oci` | End-to-end tests across Native, Hybrid (`wasm_hybrid_package` + PostgreSQL), Worker-only DOs, and OCI distribution. |
+
+### Hybrid end-to-end verification (`pkgs.aos-hub-hybrid-e2e`)
+
+`pkgs.aos-hub-hybrid-e2e` (`just test-hub-hybrid-e2e`) executes the compiled
+production hybrid Worker (`pkgs.aos-hub-worker-dist`) under `workerd`/Miniflare
+behind a strict RFC 9110 HTTPS reverse proxy against `aos-hub serve --topology
+hybrid` and an ephemeral `pkgs.postgresql` instance. It covers fail-closed
+direct-mode startup fencing, 28-way concurrent immutable upload bursts with
+`Content-Length: 0` enforcement, instance-owned namespaced OCI pushes from
+read-only hardlinked layouts, canonical `release-<ver>` publication with
+`AdvanceReleaseChannel`, `> 8 MiB` streamed Connect RPC responses, declarative
+direct-upload profile discovery and session admission over distinct probe and
+public Worker origins, public HTML browse caching (including empty-registry
+`/-/abilities`), and raw uncompressed WASM asset delivery.
+
+The suite runs hermetically inside the Nix build sandbox with no network or KVM
+requirement (`nix-build -A checks.integration.aos-hub-hybrid-e2e-live-hybrid-topology`)
+and is also runnable directly on any host via `just test-hub-hybrid-e2e`.
