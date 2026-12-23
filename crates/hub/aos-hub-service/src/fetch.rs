@@ -75,10 +75,10 @@ pub const MAX_SURFACE_LIST_CURSOR_BYTES: usize = 4 * 1024;
 /// Maximum object keys retained by a Worker inventory operation.
 ///
 /// Inventory currently crosses the storage port as an owned path vector and is
-/// then indexed into bounded maps. This ceiling keeps those simultaneous
-/// structures comfortably inside the Worker isolate memory limit. Native
+/// then indexed into bounded maps. This ceiling accommodates full four-platform
+/// canonical publications while keeping simultaneous structures bounded. Native
 /// deployments retain the larger general-purpose ceiling above.
-pub const WORKER_MAX_SURFACE_LIST_OBJECTS: usize = 50_000;
+pub const WORKER_MAX_SURFACE_LIST_OBJECTS: usize = 250_000;
 
 /// Maximum aggregate key bytes retained by a Worker inventory operation.
 pub const WORKER_MAX_SURFACE_LIST_PATH_BYTES: usize = 8 * 1024 * 1024;

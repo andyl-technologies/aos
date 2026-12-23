@@ -19,6 +19,7 @@ use super::super::{
     PREPARED_SCHEMA, PreparedRegistryRelease, RegistryEntryAuthor, RegistryReleaseIntent,
     is_native_companion,
 };
+use super::reuse::ReuseIndex;
 
 pub(super) struct PrepareRegistryRequest<'a> {
     pub intent: &'a RegistryReleaseIntent,
@@ -83,7 +84,6 @@ pub(super) async fn prepare_registry(
 
     validate_materialized_entries(&isolated, &intent.entries)?;
     require_head(&isolated, &intent.base_commit)?;
-    require_worktree_changes(&isolated)?;
 
     if let Some(signer) = metadata_signer {
         let catalog_registry = crate::registry_ops::local_registry_name(&isolated)?;
@@ -95,6 +95,7 @@ pub(super) async fn prepare_registry(
         )
         .await?;
     }
+    require_worktree_changes(&isolated)?;
     verify_catalog_metadata(&isolated)?;
 
     let surfaces = registry_surface_digests(&isolated)?;
@@ -174,12 +175,6 @@ async fn author_grouped_entries(
     intent: &RegistryReleaseIntent,
     author: &mut dyn RegistryEntryAuthor,
 ) -> Result<()> {
-    author
-        .prepare_entries(isolated, &intent.entries)
-        .context("preparing release entry authoring")?;
-    require_head(isolated, &intent.base_commit)
-        .context("entry preparation moved the isolated registry ref")?;
-
     let mut entry_groups = BTreeMap::<(String, String, String), Vec<RegistryReleaseEntry>>::new();
     for entry in &intent.entries {
         entry_groups
@@ -191,6 +186,10 @@ async fn author_grouped_entries(
             .or_default()
             .push(entry.clone());
     }
+
+    let mut reuse = ReuseIndex::load(isolated);
+    let mut pending_groups = Vec::new();
+    let mut pending_entries = Vec::new();
     for ((name, version, platform), mut entries) in entry_groups {
         entries.sort_by(|left, right| {
             let order = |output: &str| {
@@ -205,6 +204,30 @@ async fn author_grouped_entries(
             (order(&left.output), left.output.as_str())
                 .cmp(&(order(&right.output), right.output.as_str()))
         });
+        if reuse.group_is_reusable(
+            &name,
+            &version,
+            &platform,
+            &entries,
+            author.package_publication(&name),
+        ) {
+            continue;
+        }
+        pending_entries.extend(entries.iter().cloned());
+        pending_groups.push((name, version, platform, entries));
+    }
+
+    if pending_entries.is_empty() {
+        return Ok(());
+    }
+
+    author
+        .prepare_entries(isolated, &pending_entries)
+        .context("preparing release entry authoring")?;
+    require_head(isolated, &intent.base_commit)
+        .context("entry preparation moved the isolated registry ref")?;
+
+    for (name, version, platform, entries) in pending_groups {
         for entry in entries {
             author
                 .author_entry(isolated, &entry)

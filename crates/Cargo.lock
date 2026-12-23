@@ -1671,6 +1671,7 @@ name = "aos-release-engine"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "aos-advisory",
  "aos-cli-ui",
  "aos-core",
  "aos-crypto",

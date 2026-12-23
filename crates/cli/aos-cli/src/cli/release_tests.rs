@@ -48,6 +48,12 @@ fn release_step_and_porcelain_commands_accept_valid_invocations() {
         "maintain release step qualification respond --request request.json --scenarios scenarios.json --identity linux-x86-v1 --report-root /run/aos-release/reports",
         "maintain release step compose-surface --to production/stable --plan release-plan.json --bundle bundle --manifest-key release=release.pub --base-surface registry-surface --root 12.root.json --targets 43.targets.json --delegated 19.stable.json --snapshot 44.snapshot.json --timestamp 87.timestamp.json --trusted-root-key root-1=root-1.pub --now 2026-09-03T12:00:00Z --output complete-surface",
         "maintain release step publish --to production/stable --bundle bundle --journal journal.jsonl --trusted-key release=release.pub --receipt-key production=production.pub --evidence qualification-a --evidence qualification-b --output published --surface composed --trusted-root-key root=root.pub",
+        "maintain release step publish --to production/stable --bundle bundle --journal journal.jsonl --trusted-key release=release.pub --receipt-key production=production.pub --output published --verify-all-objects",
+        "maintain release step publish --to production/stable --bundle bundle --journal journal.jsonl --trusted-key release=release.pub --receipt-key production=production.pub --output published --full-readback",
+        "maintain release advance --to staging/edge --verify-all-objects",
+        "maintain release advance --to staging/edge --full-readback",
+        "maintain release publish --to staging/edge --verify-all-objects",
+        "maintain release publish --to staging/edge --full-readback",
         "maintain release step channel advance --to staging/edge --ring 1 --bundle bundle --journal journal.jsonl --publication-receipt receipt.json --trusted-key release=release.pub --receipt-key staging=staging.pub --output ring-1",
     ];
     for cmd in accepted {
@@ -110,7 +116,7 @@ fn release_commands_reject_missing_conflicting_and_retired_flags() {
         "maintain release step qualification respond --request request.json --scenarios scenarios.json --identity linux-x86-v1",
         "maintain release step qualify-run --to production/stable --phase rollout --bundle bundle --staging-receipt receipt.json --trusted-key release=release.pub --hub-receipt-key production=production.pub --executor x86_64-linux=/opt/aos/qualify --executor-identity x86_64-linux=linux-x86-v1 --authority-executable /opt/aos/signer --authority-key qualification=qualification.pub --authority-verification-identity qualification-provider-v1 --executor-nonce 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef --authority-nonce abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789 --output qualification",
         "maintain release step publish --bundle bundle --journal journal.jsonl --trusted-key release=release.pub --receipt-key production=production.pub --evidence qualification-a --output published",
-        "maintain release new --registry andyl/experimental --version 2026.9.0-dev.1",
+        "maintain release new --registry andyl/experimental",
         "maintain release advance",
         "maintain release explain",
         "maintain release fitness run",
@@ -218,13 +224,23 @@ fn release_parsed_field_and_default_contracts_hold() {
         ReleaseCommand::New(ref args)
             if args.registry == "andyl/experimental"
                 && args.release_id.is_none()
-                && args.images == PathBuf::from("images.json")
+                && args.images == Some(PathBuf::from("images.json"))
                 && args.override_dir == Some(PathBuf::from("approvals"))
                 && args.work == Some(PathBuf::from("work"))
                 && args.config == Some(PathBuf::from("maintainer.toml"))
                 && !args.first_release
                 && args.source_registry.is_none()
                 && !args.request_only
+    ));
+
+    let cli = parse_str(
+        "maintain release new --registry andyl/experimental --version 2026.9.0-dev.20260929.1",
+    )
+    .unwrap();
+    assert!(matches!(
+        release_cmd(cli),
+        ReleaseCommand::New(ref args)
+            if args.registry == "andyl/experimental" && args.images.is_none()
     ));
 
     let cli = parse_str(

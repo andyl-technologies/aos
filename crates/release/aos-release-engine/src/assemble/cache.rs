@@ -62,6 +62,7 @@ pub(super) fn assemble(
         &ids.canonical_ids,
         payload,
     )?;
+    payload.flush()?;
 
     Ok(CacheAssembly {
         source_ids: ids.source_ids,
@@ -82,7 +83,7 @@ fn stage_cache_metadata(
         ArtifactAttributes::plain("text/x-nix-cache-info"),
     )?;
     for entry in entries.values() {
-        payload.copy(
+        payload.link_immutable(
             &entry.narinfo_path,
             entry.narinfo_id.clone(),
             ArtifactKind::NarInfo,
@@ -316,51 +317,18 @@ fn read_cache(cache: &Path, key: &TrustedEd25519Key) -> Result<BTreeMap<String, 
     let mut paths = fs::read_dir(cache)?
         .map(|entry| entry.map(|entry| entry.path()))
         .collect::<std::io::Result<Vec<_>>>()?;
+    paths.retain(|path| {
+        path.extension().and_then(|extension| extension.to_str()) == Some("narinfo")
+    });
     paths.sort();
+
+    let verified = super::super::capture::parallel_try_map(paths, |path| {
+        verify_cache_entry(cache, path, key)
+    })?;
+
     let mut entries = BTreeMap::new();
-    for path in paths {
-        if path.extension().and_then(|extension| extension.to_str()) != Some("narinfo") {
-            continue;
-        }
-        let bytes = super::super::capture::control_file(&path, "signed narinfo")?;
-        let text = std::str::from_utf8(&bytes).context("narinfo is not UTF-8")?;
-        let parsed = info::parse(text)?;
-        // Source-inclusive caches retain build recipes alongside outputs.
-        require_store_path(&parsed.store_path, parsed.store_path.ends_with(".drv"))?;
-        verify_signature(&parsed, key)
-            .with_context(|| format!("verifying signed narinfo {}", path.display()))?;
-        let expected_name = format!("{}.narinfo", info::store_hash(&parsed.store_path));
-        if path.file_name().and_then(|name| name.to_str()) != Some(&expected_name) {
-            bail!("cache narinfo filename differs from its StorePath");
-        }
-        let relative = aos_release_format::artifact::BundlePath::parse(parsed.url.clone())?;
-        if !relative.as_str().starts_with("nar/") {
-            bail!("cache narinfo URL is outside the nar directory");
-        }
-        let nar_path = cache.join(relative.as_str());
-        let compression = aos_nar::cache::NarCompression::parse(&parsed.compression)?;
-        aos_nar::verify::verify_nar_identity_with_compression(
-            &nar_path,
-            &parsed.nar_hash,
-            parsed.nar_size,
-            compression,
-        )
-        .with_context(|| format!("verifying NAR payload {}", nar_path.display()))?;
-        let narinfo_id = format!("narinfo/{}", info::store_hash(&parsed.store_path));
-        let store_path = parsed.store_path.clone();
-        if entries
-            .insert(
-                store_path.clone(),
-                CacheEntry {
-                    narinfo_path: path,
-                    nar_path,
-                    info: parsed,
-                    narinfo_id,
-                    narinfo_identity: (u64::try_from(bytes.len())?, Sha256Digest::of_bytes(&bytes)),
-                },
-            )
-            .is_some()
-        {
+    for (store_path, entry) in verified {
+        if entries.insert(store_path.clone(), entry).is_some() {
             bail!("static cache repeats StorePath {store_path}");
         }
     }
@@ -368,6 +336,47 @@ fn read_cache(cache: &Path, key: &TrustedEd25519Key) -> Result<BTreeMap<String, 
         bail!("static cache contains no signed narinfos");
     }
     Ok(entries)
+}
+
+fn verify_cache_entry(
+    cache: &Path,
+    path: PathBuf,
+    key: &TrustedEd25519Key,
+) -> Result<(String, CacheEntry)> {
+    let bytes = super::super::capture::control_file(&path, "signed narinfo")?;
+    let text = std::str::from_utf8(&bytes).context("narinfo is not UTF-8")?;
+    let parsed = info::parse(text)?;
+    // Source-inclusive caches retain build recipes alongside outputs.
+    require_store_path(&parsed.store_path, parsed.store_path.ends_with(".drv"))?;
+    verify_signature(&parsed, key)
+        .with_context(|| format!("verifying signed narinfo {}", path.display()))?;
+    let expected_name = format!("{}.narinfo", info::store_hash(&parsed.store_path));
+    if path.file_name().and_then(|name| name.to_str()) != Some(&expected_name) {
+        bail!("cache narinfo filename differs from its StorePath");
+    }
+    let relative = aos_release_format::artifact::BundlePath::parse(parsed.url.clone())?;
+    if !relative.as_str().starts_with("nar/") {
+        bail!("cache narinfo URL is outside the nar directory");
+    }
+    let nar_path = cache.join(relative.as_str());
+    let compression = aos_nar::cache::NarCompression::parse(&parsed.compression)?;
+    aos_nar::verify::verify_nar_identity_with_compression(
+        &nar_path,
+        &parsed.nar_hash,
+        parsed.nar_size,
+        compression,
+    )
+    .with_context(|| format!("verifying NAR payload {}", nar_path.display()))?;
+    let narinfo_id = format!("narinfo/{}", info::store_hash(&parsed.store_path));
+    let store_path = parsed.store_path.clone();
+    let entry = CacheEntry {
+        narinfo_path: path,
+        nar_path,
+        info: parsed,
+        narinfo_id,
+        narinfo_identity: (u64::try_from(bytes.len())?, Sha256Digest::of_bytes(&bytes)),
+    };
+    Ok((store_path, entry))
 }
 
 fn validate_report_paths(
@@ -582,6 +591,74 @@ mod tests {
                 .to_string()
                 .contains("differs from its finalized identity")
         );
+        Ok(())
+    }
+
+    #[test]
+    fn staged_source_artifacts_pass_artifact_record_validation() -> Result<()> {
+        let (valid_cache, key) = signed_cache(false)?;
+        let output = tempfile::tempdir()?;
+        let mut payload = PayloadBuilder::new(output.path().join("with-source"))?;
+        let nar_bytes = b"signed cache identity fixture";
+        let mut report = empty_report();
+        report
+            .sources
+            .push(aos_release_format::build::BuildSourceEvidence {
+                store_path: "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-fixture".to_owned(),
+                nar_hash: Sha256Digest::of_bytes(nar_bytes).to_string(),
+                nar_size: u64::try_from(nar_bytes.len())?,
+            });
+
+        assemble(valid_cache.path(), &report, &key, &mut payload)?;
+
+        let source = payload
+            .artifacts
+            .iter()
+            .find(|artifact| artifact.kind == ArtifactKind::Source)
+            .context("assembled payload lacks staged source artifact")?;
+        assert_eq!(
+            source.store_path.as_deref(),
+            Some("/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-fixture")
+        );
+        assert!(source.derivation.is_none());
+        assert!(source.output.is_none());
+        assert!(source.nar_hash.is_some());
+        for artifact in &payload.artifacts {
+            artifact.validate()?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn hardlinked_read_only_predecessor_nar_passes_cache_assembly() -> Result<()> {
+        let (seed_cache, key) = signed_cache(false)?;
+        let reused_cache = tempfile::tempdir()?;
+        fs::create_dir_all(reused_cache.path().join("nar"))?;
+        fs::copy(
+            seed_cache.path().join("nix-cache-info"),
+            reused_cache.path().join("nix-cache-info"),
+        )?;
+        let narinfo_name = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.narinfo";
+        let narinfo_text = fs::read_to_string(seed_cache.path().join(narinfo_name))?;
+        let parsed = info::parse(&narinfo_text)?;
+        let seed_nar = seed_cache.path().join(&parsed.url);
+        let reused_nar = reused_cache.path().join(&parsed.url);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            fs::set_permissions(&seed_nar, fs::Permissions::from_mode(0o444))?;
+        }
+        fs::hard_link(&seed_nar, &reused_nar)?;
+        fs::write(reused_cache.path().join(narinfo_name), &narinfo_text)?;
+
+        let output = tempfile::tempdir()?;
+        let mut payload = PayloadBuilder::new(output.path().join("reused"))?;
+        assemble(reused_cache.path(), &empty_report(), &key, &mut payload)?;
+        assert_eq!(payload.artifacts.len(), 3);
+        for artifact in &payload.artifacts {
+            artifact.validate()?;
+        }
         Ok(())
     }
 

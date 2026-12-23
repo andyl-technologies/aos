@@ -1,5 +1,9 @@
 //! Inventories and pins publication files while validating paths, hashes, and size limits.
 
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Condvar, Mutex};
+
 use anyhow::{Context as _, Result};
 use aos_hub_client::hub_types;
 
@@ -13,22 +17,36 @@ pub struct PinnedPublication {
     pub root: std::os::fd::OwnedFd,
 }
 
-// A complete package origin includes immutable Git/index objects and paired
-// narinfo/NAR cache objects. The supported catalog exceeds twenty thousand
-// files, so keep admission bounded at a capacity that leaves useful headroom
-// for catalog and history growth between releases.
+// A complete multi-platform package origin includes immutable Git/index
+// objects, native companions, and paired narinfo/NAR cache objects. Full
+// four-platform releases exceed sixty thousand files, so keep admission
+// bounded at a capacity that leaves useful headroom for catalog and history
+// growth between releases.
 /// Bounds the number of objects admitted into one publication.
-pub const MAX_PUBLICATION_OBJECTS: usize = 50_000;
+pub const MAX_PUBLICATION_OBJECTS: usize = 250_000;
 
-// Entries include directories. A valid 50,000-object surface needs additional
+// Entries include directories. A valid 250,000-object surface needs additional
 // room for its directory structure without relaxing the object limit.
-const MAX_PUBLICATION_ENTRIES: usize = 75_000;
+const MAX_PUBLICATION_ENTRIES: usize = 300_000;
 
 const MAX_PUBLICATION_PATH_BYTES: usize = 512;
 
 const MAX_PUBLICATION_DIRECTORY_DEPTH: usize = 32;
 
-const MAX_PUBLICATION_MANIFEST_BYTES: usize = 32 * 1024 * 1024;
+const MAX_PUBLICATION_MANIFEST_BYTES: usize = 128 * 1024 * 1024;
+
+// Bound both worker threads and queued open file descriptors so 60,000+ file
+// inventories never approach conservative RLIMIT_NOFILE limits.
+const MAX_INVENTORY_WORKERS: usize = 16;
+
+const INVENTORY_QUEUE_DEPTH_PER_WORKER: usize = 4;
+
+fn default_inventory_workers() -> usize {
+    std::thread::available_parallelism()
+        .map(std::num::NonZeroUsize::get)
+        .unwrap_or(1)
+        .clamp(1, MAX_INVENTORY_WORKERS)
+}
 
 /// Inventories a publication root and validates the complete object set.
 ///
@@ -36,14 +54,20 @@ const MAX_PUBLICATION_MANIFEST_BYTES: usize = 32 * 1024 * 1024;
 ///
 /// Returns an error if files cannot be read or violate publication path, size, or hash rules.
 pub fn publication_from_root(root: &std::path::Path, registry: &str) -> Result<PinnedPublication> {
+    publication_from_root_with_workers(root, registry, default_inventory_workers())
+}
+
+fn publication_from_root_with_workers(
+    root: &std::path::Path,
+    registry: &str,
+    workers: usize,
+) -> Result<PinnedPublication> {
     use sha2::{Digest as _, Sha256};
 
-    let mut objects = std::collections::BTreeMap::new();
-    let mut entries = 0;
     let root = open_publication_root(root)?;
-    collect_publication_objects(&root, "", 0, &mut entries, &mut objects)?;
-    validate_publication_pack_indexes(&root, &objects)?;
-    validate_publication_nar_urls(&root, &objects)?;
+    let objects = collect_publication_objects(&root, workers)?;
+    validate_publication_pack_indexes(&root, &objects, workers)?;
+    validate_publication_nar_urls(&root, &objects, workers)?;
     let refs_object = objects
         .get("info/refs")
         .context("publication surface has no info/refs")?;
@@ -82,25 +106,28 @@ pub fn publication_from_root(root: &std::path::Path, registry: &str) -> Result<P
 
 fn validate_publication_pack_indexes(
     root: &std::os::fd::OwnedFd,
-    objects: &std::collections::BTreeMap<String, hub_types::RegistryPublicationObjectInput>,
+    objects: &BTreeMap<String, hub_types::RegistryPublicationObjectInput>,
+    workers: usize,
 ) -> Result<()> {
-    for path in objects
+    let index_paths: Vec<&String> = objects
         .keys()
         .filter(|path| aos_registry_client::registry::surface_keymap::is_git_pack_index_path(path))
-    {
+        .collect();
+    parallel_try_for_each(&index_paths, workers, |path| {
         let companion = aos_registry_client::registry::pack_index::companion_pack_path(path)
             .with_context(|| format!("deriving companion pack path for {path}"))?;
-        anyhow::ensure!(
-            objects.contains_key(&companion),
-            "publication pack index has no companion pack: {path}"
-        );
-        let index_file = snapshot_publication_object(root, &objects[path])?;
+        let index_object = objects
+            .get(path.as_str())
+            .with_context(|| format!("publication pack index missing from inventory: {path}"))?;
+        let pack_object = objects
+            .get(&companion)
+            .with_context(|| format!("publication pack index has no companion pack: {path}"))?;
+        let index_file = snapshot_publication_object(root, index_object)?;
         let index = read_pinned_exact(
             index_file,
             path,
             aos_registry_client::registry::pack_index::MAX_PUBLISHED_PACK_INDEX_BYTES,
         )?;
-        let pack_object = &objects[&companion];
         let pack_file = snapshot_publication_object(root, pack_object)?;
         let pack = read_pinned_exact(
             pack_file,
@@ -109,24 +136,35 @@ fn validate_publication_pack_indexes(
         )?;
         aos_registry_client::registry::pack_index::validate_against_pack(path, &index, &pack)
             .with_context(|| format!("validating publication pack/index pair {path}"))?;
-    }
-    Ok(())
+        Ok(())
+    })
 }
 
 fn validate_publication_nar_urls(
     root: &std::os::fd::OwnedFd,
-    objects: &std::collections::BTreeMap<String, hub_types::RegistryPublicationObjectInput>,
+    objects: &BTreeMap<String, hub_types::RegistryPublicationObjectInput>,
+    workers: usize,
 ) -> Result<()> {
-    for (path, object) in objects
+    use sha2::{Digest as _, Sha256};
+
+    let narinfos: Vec<(&String, &hub_types::RegistryPublicationObjectInput)> = objects
         .iter()
         .filter(|(path, _)| path.ends_with(".narinfo"))
-    {
+        .collect();
+    parallel_try_for_each(&narinfos, workers, |(path, object)| {
         anyhow::ensure!(
             object.byte_size <= 1024 * 1024,
             "publication narinfo exceeds its 1048576 byte limit: {path}"
         );
-        let file = snapshot_publication_object(root, object)?;
+        let file = open_publication_object(root, path)?;
         let bytes = read_pinned_exact(file, path, 1024 * 1024)?;
+        let observed_size =
+            i64::try_from(bytes.len()).context("publication narinfo size overflowed")?;
+        anyhow::ensure!(
+            observed_size == object.byte_size
+                && format!("{:x}", Sha256::digest(&bytes)) == object.sha256,
+            "publication object changed after inventory: {path}"
+        );
         let text = std::str::from_utf8(&bytes)
             .with_context(|| format!("publication narinfo is not UTF-8: {path}"))?;
         let narinfo = aos_nar::info::parse(text)
@@ -164,17 +202,65 @@ fn validate_publication_nar_urls(
             nar_object.sha256 == expected_sha256 && nar_object.byte_size == expected_size,
             "publication NAR object does not match narinfo FileHash/FileSize: {path}"
         );
-    }
-    Ok(())
+        Ok(())
+    })
+}
+
+#[derive(Default)]
+struct WalkState {
+    entries: usize,
+    admitted_paths: BTreeSet<String>,
+}
+
+struct InventoryTask {
+    relative: String,
+    file: std::fs::File,
 }
 
 fn collect_publication_objects(
+    root: &std::os::fd::OwnedFd,
+    workers: usize,
+) -> Result<BTreeMap<String, hub_types::RegistryPublicationObjectInput>> {
+    let workers = workers.max(1);
+    let mut walk = WalkState::default();
+    let collected = if workers <= 1 {
+        let mut results = Vec::new();
+        let _ = walk_publication_directory(root, "", 0, &mut walk, &mut |task| {
+            results.push(publication_input(&task.relative, task.file)?);
+            Ok(true)
+        })?;
+        results
+    } else {
+        run_bounded_inventory_pool(
+            workers,
+            |sender| {
+                let _ = walk_publication_directory(root, "", 0, &mut walk, &mut |task| {
+                    sender.push(task)
+                })?;
+                Ok(())
+            },
+            |task| publication_input(&task.relative, task.file),
+        )?
+    };
+
+    let mut objects = BTreeMap::new();
+    for object in collected {
+        let path = object.path.clone();
+        anyhow::ensure!(
+            objects.insert(path.clone(), object).is_none(),
+            "publication surface contains duplicate path {path}"
+        );
+    }
+    Ok(objects)
+}
+
+fn walk_publication_directory(
     directory: &std::os::fd::OwnedFd,
     relative_directory: &str,
     depth: usize,
-    entries: &mut usize,
-    objects: &mut std::collections::BTreeMap<String, hub_types::RegistryPublicationObjectInput>,
-) -> Result<()> {
+    walk: &mut WalkState,
+    emit: &mut impl FnMut(InventoryTask) -> Result<bool>,
+) -> Result<bool> {
     let mut names = Vec::new();
     for entry in rustix::fs::Dir::read_from(directory)? {
         let entry = entry?;
@@ -184,11 +270,12 @@ fn collect_publication_objects(
             .context("publication path is not valid UTF-8")?
             .to_string();
         if name != "." && name != ".." {
-            *entries = entries
+            walk.entries = walk
+                .entries
                 .checked_add(1)
                 .context("publication entry count overflowed")?;
             anyhow::ensure!(
-                *entries <= MAX_PUBLICATION_ENTRIES,
+                walk.entries <= MAX_PUBLICATION_ENTRIES,
                 "publication surface exceeds the {MAX_PUBLICATION_ENTRIES} entry limit"
             );
             names.push(name);
@@ -222,7 +309,9 @@ fn collect_publication_objects(
                 "publication surface exceeds the {MAX_PUBLICATION_DIRECTORY_DEPTH} directory depth limit"
             );
             let descriptor = file.into();
-            collect_publication_objects(&descriptor, &relative, depth + 1, entries, objects)?;
+            if !walk_publication_directory(&descriptor, &relative, depth + 1, walk, emit)? {
+                return Ok(false);
+            }
             continue;
         }
         anyhow::ensure!(
@@ -246,15 +335,275 @@ fn collect_publication_objects(
             "publication surface contains unsupported path {relative}"
         );
         anyhow::ensure!(
-            objects.len() < MAX_PUBLICATION_OBJECTS,
+            walk.admitted_paths.len() < MAX_PUBLICATION_OBJECTS,
             "publication surface exceeds the {MAX_PUBLICATION_OBJECTS} object limit"
         );
         anyhow::ensure!(
-            objects
-                .insert(relative.clone(), publication_input(&relative, file)?)
-                .is_none(),
+            walk.admitted_paths.insert(relative.clone()),
             "publication surface contains duplicate path {relative}"
         );
+        if !emit(InventoryTask { relative, file })? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+struct PoolState<T, R> {
+    queue: VecDeque<(usize, T)>,
+    next_sequence: usize,
+    closed: bool,
+    first_error: Option<(usize, anyhow::Error)>,
+    results: Vec<(usize, R)>,
+}
+
+struct BoundedInventoryPool<T, R> {
+    capacity: usize,
+    failed: AtomicBool,
+    state: Mutex<PoolState<T, R>>,
+    not_empty: Condvar,
+    not_full: Condvar,
+}
+
+impl<T, R> BoundedInventoryPool<T, R> {
+    fn new(capacity: usize) -> Self {
+        let capacity = capacity.max(1);
+        Self {
+            capacity,
+            failed: AtomicBool::new(false),
+            state: Mutex::new(PoolState {
+                queue: VecDeque::with_capacity(capacity),
+                next_sequence: 0,
+                closed: false,
+                first_error: None,
+                results: Vec::new(),
+            }),
+            not_empty: Condvar::new(),
+            not_full: Condvar::new(),
+        }
+    }
+
+    fn push(&self, task: T) -> Result<bool> {
+        let mut guard = self
+            .state
+            .lock()
+            .map_err(|_| anyhow::anyhow!("publication inventory pool mutex poisoned"))?;
+        while guard.queue.len() >= self.capacity
+            && !guard.closed
+            && !self.failed.load(Ordering::Acquire)
+        {
+            guard = self
+                .not_full
+                .wait(guard)
+                .map_err(|_| anyhow::anyhow!("publication inventory pool mutex poisoned"))?;
+        }
+        if self.failed.load(Ordering::Acquire) || guard.closed {
+            return Ok(false);
+        }
+        let sequence = guard.next_sequence;
+        guard.next_sequence = sequence
+            .checked_add(1)
+            .context("publication inventory task sequence overflow")?;
+        guard.queue.push_back((sequence, task));
+        self.not_empty.notify_one();
+        Ok(true)
+    }
+
+    fn pop(&self) -> Result<Option<(usize, T)>> {
+        let mut guard = self
+            .state
+            .lock()
+            .map_err(|_| anyhow::anyhow!("publication inventory pool mutex poisoned"))?;
+        loop {
+            if self.failed.load(Ordering::Acquire) {
+                return Ok(None);
+            }
+            if let Some(item) = guard.queue.pop_front() {
+                self.not_full.notify_one();
+                return Ok(Some(item));
+            }
+            if guard.closed {
+                return Ok(None);
+            }
+            guard = self
+                .not_empty
+                .wait(guard)
+                .map_err(|_| anyhow::anyhow!("publication inventory pool mutex poisoned"))?;
+        }
+    }
+
+    fn record_result(&self, sequence: usize, value: R) {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.results.push((sequence, value));
+        }
+    }
+
+    fn record_error(&self, sequence: usize, error: anyhow::Error) {
+        self.failed.store(true, Ordering::Release);
+        if let Ok(mut guard) = self.state.lock() {
+            let replace = guard
+                .first_error
+                .as_ref()
+                .is_none_or(|(existing, _)| sequence < *existing);
+            if replace {
+                guard.first_error = Some((sequence, error));
+            }
+            // Drop queued tasks immediately so open file descriptors are released.
+            guard.queue.clear();
+        }
+        self.not_empty.notify_all();
+        self.not_full.notify_all();
+    }
+
+    fn close(&self) {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.closed = true;
+        }
+        self.not_empty.notify_all();
+        self.not_full.notify_all();
+    }
+}
+
+struct ClosePoolOnDrop<'a, T, R>(&'a BoundedInventoryPool<T, R>);
+
+impl<T, R> Drop for ClosePoolOnDrop<'_, T, R> {
+    fn drop(&mut self) {
+        self.0.close();
+    }
+}
+
+fn run_bounded_inventory_pool<T, R, P, W>(workers: usize, produce: P, work: W) -> Result<Vec<R>>
+where
+    T: Send,
+    R: Send,
+    P: FnOnce(&BoundedInventoryPool<T, R>) -> Result<()>,
+    W: Fn(T) -> Result<R> + Sync,
+{
+    let workers = workers.max(1);
+    let capacity = workers.saturating_mul(INVENTORY_QUEUE_DEPTH_PER_WORKER);
+    let pool = BoundedInventoryPool::<T, R>::new(capacity);
+
+    let produce_result = std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(workers);
+        for _ in 0..workers {
+            let pool_ref = &pool;
+            let work_ref = &work;
+            handles.push(scope.spawn(move || {
+                loop {
+                    match pool_ref.pop() {
+                        Ok(Some((sequence, task))) => match work_ref(task) {
+                            Ok(result) => pool_ref.record_result(sequence, result),
+                            Err(error) => {
+                                pool_ref.record_error(sequence, error);
+                                break;
+                            }
+                        },
+                        Ok(None) => break,
+                        Err(error) => {
+                            pool_ref.record_error(usize::MAX, error);
+                            break;
+                        }
+                    }
+                }
+            }));
+        }
+
+        let producer_outcome = {
+            let _close_guard = ClosePoolOnDrop(&pool);
+            produce(&pool)
+        };
+
+        for handle in handles {
+            if handle.join().is_err() {
+                pool.record_error(
+                    usize::MAX,
+                    anyhow::anyhow!("publication inventory worker thread panicked"),
+                );
+            }
+        }
+        producer_outcome
+    });
+
+    let mut state = pool
+        .state
+        .into_inner()
+        .map_err(|_| anyhow::anyhow!("publication inventory pool mutex poisoned"))?;
+
+    produce_result?;
+    if let Some((_, worker_error)) = state.first_error.take() {
+        return Err(worker_error);
+    }
+
+    state.results.sort_by_key(|(sequence, _)| *sequence);
+    Ok(state.results.into_iter().map(|(_, value)| value).collect())
+}
+
+fn parallel_try_for_each<T, F>(items: &[T], workers: usize, work: F) -> Result<()>
+where
+    T: Sync,
+    F: Fn(&T) -> Result<()> + Sync,
+{
+    if items.len() <= 1 || workers <= 1 {
+        for item in items {
+            work(item)?;
+        }
+        return Ok(());
+    }
+
+    let worker_count = workers.min(items.len());
+    let next_index = std::sync::atomic::AtomicUsize::new(0);
+    let failed = AtomicBool::new(false);
+    let first_error = Mutex::new(Option::<(usize, anyhow::Error)>::None);
+
+    std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(worker_count);
+        for _ in 0..worker_count {
+            let next_ref = &next_index;
+            let failed_ref = &failed;
+            let error_ref = &first_error;
+            let work_ref = &work;
+            handles.push(scope.spawn(move || {
+                loop {
+                    if failed_ref.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let index = next_ref.fetch_add(1, Ordering::Relaxed);
+                    let Some(item) = items.get(index) else {
+                        break;
+                    };
+                    if let Err(error) = work_ref(item) {
+                        failed_ref.store(true, Ordering::Release);
+                        if let Ok(mut guard) = error_ref.lock()
+                            && guard.as_ref().is_none_or(|(existing, _)| index < *existing)
+                        {
+                            *guard = Some((index, error));
+                        }
+                        break;
+                    }
+                }
+            }));
+        }
+
+        for handle in handles {
+            if handle.join().is_err() {
+                failed.store(true, Ordering::Release);
+                if let Ok(mut guard) = first_error.lock()
+                    && guard.is_none()
+                {
+                    *guard = Some((
+                        usize::MAX,
+                        anyhow::anyhow!("publication validation worker thread panicked"),
+                    ));
+                }
+            }
+        }
+    });
+
+    if let Some((_, error)) = first_error
+        .into_inner()
+        .map_err(|_| anyhow::anyhow!("publication validation error mutex poisoned"))?
+    {
+        return Err(error);
     }
     Ok(())
 }
@@ -380,10 +729,8 @@ pub fn pinned_publication_from_root(
     root: &std::path::Path,
     mut request: hub_types::BeginRegistryPublicationRequest,
 ) -> Result<PinnedPublication> {
-    let mut objects = std::collections::BTreeMap::new();
-    let mut entries = 0;
     let root = open_publication_root(root)?;
-    collect_publication_objects(&root, "", 0, &mut entries, &mut objects)?;
+    let objects = collect_publication_objects(&root, default_inventory_workers())?;
     let actual = publication_inputs(&objects)?;
     request
         .objects
@@ -794,5 +1141,148 @@ mod tests {
         std::fs::remove_file(root.join("operator-notes")).unwrap();
         symlink(root.join("HEAD"), root.join("index.html")).unwrap();
         assert!(publication_from_root(root, "andyl/main").is_err());
+    }
+
+    #[test]
+    fn publication_scale_bounds_accommodate_multi_platform_releases() {
+        assert_eq!(MAX_PUBLICATION_OBJECTS, 250_000);
+        assert_eq!(MAX_PUBLICATION_ENTRIES, 300_000);
+        assert_eq!(MAX_PUBLICATION_MANIFEST_BYTES, 128 * 1024 * 1024);
+    }
+
+    #[test]
+    fn parallel_publication_inventory_matches_single_worker_byte_for_byte() -> Result<()> {
+        use sha2::Digest as _;
+
+        let temporary = tempfile::tempdir()?;
+        let root = temporary.path();
+        std::fs::create_dir_all(root.join("info"))?;
+        std::fs::create_dir_all(root.join("objects/aa"))?;
+        std::fs::create_dir_all(root.join("objects/bb"))?;
+        std::fs::create_dir_all(root.join("nar"))?;
+        std::fs::create_dir_all(root.join("web/packages"))?;
+        let commit = "f".repeat(64);
+        std::fs::write(root.join("HEAD"), format!("ref: refs/heads/stable\n"))?;
+        std::fs::write(
+            root.join("info/refs"),
+            format!("{commit}\trefs/heads/stable\n"),
+        )?;
+        std::fs::write(root.join("nix-cache-info"), b"StoreDir: /nix/store\n")?;
+
+        for idx in 0..48_u32 {
+            let bucket = if idx % 2 == 0 { "aa" } else { "bb" };
+            let obj_payload = format!("git-object-{idx:03}-").repeat((idx as usize % 9) + 1);
+            std::fs::write(
+                root.join(format!("objects/{bucket}/obj-{idx:03}")),
+                obj_payload.as_bytes(),
+            )?;
+            std::fs::write(
+                root.join(format!("web/packages/pkg-{idx:03}.json")),
+                format!("{{\"name\":\"pkg-{idx:03}\"}}"),
+            )?;
+
+            let nar_bytes = format!("nar-payload-{idx:03}-").repeat(512);
+            let file_hash = format!("sha256:{:x}", sha2::Sha256::digest(nar_bytes.as_bytes()));
+            let store_hash = format!("{idx:032x}");
+            let store_path = format!("/nix/store/{store_hash}-pkg-{idx:03}");
+            let nar_url = aos_nar::cache::nar_url(
+                &store_path,
+                &file_hash,
+                aos_nar::cache::NarCompression::Zstd,
+            )?;
+            std::fs::write(root.join(&nar_url), nar_bytes.as_bytes())?;
+            std::fs::write(
+                root.join(format!("{store_hash}.narinfo")),
+                format!(
+                    "StorePath: {store_path}\nURL: {nar_url}\nCompression: zstd\nFileHash: {file_hash}\nFileSize: {}\nNarHash: sha256:nar\nNarSize: 128\n",
+                    nar_bytes.len()
+                ),
+            )?;
+        }
+
+        let sequential = publication_from_root_with_workers(root, "andyl/main", 1)?;
+        let parallel = publication_from_root_with_workers(root, "andyl/main", 8)?;
+
+        assert_eq!(
+            serde_json::to_vec(&parallel.request)?,
+            serde_json::to_vec(&sequential.request)?,
+            "parallel inventory must match single-threaded inventory byte-for-byte"
+        );
+        assert!(
+            parallel
+                .request
+                .objects
+                .windows(2)
+                .all(|pair| pair[0].path < pair[1].path),
+            "inventory objects must remain strictly sorted by path"
+        );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn parallel_publication_inventory_fails_closed_on_symlinks_invalid_paths_and_tampered_narinfo()
+    -> Result<()> {
+        use sha2::Digest as _;
+        use std::os::unix::fs::symlink;
+
+        let make_valid_surface = |root: &std::path::Path| -> Result<String> {
+            std::fs::create_dir_all(root.join("info"))?;
+            std::fs::create_dir_all(root.join("nar"))?;
+            let commit = "1".repeat(64);
+            std::fs::write(root.join("HEAD"), format!("{commit}\n"))?;
+            std::fs::write(root.join("info/refs"), b"")?;
+            let nar = b"valid-compressed-nar";
+            let file_hash = format!("sha256:{:x}", sha2::Sha256::digest(nar));
+            let nar_url = aos_nar::cache::nar_url(
+                "/nix/store/00000000000000000000000000000001-pkg",
+                &file_hash,
+                aos_nar::cache::NarCompression::Zstd,
+            )?;
+            std::fs::write(root.join(&nar_url), nar)?;
+            std::fs::write(
+                root.join("00000000000000000000000000000001.narinfo"),
+                format!(
+                    "StorePath: /nix/store/00000000000000000000000000000001-pkg\nURL: {nar_url}\nCompression: zstd\nFileHash: {file_hash}\nFileSize: {}\nNarHash: sha256:nar\nNarSize: 99\n",
+                    nar.len()
+                ),
+            )?;
+            Ok(nar_url)
+        };
+
+        // Tampered NAR bytes mismatching narinfo FileHash/FileSize must fail closed.
+        let tampered = tempfile::tempdir()?;
+        let nar_url = make_valid_surface(tampered.path())?;
+        std::fs::write(tampered.path().join(&nar_url), b"corrupted-nar-bytes!")?;
+        let err = publication_from_root_with_workers(tampered.path(), "andyl/main", 8)
+            .err()
+            .context("expected tampered NAR mismatch to fail")?;
+        assert!(
+            err.to_string()
+                .contains("does not match narinfo FileHash/FileSize"),
+            "unexpected error: {err:#}"
+        );
+
+        // Symlink inside surface must fail closed under parallel walk.
+        let symlinked = tempfile::tempdir()?;
+        let _ = make_valid_surface(symlinked.path())?;
+        symlink(
+            symlinked.path().join("HEAD"),
+            symlinked.path().join("index.html"),
+        )?;
+        assert!(publication_from_root_with_workers(symlinked.path(), "andyl/main", 8).is_err());
+
+        // Unsupported path inside surface must fail closed under parallel walk.
+        let invalid = tempfile::tempdir()?;
+        let _ = make_valid_surface(invalid.path())?;
+        std::fs::write(invalid.path().join("secret.txt"), b"nope")?;
+        let err = publication_from_root_with_workers(invalid.path(), "andyl/main", 8)
+            .err()
+            .context("expected invalid path to fail")?;
+        assert!(
+            err.to_string().contains("unsupported path"),
+            "unexpected error: {err:#}"
+        );
+        Ok(())
     }
 }

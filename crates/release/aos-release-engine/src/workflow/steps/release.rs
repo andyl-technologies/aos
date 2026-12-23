@@ -13,10 +13,13 @@ use crate::options::{
     ReleaseFinalizeImageArgs, ReleaseFinalizeRegistryArgs, ReleasePrepareRegistryArgs,
     ReleaseVerifyArgs,
 };
+use crate::workflow::observe::Observation;
+use crate::workflow::planner::{FinalizeImageTarget, Step};
 use crate::workflow::{keys, sign, workdir};
 use crate::{
     assemble, build, capture, finalize, finalize_cache, finalize_image, finalize_registry, verify,
 };
+use aos_release_format::plan::PlannedDestination;
 
 use super::{Driver, now, unix_seconds};
 
@@ -25,6 +28,9 @@ const CACHE_PRIORITY: u32 = 40;
 
 /// Bound on one image finalization signer operation.
 const IMAGE_SIGNER_TIMEOUT_SECONDS: u64 = 300;
+
+/// Maximum number of independent Linux image targets finalized concurrently.
+const MAX_CONCURRENT_IMAGE_FINALIZATIONS: usize = 4;
 
 /// Schema of the operator's recorded transaction acceptance.
 const TRANSACTION_ACCEPTANCE: &str = "aos.release.transaction-acceptance/v1";
@@ -44,6 +50,65 @@ impl Driver<'_> {
             self.nix()?,
             self.printer,
         )
+    }
+
+    /// Finalizes one or more independent planned Linux image cells concurrently.
+    ///
+    /// Each target owns an isolated `images/<platform>/<variant>/` work
+    /// directory and touches no shared journal state. Every started target runs
+    /// to completion so successful siblings are preserved across retries and
+    /// staging trees are torn down cleanly; any target failure still fails
+    /// closed with deterministic target ordering.
+    pub(super) async fn finalize_images(&self, targets: &[FinalizeImageTarget]) -> Result<()> {
+        if let [only] = targets {
+            return self
+                .finalize_image(&only.system_variant, only.platform)
+                .await;
+        }
+        // Pre-create platform parent directories before spawning concurrent
+        // targets so siblings sharing a platform never race on mkdir.
+        for target in targets {
+            let output = self
+                .session
+                .work
+                .image_work(target.platform, &target.system_variant);
+            if let Some(parent) = output.parent() {
+                tokio::fs::create_dir_all(parent).await?;
+            }
+        }
+        run_concurrent_image_targets(targets, MAX_CONCURRENT_IMAGE_FINALIZATIONS, |target| {
+            self.finalize_image(&target.system_variant, target.platform)
+        })
+        .await
+    }
+
+    /// Runs pending image finalizations concurrently with an independent chain of
+    /// registry/cache steps, letting in-flight work finish cleanly before failing
+    /// closed if either branch returns an error.
+    pub(in super::super) async fn execute_images_with_registry_chain(
+        &self,
+        targets: &[FinalizeImageTarget],
+        registry_chain: &[Step],
+        destination: &PlannedDestination,
+        observation: &Observation,
+    ) -> Result<()> {
+        let images_label = Step::FinalizeImages(targets.to_vec()).describe(&destination.name);
+        run_overlapped_branches(
+            async {
+                self.finalize_images(targets)
+                    .await
+                    .with_context(|| format!("{images_label} failed"))
+            },
+            registry_chain,
+            |step| async move {
+                let label = step.describe(&destination.name);
+                self.printer.info(&format!("Running {label}"));
+                self.execute(step, destination, observation)
+                    .await
+                    .with_context(|| format!("{label} failed"))
+            },
+        )
+        .await
     }
 
     pub(super) async fn finalize_image(
@@ -220,11 +285,65 @@ impl Driver<'_> {
                 signer_timeout_seconds: config.signer.timeout_seconds,
                 priority: CACHE_PRIORITY,
                 jobs: None,
+                predecessor_cache: config.predecessor_bundle.clone(),
                 output: work.cache(),
             },
             self.printer,
         )
         .await
+    }
+
+    /// Evaluates repository advisory policy against the exact frozen plan and
+    /// built SBOM, writing `inputs/advisory-disposition.json` automatically
+    /// when no blocking unresolved advisories remain for the registry tier.
+    ///
+    /// Production registries fail closed on any unresolved advisory; testing
+    /// registries record unresolved advisories according to tier policy.
+    pub(super) async fn generate_advisory_disposition(&self) -> Result<()> {
+        let work = &self.session.work;
+        let output = work.advisory_disposition();
+        if output.is_file() {
+            return Ok(());
+        }
+        if let Some(parent) = output.parent() {
+            tokio::fs::create_dir_all(parent).await?;
+        }
+        let repo = self.nix()?.root();
+        let tier =
+            aos_release_format::registry::registry_policy(&self.session.plan.registry)?.tier();
+        let today = aos_advisory::advisory::CalendarDate::today_utc()?;
+        let reviewed_at = now();
+        let report = aos_advisory::advisory::disposition::generate_disposition(
+            &aos_advisory::advisory::disposition::DispositionRequest {
+                repo,
+                plan_path: &work.plan(),
+                sbom_path: &work.sbom(),
+                output_path: &output,
+                today,
+                reviewed_at: &reviewed_at,
+                authority_id: "aos-release-advisory-gate",
+                osv_report_path: None,
+                live_config: None,
+                allow_unresolved: tier.accepts_unresolved_advisories(),
+            },
+        )
+        .await
+        .with_context(|| {
+            format!(
+                "generating advisory disposition at {} (resolve blocking advisories or supply \
+                 a reviewed disposition at {} and rerun advance)",
+                work.relative(&output),
+                work.relative(&output),
+            )
+        })?;
+        self.printer.success(&format!(
+            "Generated advisory disposition for {} ({} source(s), {} unresolved) at {}",
+            self.session.plan.release_id,
+            report.sources.len(),
+            report.unresolved_advisories.len(),
+            work.relative(&output),
+        ));
+        Ok(())
     }
 
     pub(super) fn assemble(&self) -> Result<()> {
@@ -370,5 +489,292 @@ impl Driver<'_> {
                 verified_at: now(),
             },
         )
+    }
+}
+
+/// Runs independent image finalization targets concurrently under a bounded
+/// semaphore, waiting for every started target and failing closed if any fails.
+async fn run_concurrent_image_targets<'a, F, Fut>(
+    targets: &'a [FinalizeImageTarget],
+    max_concurrency: usize,
+    run_target: F,
+) -> Result<()>
+where
+    F: Fn(&'a FinalizeImageTarget) -> Fut,
+    Fut: std::future::Future<Output = Result<()>>,
+{
+    let semaphore = tokio::sync::Semaphore::new(max_concurrency.max(1));
+    let outcomes = futures_util::future::join_all(targets.iter().map(|target| {
+        let semaphore = &semaphore;
+        let future = run_target(target);
+        async move {
+            let _permit = semaphore
+                .acquire()
+                .await
+                .context("image finalization concurrency limiter closed")?;
+            future.await.with_context(|| {
+                format!(
+                    "finalize-image {} {}",
+                    target.system_variant, target.platform
+                )
+            })
+        }
+    }))
+    .await;
+
+    let mut failures = Vec::new();
+    for outcome in outcomes {
+        if let Err(error) = outcome {
+            failures.push(error);
+        }
+    }
+    match failures.len() {
+        0 => Ok(()),
+        1 => Err(failures.swap_remove(0)),
+        count => {
+            let details = failures
+                .iter()
+                .map(|error| format!("  - {error:#}"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            bail!("{count} image finalization targets failed:\n{details}")
+        }
+    }
+}
+
+/// Overlaps image finalization with a sequential chain of independent
+/// registry/cache steps using `tokio::join!`.
+///
+/// In-flight image finalizations always run to completion if the registry
+/// branch fails so valid finalized outputs and staging-tree cleanups are
+/// preserved. If image finalization fails first, no subsequent step in
+/// `registry_steps` is started once the currently running step finishes.
+async fn run_overlapped_branches<'a, I, F, Fut>(
+    images_fut: I,
+    registry_steps: &'a [Step],
+    run_registry_step: F,
+) -> Result<()>
+where
+    I: std::future::Future<Output = Result<()>>,
+    F: Fn(&'a Step) -> Fut,
+    Fut: std::future::Future<Output = Result<()>>,
+{
+    let images_failed = std::sync::atomic::AtomicBool::new(false);
+    let images_branch = async {
+        let result = images_fut.await;
+        if result.is_err() {
+            images_failed.store(true, std::sync::atomic::Ordering::Release);
+        }
+        result
+    };
+    let registry_branch = async {
+        for step in registry_steps {
+            if images_failed.load(std::sync::atomic::Ordering::Acquire) {
+                break;
+            }
+            run_registry_step(step).await?;
+        }
+        Ok(())
+    };
+
+    match tokio::join!(images_branch, registry_branch) {
+        (Ok(()), Ok(())) => Ok(()),
+        (Err(error), Ok(())) | (Ok(()), Err(error)) => Err(error),
+        (Err(image_error), Err(registry_error)) => bail!(
+            "image finalization and registry/cache preparation both failed:\n  - {image_error:#}\n  - {registry_error:#}"
+        ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::*;
+
+    fn target(variant: &str, platform: Platform) -> FinalizeImageTarget {
+        FinalizeImageTarget {
+            system_variant: variant.to_owned(),
+            platform,
+        }
+    }
+
+    #[tokio::test]
+    async fn concurrent_image_targets_execute_in_parallel() -> Result<()> {
+        let targets = vec![
+            target("server", Platform::X86_64Linux),
+            target("server", Platform::Aarch64Linux),
+        ];
+        let barrier = Arc::new(tokio::sync::Barrier::new(2));
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+
+        run_concurrent_image_targets(&targets, 4, |_| {
+            let barrier = Arc::clone(&barrier);
+            let in_flight = Arc::clone(&in_flight);
+            let peak = Arc::clone(&peak);
+            async move {
+                let current = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                peak.fetch_max(current, Ordering::SeqCst);
+                barrier.wait().await;
+                in_flight.fetch_sub(1, Ordering::SeqCst);
+                Ok(())
+            }
+        })
+        .await?;
+
+        assert_eq!(peak.load(Ordering::SeqCst), 2);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn concurrent_image_targets_fail_closed_and_finish_siblings() -> Result<()> {
+        let targets = vec![
+            target("server", Platform::X86_64Linux),
+            target("server", Platform::Aarch64Linux),
+        ];
+        let completed = Arc::new(AtomicUsize::new(0));
+
+        let err = run_concurrent_image_targets(&targets, 4, |target| {
+            let completed = Arc::clone(&completed);
+            async move {
+                if target.platform == Platform::X86_64Linux {
+                    bail!("synthetic x86 failure");
+                }
+                tokio::task::yield_now().await;
+                completed.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+        })
+        .await
+        .expect_err("failed target must fail closed");
+
+        assert!(err.to_string().contains("server x86_64-linux"), "{err:#}");
+        assert_eq!(
+            completed.load(Ordering::SeqCst),
+            1,
+            "sibling target should complete cleanly so successful work is preserved"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn overlapped_branches_execute_images_and_registry_chain_concurrently() -> Result<()> {
+        let barrier = Arc::new(tokio::sync::Barrier::new(2));
+        let executed = Arc::new(std::sync::Mutex::new(Vec::<Step>::new()));
+        let steps = [
+            Step::PrepareRegistry,
+            Step::FinalizeRegistry,
+            Step::FinalizeCache,
+        ];
+
+        let images_barrier = Arc::clone(&barrier);
+        run_overlapped_branches(
+            async move {
+                images_barrier.wait().await;
+                Ok(())
+            },
+            &steps,
+            |step| {
+                let barrier = Arc::clone(&barrier);
+                let executed = Arc::clone(&executed);
+                let step = step.clone();
+                async move {
+                    if step == Step::PrepareRegistry {
+                        barrier.wait().await;
+                    }
+                    executed
+                        .lock()
+                        .map_err(|_| anyhow::anyhow!("mutex poisoned"))?
+                        .push(step);
+                    Ok(())
+                }
+            },
+        )
+        .await?;
+
+        let order = executed
+            .lock()
+            .map_err(|_| anyhow::anyhow!("mutex poisoned"))?
+            .clone();
+        assert_eq!(order, steps);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn overlapped_branches_let_inflight_images_finish_when_registry_fails() -> Result<()> {
+        let image_finished = Arc::new(AtomicUsize::new(0));
+        let steps = [Step::PrepareRegistry, Step::FinalizeRegistry];
+
+        let flag = Arc::clone(&image_finished);
+        let err = run_overlapped_branches(
+            async move {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                flag.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            },
+            &steps,
+            |step| {
+                let step = step.clone();
+                async move {
+                    if step == Step::PrepareRegistry {
+                        bail!("synthetic prepare-registry failure");
+                    }
+                    Ok(())
+                }
+            },
+        )
+        .await
+        .expect_err("registry failure must fail closed");
+
+        assert!(
+            err.to_string()
+                .contains("synthetic prepare-registry failure")
+        );
+        assert_eq!(
+            image_finished.load(Ordering::SeqCst),
+            1,
+            "in-flight image finalization must finish cleanly so valid outputs are preserved"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn overlapped_branches_stop_launching_next_registry_step_after_image_failure()
+    -> Result<()> {
+        let ran = Arc::new(std::sync::Mutex::new(Vec::<Step>::new()));
+        let steps = [Step::PrepareRegistry, Step::FinalizeRegistry];
+
+        let err = run_overlapped_branches(
+            async move {
+                bail!("synthetic image failure");
+            },
+            &steps,
+            |step| {
+                let ran = Arc::clone(&ran);
+                let step = step.clone();
+                async move {
+                    tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+                    ran.lock()
+                        .map_err(|_| anyhow::anyhow!("mutex poisoned"))?
+                        .push(step);
+                    Ok(())
+                }
+            },
+        )
+        .await
+        .expect_err("image failure must fail closed");
+
+        assert!(err.to_string().contains("synthetic image failure"));
+        let ran_steps = ran
+            .lock()
+            .map_err(|_| anyhow::anyhow!("mutex poisoned"))?
+            .clone();
+        assert!(
+            !ran_steps.contains(&Step::FinalizeRegistry),
+            "subsequent registry step must not start after image failure: {ran_steps:?}"
+        );
+        Ok(())
     }
 }

@@ -256,6 +256,7 @@ mod tests {
             registry: EXPERIMENTAL_REGISTRY.to_owned(),
             registry_base_commit: "0".repeat(64),
             registry_base_generation: 1,
+            first_release: false,
             source: SourceIdentity {
                 commit: "a".repeat(40),
                 tree_digest: Sha256Digest::of_bytes("tree"),

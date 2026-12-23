@@ -82,20 +82,32 @@ fn open_regular_at(directory: &File, name: &str) -> Result<File> {
         !name.is_empty() && !name.contains('/'),
         "OCI layout file name must be one component"
     );
-    aos_fs::open_regular_at(
+    let file = aos_fs::open_regular_at(
         directory,
         std::ffi::OsStr::new(name),
-        aos_fs::OpenRegularOptions::nofollow().require_single_link(),
+        aos_fs::OpenRegularOptions::nofollow(),
     )
     .map_err(|error| match error {
         aos_fs::FsError::NotRegularFile => {
             anyhow::anyhow!("OCI layout entry is not a regular file")
         }
-        aos_fs::FsError::MultipleHardLinks { .. } => {
-            anyhow::anyhow!("OCI layout files must not be hard-linked")
-        }
         other => anyhow::Error::new(other).context(format!("opening OCI layout file {name}")),
-    })
+    })?;
+    // Allow read-only hardlinked immutable layout files (for example blobs
+    // hardlinked into a release bundle) while still rejecting writable aliases.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+
+        let metadata = file
+            .metadata()
+            .with_context(|| format!("inspecting OCI layout file {name}"))?;
+        ensure!(
+            metadata.nlink() == 1 || metadata.mode() & 0o222 == 0,
+            "OCI layout files must not be writable hard links"
+        );
+    }
+    Ok(file)
 }
 
 /// The verified, selected runnable image projection of an OCI layout.

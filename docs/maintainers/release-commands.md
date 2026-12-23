@@ -17,7 +17,7 @@ back to the newest completed release).
 
 | Command | Purpose |
 | --- | --- |
-| `new --registry R --version V --images PATH` | Derive request, verify live base/identities, freeze `plan.json` |
+| `new --registry R --version V [--images PATH]` | Derive request, verify live base/identities, freeze `plan.json` |
 | `advance --to <dest> [--ring N]` | Drive automated steps until complete or `Waiting:` |
 | `publish --to <dest> [--stage-revision N]` | Publish a reviewed `--stop-after-upload` candidate |
 | `list` / `status` / `explain --to <dest>` | Inspect releases, journal state, and blocking gates offline |
@@ -30,15 +30,18 @@ back to the newest completed release).
 ### Start a release
 
 ```sh
-aos maintain release new --registry andyl/main --version 2026.10.0-rc.2 --images images.json
+aos maintain release new --registry andyl/main --version 2026.10.0-rc.2
 ```
 
-`--images PATH` supplies a strict JSON array of Linux architecture decisions
-per system variant (`template images` emits a starter). `new` derives
-`aos.release.plan-request/v1` from maintainer config, `--images`, live staging
-state, surface identities, qualification contract, change scope against
-`predecessor_bundle`, and tier/class destinations, then freezes `plan.json` in
-`<work_root>/<release_id>` (default `release-<version>`).
+When `--images` is omitted, `new` auto-derives the canonical Linux image matrix
+from the clean checkout by evaluating `systems.<variant>.config.system.build.unsignedImageAssembly`
+for each non-deferred Linux platform (respecting `qualification/deferred-platforms.nix`).
+Pass `--images PATH` as an explicit override for custom variant sets or
+blocked/deferred platform decisions (`template images` emits a starter). `new`
+derives `aos.release.plan-request/v1` from maintainer config, image decisions,
+live staging state, surface identities, qualification contract, change scope
+against `predecessor_bundle`, and tier/class destinations, then freezes
+`plan.json` in `<work_root>/<release_id>` (default `release-<version>`).
 
 - `--request-only` stops after writing `request.json`; rerun without it to
   freeze `plan.json`.

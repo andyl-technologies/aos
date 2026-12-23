@@ -53,7 +53,7 @@ use aos_release_format::state::ReleaseState;
 
 use super::workdir::Phase;
 
-pub(super) use self::release::next_release_step;
+pub(super) use self::release::{next_release_step, overlap_registry_steps};
 
 /// Remaining validity below which an unpublished refreshed timestamp is re-signed.
 ///
@@ -61,18 +61,22 @@ pub(super) use self::release::next_release_step;
 /// that expires mid-publication would fail closed after the upload.
 pub(super) const TIMESTAMP_RENEWAL_MARGIN: Duration = Duration::from_secs(60 * 60);
 
+/// One planned Linux image cell scheduled for finalization.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct FinalizeImageTarget {
+    /// Planned system variant.
+    pub(super) system_variant: String,
+    /// Linux platform.
+    pub(super) platform: Platform,
+}
+
 /// A leaf operation the driver runs next.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) enum Step {
     /// `step build`.
     Build,
-    /// `step finalize-image` for one planned Linux cell.
-    FinalizeImage {
-        /// Planned system variant.
-        system_variant: String,
-        /// Linux platform.
-        platform: Platform,
-    },
+    /// `step finalize-image` for one or more independent planned Linux cells.
+    FinalizeImages(Vec<FinalizeImageTarget>),
     /// `step prepare-registry`.
     PrepareRegistry,
     /// Record the operator's acceptance of the reviewed transaction.
@@ -81,6 +85,8 @@ pub(super) enum Step {
     FinalizeRegistry,
     /// `step finalize-cache`.
     FinalizeCache,
+    /// Generate `inputs/advisory-disposition.json` from repository advisory policy.
+    GenerateAdvisoryDisposition,
     /// `step assemble`.
     Assemble,
     /// `step finalize --prepare-only` for multi-party manifest signing.
@@ -126,14 +132,22 @@ impl Step {
     pub(super) fn describe(&self, destination: &str) -> String {
         match self {
             Self::Build => "build".to_owned(),
-            Self::FinalizeImage {
-                system_variant,
-                platform,
-            } => format!("finalize-image {system_variant} {platform}"),
+            Self::FinalizeImages(targets) => match targets.as_slice() {
+                [only] => format!("finalize-image {} {}", only.system_variant, only.platform),
+                many => {
+                    let listing = many
+                        .iter()
+                        .map(|target| format!("{} {}", target.system_variant, target.platform))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    format!("finalize-image ({listing})")
+                }
+            },
             Self::PrepareRegistry => "prepare-registry".to_owned(),
             Self::AcceptTransaction => "accept registry transaction".to_owned(),
             Self::FinalizeRegistry => "finalize-registry".to_owned(),
             Self::FinalizeCache => "finalize-cache".to_owned(),
+            Self::GenerateAdvisoryDisposition => "generate advisory disposition".to_owned(),
             Self::Assemble => "assemble".to_owned(),
             Self::PrepareFinalizeSigning => "prepare manifest signing request".to_owned(),
             Self::Finalize => "finalize".to_owned(),

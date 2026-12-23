@@ -129,14 +129,55 @@ fn built_releases_finalize_images_then_sign_and_assemble_in_order() -> anyhow::R
     release.images[0].output = Output::Absent;
     assert_eq!(
         next(&release, &staging(), &options())?,
-        run(Step::FinalizeImage {
+        run(Step::FinalizeImages(vec![FinalizeImageTarget {
             system_variant: "server".to_owned(),
             platform: Platform::X86_64Linux,
-        })
+        }]))
     );
 
     release.images[0].output = Output::Incomplete;
     assert!(next(&release, &staging(), &options()).is_err());
+
+    // Multiple absent Linux image targets are batched for concurrent execution,
+    // completed siblings are skipped on resume, and any incomplete target fails closed.
+    let mut multi = built_release();
+    multi.images = vec![
+        ImageFact {
+            system_variant: "server".to_owned(),
+            platform: Platform::X86_64Linux,
+            output: Output::Absent,
+        },
+        ImageFact {
+            system_variant: "server".to_owned(),
+            platform: Platform::Aarch64Linux,
+            output: Output::Absent,
+        },
+    ];
+    let step = next(&multi, &staging(), &options())?;
+    assert_eq!(
+        step,
+        run(Step::FinalizeImages(vec![
+            FinalizeImageTarget {
+                system_variant: "server".to_owned(),
+                platform: Platform::X86_64Linux,
+            },
+            FinalizeImageTarget {
+                system_variant: "server".to_owned(),
+                platform: Platform::Aarch64Linux,
+            },
+        ]))
+    );
+    multi.images[0].output = Output::Complete;
+    assert_eq!(
+        next(&multi, &staging(), &options())?,
+        run(Step::FinalizeImages(vec![FinalizeImageTarget {
+            system_variant: "server".to_owned(),
+            platform: Platform::Aarch64Linux,
+        }]))
+    );
+    multi.images[0].output = Output::Absent;
+    multi.images[1].output = Output::Incomplete;
+    assert!(next(&multi, &staging(), &options()).is_err());
 
     release.images[0].output = Output::Complete;
     release.container_required = true;
@@ -171,10 +212,10 @@ fn built_releases_finalize_images_then_sign_and_assemble_in_order() -> anyhow::R
     );
 
     release.cache = true;
-    assert!(waits(
-        &next(&release, &staging(), &options())?,
-        "inputs/advisory-disposition.json"
-    ));
+    assert_eq!(
+        next(&release, &staging(), &options())?,
+        run(Step::GenerateAdvisoryDisposition)
+    );
 
     release.advisory_input = true;
     assert_eq!(next(&release, &staging(), &options())?, run(Step::Assemble));
@@ -879,5 +920,82 @@ fn multiparty_tuf_and_timestamp_advance_through_two_tuf_rounds_and_expiry_retire
         next(&release, &destination, &options())?,
         run(Step::RefreshTimestamp)
     );
+    Ok(())
+}
+
+#[test]
+fn overlap_registry_steps_respects_inputs_manual_gates_and_image_failures() -> anyhow::Result<()> {
+    let mut release = built_release();
+    release.images[0].output = Output::Absent;
+
+    // Ready source-registry without transaction review overlaps the full chain.
+    assert_eq!(
+        overlap_registry_steps(&release, &options()),
+        vec![
+            Step::PrepareRegistry,
+            Step::FinalizeRegistry,
+            Step::FinalizeCache,
+        ]
+    );
+
+    // Missing source-registry keeps the manual Waiting gate: no overlap.
+    release.source_registry_input = false;
+    assert_eq!(overlap_registry_steps(&release, &options()), Vec::new());
+
+    // Missing required container input blocks registry preparation: no overlap.
+    release.source_registry_input = true;
+    release.container_required = true;
+    release.container_input = false;
+    assert_eq!(overlap_registry_steps(&release, &options()), Vec::new());
+
+    // With container present and transaction review required but not accepted,
+    // overlap stops cleanly after prepare-registry so advance hits Waiting:.
+    release.container_input = true;
+    release.transaction_review_required = true;
+    assert_eq!(
+        overlap_registry_steps(&release, &options()),
+        vec![Step::PrepareRegistry]
+    );
+
+    // Once prepared and still awaiting transaction review, no overlap runs.
+    release.registry_prepared = true;
+    assert_eq!(overlap_registry_steps(&release, &options()), Vec::new());
+
+    // Passing --accept-transaction overlaps acceptance, finalize-registry, and finalize-cache.
+    let accepting = Options {
+        accept_transaction: true,
+        ..options()
+    };
+    assert_eq!(
+        overlap_registry_steps(&release, &accepting),
+        vec![
+            Step::AcceptTransaction,
+            Step::FinalizeRegistry,
+            Step::FinalizeCache,
+        ]
+    );
+
+    // Already accepted transaction overlaps finalize-registry and finalize-cache.
+    release.transaction_accepted = true;
+    assert_eq!(
+        overlap_registry_steps(&release, &options()),
+        vec![Step::FinalizeRegistry, Step::FinalizeCache]
+    );
+
+    // Already finalized registry overlaps only finalize-cache.
+    release.registry_finalized = true;
+    assert_eq!(
+        overlap_registry_steps(&release, &options()),
+        vec![Step::FinalizeCache]
+    );
+
+    // Already finalized cache has nothing left to overlap.
+    release.cache = true;
+    assert_eq!(overlap_registry_steps(&release, &options()), Vec::new());
+
+    // Incomplete image fails closed with no overlap.
+    release.cache = false;
+    release.images[0].output = Output::Incomplete;
+    assert_eq!(overlap_registry_steps(&release, &options()), Vec::new());
     Ok(())
 }

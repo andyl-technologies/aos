@@ -2,9 +2,14 @@
 {
   bind,
   lib,
+  withQualification,
 }:
-bind.dnsutils.overrideAttrs (_: {
-  smokeTest = lib.qualification.pythonScriptProbe {
+withQualification {
+  packageName = "dnsutils";
+  platformSupport = lib.packagePlatform.presets.linuxPublic;
+  # The selected BIND output inherits its owning package release policy.
+  version = bind.versionRequirement;
+  packageProbe = lib.qualification.pythonScriptProbe {
     primary = {
       input = "The packaged DNS query client.";
       operation = "Request dig's linked BIND version without performing a DNS query.";
@@ -20,5 +25,14 @@ bind.dnsutils.overrideAttrs (_: {
       stderr = "dnsutils rejected invalid input\n";
     };
   };
-  platformSupport = lib.packagePlatform.presets.linuxPublic;
-})
+} (
+  bind.dnsutils
+  // {
+    meta =
+      (bind.meta or {})
+      // {
+        description = "DNS client utilities from BIND (dig, host, nslookup, nsupdate, delv)";
+        mainProgram = "dig";
+      };
+  }
+)

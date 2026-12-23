@@ -95,6 +95,7 @@ pub(super) fn release_result_json(
         "uploaded_bytes_human": report.uploaded_bytes.map(format_size),
         "channel": channel,
         "full_pack": report.full_pack.as_deref(),
+        "full_packs": &report.full_packs,
         "deltas": &report.deltas,
         "planned_steps": release_plan_steps_json(options),
     })

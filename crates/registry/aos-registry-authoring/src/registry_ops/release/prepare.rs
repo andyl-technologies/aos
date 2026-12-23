@@ -118,6 +118,7 @@ pub(super) async fn prepare_release_registry_tree(
 
     let mut report = ReleaseReport {
         full_pack: artifacts.full_pack,
+        full_packs: artifacts.full_packs,
         deltas: artifacts.deltas,
         cache_pointer_updated,
         cache: cache_report,
@@ -182,6 +183,7 @@ async fn publish_release_cache(
             jobs: options.jobs,
             membership: membership.as_ref(),
             no_skip: options.no_skip,
+            seed_cache: None,
         },
         printer,
     )
@@ -299,6 +301,7 @@ async fn finalize_or_resume_release_artifacts(
         RegistryReleaseLifecycle::finalize_prepared(&prepared, &identity, &mut signer).await?;
     Ok(RegistryReleaseArtifacts {
         full_pack: finalized.full_pack,
+        full_packs: finalized.full_packs,
         deltas: finalized.deltas,
     })
 }

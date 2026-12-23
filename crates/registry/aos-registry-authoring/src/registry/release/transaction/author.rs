@@ -51,6 +51,10 @@ impl<'a> CanonicalRegistryEntryAuthor<'a> {
 
 #[async_trait]
 impl RegistryEntryAuthor for CanonicalRegistryEntryAuthor<'_> {
+    fn package_publication(&self, package: &str) -> Option<&RegistryPackagePublication> {
+        self.publications.get(package)
+    }
+
     fn prepare_entries(
         &mut self,
         isolated_registry: &Path,
@@ -261,7 +265,10 @@ impl CanonicalRegistryEntryAuthor<'_> {
     }
 }
 
-fn validate_publication(publication: &RegistryPackagePublication, package: &str) -> Result<()> {
+pub(super) fn validate_publication(
+    publication: &RegistryPackagePublication,
+    package: &str,
+) -> Result<()> {
     if publication.description.trim().is_empty()
         || publication.license_expression.trim().is_empty()
         || publication.maintainers.is_empty()

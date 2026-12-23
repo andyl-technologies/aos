@@ -1,14 +1,22 @@
 //! Anonymous public read-back of surface objects.
 //!
-//! Every mutation of a publication surface is followed by reading its exact
-//! objects back through the route consumers use: HTTPS for Hub deployments and
-//! HTTP static origins, or the filesystem for `file://` origins. Each object's
-//! SHA-256 and size must match; over HTTP the exact prefix and suffix byte
-//! ranges must match too, proving the origin serves partial content correctly.
+//! Every mutation of a publication surface is followed by reading objects back
+//! through the route consumers use: HTTPS for Hub deployments and HTTP static
+//! origins, or the filesystem for `file://` origins.
+//!
+//! By default ([`ReadBackPolicy::Sampled`]), read-back verifies 100% of
+//! mutable pointers (`HEAD`, `info/refs`, `nix-cache-info`, `tuf/*`,
+//! release manifests/records, and receipts) plus a deterministic, bounded
+//! cross-class sample of immutable payloads (verifying all objects when a
+//! surface has at most 64 immutable payloads), and probes HTTP `Range:`
+//! support on at most 4 representative large objects (`>= 64 KiB`). Operators
+//! can opt into [`ReadBackPolicy::Exhaustive`] (`--verify-all-objects`) for
+//! complete byte-for-byte read-back of every object.
 //!
 //! Hub objects live below `<hub>/<registry>/`; a static origin's read-back
 //! root is the registry root itself.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read as _;
 use std::time::Duration;
 
@@ -33,13 +41,49 @@ pub struct SurfaceObject {
     pub media_type: String,
 }
 
+/// Controls which published objects are read back anonymously after mutation.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum ReadBackPolicy {
+    /// Verifies 100% of mutable pointers, `tuf/*`, release manifests/records,
+    /// and publication receipts, plus a deterministic cross-class sample of
+    /// immutable payloads (or 100% when the surface holds at most 64 immutable
+    /// payloads). Probes HTTP `Range:` support on up to 4 large objects
+    /// (`>= 64 KiB`).
+    #[default]
+    Sampled,
+    /// Verifies 100% of published objects byte-for-byte (SHA-256 and size),
+    /// probing HTTP `Range:` support on up to 4 representative large objects
+    /// (`>= 64 KiB`).
+    Exhaustive,
+}
+
+/// Counts of objects and byte-range probes verified by a read-back pass.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct ReadBackReport {
+    /// Total objects declared by the publication surface.
+    pub total_objects: usize,
+    /// Objects whose exact bytes and SHA-256 were read back and verified.
+    pub verified_objects: usize,
+    /// Representative large objects (`>= 64 KiB`) whose HTTP byte ranges were verified.
+    pub range_probed_objects: usize,
+}
+
 const DEPLOYMENT_ID_PATH: &str = "/.well-known/aos-deployment";
 const MAX_DEPLOYMENT_ID_BYTES: usize = 1024;
 const RANGE_PROBE_BYTES: usize = 64 * 1024;
+/// Surfaces with at most this many immutable payloads are always verified in full.
+const SMALL_SURFACE_EXHAUSTIVE_LIMIT: usize = 64;
+/// Maximum representative large objects (`>= 64 KiB`) probed for HTTP `206 Partial Content`.
+const MAX_RANGE_PROBE_OBJECTS: usize = 4;
 /// Whole-request deadline for small objects and probes.
 const BASE_REQUEST_SECS: u64 = 120;
-/// Full reads of one object before an interrupted transfer fails read-back.
-const READ_BACK_ATTEMPTS: u32 = 3;
+/// Attempts per read-back request before a transient transport or HTTP failure
+/// aborts read-back.
+const READ_BACK_ATTEMPTS: u32 = 4;
+/// Initial backoff before retrying a transient read-back failure.
+const READ_BACK_RETRY_BASE: Duration = Duration::from_millis(250);
+/// Upper bound on backoff between read-back retry attempts.
+const READ_BACK_RETRY_MAX: Duration = Duration::from_secs(2);
 /// Slowest per-stream rate a full read-back may sustain before it fails.
 const MIN_READ_BACK_BYTES_PER_SEC: u64 = 256 * 1024;
 const PUBLIC_READ_BACK_CONCURRENCY: usize = 16;
@@ -138,7 +182,8 @@ pub fn base_url(origin: &str) -> Result<Url> {
 /// Reads every object back from `base` and verifies its identity.
 ///
 /// `ranges` additionally checks exact prefix and suffix byte ranges over
-/// HTTP; it is ignored for `file://` bases.
+/// HTTP for every nonempty object; it is ignored for `file://` bases.
+/// Prefer [`read_back_objects_with_policy`] for large publication surfaces.
 ///
 /// # Errors
 ///
@@ -166,6 +211,249 @@ pub async fn read_back_objects(
         .try_collect::<Vec<_>>()
         .await?;
     Ok(())
+}
+
+/// Reads back published objects according to `policy` and returns verification counts.
+///
+/// - [`ReadBackPolicy::Sampled`] always verifies 100% of mutable pointers,
+///   `tuf/*` metadata, release manifests/records, and publication receipts,
+///   plus a deterministic cross-class sample of immutable payloads (or 100%
+///   when at most 64 immutable payloads exist).
+/// - [`ReadBackPolicy::Exhaustive`] verifies 100% of objects byte-for-byte.
+///
+/// Over HTTP/HTTPS with `ranges == true`, exact prefix and suffix byte-range
+/// requests are sent only for up to 4 representative large verified objects
+/// (`>= 64 KiB`), proving origin/CDN `206 Partial Content` support without
+/// issuing range probes for tiny metadata objects.
+///
+/// # Errors
+///
+/// Returns an error for unsafe paths, failed reads, content or size
+/// mismatches, or incorrect HTTP range responses.
+pub async fn read_back_objects_with_policy(
+    client: &reqwest::Client,
+    base: &Url,
+    objects: &[SurfaceObject],
+    ranges: bool,
+    policy: ReadBackPolicy,
+) -> Result<ReadBackReport> {
+    let selected = select_objects_for_read_back(objects, policy);
+    let range_paths = if ranges && base.scheme() != "file" {
+        select_range_probe_paths(&selected)
+    } else {
+        BTreeSet::new()
+    };
+    let report = ReadBackReport {
+        total_objects: objects.len(),
+        verified_objects: selected.len(),
+        range_probed_objects: range_paths.len(),
+    };
+
+    let range_paths_ref = &range_paths;
+    stream::iter(selected)
+        .map(|object| async move {
+            let url = object_url(base, &object.path)?;
+            if url.scheme() == "file" {
+                read_file_object(base, &object.path, object)
+                    .with_context(|| format!("reading back surface object {}", object.path))
+            } else {
+                let probe_ranges = range_paths_ref.contains(object.path.as_str());
+                read_http_object(client, &url, object, probe_ranges)
+                    .await
+                    .with_context(|| format!("reading back surface object {}", object.path))
+            }
+        })
+        .buffer_unordered(PUBLIC_READ_BACK_CONCURRENCY)
+        .try_collect::<Vec<_>>()
+        .await?;
+
+    Ok(report)
+}
+
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+enum ArtifactClass {
+    GitPack,
+    RegistryObject,
+    NarInfo,
+    Nar,
+    Image,
+    Oci,
+    Other,
+}
+
+impl ArtifactClass {
+    fn of(path: &str) -> Self {
+        if path.ends_with(".narinfo") {
+            Self::NarInfo
+        } else if path.starts_with("nar/") {
+            Self::Nar
+        } else if path.starts_with("images/") {
+            Self::Image
+        } else if path.starts_with("oci/") {
+            Self::Oci
+        } else if path.ends_with(".pack") || path.ends_with(".idx") || path.ends_with(".pack.zst") {
+            Self::GitPack
+        } else if path.starts_with("objects/") || path.starts_with("releases/") {
+            Self::RegistryObject
+        } else {
+            Self::Other
+        }
+    }
+
+    const fn sample_quota(self) -> usize {
+        match self {
+            Self::NarInfo | Self::Nar => 8,
+            Self::GitPack | Self::RegistryObject | Self::Image | Self::Oci | Self::Other => 4,
+        }
+    }
+}
+
+/// Returns whether an object is a pointer or critical metadata always verified
+/// in full, even under [`ReadBackPolicy::Sampled`].
+fn always_verified(object: &SurfaceObject) -> bool {
+    object.mutable
+        || object.path.starts_with("tuf/")
+        || object.path.starts_with("publication-receipts/")
+        || (object.path.starts_with("releases/")
+            && (object.path.ends_with("/release-manifest.json")
+                || object.path.ends_with("/release-record.json")))
+}
+
+/// Selects the deterministic subset of surface objects to read back under `policy`.
+fn select_objects_for_read_back(
+    objects: &[SurfaceObject],
+    policy: ReadBackPolicy,
+) -> Vec<&SurfaceObject> {
+    if policy == ReadBackPolicy::Exhaustive {
+        return objects.iter().collect();
+    }
+
+    let mut mandatory = Vec::new();
+    let mut immutable = Vec::new();
+    for object in objects {
+        if always_verified(object) {
+            mandatory.push(object);
+        } else {
+            immutable.push(object);
+        }
+    }
+    if immutable.len() <= SMALL_SURFACE_EXHAUSTIVE_LIMIT {
+        mandatory.extend(immutable);
+        return mandatory;
+    }
+
+    // Derive a deterministic seed from the inventory so sampling is
+    // reproducible for a given release while varying across releases.
+    let mut seed_hasher = Sha256::new();
+    seed_hasher.update(b"aos.release.readback-sample/v1\0");
+    let mut sorted_keys: Vec<(&str, &str)> = objects
+        .iter()
+        .map(|object| (object.path.as_str(), object.sha256.as_str()))
+        .collect();
+    sorted_keys.sort_unstable();
+    for (path, sha256) in sorted_keys {
+        seed_hasher.update(path.as_bytes());
+        seed_hasher.update(b":");
+        seed_hasher.update(sha256.as_bytes());
+        seed_hasher.update(b"\n");
+    }
+    let seed = seed_hasher.finalize();
+
+    let mut by_class: BTreeMap<ArtifactClass, Vec<&SurfaceObject>> = BTreeMap::new();
+    for object in immutable {
+        by_class
+            .entry(ArtifactClass::of(&object.path))
+            .or_default()
+            .push(object);
+    }
+
+    let mut selected = mandatory;
+    for (class, mut members) in by_class {
+        let quota = class.sample_quota();
+        if members.len() <= quota {
+            selected.extend(members);
+            continue;
+        }
+
+        // Always include the largest object in the class when it qualifies for
+        // byte-range probing so large-payload delivery is verified.
+        let largest_large_idx = members
+            .iter()
+            .enumerate()
+            .filter(|(_, object)| object.byte_size >= RANGE_PROBE_BYTES as u64)
+            .max_by(|(_, left), (_, right)| {
+                left.byte_size
+                    .cmp(&right.byte_size)
+                    .then_with(|| left.path.cmp(&right.path))
+            })
+            .map(|(index, _)| index);
+
+        let mut remaining_quota = quota;
+        if let Some(index) = largest_large_idx {
+            selected.push(members.swap_remove(index));
+            remaining_quota = remaining_quota.saturating_sub(1);
+        }
+
+        if remaining_quota > 0 {
+            let mut scored: Vec<([u8; 32], &SurfaceObject)> = members
+                .into_iter()
+                .map(|object| {
+                    let mut h = Sha256::new();
+                    h.update(seed);
+                    h.update(object.path.as_bytes());
+                    let key: [u8; 32] = h.finalize().into();
+                    (key, object)
+                })
+                .collect();
+            scored.sort_by(|(left_key, left_obj), (right_key, right_obj)| {
+                left_key
+                    .cmp(right_key)
+                    .then_with(|| left_obj.path.cmp(&right_obj.path))
+            });
+            selected.extend(
+                scored
+                    .into_iter()
+                    .take(remaining_quota)
+                    .map(|(_, object)| object),
+            );
+        }
+    }
+
+    selected
+}
+
+/// Selects up to [`MAX_RANGE_PROBE_OBJECTS`] large (`>= 64 KiB`) objects across
+/// distinct artifact classes for HTTP byte-range verification.
+fn select_range_probe_paths<'a>(selected: &[&'a SurfaceObject]) -> BTreeSet<&'a str> {
+    let mut candidates: Vec<&SurfaceObject> = selected
+        .iter()
+        .copied()
+        .filter(|object| object.byte_size >= RANGE_PROBE_BYTES as u64)
+        .collect();
+    candidates.sort_by(|left, right| {
+        right
+            .byte_size
+            .cmp(&left.byte_size)
+            .then_with(|| left.path.cmp(&right.path))
+    });
+
+    let mut chosen = BTreeSet::new();
+    let mut seen_classes = BTreeSet::new();
+    for object in &candidates {
+        if chosen.len() >= MAX_RANGE_PROBE_OBJECTS {
+            break;
+        }
+        if seen_classes.insert(ArtifactClass::of(&object.path)) {
+            chosen.insert(object.path.as_str());
+        }
+    }
+    for object in &candidates {
+        if chosen.len() >= MAX_RANGE_PROBE_OBJECTS {
+            break;
+        }
+        chosen.insert(object.path.as_str());
+    }
+    chosen
 }
 
 /// Fetches one small public object, or `None` when it does not exist.
@@ -234,10 +522,12 @@ async fn read_http_object(
         attempt += 1;
         match read_full(client, url, object.byte_size, &object.sha256).await {
             Ok(ends) => break ends,
-            // A streamed response without a content length can end early or
-            // stall; that is a transport failure, so read the object again.
-            // A complete body with the wrong digest is never retried.
-            Err(error) if attempt < READ_BACK_ATTEMPTS && is_interrupted_read(&error) => {}
+            // Retry interrupted transfers and transient origin/CDN errors
+            // (429 and 5xx). A complete body with the wrong size or digest
+            // is never retried.
+            Err(error) if attempt < READ_BACK_ATTEMPTS && is_retryable_read_full_error(&error) => {
+                tokio::time::sleep(read_back_backoff(attempt)).await;
+            }
             Err(error) => return Err(error),
         }
     };
@@ -320,8 +610,35 @@ impl std::fmt::Display for ShortRead {
 
 impl std::error::Error for ShortRead {}
 
-/// Reports whether a full read-back failed in transport rather than content.
-fn is_interrupted_read(error: &anyhow::Error) -> bool {
+/// A byte-range read-back whose HTTP status was not `206 Partial Content`.
+#[derive(Debug)]
+struct UnexpectedRangeStatus(reqwest::StatusCode);
+
+impl std::fmt::Display for UnexpectedRangeStatus {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "origin did not honor the exact byte-range read-back request (HTTP {})",
+            self.0
+        )
+    }
+}
+
+impl std::error::Error for UnexpectedRangeStatus {}
+
+fn read_back_backoff(attempt: u32) -> Duration {
+    let shift = attempt.saturating_sub(1).min(16);
+    READ_BACK_RETRY_BASE
+        .saturating_mul(1_u32 << shift)
+        .min(READ_BACK_RETRY_MAX)
+}
+
+fn is_transient_http_status(status: reqwest::StatusCode) -> bool {
+    status == reqwest::StatusCode::TOO_MANY_REQUESTS || status.is_server_error()
+}
+
+/// Reports whether a read-back failed in transport rather than content.
+fn is_transient_transport_error(error: &anyhow::Error) -> bool {
     error.chain().any(|cause| {
         cause.downcast_ref::<ShortRead>().is_some()
             || cause.downcast_ref::<reqwest::Error>().is_some_and(|error| {
@@ -330,7 +647,55 @@ fn is_interrupted_read(error: &anyhow::Error) -> bool {
     })
 }
 
+/// Reports whether a full read-back failure is transient and safe to retry.
+fn is_retryable_read_full_error(error: &anyhow::Error) -> bool {
+    is_transient_transport_error(error)
+        || error.chain().any(|cause| {
+            cause
+                .downcast_ref::<reqwest::Error>()
+                .and_then(reqwest::Error::status)
+                .is_some_and(is_transient_http_status)
+        })
+}
+
+/// Reports whether a byte-range read-back failure is transient and safe to retry.
+fn is_retryable_range_error(error: &anyhow::Error) -> bool {
+    is_transient_transport_error(error)
+        || error.chain().any(|cause| {
+            cause
+                .downcast_ref::<UnexpectedRangeStatus>()
+                .is_some_and(|unexpected| {
+                    unexpected.0 == reqwest::StatusCode::OK
+                        || is_transient_http_status(unexpected.0)
+                })
+        })
+}
+
 async fn verify_range(
+    client: &reqwest::Client,
+    url: &Url,
+    start: u64,
+    expected: &[u8],
+    complete_size: u64,
+) -> Result<()> {
+    let mut attempt = 0;
+    loop {
+        attempt += 1;
+        match verify_range_once(client, url, start, expected, complete_size).await {
+            Ok(()) => return Ok(()),
+            // Retry transport blips, transient 429/5xx statuses, and momentary
+            // 200 OK responses while a CDN edge populates its cache from the
+            // full GET. Content, size, and Content-Range mismatches fail closed
+            // immediately.
+            Err(error) if attempt < READ_BACK_ATTEMPTS && is_retryable_range_error(&error) => {
+                tokio::time::sleep(read_back_backoff(attempt)).await;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+async fn verify_range_once(
     client: &reqwest::Client,
     url: &Url,
     start: u64,
@@ -347,7 +712,7 @@ async fn verify_range(
         .send()
         .await?;
     if response.status() != reqwest::StatusCode::PARTIAL_CONTENT {
-        bail!("origin did not honor the exact byte-range read-back request");
+        return Err(anyhow::Error::new(UnexpectedRangeStatus(response.status())));
     }
     let expected_header = format!("bytes {start}-{end}/{complete_size}");
     if response
@@ -531,5 +896,299 @@ mod tests {
         assert!(object_url(&base, "../escape").is_err());
         assert!(object_url(&base, "/absolute").is_err());
         Ok(())
+    }
+
+    fn http_response(status: &str, extra_headers: &[(&str, &str)], body: &[u8]) -> Vec<u8> {
+        let mut response = format!(
+            "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n",
+            body.len()
+        );
+        for (name, value) in extra_headers {
+            response.push_str(&format!("{name}: {value}\r\n"));
+        }
+        response.push_str("\r\n");
+        let mut bytes = response.into_bytes();
+        bytes.extend_from_slice(body);
+        bytes
+    }
+
+    async fn spawn_scripted_server(
+        responses: Vec<Vec<u8>>,
+    ) -> Result<(
+        Url,
+        std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        tokio::task::JoinHandle<()>,
+    )> {
+        use std::collections::VecDeque;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let address = listener.local_addr()?;
+        let base = base_url(&format!("http://{address}/registry"))?;
+        let count = Arc::new(AtomicUsize::new(0));
+        let server_count = Arc::clone(&count);
+        let mut queue = VecDeque::from(responses);
+
+        let handle = tokio::spawn(async move {
+            while let Some(reply) = queue.pop_front() {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut request = Vec::new();
+                let mut chunk = [0_u8; 1024];
+                while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+                    match stream.read(&mut chunk).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(read) => request.extend_from_slice(&chunk[..read]),
+                    }
+                }
+                server_count.fetch_add(1, Ordering::SeqCst);
+                let _ = stream.write_all(&reply).await;
+                let _ = stream.flush().await;
+                let _ = stream.shutdown().await;
+            }
+        });
+
+        Ok((base, count, handle))
+    }
+
+    #[tokio::test]
+    async fn read_full_retries_transient_503_and_429() -> Result<()> {
+        use std::sync::atomic::Ordering;
+
+        let body = b"hello transient read-back";
+        let (base, count, server) = spawn_scripted_server(vec![
+            http_response("503 Service Unavailable", &[], b"edge unavailable"),
+            http_response("429 Too Many Requests", &[], b"slow down"),
+            http_response("200 OK", &[], body),
+        ])
+        .await?;
+        let client = public_client()?;
+
+        let result =
+            read_back_objects(&client, &base, &[object("objects/aa/one", body)], false).await;
+        server.abort();
+        result?;
+        assert_eq!(count.load(Ordering::SeqCst), 3);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn verify_range_retries_transient_503_and_200_before_206() -> Result<()> {
+        use std::sync::atomic::Ordering;
+
+        let body = b"hello range world";
+        let content_range = format!("bytes 0-{}/{}", body.len() - 1, body.len());
+        let (base, count, server) = spawn_scripted_server(vec![
+            http_response("200 OK", &[], body),
+            http_response("503 Service Unavailable", &[], b"edge error"),
+            http_response("200 OK", &[], body),
+            http_response(
+                "206 Partial Content",
+                &[("Content-Range", &content_range)],
+                body,
+            ),
+            http_response("200 OK", &[], body),
+            http_response(
+                "206 Partial Content",
+                &[("Content-Range", &content_range)],
+                body,
+            ),
+        ])
+        .await?;
+        let client = public_client()?;
+
+        let result =
+            read_back_objects(&client, &base, &[object("objects/aa/range", body)], true).await;
+        server.abort();
+        result?;
+        assert_eq!(count.load(Ordering::SeqCst), 6);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn read_full_digest_mismatch_fails_closed_without_retry() -> Result<()> {
+        use std::sync::atomic::Ordering;
+
+        let (base, count, server) = spawn_scripted_server(vec![
+            http_response("200 OK", &[], b"wrong"),
+            http_response("200 OK", &[], b"right"),
+        ])
+        .await?;
+        let client = public_client()?;
+
+        let error = read_back_objects(&client, &base, &[object("objects/aa/bad", b"right")], false)
+            .await
+            .unwrap_err();
+        server.abort();
+        assert_eq!(count.load(Ordering::SeqCst), 1);
+        assert!(format!("{error:#}").contains("digest or size differs"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn verify_range_persistent_non_206_fails_closed_with_status() -> Result<()> {
+        use std::sync::atomic::Ordering;
+
+        let body = b"range-body";
+        let (base, count, server) = spawn_scripted_server(vec![
+            http_response("200 OK", &[], body),
+            http_response("200 OK", &[], body),
+            http_response("200 OK", &[], body),
+            http_response("200 OK", &[], body),
+            http_response("200 OK", &[], body),
+        ])
+        .await?;
+        let client = public_client()?;
+
+        let error = read_back_objects(&client, &base, &[object("objects/aa/no206", body)], true)
+            .await
+            .unwrap_err();
+        server.abort();
+        assert_eq!(
+            count.load(Ordering::SeqCst),
+            1 + usize::try_from(READ_BACK_ATTEMPTS)?
+        );
+        assert!(format!("{error:#}").contains("HTTP 200"));
+
+        let (base, count, server) = spawn_scripted_server(vec![
+            http_response("200 OK", &[], body),
+            http_response("403 Forbidden", &[], b"denied"),
+            http_response("200 OK", &[], body),
+        ])
+        .await?;
+        let error = read_back_objects(&client, &base, &[object("objects/aa/forbid", body)], true)
+            .await
+            .unwrap_err();
+        server.abort();
+        assert_eq!(count.load(Ordering::SeqCst), 2);
+        assert!(format!("{error:#}").contains("HTTP 403"));
+        Ok(())
+    }
+
+    #[test]
+    fn sampled_policy_always_verifies_pointers_and_bounds_immutable_classes() {
+        let mut objects = vec![
+            SurfaceObject {
+                path: "HEAD".to_owned(),
+                sha256: "a".repeat(64),
+                byte_size: 24,
+                mutable: true,
+                media_type: "text/plain".to_owned(),
+            },
+            SurfaceObject {
+                path: "info/refs".to_owned(),
+                sha256: "b".repeat(64),
+                byte_size: 128,
+                mutable: true,
+                media_type: "text/plain".to_owned(),
+            },
+            SurfaceObject {
+                path: "tuf/1.snapshot.json".to_owned(),
+                sha256: "c".repeat(64),
+                byte_size: 512,
+                mutable: false,
+                media_type: "application/json".to_owned(),
+            },
+            SurfaceObject {
+                path: "tuf/timestamp.json".to_owned(),
+                sha256: "d".repeat(64),
+                byte_size: 512,
+                mutable: true,
+                media_type: "application/json".to_owned(),
+            },
+            SurfaceObject {
+                path: "releases/edge/2026.9.0/release-manifest.json".to_owned(),
+                sha256: "e".repeat(64),
+                byte_size: 1024,
+                mutable: false,
+                media_type: "application/json".to_owned(),
+            },
+        ];
+        for i in 0..500_u64 {
+            objects.push(SurfaceObject {
+                path: format!("{i:032x}.narinfo"),
+                sha256: format!("{i:064x}"),
+                byte_size: 400,
+                mutable: false,
+                media_type: "text/x-nix-narinfo".to_owned(),
+            });
+            objects.push(SurfaceObject {
+                path: format!("nar/{i:064x}.nar.zst"),
+                sha256: format!("{:064x}", i + 10_000),
+                byte_size: if i == 42 { 512 * 1024 } else { 16 * 1024 },
+                mutable: false,
+                media_type: "application/zstd".to_owned(),
+            });
+        }
+        for i in 0..20_u64 {
+            objects.push(SurfaceObject {
+                path: format!("objects/pack/pack-{i:064x}.pack"),
+                sha256: format!("{:064x}", i + 20_000),
+                byte_size: 256 * 1024,
+                mutable: false,
+                media_type: "application/octet-stream".to_owned(),
+            });
+            objects.push(SurfaceObject {
+                path: format!("images/server/x86_64-linux/disk-{i}.raw.zst"),
+                sha256: format!("{:064x}", i + 30_000),
+                byte_size: 1024 * 1024,
+                mutable: false,
+                media_type: "application/zstd".to_owned(),
+            });
+        }
+
+        let sampled = select_objects_for_read_back(&objects, ReadBackPolicy::Sampled);
+        let sampled_again = select_objects_for_read_back(&objects, ReadBackPolicy::Sampled);
+        assert_eq!(sampled, sampled_again, "sampling must be deterministic");
+
+        let paths: BTreeSet<&str> = sampled.iter().map(|o| o.path.as_str()).collect();
+        for required in [
+            "HEAD",
+            "info/refs",
+            "tuf/1.snapshot.json",
+            "tuf/timestamp.json",
+            "releases/edge/2026.9.0/release-manifest.json",
+            // Largest large NAR must be selected.
+            &format!("nar/{:064x}.nar.zst", 42_u64),
+        ] {
+            assert!(paths.contains(required), "missing required {required}");
+        }
+        // 5 mandatory + 8 narinfo + 8 nar + 4 git-pack + 4 image = 29
+        assert_eq!(sampled.len(), 29);
+
+        let range_paths = select_range_probe_paths(&sampled);
+        assert_eq!(range_paths.len(), MAX_RANGE_PROBE_OBJECTS);
+        assert!(
+            range_paths.iter().all(|path| {
+                objects
+                    .iter()
+                    .find(|o| o.path == *path)
+                    .is_some_and(|o| o.byte_size >= RANGE_PROBE_BYTES as u64)
+            }),
+            "range probes must only target objects >= 64 KiB"
+        );
+
+        let exhaustive = select_objects_for_read_back(&objects, ReadBackPolicy::Exhaustive);
+        assert_eq!(exhaustive.len(), objects.len());
+    }
+
+    #[test]
+    fn small_surfaces_verify_all_objects_under_sampled_policy() {
+        let objects: Vec<SurfaceObject> = (0..10_u64)
+            .map(|i| SurfaceObject {
+                path: format!("nar/{i:064x}.nar.zst"),
+                sha256: format!("{i:064x}"),
+                byte_size: 1024,
+                mutable: false,
+                media_type: "application/zstd".to_owned(),
+            })
+            .collect();
+        let selected = select_objects_for_read_back(&objects, ReadBackPolicy::Sampled);
+        assert_eq!(selected.len(), objects.len());
+        // No objects >= 64 KiB -> zero range probes.
+        assert!(select_range_probe_paths(&selected).is_empty());
     }
 }

@@ -246,6 +246,7 @@ pub(super) async fn complete(
         source_branch: prepared.source_branch.clone(),
         container: prepared.container.clone(),
         full_pack: artifacts.full_pack,
+        full_packs: artifacts.full_packs,
         deltas: artifacts.deltas,
     })
 }

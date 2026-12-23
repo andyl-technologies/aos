@@ -163,6 +163,8 @@ impl ValidatedInventory {
     }
 }
 
+const MAX_PUBLICATION_OBJECTS: usize = 250_000;
+
 /// Computes the existing canonical sorted publication tuple digest.
 ///
 /// # Errors
@@ -170,7 +172,7 @@ impl ValidatedInventory {
 pub(crate) fn inventory_digest(
     objects: &[RegistryPublicationObjectInput],
 ) -> Result<String, String> {
-    if objects.is_empty() || objects.len() > 50_000 {
+    if objects.is_empty() || objects.len() > MAX_PUBLICATION_OBJECTS {
         return Err("The publication inventory size is invalid".into());
     }
     let mut paths = BTreeSet::new();

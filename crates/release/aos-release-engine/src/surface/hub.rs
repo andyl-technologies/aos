@@ -30,7 +30,7 @@ use aos_registry_authoring::registry::hub_publication::{
     PublicationAccess, prepare_registry_publication_with_options,
     upload_registry_publication_with_options,
 };
-use aos_release_coordinator::readback;
+use aos_release_coordinator::readback::{self, ReadBackPolicy, ReadBackReport};
 
 /// Path of the only mutable TUF pointer.
 const TIMESTAMP_PATH: &str = "tuf/timestamp.json";
@@ -196,8 +196,19 @@ impl SurfaceClient for HubSurface {
         published(&publication)
     }
 
-    async fn read_back(&self, objects: &[SurfaceObject]) -> Result<()> {
-        readback::read_back_objects(&self.public, &self.read_back_base()?, objects, true).await
+    async fn read_back(
+        &self,
+        objects: &[SurfaceObject],
+        policy: ReadBackPolicy,
+    ) -> Result<ReadBackReport> {
+        readback::read_back_objects_with_policy(
+            &self.public,
+            &self.read_back_base()?,
+            objects,
+            true,
+            policy,
+        )
+        .await
     }
 
     async fn receipt(&self, request: &PublicationRequest<'_>) -> Result<SignedReceipt> {
@@ -458,10 +469,12 @@ impl SurfaceClient for HubSurface {
             bail!("Hub did not atomically commit the timestamp publication");
         }
         let publication = published(&committed)?;
-        self.read_back(&publication.objects).await?;
+        let tuf_objects = select_timestamp_objects(&publication.objects, &snapshot_path)?;
+        self.read_back(&tuf_objects, ReadBackPolicy::Exhaustive)
+            .await?;
         Ok(TimestampReceipt {
             operation_id: publication.operation_id,
-            objects: publication.objects,
+            objects: tuf_objects,
         })
     }
 }
@@ -529,9 +542,80 @@ fn require_publication_object(
     Ok(())
 }
 
+/// Filters committed publication objects to the `tuf/` metadata surface and
+/// requires both the timestamp pointer and the expected snapshot object.
+fn select_timestamp_objects(
+    objects: &[SurfaceObject],
+    snapshot_path: &str,
+) -> Result<Vec<SurfaceObject>> {
+    let tuf_objects: Vec<SurfaceObject> = objects
+        .iter()
+        .filter(|object| object.path.starts_with("tuf/"))
+        .cloned()
+        .collect();
+    if !tuf_objects
+        .iter()
+        .any(|object| object.path == TIMESTAMP_PATH)
+    {
+        bail!("Hub timestamp publication lacks {TIMESTAMP_PATH}");
+    }
+    if !tuf_objects
+        .iter()
+        .any(|object| object.path == snapshot_path)
+    {
+        bail!("Hub timestamp publication lacks {snapshot_path}");
+    }
+    Ok(tuf_objects)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn test_surface_object(path: &str, mutable: bool) -> SurfaceObject {
+        SurfaceObject {
+            path: path.to_owned(),
+            sha256: Sha256Digest::of_bytes(path.as_bytes()).hex(),
+            byte_size: path.len() as u64,
+            mutable,
+            media_type: "application/json".to_owned(),
+        }
+    }
+
+    #[test]
+    fn select_timestamp_objects_filters_to_tuf_and_requires_expected_metadata() -> Result<()> {
+        let snapshot_path = "tuf/2.snapshot.json";
+        let objects = vec![
+            test_surface_object("nar/abc.nar.zst", false),
+            test_surface_object("objects/aa/bb", false),
+            test_surface_object("tuf/1.root.json", false),
+            test_surface_object(snapshot_path, false),
+            test_surface_object(TIMESTAMP_PATH, true),
+        ];
+
+        let selected = select_timestamp_objects(&objects, snapshot_path)?;
+        let selected_paths: Vec<&str> = selected.iter().map(|item| item.path.as_str()).collect();
+        assert_eq!(
+            selected_paths,
+            vec!["tuf/1.root.json", snapshot_path, TIMESTAMP_PATH]
+        );
+
+        let missing_timestamp: Vec<SurfaceObject> = objects
+            .iter()
+            .filter(|item| item.path != TIMESTAMP_PATH)
+            .cloned()
+            .collect();
+        assert!(select_timestamp_objects(&missing_timestamp, snapshot_path).is_err());
+
+        let missing_snapshot: Vec<SurfaceObject> = objects
+            .iter()
+            .filter(|item| item.path != snapshot_path)
+            .cloned()
+            .collect();
+        assert!(select_timestamp_objects(&missing_snapshot, snapshot_path).is_err());
+
+        Ok(())
+    }
 
     #[test]
     fn timestamp_publication_requires_exact_declared_object() -> Result<()> {

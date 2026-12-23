@@ -203,6 +203,15 @@ mod direct_upload;
         any(not(feature = "worker-only"), feature = "do-e2e")
     )
 ))]
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+pub(crate) mod hybrid_control_stream;
+#[cfg(any(
+    test,
+    all(
+        target_arch = "wasm32",
+        any(not(feature = "worker-only"), feature = "do-e2e")
+    )
+))]
 pub(crate) mod upload_gate;
 #[cfg(all(
     target_arch = "wasm32",

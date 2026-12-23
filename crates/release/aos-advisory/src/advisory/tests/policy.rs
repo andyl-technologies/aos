@@ -134,7 +134,8 @@ fn pinned_gate_affected_native_component_fails_without_disposition() -> Result<(
 }
 
 #[test]
-fn pinned_gate_rejects_fixed_version_equal_to_version_and_duplicate_native_findings() -> Result<()> {
+fn pinned_gate_rejects_fixed_version_equal_to_version_and_duplicate_native_findings() -> Result<()>
+{
     let fixture = PinnedGateFixture::new()?;
 
     // fixed_version == version fails closed.
@@ -270,7 +271,8 @@ fn pinned_gate_expired_unused_and_mismatched_cargo_dispositions_fail() -> Result
     assert!(!unused.passed);
     assert!(unused.failures.iter().any(|f| {
         f.code == "advisory.exception-unused"
-            && f.summary.contains("dispositions do not match a current finding")
+            && f.summary
+                .contains("dispositions do not match a current finding")
     }));
 
     // 3. Disposition is bound to exact crate@version coordinate.

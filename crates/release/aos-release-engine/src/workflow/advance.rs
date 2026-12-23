@@ -46,6 +46,7 @@ pub(super) async fn run(
     ToolingEnvironment::require()?;
     let mut session = Session::open(args.config.as_deref(), args.work.as_deref())?;
     session.direct_upload = args.direct_upload.options();
+    session.read_back_policy = read_back_policy(args.verify_all_objects);
     let destination = session.destination(&args.to)?.clone();
     if let Some(ring) = args.ring
         && (ring == 0 || usize::from(ring) > destination.rings.len())
@@ -69,6 +70,7 @@ pub(super) async fn run(
         refreeze_with_override(&session, directory, nix, printer)?;
         session = Session::open(args.config.as_deref(), args.work.as_deref())?;
         session.direct_upload = args.direct_upload.options();
+        session.read_back_policy = read_back_policy(args.verify_all_objects);
     }
 
     let driver = Driver {
@@ -114,6 +116,28 @@ pub(super) async fn run(
                     bail!(
                         "{label} completed without changing the release state; inspect the work directory"
                     );
+                }
+                if let Step::FinalizeImages(targets) = &step {
+                    let registry_chain =
+                        planner::overlap_registry_steps(&observation.release, &options);
+                    if !registry_chain.is_empty() {
+                        let chain_labels = registry_chain
+                            .iter()
+                            .map(|item| item.describe(&destination.name))
+                            .collect::<Vec<_>>()
+                            .join(" -> ");
+                        printer.info(&format!("Running {label} concurrently with {chain_labels}"));
+                        driver
+                            .execute_images_with_registry_chain(
+                                targets,
+                                &registry_chain,
+                                &destination,
+                                &observation,
+                            )
+                            .await?;
+                        previous = Some(step);
+                        continue;
+                    }
                 }
                 printer.info(&format!("Running {label}"));
                 driver
@@ -171,12 +195,10 @@ fn failure_context(session: &Session, destination: &str, step: &Step, label: &st
         | Step::RefreshTimestamp
         | Step::ComposeSurface
         | Step::PublishTimestamp => {
-            let attempt = session.work.timestamp_attempt(destination);
             format!(
-                "{label} failed; if the surface's timestamp moved or the signed timestamp \
-                 expired, move {} aside (for example to timestamp.retired-<n>) and rerun \
-                 advance to sign its successor",
-                session.work.relative(&attempt)
+                "{label} failed; rerun advance to retry idempotently or automatically retire a \
+                 superseded timestamp (or run aos maintain release retire --target timestamp \
+                 --to {destination} to force a fresh attempt)"
             )
         }
         _ => format!("{label} failed"),
@@ -266,6 +288,7 @@ fn superseded_path(work: &WorkDir) -> Result<std::path::PathBuf> {
 pub(super) async fn publish(args: &ReleaseDestinationArgs, printer: &Printer) -> Result<()> {
     let mut session = Session::open(args.config.as_deref(), args.work.as_deref())?;
     session.direct_upload = args.direct_upload.options();
+    session.read_back_policy = read_back_policy(args.verify_all_objects);
     let destination = session.destination(&args.to)?.clone();
     if !session
         .work
@@ -393,6 +416,14 @@ pub(super) fn publication_step(step: &Step) -> bool {
             | Step::RetireTimestamp
             | Step::ComposeSurface
     )
+}
+
+fn read_back_policy(verify_all_objects: bool) -> aos_release_coordinator::readback::ReadBackPolicy {
+    if verify_all_objects {
+        aos_release_coordinator::readback::ReadBackPolicy::Exhaustive
+    } else {
+        aos_release_coordinator::readback::ReadBackPolicy::Sampled
+    }
 }
 
 /// Rejects upload-only continuation once a destination is publicly released.

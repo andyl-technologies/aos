@@ -13,11 +13,10 @@ use aos_registry_authoring::registry::nixcache::{
     StaticCacheOptions, generate_static_cache_with_roots,
 };
 use aos_registry_authoring::registry::release::verify_release_entries;
-use aos_registry_format::release::RegistryReleaseEntry;
 use aos_release_format::build::BuildReportV1;
 use aos_release_format::canonical;
 use aos_release_format::digest::Sha256Digest;
-use aos_release_format::plan::ReleasePlan;
+use aos_release_format::plan::{PackagePlan, ReleasePlan};
 use aos_release_format::signing::{
     SIGNING_REQUEST_DOMAIN, SignatureAlgorithm, SignerRole, SigningContext, SigningOperation,
     SigningRequest, TrustedEd25519Key,
@@ -48,19 +47,7 @@ pub(super) async fn run(
     let report_bytes = read_canonical(&args.build_report, "build report")?;
     let report: BuildReportV1 = canonical::from_slice(&report_bytes, "build report")?;
     report.validate(&plan, plan_digest)?;
-    let entries = report
-        .outputs
-        .iter()
-        .map(|output| RegistryReleaseEntry {
-            id: output.id.clone(),
-            name: output.package.clone(),
-            version: output.version.clone(),
-            platform: output.platform.to_string(),
-            output: output.output.clone(),
-            store_path: output.store_path.clone(),
-        })
-        .collect::<Vec<_>>();
-    verify_release_entries(&args.registry, &entries)?;
+    verify_build_entries(&args.registry, &plan.packages, &report)?;
 
     let cache_spec = aos_crypto::key_spec::parse_key_spec(&args.cache_key)
         .context("cache key must use nonempty KEY_ID=PATH")?;
@@ -110,6 +97,7 @@ pub(super) async fn run(
             jobs: args.jobs,
             membership: None,
             no_skip: true,
+            seed_cache: args.predecessor_cache.as_deref(),
         },
         &source_roots,
         printer,
@@ -150,14 +138,17 @@ pub(super) async fn run(
         "paths": report.paths,
         "narinfos": report.narinfos,
         "nars": report.nars,
+        "reused_nars": report.local_reused,
         "signing_operations": operation_ids,
         "output": args.output,
     })) {
         return Ok(());
     }
     printer.success(&format!(
-        "Generated and externally signed {} narinfos at {}",
+        "Generated and externally signed {} narinfos ({} fresh NARs, {} reused) at {}",
         report.narinfos,
+        report.nars,
+        report.local_reused,
         args.output.display()
     ));
     Ok(())
@@ -310,6 +301,15 @@ pub(super) fn load_cache_public_key(key_id: &str, path: &Path) -> Result<Trusted
     TrustedEd25519Key::from_encoded(key_id, &bytes)
 }
 
+pub(crate) fn verify_build_entries(
+    registry: &Path,
+    packages: &[PackagePlan],
+    report: &BuildReportV1,
+) -> Result<()> {
+    let entries = super::registry_entries::from_build(packages, &report.outputs, &report.sources)?;
+    verify_release_entries(registry, &entries)
+}
+
 fn fresh_nonce(seen: &mut BTreeSet<String>) -> Result<String> {
     aos_crypto::nonce::try_unique_random_hex::<32>(seen)
         .context("could not allocate a unique narinfo signer nonce")
@@ -317,6 +317,15 @@ fn fresh_nonce(seen: &mut BTreeSet<String>) -> Result<String> {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+
+    use aos_release_format::build::{
+        BUILD_REPORT_V1, BuildOutputEvidence, BuildSourceEvidence, ReproducibilityResult,
+    };
+    use aos_release_format::inventory::PackagePublicationMetadata;
+    use aos_release_format::plan::{PlannedArtifact, PlannedArtifactSet, PlatformCell};
+    use aos_release_format::platform::{MatrixCell, Platform};
+
     use super::*;
 
     #[test]
@@ -331,6 +340,159 @@ mod tests {
 
         assert_eq!(load_cache_public_key("cache-1", &path)?.public_key, public);
         assert!(load_cache_public_key("cache-2", &path).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn verify_build_entries_matches_native_companion_logical_outputs() -> Result<()> {
+        let registry = tempfile::tempdir()?;
+        let source_path = "/nix/store/11111111111111111111111111111111-example-source";
+        let out_path = "/nix/store/22222222222222222222222222222222-example-1.0.0";
+        let deploy_path = "/nix/store/33333333333333333333333333333333-example-deployment";
+        let docs_path = "/nix/store/44444444444444444444444444444444-example-docs";
+        let qual_path = "/nix/store/55555555555555555555555555555555-example-qualification";
+        let internal_path = "/nix/store/66666666666666666666666666666666-internal-1.0.0";
+
+        fs::write(
+            registry.path().join("registry.toml"),
+            r#"name = "aos-test"
+format_version = 1
+
+[[caches]]
+url = "https://cache.example"
+priority = 40
+"#,
+        )?;
+        let package_dir = registry.path().join("packages/e");
+        fs::create_dir_all(&package_dir)?;
+        let package_toml = package_dir.join("example.toml");
+        let write_package_toml = |deployment_store_path: &str| -> Result<()> {
+            fs::write(
+                &package_toml,
+                format!(
+                    r#"[package]
+name = "example"
+description = "Example native package"
+license = "Apache-2.0"
+maintainer = "AOS test"
+
+[[versions]]
+version = "1.0.0"
+
+[versions.platforms.x86_64-linux]
+store_path = "{out_path}"
+nar_hash = "sha256:0000000000000000000000000000000000000000000000000000"
+nar_size = 1
+closure_size = 1
+source_drv = "{source_path}"
+source_nar_hash = "sha256:0000000000000000000000000000000000000000000000000000"
+references = []
+
+[versions.platforms.x86_64-linux.named_outputs]
+deploymentArtifact = {{ store_path = "{deployment_store_path}" }}
+documentationArtifact = {{ store_path = "{docs_path}" }}
+qualificationArtifact = {{ store_path = "{qual_path}" }}
+"#
+                ),
+            )?;
+            Ok(())
+        };
+        write_package_toml(deploy_path)?;
+
+        let make_artifact = |pkg: &str, logical_output: &str, store_path: &str| {
+            let id = format!("package/{pkg}/x86_64-linux/{logical_output}");
+            let drv = format!("{store_path}.drv");
+            (
+                PlannedArtifact {
+                    id: id.clone(),
+                    derivation: Some(drv.clone()),
+                    output: Some("out".into()),
+                    store_path: Some(store_path.into()),
+                    source_store_paths: vec![source_path.into()],
+                },
+                BuildOutputEvidence {
+                    id,
+                    package: pkg.into(),
+                    version: "1.0.0".into(),
+                    license_expression: "Apache-2.0".into(),
+                    source_store_paths: vec![source_path.into()],
+                    platform: Platform::X86_64Linux,
+                    derivation: drv,
+                    output: "out".into(),
+                    store_path: store_path.into(),
+                    nar_hash: format!("sha256:{}", "0".repeat(52)),
+                    nar_size: 1,
+                    closure_size: 1,
+                    references: Vec::new(),
+                    reproducibility: ReproducibilityResult::Reproduced,
+                },
+            )
+        };
+
+        let (p_out, b_out) = make_artifact("example", "out", out_path);
+        let (p_deploy, b_deploy) = make_artifact("example", "deploymentArtifact", deploy_path);
+        let (p_docs, b_docs) = make_artifact("example", "documentationArtifact", docs_path);
+        let (p_qual, b_qual) = make_artifact("example", "qualificationArtifact", qual_path);
+        let (p_internal, b_internal) = make_artifact("internal-only", "out", internal_path);
+
+        let packages = vec![
+            PackagePlan {
+                name: "example".into(),
+                publication: Some(PackagePublicationMetadata {
+                    output_packages: Default::default(),
+                    version: "1.0.0".into(),
+                    description: "Example native package".into(),
+                    homepage: None,
+                    license_expression: "Apache-2.0".into(),
+                    maintainers: vec!["AOS test".into()],
+                }),
+                platform_versions: BTreeMap::from([(Platform::X86_64Linux, "1.0.0".into())]),
+                platforms: vec![PlatformCell {
+                    platform: Platform::X86_64Linux,
+                    decision: MatrixCell::Artifact {
+                        artifact: PlannedArtifactSet {
+                            artifacts: vec![p_deploy, p_docs, p_out, p_qual],
+                        },
+                    },
+                }],
+            },
+            PackagePlan {
+                name: "internal-only".into(),
+                publication: None,
+                platform_versions: BTreeMap::from([(Platform::X86_64Linux, "1.0.0".into())]),
+                platforms: vec![PlatformCell {
+                    platform: Platform::X86_64Linux,
+                    decision: MatrixCell::Artifact {
+                        artifact: PlannedArtifactSet {
+                            artifacts: vec![p_internal],
+                        },
+                    },
+                }],
+            },
+        ];
+        let report = BuildReportV1 {
+            schema_version: BUILD_REPORT_V1.into(),
+            plan_digest: Sha256Digest::of_bytes(b"plan"),
+            source_commit: "0123456789abcdef0123456789abcdef01234567".into(),
+            outputs: vec![b_deploy, b_docs, b_out, b_qual, b_internal],
+            sources: vec![BuildSourceEvidence {
+                store_path: source_path.into(),
+                nar_hash: format!("sha256:{}", "0".repeat(52)),
+                nar_size: 1,
+            }],
+            completed_at: "2026-12-20T00:00:00Z".into(),
+        };
+
+        verify_build_entries(registry.path(), &packages, &report)?;
+
+        write_package_toml("/nix/store/99999999999999999999999999999999-wrong-deployment")?;
+        let error = verify_build_entries(registry.path(), &packages, &report).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("package/example/x86_64-linux/deploymentArtifact"),
+            "{error:#}"
+        );
         Ok(())
     }
 }

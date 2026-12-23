@@ -221,6 +221,7 @@ pub(crate) fn release_fixture() -> anyhow::Result<ReleaseFixture> {
         registry: MAIN_REGISTRY.to_owned(),
         registry_base_commit: OID.to_owned(),
         registry_base_generation: 7,
+        first_release: false,
         source: SourceIdentity {
             commit: OID.to_owned(),
             tree_digest: digest("tree"),
@@ -639,46 +640,46 @@ pub(crate) fn observations(
                     )
                 })
                 .collect::<BTreeMap<_, _>>();
-            let native_adapter_matrix = if case.requirement_id
-                == crate::release_tests::NATIVE_ADAPTER_MATRIX_REQUIREMENT
-            {
-                let executor_digest = digest("executor");
-                let synthetic = crate::test_support::qualification::synthetic_native_adapter_matrix(
-                    &case,
-                    executor_digest,
-                    "fixture-cohort",
-                    "fixture postcondition",
-                )?;
-                environment_digest = synthetic.environment_digest;
-                let matrix = synthetic.observation;
-                let passed = crate::release_tests::validate_native_adapter_matrix_observation(
-                    &case,
-                    environment_digest,
-                    executor_digest,
-                    &matrix,
-                )?;
-                let matrix_check = case
-                    .checks
-                    .iter()
-                    .find(|check| {
-                        check.as_str() == crate::release_tests::NATIVE_ADAPTER_MATRIX_CHECK
-                    })
-                    .context("matrix fixture case lacks its policy check")?;
-                checks.insert(
-                    matrix_check.clone(),
-                    crate::release_tests::native_adapter_matrix_check(&matrix, passed)?,
-                );
-                operations = BTreeMap::from([
-                    ("matrix_cells_reported".into(), synthetic.cell_count),
-                    (
-                        "matrix_postconditions_reported".into(),
-                        synthetic.postcondition_count,
-                    ),
-                ]);
-                Some(matrix)
-            } else {
-                None
-            };
+            let native_adapter_matrix =
+                if case.requirement_id == crate::release_tests::NATIVE_ADAPTER_MATRIX_REQUIREMENT {
+                    let executor_digest = digest("executor");
+                    let synthetic =
+                        crate::test_support::qualification::synthetic_native_adapter_matrix(
+                            &case,
+                            executor_digest,
+                            "fixture-cohort",
+                            "fixture postcondition",
+                        )?;
+                    environment_digest = synthetic.environment_digest;
+                    let matrix = synthetic.observation;
+                    let passed = crate::release_tests::validate_native_adapter_matrix_observation(
+                        &case,
+                        environment_digest,
+                        executor_digest,
+                        &matrix,
+                    )?;
+                    let matrix_check = case
+                        .checks
+                        .iter()
+                        .find(|check| {
+                            check.as_str() == crate::release_tests::NATIVE_ADAPTER_MATRIX_CHECK
+                        })
+                        .context("matrix fixture case lacks its policy check")?;
+                    checks.insert(
+                        matrix_check.clone(),
+                        crate::release_tests::native_adapter_matrix_check(&matrix, passed)?,
+                    );
+                    operations = BTreeMap::from([
+                        ("matrix_cells_reported".into(), synthetic.cell_count),
+                        (
+                            "matrix_postconditions_reported".into(),
+                            synthetic.postcondition_count,
+                        ),
+                    ]);
+                    Some(matrix)
+                } else {
+                    None
+                };
             Ok(TestResult {
                 id: format!("qualification/{}", case.id),
                 policy_id: case.requirement_id.clone(),
@@ -887,6 +888,31 @@ fn release_fixture_rejects_signature_replay() -> anyhow::Result<()> {
         serde_json::Value::String("release-other".to_owned());
     let replayed = canonical::canonical_json(&value)?;
     assert!(verify_release(&fixture.plan, &replayed, &fixture.files, &[fixture.key]).is_err());
+    Ok(())
+}
+
+#[test]
+fn first_release_plan_admits_missing_predecessor_only_at_generation_zero() -> anyhow::Result<()> {
+    let fixture = release_fixture()?;
+    let mut plan: ReleasePlan = canonical::from_slice(&fixture.plan, "release plan")?;
+    plan.qualification_predecessor = None;
+
+    // Ordinary non-first release without a predecessor must fail closed.
+    plan.first_release = false;
+    plan.registry_base_generation = 0;
+    assert!(plan.validate().is_err());
+
+    // First release at generation > 0 must still fail closed.
+    plan.first_release = true;
+    plan.registry_base_generation = 1;
+    assert!(plan.validate().is_err());
+
+    // Genuine first release at generation 0 validates without a synthetic qualification snapshot.
+    plan.registry_base_generation = 0;
+    plan.validate()?;
+    assert!(plan.allows_missing_predecessor());
+    assert!(!plan.is_qualification_snapshot());
+    plan.require_publishable_qualification()?;
     Ok(())
 }
 

@@ -50,14 +50,12 @@ impl Driver<'_> {
     ) -> Result<()> {
         match step {
             Step::Build => self.build(),
-            Step::FinalizeImage {
-                system_variant,
-                platform,
-            } => self.finalize_image(system_variant, *platform).await,
+            Step::FinalizeImages(targets) => self.finalize_images(targets).await,
             Step::PrepareRegistry => self.prepare_registry().await,
             Step::AcceptTransaction => self.accept_transaction(),
             Step::FinalizeRegistry => self.finalize_registry().await,
             Step::FinalizeCache => self.finalize_cache().await,
+            Step::GenerateAdvisoryDisposition => self.generate_advisory_disposition().await,
             Step::Assemble => self.assemble(),
             Step::PrepareFinalizeSigning => self.prepare_finalize_signing().await,
             Step::Finalize => self.finalize().await,

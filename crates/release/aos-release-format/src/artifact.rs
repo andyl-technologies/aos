@@ -190,10 +190,13 @@ pub struct ArtifactRecord {
     /// Closed artifact kind.
     pub kind: ArtifactKind,
     /// Target identity, absent only for truly target-independent metadata.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub platform: Option<Platform>,
     /// System variant for image artifacts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub system_variant: Option<String>,
     /// Opaque provider contract identity, present only for image artifacts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image: Option<ImageArtifactIdentity>,
     /// Exact regular-file path below the bundle root.
     pub path: BundlePath,
@@ -206,14 +209,19 @@ pub struct ArtifactRecord {
     /// Delivery compression.
     pub compression: Compression,
     /// Nix derivation path when the artifact is a derivation output.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub derivation: Option<String>,
     /// Nix output name when the artifact is a derivation output.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output: Option<String>,
     /// Nix store path when the artifact has a realized store identity.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub store_path: Option<String>,
     /// NAR identity when the artifact represents a store path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub nar_hash: Option<Sha256Digest>,
     /// Typed relationships to other logical artifacts.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub relationships: Vec<ArtifactRelationship>,
 }
 
@@ -268,21 +276,24 @@ impl ArtifactRecord {
             );
         }
 
-        let nix_fields = [
-            self.derivation.is_some(),
-            self.output.is_some(),
-            self.store_path.is_some(),
-            self.nar_hash.is_some(),
-        ];
-        if nix_fields.iter().any(|present| *present) && !nix_fields.iter().all(|present| *present) {
-            bail!("artifact {} has an incomplete Nix identity", self.id);
-        }
-        if let (Some(derivation), Some(output), Some(store_path)) =
-            (&self.derivation, &self.output, &self.store_path)
-        {
-            require_store_path(derivation, true)?;
-            require_identifier(output, "artifact output name")?;
-            require_store_path(store_path, false)?;
+        match (
+            &self.derivation,
+            &self.output,
+            &self.store_path,
+            &self.nar_hash,
+        ) {
+            (None, None, None, None) => {}
+            // Retained corresponding sources are Nix store paths without a
+            // build derivation or derivation output name.
+            (None, None, Some(store_path), Some(_)) if self.kind == ArtifactKind::Source => {
+                require_store_path(store_path, false)?;
+            }
+            (Some(derivation), Some(output), Some(store_path), Some(_)) => {
+                require_store_path(derivation, true)?;
+                require_identifier(output, "artifact output name")?;
+                require_store_path(store_path, false)?;
+            }
+            _ => bail!("artifact {} has an incomplete Nix identity", self.id),
         }
         for relationship in &self.relationships {
             require_identifier(&relationship.target, "artifact relationship target")?;
@@ -352,5 +363,149 @@ mod tests {
             assert!(BundlePath::parse(invalid).is_err(), "accepted {invalid}");
         }
         assert!(BundlePath::parse("packages/a.nar.zst").is_ok());
+    }
+
+    fn sample_artifact(kind: ArtifactKind) -> ArtifactRecord {
+        ArtifactRecord {
+            id: "source/00000000000000000000000000000000".to_owned(),
+            kind,
+            platform: None,
+            system_variant: None,
+            image: None,
+            path: BundlePath::parse("sources/00000000000000000000000000000000.nar.zst")
+                .expect("valid bundle path"),
+            size_bytes: 128,
+            sha256: Sha256Digest::of_bytes(b"source-nar"),
+            media_type: "application/x-nix-nar".to_owned(),
+            compression: Compression::Zstd,
+            derivation: None,
+            output: None,
+            store_path: None,
+            nar_hash: None,
+            relationships: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn source_artifacts_accept_store_path_and_nar_hash_without_derivation() {
+        let store_path = "/nix/store/00000000000000000000000000000000-source";
+        let nar_hash = Sha256Digest::of_bytes(b"uncompressed-source");
+
+        let mut source = sample_artifact(ArtifactKind::Source);
+        assert!(source.validate().is_ok());
+
+        source.store_path = Some(store_path.to_owned());
+        source.nar_hash = Some(nar_hash);
+        assert!(source.validate().is_ok());
+
+        source.derivation = Some(format!("{store_path}.drv"));
+        source.output = Some("out".to_owned());
+        assert!(source.validate().is_ok());
+    }
+
+    #[test]
+    fn source_artifacts_reject_incomplete_or_derivation_store_path_nix_identities() {
+        let store_path = "/nix/store/00000000000000000000000000000000-source";
+        let nar_hash = Sha256Digest::of_bytes(b"uncompressed-source");
+
+        let mut store_path_only = sample_artifact(ArtifactKind::Source);
+        store_path_only.store_path = Some(store_path.to_owned());
+        assert!(
+            store_path_only
+                .validate()
+                .unwrap_err()
+                .to_string()
+                .contains("incomplete Nix identity")
+        );
+
+        let mut nar_hash_only = sample_artifact(ArtifactKind::Source);
+        nar_hash_only.nar_hash = Some(nar_hash);
+        assert!(
+            nar_hash_only
+                .validate()
+                .unwrap_err()
+                .to_string()
+                .contains("incomplete Nix identity")
+        );
+
+        let mut drv_store_path = sample_artifact(ArtifactKind::Source);
+        drv_store_path.store_path = Some(format!("{store_path}.drv"));
+        drv_store_path.nar_hash = Some(nar_hash);
+        assert!(drv_store_path.validate().is_err());
+
+        let mut derivation_without_output = sample_artifact(ArtifactKind::Source);
+        derivation_without_output.derivation = Some(format!("{store_path}.drv"));
+        derivation_without_output.store_path = Some(store_path.to_owned());
+        derivation_without_output.nar_hash = Some(nar_hash);
+        assert!(
+            derivation_without_output
+                .validate()
+                .unwrap_err()
+                .to_string()
+                .contains("incomplete Nix identity")
+        );
+    }
+
+    #[test]
+    fn non_source_artifacts_still_require_complete_nix_identity() {
+        let mut package = sample_artifact(ArtifactKind::PackageNar);
+        package.id = "package/example/x86_64-linux/out".to_owned();
+        package.platform = Some(Platform::X86_64Linux);
+        package.store_path = Some("/nix/store/00000000000000000000000000000000-example".to_owned());
+        package.nar_hash = Some(Sha256Digest::of_bytes(b"package-nar"));
+
+        assert!(
+            package
+                .validate()
+                .unwrap_err()
+                .to_string()
+                .contains("incomplete Nix identity")
+        );
+    }
+
+    #[test]
+    fn artifact_record_omits_empty_optional_fields_and_decodes_legacy_nulls() -> Result<()> {
+        let compact = sample_artifact(ArtifactKind::NarInfo);
+        let serialized = crate::canonical::to_vec(&compact)?;
+        let text = std::str::from_utf8(&serialized)?;
+        for omitted in [
+            "\"platform\"",
+            "\"system_variant\"",
+            "\"image\"",
+            "\"derivation\"",
+            "\"output\"",
+            "\"store_path\"",
+            "\"nar_hash\"",
+            "\"relationships\"",
+        ] {
+            assert!(
+                !text.contains(omitted),
+                "compact artifact record should omit {omitted}: {text}"
+            );
+        }
+        let round_trip: ArtifactRecord = serde_json::from_slice(&serialized)?;
+        assert_eq!(round_trip, compact);
+
+        // Older manifests that serialized explicit null fields and empty relationships still decode.
+        let legacy = serde_json::json!({
+            "id": compact.id,
+            "kind": "nar-info",
+            "platform": null,
+            "system_variant": null,
+            "image": null,
+            "path": compact.path.as_str(),
+            "size_bytes": compact.size_bytes,
+            "sha256": compact.sha256,
+            "media_type": compact.media_type,
+            "compression": "zstd",
+            "derivation": null,
+            "output": null,
+            "store_path": null,
+            "nar_hash": null,
+            "relationships": [],
+        });
+        let decoded: ArtifactRecord = serde_json::from_value(legacy)?;
+        assert_eq!(decoded, compact);
+        Ok(())
     }
 }

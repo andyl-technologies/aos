@@ -4,6 +4,7 @@ use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::Write as _;
 use std::os::unix::ffi::OsStrExt as _;
+use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, Result, bail};
@@ -209,9 +210,11 @@ pub async fn rebuild_initrd(
             maximum_archive_bytes,
         )
         .await?;
+    // Pin `-T8` (never `-T0`) for bit-for-bit deterministic output across hosts
+    // while keeping `-19` compression for the 192 MiB aarch64 initrd budget.
     let _ = zstd
         .run_to_new_file(
-            ["-19", "-T1", "-q", "-c", "--", path_text(&archive)?],
+            ["-19", "-T8", "-q", "-c", "--", path_text(&archive)?],
             None,
             output,
             maximum_bytes,
@@ -319,6 +322,87 @@ pub fn normalize_tree_times(root: &Path, epoch_seconds: i64) -> Result<()> {
     Ok(())
 }
 
+/// Makes every directory and regular file beneath `root` owner-writable without
+/// following symbolic links.
+///
+/// Unpacked Nix store trees extracted from EROFS or initrd images carry `0555`
+/// directory modes and `0444` file modes, which cause subsequent cleanup
+/// (`rm -rf` or `remove_dir_all`) to fail with `EACCES`. Directories receive
+/// owner `rwx` (`0o700`) before descending and regular files receive owner `w`
+/// (`0o200`); symbolic links are never followed or modified. Missing paths are
+/// treated as a no-op.
+///
+/// # Errors
+///
+/// Returns an error if metadata inspection, permission updates, or directory
+/// traversal fails on an existing path.
+pub fn make_tree_owner_writable(root: &Path) -> Result<()> {
+    let metadata = match fs::symlink_metadata(root) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => {
+            return Err(error)
+                .with_context(|| format!("inspecting staging tree {}", root.display()));
+        }
+    };
+
+    let file_type = metadata.file_type();
+    if file_type.is_symlink() {
+        return Ok(());
+    }
+
+    let mode = metadata.permissions().mode() & 0o7777;
+    if file_type.is_dir() {
+        if mode & 0o700 != 0o700 {
+            fs::set_permissions(root, fs::Permissions::from_mode(mode | 0o700))
+                .with_context(|| format!("making staging directory writable {}", root.display()))?;
+        }
+        let mut children = fs::read_dir(root)
+            .with_context(|| format!("reading staging directory {}", root.display()))?
+            .map(|entry| entry.map(|entry| entry.path()))
+            .collect::<std::io::Result<Vec<_>>>()?;
+        children.sort_by(|left, right| {
+            left.as_os_str()
+                .as_bytes()
+                .cmp(right.as_os_str().as_bytes())
+        });
+        for child in children {
+            make_tree_owner_writable(&child)?;
+        }
+    } else if file_type.is_file() && mode & 0o200 == 0 {
+        fs::set_permissions(root, fs::Permissions::from_mode(mode | 0o200))
+            .with_context(|| format!("making staging file writable {}", root.display()))?;
+    }
+    Ok(())
+}
+
+/// Normalizes read-only permissions beneath `root` and removes the staging
+/// tree without following symbolic links.
+///
+/// # Errors
+///
+/// Returns an error if permission normalization or tree removal fails.
+pub fn remove_staging_tree(root: &Path) -> Result<()> {
+    let metadata = match fs::symlink_metadata(root) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => {
+            return Err(error)
+                .with_context(|| format!("inspecting staging tree {}", root.display()));
+        }
+    };
+
+    make_tree_owner_writable(root)?;
+    if metadata.file_type().is_dir() {
+        fs::remove_dir_all(root)
+            .with_context(|| format!("removing staging directory {}", root.display()))?;
+    } else {
+        fs::remove_file(root)
+            .with_context(|| format!("removing staging entry {}", root.display()))?;
+    }
+    Ok(())
+}
+
 async fn require_bounded_file(path: &Path, maximum: u64, label: &str) -> Result<u64> {
     let metadata = tokio::fs::symlink_metadata(path).await?;
     if !metadata.is_file() || metadata.len() == 0 || metadata.len() > maximum {
@@ -353,6 +437,50 @@ mod tests {
         let list = temporary.path().join("list");
         write_sorted_file_list(temporary.path(), &list)?;
         assert_eq!(fs::read(list)?, b".\0a\0b\0");
+        Ok(())
+    }
+
+    #[test]
+    fn remove_staging_tree_handles_read_only_nix_store_trees_without_following_symlinks()
+    -> Result<()> {
+        let workspace = tempfile::tempdir()?;
+        let outside_file = workspace.path().join("outside-readonly");
+        fs::write(&outside_file, b"untouched")?;
+        fs::set_permissions(&outside_file, fs::Permissions::from_mode(0o444))?;
+
+        let staging = workspace.path().join("trees");
+        let store_pkg = staging.join("root/usr/lib/aos/nix/store/aaaa-pkg/bin");
+        fs::create_dir_all(&store_pkg)?;
+        let binary = store_pkg.join("tool");
+        fs::write(&binary, b"elf")?;
+        std::os::unix::fs::symlink(&outside_file, store_pkg.join("external-link"))?;
+
+        // Lock permissions bottom-up to match unpacked Nix store 0555/0444 trees.
+        fs::set_permissions(&binary, fs::Permissions::from_mode(0o444))?;
+        fs::set_permissions(&store_pkg, fs::Permissions::from_mode(0o555))?;
+        fs::set_permissions(
+            store_pkg.parent().context("missing pkg dir")?,
+            fs::Permissions::from_mode(0o555),
+        )?;
+        fs::set_permissions(
+            staging.join("root/usr/lib/aos/nix/store"),
+            fs::Permissions::from_mode(0o555),
+        )?;
+
+        // Plain remove_dir_all fails with EACCES on 0555 directories.
+        assert!(fs::remove_dir_all(&staging).is_err());
+
+        remove_staging_tree(&staging)?;
+        assert!(!staging.exists());
+
+        // Symlink target outside the staging tree must remain untouched and 0444.
+        assert_eq!(fs::read(&outside_file)?, b"untouched");
+        assert_eq!(
+            fs::metadata(&outside_file)?.permissions().mode() & 0o7777,
+            0o444
+        );
+        // Removing an already-absent staging path is a clean no-op.
+        remove_staging_tree(&staging)?;
         Ok(())
     }
 }

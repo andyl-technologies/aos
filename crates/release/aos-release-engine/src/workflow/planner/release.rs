@@ -3,7 +3,69 @@
 use anyhow::{Result, bail};
 use aos_release_format::state::ReleaseState;
 
-use super::{Next, Options, Output, ReleaseFacts, Step};
+use super::{FinalizeImageTarget, Next, Options, Output, ReleaseFacts, Step};
+
+/// Returns the ordered registry and cache preparation steps that can overlap
+/// with pending image finalizations without crossing any manual gate.
+///
+/// Linux `finalize-image` targets depend only on `plan.json` and the built
+/// assemblies, while `prepare-registry -> [accept-transaction ->]
+/// finalize-registry -> finalize-cache` depend only on `plan.json`, `build/`,
+/// `inputs/source-registry`, and `inputs/container`. Returns an empty vector
+/// when no images are pending, any image output is incomplete, a manual gate
+/// blocks the next registry step, or the cache is already finalized.
+pub(in super::super) fn overlap_registry_steps(
+    release: &ReleaseFacts,
+    options: &Options,
+) -> Vec<Step> {
+    if release.global != Some(ReleaseState::Built) {
+        return Vec::new();
+    }
+    if release
+        .images
+        .iter()
+        .any(|image| image.output == Output::Incomplete)
+    {
+        return Vec::new();
+    }
+    if !release
+        .images
+        .iter()
+        .any(|image| image.output == Output::Absent)
+    {
+        return Vec::new();
+    }
+    if release.container_required && !release.container_input {
+        return Vec::new();
+    }
+
+    let mut steps = Vec::new();
+    let mut prepared = release.registry_prepared;
+    let mut finalized = release.registry_finalized;
+
+    if !prepared {
+        if !release.source_registry_input {
+            return steps;
+        }
+        steps.push(Step::PrepareRegistry);
+        prepared = true;
+    }
+    if prepared && !finalized {
+        if release.transaction_review_required && !release.transaction_accepted {
+            if options.accept_transaction {
+                steps.push(Step::AcceptTransaction);
+            } else {
+                return steps;
+            }
+        }
+        steps.push(Step::FinalizeRegistry);
+        finalized = true;
+    }
+    if finalized && !release.cache {
+        steps.push(Step::FinalizeCache);
+    }
+    steps
+}
 
 /// Returns the next release-wide step, or `None` once the bundle is verified.
 pub(in super::super) fn next_release_step(
@@ -24,22 +86,29 @@ pub(in super::super) fn next_release_step(
 
 /// Orders the signing and assembly steps between `built` and `finalized`.
 fn built_step(release: &ReleaseFacts, options: &Options) -> Result<Next> {
+    // Fail closed if any image directory holds a retained failed attempt before
+    // launching any remaining image targets.
     for image in &release.images {
-        match image.output {
-            Output::Complete => {}
-            Output::Absent => {
-                return Ok(Next::Run(Step::FinalizeImage {
-                    system_variant: image.system_variant.clone(),
-                    platform: image.platform,
-                }));
-            }
-            Output::Incomplete => bail!(
+        if image.output == Output::Incomplete {
+            bail!(
                 "images/{}/{} holds a failed finalization attempt without finalized/; \
                  retain it elsewhere, remove it from the work directory, and rerun",
                 image.platform,
                 image.system_variant
-            ),
+            );
         }
+    }
+    let pending_images: Vec<FinalizeImageTarget> = release
+        .images
+        .iter()
+        .filter(|image| image.output == Output::Absent)
+        .map(|image| FinalizeImageTarget {
+            system_variant: image.system_variant.clone(),
+            platform: image.platform,
+        })
+        .collect();
+    if !pending_images.is_empty() {
+        return Ok(Next::Run(Step::FinalizeImages(pending_images)));
     }
     if release.container_required && !release.container_input {
         return Ok(Next::Wait(
@@ -75,11 +144,7 @@ fn built_step(release: &ReleaseFacts, options: &Options) -> Result<Next> {
         return Ok(Next::Run(Step::FinalizeCache));
     }
     if !release.advisory_input {
-        return Ok(Next::Wait(
-            "write the reviewed advisory disposition for build/evidence/sbom.spdx.json to \
-             inputs/advisory-disposition.json, then rerun advance"
-                .to_owned(),
-        ));
+        return Ok(Next::Run(Step::GenerateAdvisoryDisposition));
     }
     if !release.assembled {
         return Ok(Next::Run(Step::Assemble));

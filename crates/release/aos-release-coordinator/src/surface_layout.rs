@@ -21,9 +21,10 @@
 //! only when their bytes are identical (one store path planned under several
 //! artifact ids).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io;
+use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, Result, bail};
@@ -222,17 +223,17 @@ struct NarLocation {
     size: u64,
 }
 
-/// Reads every narinfo member and returns the NAR location it names.
+/// Reads every narinfo member in parallel and returns the NAR location it names.
 fn narinfo_urls<'a>(
     bundle: &Path,
     manifest: &'a ReleaseManifestV1,
 ) -> Result<BTreeMap<&'a str, NarLocation>> {
-    let mut locations = BTreeMap::new();
-    for artifact in manifest
+    let narinfo_artifacts: Vec<&'a ArtifactRecord> = manifest
         .artifacts
         .iter()
         .filter(|artifact| artifact.kind == ArtifactKind::NarInfo)
-    {
+        .collect();
+    let entries = capture::parallel_try_map(narinfo_artifacts, |artifact| {
         let bytes = capture::control_file(&bundle.join(artifact.path.as_str()), "bundle narinfo")?;
         if bytes.len() > MAX_NARINFO_BYTES
             || aos_release_format::Sha256Digest::of_bytes(&bytes) != artifact.sha256
@@ -251,7 +252,7 @@ fn narinfo_urls<'a>(
             .file_hash
             .as_deref()
             .with_context(|| format!("narinfo {} has no FileHash", artifact.id))?;
-        locations.insert(
+        Ok((
             artifact.id.as_str(),
             NarLocation {
                 url: info.url.clone(),
@@ -260,24 +261,23 @@ fn narinfo_urls<'a>(
                     .file_size
                     .with_context(|| format!("narinfo {} has no FileSize", artifact.id))?,
             },
-        );
-    }
-    Ok(locations)
+        ))
+    })?;
+    Ok(entries.into_iter().collect())
 }
 
-/// Materializes the projected surface from a second, compared bundle capture.
+/// Materializes the projected surface directly from an already-verified bundle.
 ///
-/// The bundle is copied into a private snapshot and compared with the
-/// verified capture before any member moves, so source mutation between
-/// verification and publication cannot change the published bytes. `overlay`
-/// adds a composed surface (TUF metadata, release record): each overlay file
-/// is either one exact verified addition or identical to the projected object
-/// at its path. The overlay is snapshotted too, so an addition that changed
-/// after verification is rejected.
+/// Validates link hygiene and exact path/size structure of `bundle` without
+/// re-hashing its immutable payloads, then hardlinks read-only immutable
+/// objects (or copies mutable pointers) straight into the projected surface
+/// tree. `overlay` adds a composed surface (TUF metadata, release record):
+/// each overlay file is either one exact verified addition or identical to
+/// the projected object at its path.
 ///
 /// # Errors
-/// Returns an error when the bundle changed, a member is missing, the
-/// manifest path collides, or the overlay carries an unverified object,
+/// Returns an error when the bundle structure changed, a member is missing,
+/// the manifest path collides, or the overlay carries an unverified object,
 /// lacks a verified addition, or disagrees with the projection.
 pub fn materialize(
     bundle: &Path,
@@ -286,32 +286,43 @@ pub fn materialize(
     manifest_bytes: &[u8],
     overlay: Option<&Overlay<'_>>,
 ) -> Result<ProjectedSurface> {
+    materialize_with_workers(
+        bundle,
+        verified_files,
+        layout,
+        manifest_bytes,
+        overlay,
+        capture::default_worker_count(),
+    )
+}
+
+fn materialize_with_workers(
+    bundle: &Path,
+    verified_files: &[CapturedFile],
+    layout: &SurfaceLayout,
+    manifest_bytes: &[u8],
+    overlay: Option<&Overlay<'_>>,
+    workers: usize,
+) -> Result<ProjectedSurface> {
+    let expected_sizes: BTreeMap<&str, u64> = verified_files
+        .iter()
+        .map(|file| (file.path.as_str(), file.size_bytes))
+        .collect();
+    capture::verify_tree_structure(bundle, &expected_sizes)?;
+
     let temporary = tempfile::Builder::new()
         .prefix("aos-release-surface-")
         .tempdir()?;
-    let snapshot = temporary.path().join("bundle");
-    let mut copied = capture::copy_ephemeral_surface_tree(bundle, &snapshot)?;
-    copied.retain(|file| file.path.as_str() != "release-manifest.json");
-    if copied != verified_files {
-        bail!("release bundle changed between verification and publication capture");
-    }
-
     let root = temporary.path().join("surface");
     fs::create_dir(&root)?;
-    for object in &layout.objects {
-        let source = snapshot.join(&object.bundle_path);
-        let destination = root.join(&object.surface_path);
-        create_parent(&destination)?;
-        fs::rename(&source, &destination).with_context(|| {
-            format!("placing {} at {}", object.bundle_path, object.surface_path)
-        })?;
-    }
+    place_projected_objects(bundle, &root, layout, workers)?;
     write_new(&root.join(&layout.manifest_path), manifest_bytes)?;
 
     if let Some(overlay) = overlay {
         let copy = temporary.path().join("overlay");
-        let files = capture::copy_ephemeral_surface_tree(overlay.root, &copy)?;
-        admit_overlay(&copy, &root, &files, overlay.additions)?;
+        let files =
+            capture::stage_ephemeral_surface_tree_with_workers(overlay.root, &copy, workers)?;
+        admit_overlay_with_workers(&copy, &root, &files, overlay.additions, workers)?;
     }
     Ok(ProjectedSurface {
         _temporary: temporary,
@@ -319,37 +330,195 @@ pub fn materialize(
     })
 }
 
+/// Materializes the projected surface of an already-verified bundle into `destination`.
+///
+/// Creates `destination` and hardlinks immutable objects (or copies mutable
+/// pointers) straight from `bundle`, avoiding an intermediate tempdir or
+/// redundant SHA-256 pass. `destination` must not already exist.
+///
+/// # Errors
+/// Returns an error when `bundle` structure changed, `destination` already
+/// exists, a member is missing, or the manifest path collides.
+pub fn materialize_into(
+    bundle: &Path,
+    verified_files: &[CapturedFile],
+    layout: &SurfaceLayout,
+    manifest_bytes: &[u8],
+    destination: &Path,
+) -> Result<()> {
+    let expected_sizes: BTreeMap<&str, u64> = verified_files
+        .iter()
+        .map(|file| (file.path.as_str(), file.size_bytes))
+        .collect();
+    capture::verify_tree_structure(bundle, &expected_sizes)?;
+    fs::create_dir(destination)
+        .with_context(|| format!("creating projected surface {}", destination.display()))?;
+    place_projected_objects(bundle, destination, layout, capture::default_worker_count())?;
+    write_new(&destination.join(&layout.manifest_path), manifest_bytes)?;
+    Ok(())
+}
+
+/// Validates destination uniqueness, creates parent directories, and hardlinks
+/// or copies projected objects directly from `bundle` into `root` across up to
+/// `workers` threads without creating an intermediate bundle snapshot.
+fn place_projected_objects(
+    bundle: &Path,
+    root: &Path,
+    layout: &SurfaceLayout,
+    workers: usize,
+) -> Result<()> {
+    let mut destinations = BTreeSet::new();
+    let mut parents = BTreeSet::new();
+    for object in &layout.objects {
+        if object.surface_path == layout.manifest_path {
+            bail!(
+                "projected object {} collides with manifest path {}",
+                object.bundle_path,
+                layout.manifest_path
+            );
+        }
+        if !destinations.insert(object.surface_path.as_str()) {
+            bail!(
+                "surface layout maps multiple objects to {}",
+                object.surface_path
+            );
+        }
+        let destination = root.join(&object.surface_path);
+        let parent = destination
+            .parent()
+            .context("projected surface path has no parent")?;
+        parents.insert(parent.to_path_buf());
+    }
+    for parent in parents {
+        fs::create_dir_all(&parent)?;
+    }
+
+    let objects: Vec<&ProjectedObject> = layout.objects.iter().collect();
+    let _ = capture::parallel_try_map_with_workers(objects, workers, |object| {
+        let source = bundle.join(&object.bundle_path);
+        let destination = root.join(&object.surface_path);
+        if destination.symlink_metadata().is_ok() {
+            bail!(
+                "projected surface destination already exists: {}",
+                object.surface_path
+            );
+        }
+        if is_mutable_surface_object(&object.surface_path) {
+            let mut reader = aos_fs::open_regular_nofollow(&source, false)
+                .with_context(|| format!("opening {}", object.bundle_path))?;
+            let mut writer = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&destination)
+                .with_context(|| format!("creating {}", object.surface_path))?;
+            io::copy(&mut reader, &mut writer).with_context(|| {
+                format!("copying {} to {}", object.bundle_path, object.surface_path)
+            })?;
+            Ok(())
+        } else {
+            capture::link_or_copy(&source, &destination).with_context(|| {
+                format!("placing {} at {}", object.bundle_path, object.surface_path)
+            })
+        }
+    })?;
+    Ok(())
+}
+
+fn is_mutable_surface_object(surface_path: &str) -> bool {
+    surface_path.starts_with("tuf/")
+        || matches!(
+            surface_path,
+            "HEAD" | "info/refs" | "nix-cache-info" | ".aos-surface"
+        )
+        || surface_path.ends_with(".json")
+}
+
 /// Installs the exact verified additions and checks every other overlay file.
+#[cfg(test)]
 fn admit_overlay(
     overlay: &Path,
     root: &Path,
     files: &[CapturedFile],
     additions: &[CapturedFile],
 ) -> Result<()> {
+    admit_overlay_with_workers(
+        overlay,
+        root,
+        files,
+        additions,
+        capture::default_worker_count(),
+    )
+}
+
+/// Installs verified additions and compares overlapping overlay files in parallel.
+fn admit_overlay_with_workers(
+    overlay: &Path,
+    root: &Path,
+    files: &[CapturedFile],
+    additions: &[CapturedFile],
+    workers: usize,
+) -> Result<()> {
+    let files_by_path: BTreeMap<&str, &CapturedFile> = files
+        .iter()
+        .map(|file| (file.path.as_str(), file))
+        .collect();
+    let mut additions_by_path = BTreeSet::new();
     for addition in additions {
-        match files.iter().find(|file| file.path == addition.path) {
-            Some(file) if file == addition => {}
-            Some(_) => bail!(
-                "composed surface object {} changed after verification",
-                addition.path.as_str()
-            ),
-            None => bail!(
-                "composed surface lost its verified object {}",
-                addition.path.as_str()
-            ),
+        let relative = addition.path.as_str();
+        additions_by_path.insert(relative);
+        match files_by_path.get(relative) {
+            Some(file) if *file == addition => {}
+            Some(_) => bail!("composed surface object {relative} changed after verification"),
+            None => bail!("composed surface lost its verified object {relative}"),
         }
     }
+
+    let mut to_install = Vec::new();
+    let mut to_compare = Vec::new();
+    let mut install_parents = BTreeSet::new();
     for file in files {
         let relative = file.path.as_str();
-        let verified = additions.iter().any(|addition| addition.path == file.path);
-        if !verified && !root.join(relative).exists() {
-            bail!("composed surface contains an unverified object {relative}");
+        let destination = root.join(relative);
+        if destination.symlink_metadata().is_ok() {
+            to_compare.push(relative);
+        } else {
+            if !additions_by_path.contains(relative) {
+                bail!("composed surface contains an unverified object {relative}");
+            }
+            let parent = destination
+                .parent()
+                .context("projected surface path has no parent")?;
+            install_parents.insert(parent.to_path_buf());
+            to_install.push(relative);
         }
-        merge_overlay_file(overlay, root, relative)?;
     }
+
+    for parent in install_parents {
+        fs::create_dir_all(&parent)?;
+    }
+
+    let _ = capture::parallel_try_map_with_workers(to_install, workers, |relative| {
+        let source = overlay.join(relative);
+        let destination = root.join(relative);
+        if destination.symlink_metadata().is_ok() {
+            bail!("composed surface destination already exists: {relative}");
+        }
+        fs::rename(&source, &destination)
+            .with_context(|| format!("installing composed surface object {relative}"))
+    })?;
+
+    let _ = capture::parallel_try_map_with_workers(to_compare, workers, |relative| {
+        let source = overlay.join(relative);
+        let destination = root.join(relative);
+        if !files_have_identical_bytes(&source, &destination)? {
+            bail!("composed surface disagrees with the projected bundle at {relative}");
+        }
+        Ok(())
+    })?;
     Ok(())
 }
 
+#[cfg(test)]
 fn merge_overlay_file(overlay: &Path, root: &Path, relative: &str) -> Result<()> {
     let source = overlay.join(relative);
     let destination = root.join(relative);
@@ -370,15 +539,21 @@ fn files_have_identical_bytes(left: &Path, right: &Path) -> Result<bool> {
     let mut right_file = aos_fs::open_regular_nofollow(right, false)
         .with_context(|| format!("opening {}", right.display()))?;
 
-    let left_len = left_file
+    let left_meta = left_file
         .metadata()
-        .with_context(|| format!("inspecting {}", left.display()))?
-        .len();
-    let right_len = right_file
+        .with_context(|| format!("inspecting {}", left.display()))?;
+    let right_meta = right_file
         .metadata()
-        .with_context(|| format!("inspecting {}", right.display()))?
-        .len();
-    if left_len != right_len {
+        .with_context(|| format!("inspecting {}", right.display()))?;
+    // Two no-follow regular descriptors referencing the same read-only inode
+    // carry identical immutable bytes without streaming both copies.
+    if left_meta.dev() == right_meta.dev()
+        && left_meta.ino() == right_meta.ino()
+        && left_meta.mode() & 0o222 == 0
+    {
+        return Ok(true);
+    }
+    if left_meta.len() != right_meta.len() {
         return Ok(false);
     }
 
@@ -602,6 +777,151 @@ mod tests {
         fs::create_dir_all(&fresh)?;
         fs::write(fresh.join("HEAD"), b"head")?;
         assert!(admit_overlay(&overlay, &fresh, &captured, &[verified(b"snapshot")?]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn parallel_materialize_matches_single_worker_and_rejects_tampering() -> Result<()> {
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+        let temp = tempfile::tempdir()?;
+        let bundle = temp.path().join("bundle");
+        fs::create_dir_all(bundle.join("registry/objects/aa"))?;
+        fs::create_dir_all(bundle.join("packages"))?;
+        fs::create_dir_all(bundle.join("cache/narinfo"))?;
+        fs::write(bundle.join("release-plan.json"), b"{\"plan\":1}")?;
+        fs::write(bundle.join("release-manifest.json"), b"{\"manifest\":1}")?;
+        fs::write(bundle.join("registry/HEAD"), b"ref: refs/heads/stable\n")?;
+        fs::write(
+            bundle.join("cache/nix-cache-info"),
+            b"StoreDir: /nix/store\n",
+        )?;
+
+        let mut objects = vec![
+            ProjectedObject {
+                bundle_path: "registry/HEAD".to_owned(),
+                surface_path: "HEAD".to_owned(),
+            },
+            ProjectedObject {
+                bundle_path: "cache/nix-cache-info".to_owned(),
+                surface_path: "nix-cache-info".to_owned(),
+            },
+        ];
+
+        for idx in 0..32_u32 {
+            let nar_rel = format!("packages/pkg-{idx:02}.nar.zst");
+            let nar_path = bundle.join(&nar_rel);
+            fs::write(&nar_path, format!("nar-bytes-{idx:02}-").repeat(128))?;
+            if idx % 2 == 0 {
+                fs::set_permissions(&nar_path, fs::Permissions::from_mode(0o444))?;
+            }
+            objects.push(ProjectedObject {
+                bundle_path: nar_rel,
+                surface_path: format!("nar/pkg-{idx:02}.nar.zst"),
+            });
+
+            let obj_rel = format!("registry/objects/aa/obj-{idx:02}");
+            let obj_path = bundle.join(&obj_rel);
+            fs::write(&obj_path, format!("git-obj-{idx:02}"))?;
+            fs::set_permissions(&obj_path, fs::Permissions::from_mode(0o444))?;
+            objects.push(ProjectedObject {
+                bundle_path: obj_rel,
+                surface_path: format!("objects/aa/obj-{idx:02}"),
+            });
+        }
+        objects.sort_by(|left, right| left.surface_path.cmp(&right.surface_path));
+
+        let captured = capture::bundle(&bundle)?;
+        let layout = SurfaceLayout {
+            objects,
+            by_artifact: BTreeMap::new(),
+            manifest_path: "releases/edge/1.0.0/release-manifest.json".to_owned(),
+        };
+
+        // Compose an overlay carrying both overlapping files and verified additions.
+        let overlay_root = temp.path().join("overlay-src");
+        fs::create_dir_all(overlay_root.join("tuf"))?;
+        fs::create_dir_all(overlay_root.join("nar"))?;
+        fs::write(overlay_root.join("HEAD"), b"ref: refs/heads/stable\n")?;
+        fs::write(
+            overlay_root.join("tuf/1.snapshot.json"),
+            b"{\"snapshot\":1}",
+        )?;
+        fs::write(overlay_root.join("tuf/1.targets.json"), b"{\"targets\":1}")?;
+        for idx in 0..8_u32 {
+            let path = overlay_root.join(format!("nar/pkg-{idx:02}.nar.zst"));
+            fs::write(&path, format!("nar-bytes-{idx:02}-").repeat(128))?;
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o444))?;
+        }
+        let additions = vec![
+            CapturedFile {
+                path: BundlePath::parse("tuf/1.snapshot.json")?,
+                size_bytes: 14,
+                sha256: Sha256Digest::of_bytes(b"{\"snapshot\":1}"),
+            },
+            CapturedFile {
+                path: BundlePath::parse("tuf/1.targets.json")?,
+                size_bytes: 13,
+                sha256: Sha256Digest::of_bytes(b"{\"targets\":1}"),
+            },
+        ];
+        let overlay = Overlay {
+            root: &overlay_root,
+            additions: &additions,
+        };
+
+        let seq = materialize_with_workers(
+            &bundle,
+            &captured.files,
+            &layout,
+            &captured.manifest_bytes,
+            Some(&overlay),
+            1,
+        )?;
+        let par = materialize_with_workers(
+            &bundle,
+            &captured.files,
+            &layout,
+            &captured.manifest_bytes,
+            Some(&overlay),
+            8,
+        )?;
+
+        let seq_tree = capture::copy_surface_tree(seq.root(), &temp.path().join("check-seq"))?;
+        let par_tree = capture::copy_surface_tree(par.root(), &temp.path().join("check-par"))?;
+        assert_eq!(par_tree, seq_tree);
+
+        // Tampered overlapping overlay file must fail closed under parallel admission.
+        fs::set_permissions(
+            overlay_root.join("nar/pkg-00.nar.zst"),
+            fs::Permissions::from_mode(0o644),
+        )?;
+        fs::write(overlay_root.join("nar/pkg-00.nar.zst"), b"tampered-nar")?;
+        assert!(
+            materialize_with_workers(
+                &bundle,
+                &captured.files,
+                &layout,
+                &captured.manifest_bytes,
+                Some(&overlay),
+                8,
+            )
+            .is_err()
+        );
+
+        // Symlink inside bundle must fail closed under parallel materialization.
+        symlink(bundle.join("registry/HEAD"), bundle.join("registry/link"))?;
+        assert!(
+            materialize_with_workers(
+                &bundle,
+                &captured.files,
+                &layout,
+                &captured.manifest_bytes,
+                None,
+                8,
+            )
+            .is_err()
+        );
         Ok(())
     }
 }
