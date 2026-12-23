@@ -197,8 +197,12 @@ pub fn capture_unsigned_assembly(
 fn load_assembly_recipe(root: &Path) -> Result<AssemblyRecipeV1> {
     let recipe_path = root.join("assembly-recipe.json");
     let recipe_bytes = capture_control_file(&recipe_path, "image assembly recipe")?;
-    canonical::require_canonical(&recipe_bytes, "image assembly recipe")?;
-    let recipe: AssemblyRecipeV1 = canonical::from_slice(&recipe_bytes, "image assembly recipe")?;
+    parse_assembly_recipe(&recipe_bytes)
+}
+
+fn parse_assembly_recipe(recipe_bytes: &[u8]) -> Result<AssemblyRecipeV1> {
+    canonical::require_canonical(recipe_bytes, "image assembly recipe")?;
+    let recipe: AssemblyRecipeV1 = canonical::from_slice(recipe_bytes, "image assembly recipe")?;
     if recipe.schema_version != RECIPE_SCHEMA_V3 {
         bail!("unsupported image assembly recipe schema");
     }
@@ -216,6 +220,56 @@ fn load_assembly_recipe(root: &Path) -> Result<AssemblyRecipeV1> {
         bail!("image assembly recipe has an empty command line or signer role");
     }
     Ok(recipe)
+}
+
+/// Validates canonical JSON bytes against the `aos.image.assembly-recipe/v3` contract.
+///
+/// This executes the same strict deserializer (`#[serde(deny_unknown_fields)]`)
+/// and structural invariants enforced during [`capture_unsigned_assembly`],
+/// allowing pure Nix-to-Rust schema checks to fail closed without materializing
+/// full disk images.
+///
+/// # Errors
+///
+/// Returns an error if `recipe_bytes` is not canonical JSON, fails strict
+/// deserialization (such as type drift or unknown fields), selects an
+/// unsupported schema or non-image platform, or violates layout, SBAT, budget,
+/// command-line, signer-role, or tool store-path invariants.
+pub fn validate_assembly_recipe_bytes(recipe_bytes: &[u8]) -> Result<()> {
+    let recipe = parse_assembly_recipe(recipe_bytes)?;
+    if !recipe.platform.supports_images() {
+        bail!("image assembly recipe requires a Linux platform");
+    }
+    aos_release_format::artifact::require_identifier(&recipe.system_variant, "system variant")?;
+    aos_release_format::artifact::require_identifier(&recipe.kernel_release, "kernel release")?;
+    if recipe.release.is_empty() || recipe.recovery_abi == 0 || recipe.sbat_generation == 0 {
+        bail!("image assembly recipe has an invalid release version or monotonic generation");
+    }
+
+    recipe.layout.validate()?;
+    recipe.sbat.validate()?;
+
+    let required_budgets = [
+        recipe.budgets.root_mib,
+        recipe.budgets.initrd_mib,
+        recipe.budgets.uki_mib,
+        recipe.budgets.download_mib,
+    ];
+    if required_budgets.contains(&0)
+        || recipe.budgets.converted_download_mib == Some(0)
+        || recipe.budgets.recovery_bundle_mib == Some(0)
+    {
+        bail!("image assembly recipe budgets must be nonzero");
+    }
+
+    if recipe.tools.is_empty() {
+        bail!("image assembly recipe must declare at least one tool");
+    }
+    for (id, tool) in &recipe.tools {
+        crate::assembly::validate_tool_spec(id, &tool.executable, &tool.environment)?;
+    }
+
+    Ok(())
 }
 
 fn capture_assembly_files(

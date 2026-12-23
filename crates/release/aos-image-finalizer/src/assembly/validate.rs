@@ -116,29 +116,11 @@ impl UnsignedImageAssemblyV1 {
 
     fn validate_tools(&self) -> Result<()> {
         for tool in &self.tools {
-            require_identifier(&tool.id, "assembly tool id")?;
-            require_store_executable_path(&tool.executable).with_context(|| {
-                format!("assembly tool {} executable {}", tool.id, tool.executable)
-            })?;
+            validate_tool_spec(&tool.id, &tool.executable, &tool.environment)?;
             if !(tool.owner_nar_hash.starts_with("sha256:")
                 || tool.owner_nar_hash.starts_with("sha256-"))
             {
                 bail!("assembly tool lacks a pinned owner NAR hash");
-            }
-            for (name, value) in &tool.environment {
-                match name.as_str() {
-                    "LD_LIBRARY_PATH" => {
-                        if value.split(':').any(|path| {
-                            !path.starts_with("/nix/store/")
-                                || path.contains('\n')
-                                || path.contains('\0')
-                        }) {
-                            bail!("assembly tool LD_LIBRARY_PATH must contain only store paths");
-                        }
-                    }
-                    "MTOOLS_SKIP_CHECK" if value == "1" => {}
-                    _ => bail!("assembly tool requests an unsupported environment setting"),
-                }
             }
         }
         Ok(())
@@ -223,7 +205,7 @@ impl UnsignedImageAssemblyV1 {
 }
 
 impl SbatPolicyV1 {
-    fn validate(&self) -> Result<()> {
+    pub(crate) fn validate(&self) -> Result<()> {
         require_identifier(&self.component, "SBAT component")?;
         require_identifier(&self.package, "SBAT package")?;
         for value in [&self.vendor, &self.url] {
@@ -239,7 +221,7 @@ impl SbatPolicyV1 {
 }
 
 impl ImageLayoutV1 {
-    fn validate(&self) -> Result<()> {
+    pub(crate) fn validate(&self) -> Result<()> {
         if self.sector_size != 512
             || self.alignment_sectors == 0
             || self.esp_start_sector != self.alignment_sectors
@@ -317,6 +299,31 @@ fn require_guid(value: &str) -> Result<()> {
             .all(|byte| byte.is_ascii_hexdigit())
     {
         bail!("image layout contains a malformed GUID");
+    }
+    Ok(())
+}
+
+/// Validates an assembly tool identifier, executable store path, and environment bindings.
+pub(crate) fn validate_tool_spec(
+    id: &str,
+    executable: &str,
+    environment: &std::collections::BTreeMap<String, String>,
+) -> Result<()> {
+    require_identifier(id, "assembly tool id")?;
+    require_store_executable_path(executable)
+        .with_context(|| format!("assembly tool {id} executable {executable}"))?;
+    for (name, value) in environment {
+        match name.as_str() {
+            "LD_LIBRARY_PATH" => {
+                if value.split(':').any(|path| {
+                    !path.starts_with("/nix/store/") || path.contains('\n') || path.contains('\0')
+                }) {
+                    bail!("assembly tool LD_LIBRARY_PATH must contain only store paths");
+                }
+            }
+            "MTOOLS_SKIP_CHECK" if value == "1" => {}
+            _ => bail!("assembly tool requests an unsupported environment setting"),
+        }
     }
     Ok(())
 }

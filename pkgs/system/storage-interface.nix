@@ -17,4 +17,5 @@ mkDerivation {
     }
   ];
   meta.description = "Typed storage readiness and host policy contracts";
+  meta.license = "Apache-2.0";
 }

@@ -27,7 +27,7 @@ use super::{
 };
 use aos_hub_client::DirectUploadOptions;
 use aos_registry_authoring::registry::hub_publication::{
-    PublicationAccess, prepare_registry_publication_with_options,
+    PublicationAccess, direct_upload_options, prepare_registry_publication_with_options,
     upload_registry_publication_with_options,
 };
 use aos_release_coordinator::readback::{self, ReadBackPolicy, ReadBackReport};
@@ -66,6 +66,12 @@ impl HubSurface {
             hub: Some(self.planned.origin.clone()),
             token: self.token.clone(),
         }
+    }
+
+    /// Resolves caller direct-upload overrides while preserving renewable Hub
+    /// authentication so long uploads never downgrade to a static token.
+    fn effective_direct_upload_options(&self) -> DirectUploadOptions {
+        direct_upload_options(&self.access(), self.direct_upload.clone())
     }
 
     /// Connects with the explicit token, or with the renewable Hub profile
@@ -109,7 +115,7 @@ impl SurfaceClient for HubSurface {
             None,
             root,
             printer,
-            self.direct_upload.clone(),
+            self.effective_direct_upload_options(),
         )
         .await?;
         if publication.state != "ready" || publication.completed_at <= 0 {
@@ -385,7 +391,7 @@ impl SurfaceClient for HubSurface {
             None,
             root,
             printer,
-            self.direct_upload.clone(),
+            self.effective_direct_upload_options(),
         )
         .await?;
         if publication.state != "ready"
@@ -413,7 +419,7 @@ impl SurfaceClient for HubSurface {
             None,
             root,
             printer,
-            self.direct_upload.clone(),
+            self.effective_direct_upload_options(),
         )
         .await?;
         if !matches!(prepared.state.as_str(), "preparing" | "writing_pointers") {
@@ -650,5 +656,97 @@ mod tests {
         let digest = Sha256Digest::of_bytes(bytes.as_bytes()).to_string();
         assert!(exact_receipt(digest, bytes.clone()).is_ok());
         assert!(exact_receipt(Sha256Digest::of_bytes("other").to_string(), bytes).is_err());
+    }
+
+    #[tokio::test]
+    async fn hub_release_direct_upload_options_preserve_renewable_publication_authentication()
+    -> Result<()> {
+        let direct_args = crate::options::ReleaseDirectUploadArgs {
+            direct_provider_policy: Some(std::path::PathBuf::from("/tmp/release-policy.toml")),
+            direct_upload_journal: Some(std::path::PathBuf::from("/tmp/release-journal.sqlite")),
+            new_direct_upload_run: true,
+        };
+        let raw_options = direct_args.options();
+        assert!(
+            raw_options.authentication.is_none(),
+            "CLI direct-upload flags carry no auth provider until bound to a Hub surface"
+        );
+
+        let planned = PlannedSurface {
+            role: SurfaceRole::Staging,
+            kind: aos_release_format::plan::SurfaceKind::Hub,
+            origin: "https://aos.staging.andyl.org".to_owned(),
+            readback_origin: None,
+            identity: "staging-hub-v1".to_owned(),
+        };
+        let surface = HubSurface::new(planned, "andyl/main", None, raw_options)?;
+
+        let effective = surface.effective_direct_upload_options();
+        assert_eq!(
+            effective.provider_policy.as_deref(),
+            Some(std::path::Path::new("/tmp/release-policy.toml"))
+        );
+        assert_eq!(
+            effective.journal.as_deref(),
+            Some(std::path::Path::new("/tmp/release-journal.sqlite"))
+        );
+        assert!(effective.new_run);
+        let auth = effective
+            .authentication
+            .as_ref()
+            .context("Hub release publication must retain renewable PublicationAuthentication")?;
+        assert_eq!(format!("{auth:?}"), "PublicationAuthentication([redacted])");
+
+        // Verify the full HubSurface::publish_surface path with explicit
+        // direct-upload options drives Direct discovery through the Hub surface.
+        let responses = ["aa".repeat(32), "bb".repeat(32)]
+            .into_iter()
+            .map(|principal| {
+                aos_http::test_server::TestResponse::json(
+                    200,
+                    &aos_hub_client::hub_types::WhoAmIResponse {
+                        deployment_id: "staging-hub-v1".into(),
+                        principal_id: principal,
+                        transfer_mode: "direct_required".into(),
+                        ..Default::default()
+                    },
+                )
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let (server, captured) =
+            aos_http::test_server::TestHttpServer::serve_sequence(responses).await?;
+        let root = tempfile::tempdir()?;
+        std::fs::create_dir_all(root.path().join("info"))?;
+        let base_commit = "a".repeat(64);
+        std::fs::write(root.path().join("HEAD"), "ref: refs/heads/master\n")?;
+        std::fs::write(
+            root.path().join("info/refs"),
+            format!("{base_commit}\trefs/heads/master\n"),
+        )?;
+
+        let live_surface = HubSurface::new(
+            PlannedSurface {
+                role: SurfaceRole::Staging,
+                kind: aos_release_format::plan::SurfaceKind::Hub,
+                origin: server.base_url(),
+                readback_origin: None,
+                identity: "staging-hub-v1".to_owned(),
+            },
+            "andyl/main",
+            Some("fixture-token".to_owned()),
+            direct_args.options(),
+        )?;
+        let result = live_surface
+            .publish_surface(root.path(), &base_commit, &Printer::new(0, true, false))
+            .await;
+        assert!(result.is_err());
+
+        let requests = captured.await?;
+        assert_eq!(requests.len(), 2);
+        assert!(requests.iter().all(|request| {
+            request.method == "POST" && request.target == "/aos.hub.v1.IdentityService/WhoAmI"
+        }));
+
+        Ok(())
     }
 }

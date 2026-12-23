@@ -22,6 +22,7 @@ use aos_release_format::signing::TrustedEd25519Key;
 use aos_release_format::state::{ReleaseState, parse_journal};
 use aos_release_format::verify::CapturedFile;
 
+use super::contract_check::validate_release_contracts;
 use super::evidence::fitness;
 use super::plan::{first_release_request, fleet_contract, fleet_surfaces, prepare};
 use super::proxy::is_fixture_github_tags_request;
@@ -397,6 +398,174 @@ fn fitness_attestations_satisfy_the_production_destination() -> Result<()> {
         )
         .is_err()
     );
+    Ok(())
+}
+
+#[test]
+fn validate_release_contracts_rejects_schema_drift_and_accepts_valid_inputs() -> Result<()> {
+    let temporary = tempfile::tempdir()?;
+    let contract = fleet_contract()?;
+    let qualification_path = temporary.path().join("qualification.json");
+    fs::write(&qualification_path, canonical::to_vec(&contract)?)?;
+
+    let inventory = serde_json::json!({
+        "schema_version": "aos.release.package-inventory/v1",
+        "platforms": ["x86_64-linux", "aarch64-linux", "x86_64-darwin", "aarch64-darwin"],
+        "packages": [{
+            "name": "fleet-package",
+            "platforms": [
+                {"platform": "x86_64-linux", "decision": {"state": "eligible"}},
+                {"platform": "aarch64-linux", "decision": {"state": "eligible"}},
+                {"platform": "x86_64-darwin", "decision": {"state": "not-applicable", "rule": "linux-only", "reason": "Linux only"}},
+                {"platform": "aarch64-darwin", "decision": {"state": "not-applicable", "rule": "linux-only", "reason": "Linux only"}}
+            ]
+        }]
+    });
+    let inventory_path = temporary.path().join("inventory.json");
+    fs::write(&inventory_path, serde_json::to_vec(&inventory)?)?;
+
+    let mut derivation_paths = Vec::new();
+    for platform in Platform::ALL {
+        let packages = if platform.supports_images() {
+            serde_json::json!([{
+                "name": "fleet-package",
+                "publication": {
+                    "version": "1.0.0",
+                    "description": "Fleet package fixture",
+                    "homepage": null,
+                    "license_expression": "Apache-2.0",
+                    "maintainers": ["AOS release fleet"]
+                },
+                "source_store_paths": ["/nix/store/00000000000000000000000000000000-source"],
+                "derivation": "/nix/store/00000000000000000000000000000000-fleet-package.drv",
+                "outputs": [{
+                    "name": "out",
+                    "derivation": "/nix/store/00000000000000000000000000000000-fleet-package.drv",
+                    "output": "out",
+                    "store_path": "/nix/store/00000000000000000000000000000000-fleet-package"
+                }]
+            }])
+        } else {
+            serde_json::json!([])
+        };
+        let path = temporary
+            .path()
+            .join(format!("derivations-{platform}.json"));
+        fs::write(
+            &path,
+            serde_json::to_vec(&serde_json::json!({
+                "schema_version": "aos.release.derivation-inventory/v1",
+                "platform": platform.as_str(),
+                "packages": packages
+            }))?,
+        )?;
+        derivation_paths.push(path);
+    }
+
+    let trust_key = "andyl-experimental:Ed25519:AAAAC3NzaC1lZDI1NTE5AAAAIPYTer3cRwGWxUbdiEA2FRYkWlY9YmSHkCRyZEKtCXp4";
+    let profile_path = temporary.path().join("profile.json");
+    let valid_profile = serde_json::json!({
+        "enabled": true,
+        "tier": "testing",
+        "registry": "andyl/experimental",
+        "rootEpoch": 1,
+        "clientName": "andyl-experimental",
+        "registryOrigin": "https://cdn.aos.andyl.org",
+        "hubUrl": "https://aos.andyl.org",
+        "url": "https://cdn.aos.andyl.org/andyl/experimental/",
+        "channel": "edge",
+        "trustKeys": [trust_key],
+        "rootOwnerSigners": [],
+        "warning": "Experimental image; not for production workloads.",
+        "coordinator": {"enable": false}
+    });
+    fs::write(&profile_path, serde_json::to_vec(&valid_profile)?)?;
+
+    let recipe_path = temporary.path().join("assembly-recipe.json");
+    let valid_recipe = serde_json::json!({
+        "schema_version": "aos.image.assembly-recipe/v3",
+        "release": "2026.9.0",
+        "platform": "x86_64-linux",
+        "system_variant": "aos-experimental",
+        "kernel_release": "6.18.33",
+        "recovery_abi": 1,
+        "sbat_generation": 1,
+        "sbat": {"component": "aos", "vendor": "Andyl Inc.", "package": "aos", "url": "https://aos.dev"},
+        "command_lines": {"slot_a": "root=a", "slot_b": "root=b", "recovery": "recovery=1"},
+        "signer_roles": {"secure_boot": "secure-boot", "module": "module", "pcr": "pcr"},
+        "layout": {
+            "sector_size": 512,
+            "alignment_sectors": 2048,
+            "esp_start_sector": 2048,
+            "esp_size_mib": 384,
+            "root_partition_mib": 1024,
+            "verity_partition_mib": 16,
+            "root_filesystem_type": "erofs",
+            "root_filesystem_uuid": "bdfb6fc9-0000-4000-8000-000000000001",
+            "root_filesystem_label": "aos-root",
+            "erofs_compression_level": 19,
+            "esp_extra_free_mib": 0,
+            "verity_uuid": "00000000-0000-4000-8000-000000000007",
+            "verity_salt": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "disk_guid": "00000000-0000-4000-8000-000000000001",
+            "partition_type_guids": {
+                "esp": "C12A7328-F81F-11D2-BA4B-00A0C93EC93B",
+                "root": "4F68BCE3-E8CD-4DB1-96E7-FBCAF984B709",
+                "verity": "2C7357ED-EBD2-46D9-AEC1-23D437EC2BF5"
+            },
+            "partition_guids": {
+                "esp": "00000000-0000-0000-0000-000000000002",
+                "root_a": "00000000-0000-0000-0000-000000000003",
+                "root_a_hash": "00000000-0000-0000-0000-000000000004",
+                "root_b": "00000000-0000-0000-0000-000000000005",
+                "root_b_hash": "00000000-0000-0000-0000-000000000006"
+            },
+            "fat_volume_id": "ABCDEF01",
+            "efi_filenames": {
+                "fallback": "BOOTX64.EFI",
+                "systemd_boot": "systemd-bootx64.efi",
+                "normal_uki": "aos-generation-0000000001+3.efi"
+            }
+        },
+        "budgets": {"root_mib": 512, "initrd_mib": 128, "uki_mib": 160, "download_mib": 640},
+        "tools": {"ukify": {"executable": "/nix/store/00000000000000000000000000000000-systemd/bin/ukify", "environment": {}}}
+    });
+    fs::write(&recipe_path, canonical::to_vec(&valid_recipe)?)?;
+
+    let mut args = vec![
+        "--qualification".to_owned(),
+        qualification_path.display().to_string(),
+        "--package-inventory".to_owned(),
+        inventory_path.display().to_string(),
+    ];
+    for path in &derivation_paths {
+        args.push("--derivation-inventory".to_owned());
+        args.push(path.display().to_string());
+    }
+    args.extend([
+        "--artifact-profile".to_owned(),
+        profile_path.display().to_string(),
+        "andyl/experimental".to_owned(),
+        "https://aos.andyl.org".to_owned(),
+        "--assembly-recipe".to_owned(),
+        recipe_path.display().to_string(),
+    ]);
+
+    validate_release_contracts(&args)?;
+
+    // Drift: string sbat_generation must fail closed.
+    let mut string_sbat = valid_recipe.clone();
+    string_sbat["sbat_generation"] = serde_json::json!("1");
+    fs::write(&recipe_path, canonical::to_vec(&string_sbat)?)?;
+    assert!(validate_release_contracts(&args).is_err());
+    fs::write(&recipe_path, canonical::to_vec(&valid_recipe)?)?;
+
+    // Drift: unknown field in ArtifactProfile must fail closed.
+    let mut unknown_profile = valid_profile.clone();
+    unknown_profile["unexpectedTopLevelField"] = serde_json::json!(true);
+    fs::write(&profile_path, serde_json::to_vec(&unknown_profile)?)?;
+    assert!(validate_release_contracts(&args).is_err());
+
     Ok(())
 }
 

@@ -228,6 +228,18 @@ def configure_registry(url, token, suffix, trust):
     reviewed(url, f"{suffix}-enable-route", "route enable", f"fleet-{suffix}-route --if-version {shlex.quote(route['resource_version'])}", token)
     for audience in ("git", "nix_cache", "web"):
         reviewed(url, f"{suffix}-canonical-{audience}", "route canonical", f"registry:andyl/main fleet-{suffix}-route --audience {audience}", token)
+    if suffix == "staging":
+        reviewed(
+            url,
+            f"{suffix}-oci-route",
+            "route add",
+            f"registry:andyl/main --stable-id fleet-{suffix}-oci-route --endpoint {endpoint_id}@{generation} --base-path {shlex.quote('')} --mode hub-proxy --placement primary --serves oci --access public",
+            token,
+        )
+        routes = json.loads(publisher.succeed(hub_command(url, "route list registry:andyl/main", token)))["data"]["routes"]
+        oci_route = next(item for item in routes if item["stable_id"] == f"fleet-{suffix}-oci-route")
+        reviewed(url, f"{suffix}-enable-oci-route", "route enable", f"fleet-{suffix}-oci-route --if-version {shlex.quote(oci_route['resource_version'])}", token)
+        reviewed(url, f"{suffix}-canonical-oci", "route canonical", f"registry:andyl/main fleet-{suffix}-oci-route --audience oci", token)
 
 
 staging_token = initialize_hub(staging, STAGING, "staging")
@@ -367,7 +379,7 @@ publisher.succeed(textwrap.dedent(f"""
 def new(flags, expect_success=True):
     command = (
         f"{OPERATOR} maintain release new --config {CONFIG} --work {WORK} "
-        "--registry andyl/main --version 2026.9.0-rc.1 --release-id aos-2026.9.0-rc.1 "
+        "--registry andyl/main --version 2026.9.0-rc.1 --release-id release-2026.9.0-rc.1 "
         f"--images /var/tmp/release-config/images.json --request-only {flags}"
     )
     status, output, _stderr = publisher.execute(command + " 2>&1", timeout=300)
@@ -589,11 +601,11 @@ channels = json.loads(publisher.succeed(
     f"{CURL} -fsS {PRODUCTION}/andyl/main/-/api/channels"
 ))
 candidate = next(item for item in channels if item["name"] == "candidate")
-assert candidate["frontier"] == "aos-2026.9.0-rc.1", candidate
+assert candidate["frontier"] == "release-2026.9.0-rc.1", candidate
 channel_page = publisher.succeed(
     f"{CURL} -fsS '{PRODUCTION}/andyl/main/-/channels/candidate?bucket=00'"
 )
-assert "aos-2026.9.0-rc.1" in channel_page, channel_page
+assert "release-2026.9.0-rc.1" in channel_page, channel_page
 
 # Exercise the new release operational porcelain and bundle-bound
 # journal verification against the live workdir and published artifacts.
@@ -620,4 +632,68 @@ publisher.succeed(textwrap.dedent("""
 publisher.fail(
     f"{AOS} maintain release step verify {BUNDLE} {TRUSTED} "
     "--journal /var/tmp/foreign-journal.jsonl"
+)
+
+# Verify OCI layout inspection and live Hub publication on read-only hardlinked
+# files (mirroring immutable release-bundle hardlinks) while keeping writable
+# hardlinked layouts rejected fail-closed.
+print("==> verifying OCI layout publication on read-only hardlinked files")
+publisher.succeed(textwrap.dedent("""
+    set -eu
+    src=/var/tmp/oci-hardlink-source
+    ro=/var/tmp/oci-hardlink-ro
+    rw=/var/tmp/oci-hardlink-rw
+    rm -rf "$src" "$ro" "$rw"
+    mkdir -p "$src/blobs/sha256" "$ro/blobs/sha256" "$rw/blobs/sha256"
+
+    # Empty 1024-byte POSIX tar archive (two zero blocks) as a minimal layer blob.
+    dd if=/dev/zero bs=1024 count=1 status=none > "$src/layer.tar"
+    layer_digest=$(sha256sum "$src/layer.tar" | awk '{print $1}')
+    layer_size=$(stat -c %s "$src/layer.tar")
+    mv "$src/layer.tar" "$src/blobs/sha256/$layer_digest"
+
+    config_json=$(printf '{"architecture":"amd64","os":"linux","rootfs":{"type":"layers","diff_ids":["sha256:%s"]}}' "$layer_digest")
+    printf '%s' "$config_json" > "$src/config.json"
+    config_digest=$(sha256sum "$src/config.json" | awk '{print $1}')
+    config_size=$(stat -c %s "$src/config.json")
+    mv "$src/config.json" "$src/blobs/sha256/$config_digest"
+
+    manifest_json=$(printf '{"schemaVersion":2,"mediaType":"application/vnd.oci.image.manifest.v1+json","config":{"mediaType":"application/vnd.oci.image.config.v1+json","digest":"sha256:%s","size":%s},"layers":[{"mediaType":"application/vnd.oci.image.layer.v1.tar","digest":"sha256:%s","size":%s}]}' \
+      "$config_digest" "$config_size" "$layer_digest" "$layer_size")
+    printf '%s' "$manifest_json" > "$src/manifest.json"
+    manifest_digest=$(sha256sum "$src/manifest.json" | awk '{print $1}')
+    manifest_size=$(stat -c %s "$src/manifest.json")
+    mv "$src/manifest.json" "$src/blobs/sha256/$manifest_digest"
+
+    printf '{"imageLayoutVersion":"1.0.0"}' > "$src/oci-layout"
+    printf '{"schemaVersion":2,"mediaType":"application/vnd.oci.image.index.v1+json","manifests":[{"mediaType":"application/vnd.oci.image.manifest.v1+json","digest":"sha256:%s","size":%s,"platform":{"architecture":"amd64","os":"linux"}}]}' \
+      "$manifest_digest" "$manifest_size" > "$src/index.json"
+
+    for rel in oci-layout index.json "blobs/sha256/$layer_digest" "blobs/sha256/$config_digest" "blobs/sha256/$manifest_digest"; do
+      chmod 0444 "$src/$rel"
+      ln "$src/$rel" "$ro/$rel"
+      test "$(stat -c %h "$ro/$rel")" -ge 2
+      test "$(stat -c %a "$ro/$rel")" = "444"
+    done
+
+    cp -a "$src"/. "$rw"/
+    chmod 0644 "$rw/index.json"
+    ln "$rw/index.json" /var/tmp/oci-hardlink-rw-alias
+"""), timeout=120)
+publisher.succeed(
+    f"{AOS} --json --progress off --color never container inspect /var/tmp/oci-hardlink-ro"
+)
+publisher.succeed(
+    f"AOS_CONFIG_HOME={HUB_CONFIG_HOME} {AOS} --json --progress off --color never "
+    f"container push /var/tmp/oci-hardlink-ro aos.staging.andyl.org/andyl/main/release-fleet:v1 "
+    f"--registry-origin {STAGING}",
+    timeout=300,
+)
+publisher.succeed(
+    f"{AOS} --json --progress off --color never container inspect "
+    f"aos.staging.andyl.org/andyl/main/release-fleet:v1 --registry-origin {STAGING}",
+    timeout=120,
+)
+publisher.fail(
+    f"{AOS} --json --progress off --color never container inspect /var/tmp/oci-hardlink-rw"
 )

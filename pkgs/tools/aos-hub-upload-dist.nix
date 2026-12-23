@@ -64,6 +64,9 @@ in
     src = null;
     sharedBuildCache = false;
     buildDeps = [buildBinaryen buildWasmBindgen buildNukeReferences];
+    passthru.evidenceSources =
+      wasmPackage.passthru.evidenceSources
+      ++ [./aos-hub-upload-dist.nix];
 
     phases = [
       {
