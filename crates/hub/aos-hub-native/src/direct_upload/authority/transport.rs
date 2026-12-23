@@ -17,7 +17,7 @@ impl NativeDirectUploadAuthority {
         context: &DirectRequestContext,
         now: i64,
     ) -> Result<Vec<DirectProtectedProfile>> {
-        context.validate(&self.deployment, &self.origin, self.latest_now()?)?;
+        context.validate(&self.deployment, &self.executor_origin, self.latest_now()?)?;
         let snapshot = self
             .discovery
             .get_or_try_init(|| async {
@@ -32,18 +32,13 @@ impl NativeDirectUploadAuthority {
             snapshot.context == *context,
             "direct discovery cannot cross invocation context"
         );
-        context.validate(&self.deployment, &self.origin, self.latest_now()?)?;
-        let accepted =
-            self.acceptances
-                .profiles(&self.deployment, &self.origin, self.latest_now()?)?;
-        ensure!(
-            snapshot.profiles.len() == accepted.len()
-                && snapshot
-                    .profiles
-                    .iter()
-                    .all(|profile| accepted.contains(profile)),
-            "direct reviewed acceptance changed or expired during invocation"
-        );
+        context.validate(&self.deployment, &self.executor_origin, self.latest_now()?)?;
+        self.trust.verify_discovered(
+            &snapshot.profiles,
+            &self.deployment,
+            &self.executor_origin,
+            self.latest_now()?,
+        )?;
         Ok(snapshot.profiles.clone())
     }
 
@@ -52,26 +47,19 @@ impl NativeDirectUploadAuthority {
         context: &DirectRequestContext,
         now: i64,
     ) -> Result<Vec<DirectProtectedProfile>> {
-        let accepted =
-            self.acceptances
-                .profiles(&self.deployment, &self.origin, self.latest_now()?)?;
-        let selectors = accepted
-            .iter()
-            .filter_map(|item| match item {
-                DirectProtectedProfile::External { profile, .. } => Some(profile.selector.clone()),
-                _ => None,
-            })
-            .collect();
+        let (managed, selectors) = self.trust.discovery_shape(
+            &self.deployment,
+            &self.executor_origin,
+            self.latest_now()?,
+        )?;
         let request = DirectStorageCapabilitiesRequest {
             version: 2,
             deployment_id: self.deployment.clone(),
-            executor_public_origin: self.origin.clone(),
+            executor_public_origin: self.worker_origin.clone(),
             request_nonce: nonce()?,
             issued_at: WireInteger::new(u64::try_from(now)?),
             expires_at: context.expires_at,
-            managed: accepted
-                .iter()
-                .any(|item| matches!(item, DirectProtectedProfile::Managed { .. })),
+            managed,
             external_selectors: selectors,
         };
         let signed = sign_direct_storage_capabilities_request(&self.storage_key, &request)?;
@@ -107,10 +95,12 @@ impl NativeDirectUploadAuthority {
         ) {
             actual.push(DirectProtectedProfile::managed(profile, policy, runtime)?);
         }
-        ensure!(
-            actual.len() == accepted.len() && actual.iter().all(|item| accepted.contains(item)),
-            "direct actual protected profiles differ from independently reviewed acceptance"
-        );
+        self.trust.verify_discovered(
+            &actual,
+            &self.deployment,
+            &self.executor_origin,
+            self.latest_now()?,
+        )?;
         Ok(actual)
     }
 
@@ -242,7 +232,7 @@ impl NativeDirectUploadAuthority {
         let _permit = self.lookup_slots.acquire().await?;
         post_exchange(
             &self.http,
-            &self.origin,
+            &self.worker_origin,
             path,
             header,
             signed,

@@ -91,6 +91,10 @@
       handle = "tls-private-key";
       environment = "HUB_TLS_PRIVATE_KEY_FILE";
     };
+    directUploadProfile = {
+      handle = "direct-upload-profile";
+      environment = "HUB_DIRECT_UPLOAD_PROFILE_FILE";
+    };
     directUploadAcceptance = {
       handle = "direct-upload-acceptance";
       environment = "HUB_DIRECT_UPLOAD_ACCEPTANCE_FILE";
@@ -119,12 +123,25 @@
     builtins.any (value: value != null) (builtins.tail releaseEvidenceValues);
   releaseEvidenceComplete = builtins.all (value: value != null) releaseEvidenceValues;
   directUploadCredentialValues = [
+    cfg.credentials.directUploadProfile
     cfg.credentials.directUploadAcceptance
     cfg.credentials.directUploadReviewKeys
     cfg.credentials.directUploadGuardKey
   ];
   directUploadConfigured = builtins.any (value: value != null) directUploadCredentialValues;
-  directUploadComplete = builtins.all (value: value != null) directUploadCredentialValues;
+  directUploadDeclarativeComplete =
+    cfg.credentials.directUploadProfile
+    != null
+    && cfg.credentials.directUploadGuardKey != null
+    && cfg.credentials.directUploadAcceptance == null
+    && cfg.credentials.directUploadReviewKeys == null;
+  directUploadAcceptanceComplete =
+    cfg.credentials.directUploadAcceptance
+    != null
+    && cfg.credentials.directUploadReviewKeys != null
+    && cfg.credentials.directUploadGuardKey != null
+    && cfg.credentials.directUploadProfile == null;
+  directUploadComplete = directUploadDeclarativeComplete || directUploadAcceptanceComplete;
   boolToEnv = value:
     if value
     then "true"
@@ -466,7 +483,7 @@ in {
         }
         {
           assertion = !serviceEnabled || !directUploadConfigured || (cfg.hybrid.enable && directUploadComplete);
-          message = "directUploadAcceptance, directUploadReviewKeys, and directUploadGuardKey credentials must be configured together and require hybrid mode";
+          message = "direct upload credentials require hybrid mode with either (directUploadProfile, directUploadGuardKey) or (directUploadAcceptance, directUploadReviewKeys, directUploadGuardKey)";
         }
         {
           assertion = !serviceEnabled || cfg.releaseReceiptKeyId == null || cfg.channelReceiptKeyId == null || cfg.releaseReceiptKeyId != cfg.channelReceiptKeyId;

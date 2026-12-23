@@ -319,7 +319,7 @@ pub struct DeployConfig {
 }
 
 /// Secret-free managed R2 configuration for the hybrid direct-upload broker.
-#[derive(Clone, Debug, serde::Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HybridDirectUploadDeployConfig {
     /// Expected deployment identity matching `HUB_DEPLOYMENT_ID`.
@@ -343,33 +343,79 @@ pub struct HybridDirectUploadDeployConfig {
     /// Bounded UTC clock uncertainty in seconds (`1..30`).
     #[serde(default = "default_clock_uncertainty_seconds")]
     pub clock_uncertainty_seconds: u64,
+    /// Optional upper bound on accepted direct-upload object size in bytes
+    /// (`1..=MAX_DIRECT_OBJECT_BYTES`). When omitted, Native defers to the
+    /// Worker's configured `HUB_DIRECT_UPLOAD_MAX_OBJECT_BYTES` (default 5 GiB).
+    #[serde(default)]
+    pub maximum_object_bytes: Option<u64>,
 }
 
 const fn default_clock_uncertainty_seconds() -> u64 {
     2
 }
 
+const MAX_DIRECT_UPLOAD_PROFILE_BYTES: usize = 64 * 1024;
+
 impl HybridDirectUploadDeployConfig {
-    /// Loads managed R2 direct-upload coordinates from a JSON file.
+    /// Loads managed R2 direct-upload coordinates from a bounded JSON file.
     ///
     /// # Errors
     ///
-    /// Returns an error if the file cannot be read or contains invalid JSON.
+    /// Returns an error if the file cannot be read, is not an ordinary file,
+    /// exceeds the 64 KiB bound, or contains invalid JSON.
     pub fn from_file(path: &Path) -> Result<Self> {
-        let raw = std::fs::read_to_string(path)
+        use std::io::Read as _;
+
+        let file = std::fs::File::open(path)
             .with_context(|| format!("reading direct upload profile at {}", path.display()))?;
-        serde_json::from_str(&raw)
+        anyhow::ensure!(
+            file.metadata()
+                .with_context(|| format!("inspecting direct upload profile at {}", path.display()))?
+                .is_file(),
+            "direct upload profile at {} must be an ordinary file",
+            path.display()
+        );
+        let mut raw = Vec::new();
+        file.take(MAX_DIRECT_UPLOAD_PROFILE_BYTES as u64 + 1)
+            .read_to_end(&mut raw)
+            .with_context(|| format!("reading direct upload profile at {}", path.display()))?;
+        anyhow::ensure!(
+            raw.len() <= MAX_DIRECT_UPLOAD_PROFILE_BYTES,
+            "direct upload profile at {} exceeds 64 KiB bound",
+            path.display()
+        );
+        serde_json::from_slice(&raw)
             .with_context(|| format!("parsing direct upload profile at {}", path.display()))
     }
 
-    fn validate(&self, deployment_id: &str, bucket: &str) -> Result<()> {
+    /// Validates all secret-free coordinates against the paired deployment ID.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if any coordinate, algorithm, clock uncertainty, or
+    /// optional object-size bound is malformed or disagrees with `deployment_id`.
+    pub fn validate_profile(&self, deployment_id: &str) -> Result<()> {
+        use aos_hub_db::direct_upload::{MAX_DIRECT_OBJECT_BYTES, valid_direct_identity};
+
         anyhow::ensure!(
-            self.deployment_id == deployment_id,
+            valid_direct_identity(&self.deployment_id) && self.deployment_id == deployment_id,
             "direct upload profile deployment_id must match hybrid deployment_id"
         );
+        for (label, value) in [
+            ("bucket_namespace", &self.bucket_namespace),
+            ("bucket_name", &self.bucket_name),
+            ("credential_id", &self.credential_id),
+            ("secret_version_ref", &self.secret_version_ref),
+            ("private_policy_id", &self.private_policy_id),
+        ] {
+            anyhow::ensure!(
+                valid_direct_identity(value),
+                "direct upload profile {label} is invalid"
+            );
+        }
         anyhow::ensure!(
-            self.bucket_name == bucket,
-            "direct upload profile bucket_name must match hybrid bucket"
+            (1..=i64::MAX as u64).contains(&self.credential_generation),
+            "direct upload profile credential_generation must be positive"
         );
         anyhow::ensure!(
             self.account_id.len() == 32
@@ -379,23 +425,82 @@ impl HybridDirectUploadDeployConfig {
                     .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()),
             "direct upload profile account_id must be 32 lowercase hex chars"
         );
-        anyhow::ensure!(
-            matches!(self.checksum_algorithm.as_str(), "sha256" | "md5"),
-            "direct upload checksum_algorithm must be sha256 or md5"
-        );
+        let _ = self.checksum_algorithm_kind()?;
         anyhow::ensure!(
             (1..30).contains(&self.clock_uncertainty_seconds),
             "direct upload clock_uncertainty_seconds must be in 1..30"
+        );
+        if let Some(maximum_object_bytes) = self.maximum_object_bytes {
+            anyhow::ensure!(
+                (1..=MAX_DIRECT_OBJECT_BYTES).contains(&maximum_object_bytes),
+                "direct upload maximum_object_bytes must be within 1..={MAX_DIRECT_OBJECT_BYTES}"
+            );
+        }
+        Ok(())
+    }
+
+    /// Parses the configured UploadPart checksum algorithm.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `checksum_algorithm` is neither `"sha256"` nor `"md5"`.
+    pub fn checksum_algorithm_kind(
+        &self,
+    ) -> Result<aos_hub_db::direct_upload::DirectChecksumAlgorithm> {
+        match self.checksum_algorithm.as_str() {
+            "sha256" => Ok(aos_hub_db::direct_upload::DirectChecksumAlgorithm::Sha256),
+            "md5" => Ok(aos_hub_db::direct_upload::DirectChecksumAlgorithm::Md5),
+            _ => bail!("direct upload checksum_algorithm must be sha256 or md5"),
+        }
+    }
+
+    /// Derives the canonical private-stage policy commitment for this profile.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `private_policy_id` or `bucket_namespace` is invalid.
+    pub fn private_stage_policy(
+        &self,
+    ) -> Result<aos_hub_db::direct_upload::DirectPrivateStagePolicyRef> {
+        let policy_digest = aos_hub_db::direct_upload::direct_private_stage_policy_commitment(
+            &self.private_policy_id,
+            &self.bucket_namespace,
+        )?;
+        Ok(aos_hub_db::direct_upload::DirectPrivateStagePolicyRef {
+            policy_id: self.private_policy_id.clone(),
+            policy_digest,
+            namespace: self.bucket_namespace.clone(),
+        })
+    }
+
+    /// Derives the bounded-UTC clock policy commitment for this profile.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `clock_uncertainty_seconds` is out of range (`1..30`).
+    pub fn clock_policy_commitment(&self) -> Result<String> {
+        let clock_policy = aos_hub_db::direct_upload::DirectClockPolicy {
+            version: 1,
+            mode: aos_hub_db::direct_upload::DirectClockPolicyMode::BoundedUtc,
+            uncertainty_seconds: aos_hub_db::direct_upload::WireInteger::new(
+                self.clock_uncertainty_seconds,
+            ),
+        };
+        clock_policy.commitment()
+    }
+
+    fn validate(&self, deployment_id: &str, bucket: &str) -> Result<()> {
+        self.validate_profile(deployment_id)?;
+        anyhow::ensure!(
+            self.bucket_name == bucket,
+            "direct upload profile bucket_name must match hybrid bucket"
         );
         Ok(())
     }
 
     fn render_variables(&self) -> Result<String> {
-        let policy_digest = aos_hub_db::direct_upload::direct_private_stage_policy_commitment(
-            &self.private_policy_id,
-            &self.bucket_namespace,
-        )?;
-        Ok(format!(
+        let policy = self.private_stage_policy()?;
+        let mut rendered = format!(
             "HUB_DIRECT_UPLOAD_MANAGED_R2 = \"true\"\n\
              HUB_DIRECT_UPLOAD_R2_BUCKET_NAMESPACE = {}\n\
              HUB_DIRECT_UPLOAD_R2_ACCOUNT_ID = {}\n\
@@ -414,10 +519,17 @@ impl HybridDirectUploadDeployConfig {
             toml_string(&self.credential_generation.to_string()),
             toml_string(&self.secret_version_ref),
             toml_string(&self.checksum_algorithm),
-            toml_string(&self.private_policy_id),
-            toml_string(&policy_digest),
+            toml_string(&policy.policy_id),
+            toml_string(&policy.policy_digest),
             toml_string(&self.clock_uncertainty_seconds.to_string()),
-        ))
+        );
+        if let Some(maximum_object_bytes) = self.maximum_object_bytes {
+            rendered.push_str(&format!(
+                "HUB_DIRECT_UPLOAD_MAX_OBJECT_BYTES = {}\n",
+                toml_string(&maximum_object_bytes.to_string()),
+            ));
+        }
+        Ok(rendered)
     }
 }
 
@@ -780,7 +892,7 @@ pub fn render_hybrid_wrangler_toml_with_extras(
              HUB_DIRECT_VERIFY_BULK_NAME = {}\n\
              HUB_DIRECT_VERIFY_METADATA_NAME = {}\n\
              HUB_DIRECT_VERIFY_MAX_PARALLEL_OBJECTS = {}\n",
-            toml_string(&cfg.external_url),
+            toml_string(&public.origin().ascii_serialization()),
             toml_string(&queues.bulk),
             toml_string(&queues.metadata),
             toml_string(&queues.maximum_parallel_objects.to_string()),
@@ -3036,6 +3148,7 @@ mod tests {
                 checksum_algorithm: "sha256".into(),
                 private_policy_id: "private-stage-v1".into(),
                 clock_uncertainty_seconds: 2,
+                maximum_object_bytes: None,
             }),
             direct_upload_queues: Some(HybridDirectUploadQueueConfig {
                 bulk: "aos-hub-verify-bulk".into(),
@@ -3102,6 +3215,16 @@ mod tests {
                 .unwrap();
         assert!(parsed_off.get("observability").is_none());
         assert!(parsed_off.get("logpush").is_none());
+
+        let mut with_max = cfg;
+        with_max.direct_upload.as_mut().unwrap().maximum_object_bytes =
+            Some(2 * 1024 * 1024 * 1024);
+        let parsed_max: toml::Value =
+            toml::from_str(&render_hybrid_wrangler_toml(&with_max).unwrap()).unwrap();
+        assert_eq!(
+            parsed_max["vars"]["HUB_DIRECT_UPLOAD_MAX_OBJECT_BYTES"].as_str(),
+            Some("2147483648")
+        );
     }
 
     #[test]
