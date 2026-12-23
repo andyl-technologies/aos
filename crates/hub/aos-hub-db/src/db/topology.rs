@@ -4439,6 +4439,10 @@ impl Database {
                 ],
             )
             .unchecked(),
+            // The head references the route's access policy digest, so it cannot
+            // stay in place while the route adopts another policy. Nothing else
+            // references it here: the observations were deleted above.
+            Statement::new("DELETE FROM route_heads WHERE route_id = ?1", vals![id]).expecting(1),
             Statement::new(
                 "UPDATE routes SET endpoint_id = ?4, endpoint_generation = ?5,
                  endpoint_ingress_kind = ?6, consumer_scope_key = ?7,
@@ -4518,15 +4522,13 @@ impl Database {
             )
             .expecting(1),
             Statement::new(
-                "UPDATE route_heads SET configuration_generation = ?2,
-                     configuration_digest = ?3, access_policy_digest = ?4
-                     WHERE route_id = ?1 AND EXISTS (
-                       SELECT 1 FROM route_configurations
-                       WHERE route_id = ?1 AND configuration_generation = ?2
-                         AND configuration_digest = ?3)",
-                vals![id, next, digest, spec.access_policy_digest],
+                "INSERT INTO route_heads (route_id, registry_id, cache_id,
+                     configuration_generation, configuration_digest, access_policy_digest)
+                     SELECT id, registry_id, cache_id, ?2, ?3, access_policy_digest
+                     FROM routes WHERE id = ?1",
+                vals![id, next, digest],
             )
-            .unchecked(),
+            .expecting(1),
             Statement::new(
                 "INSERT INTO route_observations (route_id, registry_id,
                  cache_id, configuration_generation, configuration_digest, state, observed_at)

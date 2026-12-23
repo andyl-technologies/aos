@@ -6,18 +6,18 @@ use axum::body::Bytes;
 
 use crate::service::RpcService;
 
-use super::super::transport::{rpc_dispatch, rpc_known, RpcFuture};
+use super::super::transport::{RpcFuture, rpc_dispatch, rpc_known};
 
+use axum::Router;
 use axum::extract::{Path, Query, Request, State};
 use axum::http::{HeaderMap, Method};
 use axum::routing::get;
-use axum::Router;
 
 use super::super::routing::{
-    domain_probe_handler, internal_delivery_handler, serve_control_image, DomainProbeQuery,
-    DOMAIN_PROBE_PATH,
+    DOMAIN_PROBE_PATH, DomainProbeQuery, domain_probe_handler, internal_delivery_handler,
+    serve_control_image,
 };
-use super::super::transport::{from_state, send_bridge, SharedState};
+use super::super::transport::{SharedState, from_state, send_bridge};
 
 macro_rules! routes {
     ($macro:ident $(, $arg:expr)*) => {

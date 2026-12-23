@@ -497,7 +497,14 @@ async fn worker(
     );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
-    let files = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../tests/fixtures");
+    let files = {
+        let runfiles = std::path::PathBuf::from("tests/fixtures");
+        if runfiles.join("hub-hybrid-fleet-server.crt").exists() {
+            runfiles
+        } else {
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../tests/fixtures")
+        }
+    };
     let tls = crate::native_tls::NativeTlsListener::new(
         listener,
         &files.join("hub-hybrid-fleet-server.crt"),
@@ -515,6 +522,8 @@ async fn worker(
     )
     .unwrap();
     client.http = reqwest::Client::builder()
+        .no_proxy()
+        .resolve("localhost", address)
         .redirect(reqwest::redirect::Policy::none())
         .timeout(std::time::Duration::from_secs(30))
         .add_root_certificate(

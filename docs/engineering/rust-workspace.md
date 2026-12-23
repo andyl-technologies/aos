@@ -188,12 +188,12 @@ inherit the workspace `Apache-2.0` license unless the table lists another one.
 | `aos-sshsig` | [core/aos-sshsig](../../crates/core/aos-sshsig/Cargo.toml) | Pure-Rust, wasm32-clean Ed25519 OpenSSH SSHSIG parsing, signing, and verification |
 | `aos-hub-api` | [hub/aos-hub-api](../../crates/hub/aos-hub-api/Cargo.toml) | Portable Hub API messages, ProtoJSON codecs, and Connect descriptors |
 | `aos-hub-client` | [hub/aos-hub-client](../../crates/hub/aos-hub-client/Cargo.toml) | Typed Hub Connect-JSON client and OAuth login flows |
-| `aos-hub-console` | [hub/aos-hub-console](../../crates/hub/aos-hub-console/Cargo.toml) | Typed Leptos management application for the Hub control plane |
 | `aos-hub-db` | [hub/aos-hub-db](../../crates/hub/aos-hub-db/Cargo.toml) | Hub migrations, persistence queries, and portable SQL backend abstractions |
 | `aos-hub-model` | [hub/aos-hub-model](../../crates/hub/aos-hub-model/Cargo.toml) | Portable Hub domain values, credential primitives, and delivery policies |
 | `aos-hub-native` | [hub/aos-hub-native](../../crates/hub/aos-hub-native/Cargo.toml) | The `aos-hub` executable with native HTTP, database, and storage adapters |
 | `aos-hub-service` | [hub/aos-hub-service](../../crates/hub/aos-hub-service/Cargo.toml) | Runtime-neutral Hub application services, authorization, and transport adapters |
 | `aos-hub-ui` | [hub/aos-hub-ui](../../crates/hub/aos-hub-ui/Cargo.toml) | Shared Hub navigation, routes, and presentation values |
+| `aos-hub-upload` | [hub/aos-hub-upload](../../crates/hub/aos-hub-upload/Cargo.toml) | Browser upload engine for Hub binary caches and registries |
 | `aos-hub-worker` | [hub/aos-hub-worker](../../crates/hub/aos-hub-worker/Cargo.toml) | Cloudflare Worker deployment with SQLite and R2 adapters |
 | `aos-linux-fsverity` | [linux/aos-linux-fsverity](../../crates/linux/aos-linux-fsverity/Cargo.toml) | Safe Linux fs-verity ioctl wrappers for enabling, measuring, and checking file verity |
 | `aos-linux-project-quota` | [linux/aos-linux-project-quota](../../crates/linux/aos-linux-project-quota/Cargo.toml) | Pinned ext4 project-quota installation, verification, and release |

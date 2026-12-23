@@ -22,7 +22,7 @@
 
 use std::fmt::Write as _;
 
-use aos_hub_ui::{HashPresentation, AUTHENTICATED_PRIMARY_NAVIGATION};
+use aos_hub_ui::{AUTHENTICATED_PRIMARY_NAVIGATION, HashPresentation};
 
 /// Renders the canonical signed-in masthead links.
 pub(crate) fn authenticated_navigation() -> String {
@@ -326,7 +326,11 @@ pub fn page(
 ) -> String {
     let mut statline = String::new();
     if let Some(commit) = &index.last_indexed_commit {
-        let _ = write!(statline, "surface {}", escape(aos_core::text::truncate_chars(commit, 12)));
+        let _ = write!(
+            statline,
+            "surface {}",
+            escape(aos_core::text::truncate_chars(commit, 12))
+        );
     }
     if let Some(at) = index.indexed_at {
         if !statline.is_empty() {
@@ -396,13 +400,17 @@ mod tests {
             session_email: Some("a@b.example".into()),
             brand: "Acme <Co>".into(),
         };
-        assert!(masthead(&signed.brand, "", &[], &signed.session_span())
-            .contains("<a class=\"brand\" href=\"/\">Acme &lt;Co&gt;</a>"));
+        assert!(
+            masthead(&signed.brand, "", &[], &signed.session_span())
+                .contains("<a class=\"brand\" href=\"/\">Acme &lt;Co&gt;</a>")
+        );
         assert_eq!(signed.page_title("log in"), "log in — Acme &lt;Co&gt;");
         assert!(signed.session_span().contains("a@b.example"));
-        assert!(signed
-            .session_span()
-            .contains("<a href=\"/-/instance\">settings</a>"));
+        assert!(
+            signed
+                .session_span()
+                .contains("<a href=\"/-/instance\">settings</a>")
+        );
         assert!(signed.session_span().contains("log out"));
     }
 

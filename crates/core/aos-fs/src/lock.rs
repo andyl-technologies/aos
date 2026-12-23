@@ -54,7 +54,11 @@ impl FileLock {
     ///
     /// Returns [`FsError::Io`] if `flock(2)` fails.
     pub fn lock_exclusive(file: File) -> Result<Self, FsError> {
-        acquire(file, FlockOperation::LockExclusive, "acquiring exclusive file lock")
+        acquire(
+            file,
+            FlockOperation::LockExclusive,
+            "acquiring exclusive file lock",
+        )
     }
 
     /// Attempts to acquire a non-blocking exclusive (`LOCK_EX | LOCK_NB`)
@@ -88,10 +92,12 @@ impl FileLock {
     /// clock).
     #[allow(clippy::disallowed_methods)] // Host-side filesystem lock timeout, outside deterministic state paths.
     pub fn lock_exclusive_timeout(file: File, timeout: Duration) -> Result<Self, FsError> {
-        let deadline = Instant::now().checked_add(timeout).ok_or_else(|| FsError::Io {
-            operation: "computing exclusive file lock deadline",
-            source: io::Error::new(io::ErrorKind::InvalidInput, "lock timeout overflow"),
-        })?;
+        let deadline = Instant::now()
+            .checked_add(timeout)
+            .ok_or_else(|| FsError::Io {
+                operation: "computing exclusive file lock deadline",
+                source: io::Error::new(io::ErrorKind::InvalidInput, "lock timeout overflow"),
+            })?;
         let mut backoff = INITIAL_TIMEOUT_BACKOFF;
 
         loop {
@@ -190,7 +196,11 @@ impl FileLock {
     ///
     /// Returns [`FsError::Io`] if `flock(2)` fails.
     pub fn lock_shared(file: File) -> Result<Self, FsError> {
-        acquire(file, FlockOperation::LockShared, "acquiring shared file lock")
+        acquire(
+            file,
+            FlockOperation::LockShared,
+            "acquiring shared file lock",
+        )
     }
 
     /// Attempts to acquire a non-blocking shared (`LOCK_SH | LOCK_NB`)
@@ -257,7 +267,11 @@ impl Drop for FileLock {
     }
 }
 
-fn acquire(file: File, operation: FlockOperation, label: &'static str) -> Result<FileLock, FsError> {
+fn acquire(
+    file: File,
+    operation: FlockOperation,
+    label: &'static str,
+) -> Result<FileLock, FsError> {
     loop {
         match flock(&file, operation) {
             Ok(()) => return Ok(FileLock { file: Some(file) }),

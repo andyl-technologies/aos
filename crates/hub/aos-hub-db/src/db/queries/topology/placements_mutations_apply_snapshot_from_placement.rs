@@ -1637,7 +1637,7 @@ impl Database {
                 .await?,
         );
         statements.extend(
-            self.build_create_topology_operation_statements(operation, now, None)
+            self.build_create_topology_operation_statements(operation, now, None, Some(id))
                 .await?,
         );
         self.backend.checked_batch(&statements).await?;
@@ -1679,7 +1679,7 @@ impl Database {
             )?);
         }
         statements.extend(
-            self.build_create_topology_operation_statements(operation, now, None)
+            self.build_create_topology_operation_statements(operation, now, None, Some(id))
                 .await?,
         );
         self.backend.checked_batch(&statements).await?;

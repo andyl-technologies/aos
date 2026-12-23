@@ -76,13 +76,15 @@ async fn second_page_partial_state_survives_database_and_controller_reopen() {
         );
         let ranges = provider.fetch.requested_ranges.lock().unwrap();
         assert_eq!(ranges[2].0, 1);
-        assert!(provider
-            .fetch
-            .requested_prefixes
-            .lock()
-            .unwrap()
-            .iter()
-            .all(|prefix| prefix == OCI_BLOB_KEY_PREFIX));
+        assert!(
+            provider
+                .fetch
+                .requested_prefixes
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|prefix| prefix == OCI_BLOB_KEY_PREFIX)
+        );
     }
 }
 
@@ -146,10 +148,11 @@ async fn progress_cas_on(db: Arc<Database>) {
     next.object.next_offset = 2;
     next.object.set_sha_state(&state).unwrap();
 
-    assert!(db
-        .persist_oci_inventory_progress(&prior, &next, now + 1)
-        .await
-        .is_err());
+    assert!(
+        db.persist_oci_inventory_progress(&prior, &next, now + 1)
+            .await
+            .is_err()
+    );
     let committed = db
         .persist_oci_inventory_progress(&fresh, &next, now + 1)
         .await
@@ -167,10 +170,11 @@ async fn progress_cas_on(db: Arc<Database>) {
     db.claim_oci_provider_inventory(&fresh.id, "new-owner", "new-claim", now + 62, 60)
         .await
         .unwrap();
-    assert!(db
-        .persist_oci_inventory_progress(&fresh, &next, now + 62)
-        .await
-        .is_err());
+    assert!(
+        db.persist_oci_inventory_progress(&fresh, &next, now + 62)
+            .await
+            .is_err()
+    );
 }
 
 #[tokio::test]
@@ -243,10 +247,11 @@ async fn completed_object_append_atomically_clears_progress_and_replays_exact_pa
     };
     let mut changed = input.clone();
     changed.next_provider_cursor = Some("oci-blobs-v1:substituted".into());
-    assert!(db
-        .append_oci_provider_inventory_page(&changed)
-        .await
-        .is_err());
+    assert!(
+        db.append_oci_provider_inventory_page(&changed)
+            .await
+            .is_err()
+    );
     assert_eq!(
         db.oci_provider_inventory_generation(&ready.id)
             .await
@@ -292,9 +297,10 @@ async fn oversized_provider_page_refuses_without_partial_persistence() {
         .unwrap();
 
     assert_eq!((result.completed, result.failed), (0, 1));
-    assert!(db
-        .active_oci_provider_inventory(placement.id)
-        .await
-        .unwrap()
-        .is_none());
+    assert!(
+        db.active_oci_provider_inventory(placement.id)
+            .await
+            .unwrap()
+            .is_none()
+    );
 }

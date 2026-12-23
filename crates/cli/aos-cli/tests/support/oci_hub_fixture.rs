@@ -647,22 +647,57 @@ async fn configure_oci_route(
     placement_id: i64,
     port: u16,
 ) -> Result<()> {
-    let boundary = aos_hub_native::db::GrantResource::NetworkPolicy {
-        id: "instance:public",
-    };
-    let grants = db.list_consumer_scope_grants(boundary).await?;
-    if !grants.iter().any(|grant| {
-        grant.consumer_scope_key == registry.owner_scope_key && grant.state == "active"
-    }) {
-        db.grant_consumer_scope(
-            boundary,
+    let boundary_id = "boundary:native-container-private";
+    let policy = db
+        .create_network_policy(
+            boundary_id,
             &registry.owner_scope_key,
-            "explicit",
+            registry.org_id,
+            "Native container private loopback",
+            &aos_hub_native::db::NetworkPolicyIdentitySpec::SourceAllowlist {
+                logical_id: "allowlist:native-container-private".to_string(),
+            },
+            &aos_hub_native::db::NetworkPolicyRevisionSpec {
+                protected_transport_required: true,
+                trusted_ingress_kind: "none".to_string(),
+                trusted_ingress_configuration: "{}".to_string(),
+                source_allowlist_cidrs: None,
+                probe_location_configuration: "probe-location:local".to_string(),
+            },
             "test",
             "request:native-container-boundary",
         )
         .await?;
-    }
+    let rev = db
+        .network_policy_revision(&policy.id, 1)
+        .await?
+        .context("created network policy revision 1 disappeared")?;
+    let verified = db
+        .reconcile_network_policy_revision(
+            &policy.id,
+            rev.revision,
+            "verified",
+            true,
+            "none",
+            None,
+            rev.resource_version,
+        )
+        .await?;
+    db.activate_network_policy_revision(
+        &policy.id,
+        rev.revision,
+        "overlap",
+        None,
+        verified.resource_version,
+        "system",
+        None,
+        "request:native-container-boundary-activate",
+        None,
+        &[],
+        &[],
+        &[],
+    )
+    .await?;
     db.create_endpoint(
         "endpoint:native-container",
         &registry.owner_scope_key,
@@ -670,9 +705,9 @@ async fn configure_oci_route(
         "http",
         &EndpointHostInput::Ipv4([127, 0, 0, 1]),
         port,
-        "instance:public",
+        boundary_id,
         &EndpointRevisionSpec {
-            boundary_revision: 1,
+            boundary_revision: rev.revision,
             ingress_kind: "hub".to_string(),
             listener_configuration: "listener:native-container".to_string(),
             tls_configuration: "{}".to_string(),

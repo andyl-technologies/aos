@@ -60,10 +60,12 @@ async fn restored_old_cookie_cannot_adopt_a_replacement_at_the_same_numeric_slot
         .unwrap();
 
     assert!(db.validate_session(&secret).await.unwrap().is_none());
-    assert!(crate::web::session::resolve_session(&db, &secret)
-        .await
-        .unwrap()
-        .is_none());
+    assert!(
+        crate::web::session::resolve_session(&db, &secret)
+            .await
+            .unwrap()
+            .is_none()
+    );
     assert!(db.session_email(&secret).await.unwrap().is_none());
     assert!(!db.session_auth_is_current(&original).await.unwrap());
     assert_eq!(

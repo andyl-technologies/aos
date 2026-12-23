@@ -37,12 +37,12 @@ use aos_hub_model::storage::MultipartAbortOutcome;
 use aos_hub_model::storage::PartTag;
 use md5::{Digest as _, Md5};
 
+#[cfg(not(feature = "full-service"))]
+use crate::fetch::BackendBounds;
 use crate::fetch::SurfaceListedEvidence;
 use crate::fetch::SurfaceObjectEvidence;
 #[cfg(feature = "full-service")]
 use aos_hub_db::backend::BackendBounds;
-#[cfg(not(feature = "full-service"))]
-use crate::fetch::BackendBounds;
 #[cfg(feature = "full-service")]
 use aos_hub_db::db::BindingWriteRevisionRecord;
 #[cfg(feature = "full-service")]

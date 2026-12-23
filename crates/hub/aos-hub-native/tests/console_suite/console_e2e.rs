@@ -1,8 +1,8 @@
 //! Full-stack end-to-end verification of the Hub Web UI and Connect control plane.
 //!
 //! Exercises the real `aos-hub-native` router backed by SQLite across the six
-//! core platform lifecycles using the exact HTTP and ProtoJSON contracts used by
-//! `aos-hub-console`:
+//! core platform lifecycles using the exact HTTP and ProtoJSON contracts that
+//! browsers and API clients use:
 //!
 //! 1. Auth, session bootstrap, sudo re-authentication, and security headers
 //! 2. Public browse routing, channel redirects, and private non-disclosure
@@ -315,7 +315,7 @@ async fn verify_and_activate_boundary(db: &Database, boundary_id: &str) {
             boundary_id,
             1,
             "verified",
-            false,
+            rev.spec.protected_transport_required,
             "none",
             None,
             rev.resource_version,
@@ -2061,7 +2061,7 @@ async fn registry_mirror_assessments_oci_signing_maintenance_and_instance_oci_ro
                     )),
                 }),
                 initial_revision: Some(pb::NetworkPolicyRevisionSpec {
-                    protected_transport_required: false,
+                    protected_transport_required: true,
                     trusted_ingress: Some(pb::TrustedIngressConfiguration {
                         configuration: Some(
                             pb::trusted_ingress_configuration::Configuration::None(true),

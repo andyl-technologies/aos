@@ -2,6 +2,7 @@ load("@rules_rust//rust:defs.bzl", "rust_lint_config")
 
 exports_files([
     "bpf.bzl",
+    "check_size_budget.py",
     "clippy.toml",
     "compile.bzl",
     "crates.bzl",
@@ -9,6 +10,7 @@ exports_files([
     "package.bzl",
     "rust_package.bzl",
     "rustfmt.toml",
+    "size_budget.bzl",
     "test.bzl",
 ])
 

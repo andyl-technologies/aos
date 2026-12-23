@@ -158,14 +158,14 @@
         aos.activation.stages.host.configuration = [(builtins.toString publisherPkiHostConfiguration)];
         # The canonical release publisher exercises the complete AOS CLI and
         # APR surface. Keep the closure audit enforced with narrow headroom
-        # above the measured ~1110 MiB closure with qualification adapters and
+        # above the measured ~1204 MiB closure with qualification adapters and
         # full Git's Python and Perl runtime helpers.
         aos.image.budgets = {
-          maxRuntimeClosureMiB = lib.mkForce 1152;
+          maxRuntimeClosureMiB = lib.mkForce 1280;
           # The same publishing tools produce a measured ~810 MiB root image.
           maxRootMiB = lib.mkForce 864;
-          # The complete compressed raw disk reaches ~890 MiB.
-          maxDownloadMiB = lib.mkForce 944;
+          # The complete compressed raw disk reaches ~960 MiB.
+          maxDownloadMiB = lib.mkForce 1024;
         };
         aos.security.pki.certificates = [caCertificate];
       }

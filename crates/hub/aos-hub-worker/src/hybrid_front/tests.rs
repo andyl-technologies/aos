@@ -294,6 +294,16 @@ fn byte_cache_binds_fresh_grant_source_and_never_shares_private_or_large_bodies(
         ),
         OriginClass::Browse
     );
+    let mut signed_in = HeaderMap::new();
+    signed_in.insert(
+        "cookie",
+        "theme=dark; __Host-aos_session=value".parse().unwrap(),
+    );
+    let settings = url::Url::parse("https://public.invalid/-/org/acme").unwrap();
+    assert_eq!(
+        origin_class(&Method::GET, &settings, &signed_in),
+        OriginClass::SignedIn
+    );
     let key = delivery_key("deployment", &url, &Method::GET, &headers, &target).unwrap();
     let mut changed = target.clone();
     changed.object_etag = "\"replacement-etag\"".into();

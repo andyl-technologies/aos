@@ -260,10 +260,8 @@ async fn open_recovery_database(
 
 async fn recovery_contract(postgres_url: Option<String>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let origin = format!(
-        "https://localhost:{}",
-        listener.local_addr().unwrap().port()
-    );
+    let address = listener.local_addr().unwrap();
+    let origin = format!("https://localhost:{}", address.port());
     let now = current_time().unwrap();
     let (accepted, profile) = acceptance::tests::managed_fixture(&origin, now, now + 600);
     let DirectProtectedProfile::Managed {
@@ -428,7 +426,14 @@ async fn recovery_contract(postgres_url: Option<String>) {
                 }
             }),
         );
-    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../tests/fixtures");
+    let fixture = {
+        let runfiles = std::path::PathBuf::from("tests/fixtures");
+        if runfiles.join("hub-hybrid-fleet-server.crt").exists() {
+            runfiles
+        } else {
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../tests/fixtures")
+        }
+    };
     let tls = crate::native_tls::NativeTlsListener::new(
         listener,
         &fixture.join("hub-hybrid-fleet-server.crt"),
@@ -443,6 +448,7 @@ async fn recovery_contract(postgres_url: Option<String>) {
     .unwrap();
     let http = reqwest::Client::builder()
         .no_proxy()
+        .resolve("localhost", address)
         .add_root_certificate(ca)
         .redirect(reqwest::redirect::Policy::none())
         .build()

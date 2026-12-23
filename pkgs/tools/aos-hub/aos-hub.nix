@@ -23,7 +23,7 @@
   pkg-config,
   protobuf,
   sqlite,
-  aos-hub-console-dist,
+  aos-hub-upload-dist,
   service-management,
   aos-filesystem-provider,
   stdenv,
@@ -70,10 +70,9 @@
     CARGO_PROFILE_RELEASE_CODEGEN_UNITS = "1";
     LIBSQLITE3_SYS_USE_PKG_CONFIG = "1";
     PROTOC = "${buildProtobuf}/bin/protoc";
-    AOS_HUB_CONSOLE_JS = "${aos-hub-console-dist}/hub-console.js";
-    AOS_HUB_CONSOLE_WASM = "${aos-hub-console-dist}/hub-console_bg.wasm";
-    AOS_HUB_CONSOLE_WASM_GZ = "${aos-hub-console-dist}/hub-console_bg.wasm.gz";
-    AOS_HUB_CONSOLE_CSS = "${aos-hub-console-dist}/hub-console.css";
+    AOS_HUB_UPLOAD_JS = "${aos-hub-upload-dist}/hub-upload.js";
+    AOS_HUB_UPLOAD_WASM = "${aos-hub-upload-dist}/hub-upload_bg.wasm";
+    AOS_HUB_UPLOAD_WASM_GZ = "${aos-hub-upload-dist}/hub-upload_bg.wasm.gz";
   };
   cargoArtifactContract = {
     family = "aos-hub-native-postgres-release";
@@ -83,7 +82,7 @@
       lto = "thin";
       codegenUnits = 1;
     };
-    nativeInputs = map toString [sqlite buildPkgConfig buildProtobuf aos-hub-console-dist];
+    nativeInputs = map toString [sqlite buildPkgConfig buildProtobuf aos-hub-upload-dist];
   };
   cargoArtifacts = mkCargoArtifacts {
     pname = "aos-hub-native-postgres-artifacts";
@@ -95,7 +94,7 @@
     };
     cargoRoot = "crates";
     cargoFlags = "-p aos-hub-native --features postgres --bin aos-hub --bin aos-hub-egress";
-    buildDeps = [buildPkgConfig sqlite buildProtobuf aos-hub-console-dist];
+    buildDeps = [buildPkgConfig sqlite buildProtobuf aos-hub-upload-dist];
     runtimeDeps = [sqlite];
   };
   nativeSource =
@@ -146,7 +145,7 @@
     packageLabel = "//crates/hub/aos-hub-native:server_postgres_package";
     packageName = "aos-hub-native";
     bazelFlags = releaseBazelFlags;
-    hubConsoleDist = aos-hub-console-dist;
+    hubUploadDist = aos-hub-upload-dist;
     buildDeps = [buildPackages.binutils];
     runtimeDeps = [sqlite];
     postInstall = verifyLinuxDynamicLinks;
@@ -164,7 +163,7 @@ in
       packageLabel = "//crates/hub/aos-hub-native:postgres_package";
       packageName = "aos-hub-native";
       bazelFlags = releaseBazelFlags;
-      hubConsoleDist = aos-hub-console-dist;
+      hubUploadDist = aos-hub-upload-dist;
       buildDeps = [buildPackages.binutils];
       runtimeDeps = [sqlite];
       postInstall = verifyLinuxDynamicLinks;

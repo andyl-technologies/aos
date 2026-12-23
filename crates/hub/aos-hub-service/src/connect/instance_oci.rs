@@ -13,11 +13,11 @@ use axum::http::{Method, StatusCode, Uri};
 use axum::response::Response;
 
 use crate::oci;
+use crate::oci::OciRequest;
+use crate::oci::ResolvedOciRoute;
 use crate::oci::namespace::OciNamespaceCatalog;
 use crate::oci::namespace::OciNamespaceError;
 use crate::oci::namespace::OciNamespaceMatch;
-use crate::oci::OciRequest;
-use crate::oci::ResolvedOciRoute;
 use crate::service::RpcService;
 use aos_hub_db::db::InboundEndpointHost;
 use aos_hub_db::db::InboundInstanceOciRoute;
@@ -113,14 +113,15 @@ pub(super) async fn rewrite_for_instance_oci_route(
     // The Worker's single-registry affinity hint cannot describe a shared
     // authority; a stale hint must not steer requests toward one registry.
     if let Some(kv) = &svc.kv
-        && let Err(error) = oci::clear_oci_route_projection(kv.as_ref(), &authority).await {
-            tracing::warn!(
-                authority,
-                route_id = route.id,
-                error = %format!("{error:#}"),
-                "clearing OCI route projection for instance route failed"
-            );
-        }
+        && let Err(error) = oci::clear_oci_route_projection(kv.as_ref(), &authority).await
+    {
+        tracing::warn!(
+            authority,
+            route_id = route.id,
+            error = %format!("{error:#}"),
+            "clearing OCI route projection for instance route failed"
+        );
+    }
 
     request.extensions_mut().insert(ResolvedOciRoute {
         registry_id,

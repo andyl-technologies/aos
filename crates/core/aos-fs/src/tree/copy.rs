@@ -488,9 +488,5 @@ fn ensure_dir_exists(path: &Path, file_mode: FileModePolicy) -> Result<(), FsErr
 }
 
 const fn fixed_dir_mode(file_mode: u32) -> u32 {
-    if file_mode & 0o077 == 0 {
-        0o700
-    } else {
-        0o755
-    }
+    if file_mode & 0o077 == 0 { 0o700 } else { 0o755 }
 }

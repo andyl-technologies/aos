@@ -628,13 +628,65 @@ async fn native_oci_source_requires_committed_exact_owner_and_materialization() 
 #[tokio::test]
 async fn direct_oci_existing_object_presence_bumps_epoch_and_enforces_lock_and_fence() {
     let (db, input) = fixture().await;
-    let placement = db
+    let binding = db
+        .ensure_instance_default_binding("deployment_r2", None, Some("bucket"))
+        .await
+        .unwrap();
+    let registry = db.registry_by_id(input.registry_id).await.unwrap().unwrap();
+    let placement = if let Some(existing) = db
         .list_surface_placements(SurfaceTarget::Registry(input.registry_id))
         .await
         .unwrap()
         .into_iter()
         .next()
+    {
+        existing
+    } else {
+        db.grant_consumer_scope(
+            crate::db::GrantResource::Binding {
+                id: binding.id,
+                stable_id: &binding.stable_id,
+            },
+            &registry.owner_scope_key,
+            "instance_default",
+            "system:test",
+            "test-direct-placement",
+        )
+        .await
         .unwrap();
+        let row = db
+            .create_surface_placement(&NewSurfacePlacementSpec {
+                surface: SurfaceTarget::Registry(input.registry_id),
+                name: "primary".into(),
+                binding_id: binding.id,
+                prefix: "images".into(),
+                kind: "complete".into(),
+                desired_state: "active".into(),
+                hash_range: None,
+                desired_read_enabled: true,
+                read_order: 0,
+                requires_conditional_writes: false,
+            })
+            .await
+            .unwrap();
+        db.observe_surface_placement(row.id, "ready", "complete", 1)
+            .await
+            .unwrap();
+        db.bind_surface_placement_write_capability(row.id, 1)
+            .await
+            .unwrap();
+        db.create_surface_write_authority(
+            SurfaceTarget::Registry(input.registry_id),
+            "direct-writer",
+            row.id,
+            row.resource_version,
+            row.write_spec_version,
+            1,
+        )
+        .await
+        .unwrap();
+        db.surface_placement(row.id).await.unwrap().unwrap()
+    };
     let evidence = db
         .record_oci_uploaded_object(
             input.registry_id,

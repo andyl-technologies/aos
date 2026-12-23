@@ -34,6 +34,7 @@ pub(super) async fn audit(printer: &Printer, command: &HubAuditCmd) -> Result<()
             scope: resolved_scope,
             page_size: pagination.page_size.unwrap_or_default(),
             page_token: pagination.page_token.clone().unwrap_or_default(),
+            ..Default::default()
         },
     )
     .await

@@ -14,6 +14,7 @@
 
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use anyhow::{bail, ensure, Context, Result};
 use sha2::{Digest, Sha256};
@@ -416,7 +417,7 @@ async fn validate_lineage(connection: &mut SqliteConnection) -> Result<()> {
     Ok(())
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct SchemaObject {
     kind: String,
     name: String,
@@ -474,14 +475,47 @@ async fn compiled_schema() -> Result<(Vec<SchemaObject>, Vec<SqliteSnapshotTable
     compiled_schema_for_generation(MIGRATIONS.len()).await
 }
 
+type CompiledSchemaEntry = (Vec<SchemaObject>, Vec<SqliteSnapshotTableSchema>);
+
+fn compiled_schema_cell(
+    version: usize,
+) -> Option<Arc<tokio::sync::OnceCell<CompiledSchemaEntry>>> {
+    static CACHE: OnceLock<
+        Mutex<BTreeMap<usize, Arc<tokio::sync::OnceCell<CompiledSchemaEntry>>>>,
+    > = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(BTreeMap::new()));
+    let mut guard = cache.lock().ok()?;
+    Some(Arc::clone(
+        guard
+            .entry(version)
+            .or_insert_with(|| Arc::new(tokio::sync::OnceCell::new())),
+    ))
+}
+
 async fn compiled_schema_for_generation(
+    version: usize,
+) -> Result<(Vec<SchemaObject>, Vec<SqliteSnapshotTableSchema>)> {
+    // Only checked-in generations can select a migration slice. Historical
+    // verification never compiles current DDL and calls it an older schema.
+    crate::snapshot::SnapshotClassifier::for_supported_generation(version)?;
+
+    // Compiled generation schemas depend solely on checked-in `MIGRATIONS` and
+    // never read source databases or archive input. Caching them per process
+    // avoids replaying all historical DDL migrations on every verification call.
+    if let Some(cell) = compiled_schema_cell(version) {
+        let entry = cell
+            .get_or_try_init(|| compile_schema_for_generation(version))
+            .await?;
+        return Ok(entry.clone());
+    }
+    compile_schema_for_generation(version).await
+}
+
+async fn compile_schema_for_generation(
     version: usize,
 ) -> Result<(Vec<SchemaObject>, Vec<SqliteSnapshotTableSchema>)> {
     use crate::backend::Backend as _;
 
-    // Only checked-in generations can select a migration slice. Historical
-    // verification never compiles current DDL and calls it an older schema.
-    crate::snapshot::SnapshotClassifier::for_supported_generation(version)?;
     let scripts = MIGRATIONS
         .get(..version)
         .ok_or_else(|| anyhow::anyhow!("snapshot compiled generation is absent"))?;

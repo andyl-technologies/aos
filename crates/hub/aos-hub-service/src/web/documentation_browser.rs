@@ -4,11 +4,29 @@
 //! Detail reads reverify the immutable directory and use the shared runtime
 //! reader; generated search projections never replace signed artifact bytes.
 
-use super::browse::{BrowseQuery, Rendered, browse_rate_limited, load_visible, session_indicator};
-use super::release_browse::{ReleaseContext, unavailable_page};
-use crate::service::RpcService;
+use aos_hub_db::db::{IndexStatus, NativeDocumentationIndex};
 use aos_hub_model::clock::Instant;
 use axum::http::HeaderMap;
+use maud::{Html, html};
+
+use super::browse::{BrowseQuery, Rendered, browse_rate_limited, load_visible, session_indicator};
+use super::browse_pages::{
+    crumb, document, query_string, registry_crumbs, registry_nav_at_release, state_line,
+};
+use super::console::manage::ui;
+use super::console_render::{SessionIndicator, urlencode};
+use super::release_browse::{ReleaseContext, unavailable_page};
+use crate::service::RpcService;
+
+/// Entries listed for one search, across every package.
+const ENTRY_LIMIT: usize = 1000;
+
+/// The kinds of entry a search can be limited to, as `(token, label)`.
+const ENTRY_KINDS: [(&str, &str); 3] = [
+    ("package", "Package"),
+    ("option", "Option"),
+    ("operation", "Operation"),
+];
 
 /// Renders native indexed reference entries for the authorized release.
 pub(crate) async fn browse(
@@ -149,14 +167,13 @@ async fn native_package_reference(
     if query.release.as_deref() != Some(release)
         || query.digest.as_deref() != Some(&artifact.document_sha256)
     {
-        use super::console_render::urlencode;
         return Ok(Some(Rendered::TemporaryRedirect(format!(
-            "/{slug}/-/docs/{}/{}/{}?release={}&digest={}",
-            urlencode(package),
-            urlencode(version),
-            urlencode(platform),
-            urlencode(release),
-            urlencode(&artifact.document_sha256)
+            "{}?{}",
+            reference_path(slug, package, version, platform),
+            query_string(&[
+                ("release", Some(release)),
+                ("digest", Some(&artifact.document_sha256)),
+            ]),
         ))));
     }
     let fetch = crate::placement_read::TopologySurfaceFetch::new(
@@ -170,137 +187,149 @@ async fn native_package_reference(
     .await
     .map_err(|_| Rendered::ServiceUnavailable)?;
     let session = session_indicator(svc, headers).await;
-    let coordinates = format!(
-        "<p>Release <code>{}</code>; package <code>{}</code> <code>{}</code>; platform <code>{}</code>.</p>",
-        super::render::escape(release),
-        super::render::escape(package),
-        super::render::escape(version),
-        super::render::escape(platform)
+    let package_href = format!(
+        "/{slug}/-/packages/{}?release={}",
+        urlencode(package),
+        urlencode(release)
     );
-    let body = format!("{coordinates}{}", document.render_html());
-    Ok(Some(Rendered::Html(
-        super::console_render::page_with_session(
-            "Native package documentation",
-            &super::browse_pages::registry_crumbs(slug, &[(String::new(), "documentation".into())]),
-            &body,
-            &super::browse_pages::state_line(None, Instant::now()),
-            &session,
-        ),
-    )))
+    let body = html! {
+        (registry_nav_at_release(slug, "docs", Some(release)))
+        h1 { (package) " reference" }
+        p.dim {
+            "Release " code { (release) } " · version " code { (version) } " · platform " code { (platform) }
+        }
+        p { a href=(package_href) { "Install " (package) " →" } }
+        // The document renderer escapes published text itself.
+        (Html::from_already_escaped(document.render_html()))
+    };
+    let docs_href = format!("/{slug}/-/docs?release={}", urlencode(release));
+    Ok(Some(Rendered::Html(super::browse_pages::document(
+        &format!("{package} reference"),
+        &registry_crumbs(slug, &[(docs_href, "Docs".into()), crumb(package)]),
+        body,
+        &state_line(None, Instant::now()),
+        &session,
+    ))))
 }
 
+/// Builds the path of one package version's reference.
+fn reference_path(slug: &str, package: &str, version: &str, platform: &str) -> String {
+    format!(
+        "/{slug}/-/docs/{}/{}/{}",
+        urlencode(package),
+        urlencode(version),
+        urlencode(platform)
+    )
+}
+
+/// Renders the searchable list of documented packages, options, and operations.
 #[allow(clippy::too_many_arguments)]
 fn native_index_page(
     slug: &str,
     context: &ReleaseContext,
     release: &str,
     query: &BrowseQuery,
-    documents: &[aos_hub_db::db::NativeDocumentationIndex],
-    status: Option<&aos_hub_db::db::IndexStatus>,
+    documents: &[NativeDocumentationIndex],
+    status: Option<&IndexStatus>,
     started: Instant,
-    session: &super::console_render::SessionIndicator,
+    session: &SessionIndicator,
 ) -> Rendered {
-    use super::console_render::urlencode;
-    use super::render::escape;
     let term = query.q.as_deref().unwrap_or_default();
-    let terms = aos_module_docs::tokenize(term);
     let selected_kind = query
         .kind
         .as_deref()
         .map(str::trim)
         .filter(|kind| !kind.is_empty());
-    if selected_kind.is_some_and(|kind| !matches!(kind, "package" | "option" | "operation")) {
+    if selected_kind.is_some_and(|kind| !ENTRY_KINDS.iter().any(|(token, _)| *token == kind)) {
         return Rendered::BadRequest(
             "native documentation kind must be package, option, or operation",
         );
     }
-    let mut selection_filters = Vec::new();
-    if !term.is_empty() {
-        selection_filters.push(("q", term));
-    }
-    if let Some(kind) = selected_kind {
-        selection_filters.push(("kind", kind));
-    }
-    let mut body = context.nav(slug, "docs");
-    body.push_str(&format!(
-        "<h1>Native module documentation</h1>\
-         <p>Release <code>{}</code>. Declarations and configured uses; no live runtime state.</p>",
-        escape(release)
-    ));
-    body.push_str(&context.selector(slug, &format!("/{slug}/-/docs"), &selection_filters));
-    let kind_option = |value: &str, label: &str| {
-        let selected = if selected_kind.unwrap_or_default() == value {
-            " selected"
-        } else {
-            ""
-        };
-        format!("<option value=\"{value}\"{selected}>{label}</option>")
-    };
-    body.push_str(&format!(
-        r#"<form method="get"><input type="hidden" name="release" value="{}"><label>Search reference <input name="q" value="{}"></label> <label>Kind <select name="kind">{}{}{}{}</select></label> <button>Search</button></form><ul>"#,
-        escape(release),
-        escape(term),
-        kind_option("", "All"),
-        kind_option("package", "Package"),
-        kind_option("option", "Option"),
-        kind_option("operation", "Operation"),
-    ));
-    let mut count = 0;
-    let mut truncated = false;
-    'entries: for document in documents {
-        for row in &document.search {
-            if selected_kind.is_some_and(|kind| kind != row.kind)
-                || !terms.iter().all(|term| row.terms.contains_key(term))
-            {
-                continue;
+
+    // One entry past the limit tells a full page from a truncated one.
+    let terms = aos_module_docs::tokenize(term);
+    let mut entries: Vec<_> = documents
+        .iter()
+        .flat_map(|document| document.search.iter().map(move |entry| (document, entry)))
+        .filter(|(_, entry)| {
+            selected_kind.is_none_or(|kind| kind == entry.kind)
+                && terms.iter().all(|term| entry.terms.contains_key(term))
+        })
+        .take(ENTRY_LIMIT + 1)
+        .collect();
+    let truncated = entries.len() > ENTRY_LIMIT;
+    entries.truncate(ENTRY_LIMIT);
+
+    let path = format!("/{slug}/-/docs");
+    let kept: Vec<(&str, &str)> = [
+        ("q", Some(term).filter(|term| !term.is_empty())),
+        ("kind", selected_kind),
+    ]
+    .into_iter()
+    .filter_map(|(name, value)| Some((name, value?)))
+    .collect();
+
+    let body = html! {
+        (context.bar(slug, "docs", &path, &kept))
+        h1 { "Docs" }
+        form.catalog-filters method="get" role="search" aria-label="Search documentation" {
+            input type="hidden" name="release" value=(release);
+            div.catalog-search {
+                label { "Search" input type="search" name="q" value=(term) placeholder="Option, operation, or package"; }
+                label {
+                    "Kind"
+                    select name="kind" {
+                        option value="" { "All" }
+                        @for (token, label) in ENTRY_KINDS {
+                            option value=(token) selected[selected_kind == Some(token)] { (label) }
+                        }
+                    }
+                }
+                button type="submit" { "Search" }
             }
-            if count == 1000 {
-                truncated = true;
-                break 'entries;
-            }
-            let href = format!(
-                "/{slug}/-/docs/{}/{}/{}?release={}&digest={}",
-                urlencode(&document.package),
-                urlencode(&document.version),
-                urlencode(&document.platform),
-                urlencode(release),
-                urlencode(&document.document_sha256)
-            );
-            body.push_str(&format!(
-                r#"<li><a href="{}">{}</a> <code>{}</code><p>{}</p><p>{} {} ({})</p></li>"#,
-                escape(&href),
-                escape(&row.title),
-                escape(&row.kind),
-                escape(&row.summary),
-                escape(&document.package),
-                escape(&document.version),
-                escape(&document.platform)
-            ));
-            count += 1;
         }
-    }
-    if count == 0 {
-        body.push_str("<li>No matching native reference entries.</li>");
-    }
-    body.push_str("</ul>");
-    if truncated {
-        body.push_str(
-            "<p>Showing the first 1000 entries. Narrow the search for more specific results.</p>",
-        );
-    }
-    Rendered::Html(super::console_render::page_with_session(
-        "Native module documentation",
-        &super::browse_pages::registry_crumbs(slug, &[(String::new(), "documentation".into())]),
-        &body,
-        &super::browse_pages::state_line(status, started),
+        @if entries.is_empty() {
+            (no_entries(&path, release, kept.is_empty()))
+        } @else {
+            ul.doc-entries { @for (document, entry) in entries { li {
+                a href=(format!(
+                    "{}?{}",
+                    reference_path(slug, &document.package, &document.version, &document.platform),
+                    query_string(&[("release", Some(release)), ("digest", Some(&document.document_sha256))]),
+                )) { (entry.title) }
+                " " code { (entry.kind) }
+                @if !entry.summary.is_empty() { p { (entry.summary) } }
+                p.dim { (document.package) " " (document.version) " (" (document.platform) ")" }
+            } } }
+        }
+        @if truncated {
+            p.dim { "Showing the first " (ENTRY_LIMIT) " entries. Narrow your search." }
+        }
+    };
+    Rendered::Html(document(
+        &format!("{slug} docs"),
+        &registry_crumbs(slug, &[crumb("Docs")]),
+        body,
+        &state_line(status, started),
         session,
     ))
+}
+
+fn no_entries(path: &str, release: &str, is_unfiltered: bool) -> Html {
+    if is_unfiltered {
+        return ui::empty("No documentation in this release", None);
+    }
+    let href = format!("{path}?release={}", urlencode(release));
+    ui::empty(
+        "No matching entries",
+        Some(html! { a href=(href) { "Show all" } }),
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use aos_hub_db::db::{NativeDocumentationIndex, ReleaseRow};
+    use aos_hub_db::db::ReleaseRow;
     use aos_module_docs::SearchDocument;
     use std::collections::BTreeMap;
 
@@ -346,7 +375,7 @@ mod tests {
             &documents,
             None,
             Instant::now(),
-            &super::super::console_render::SessionIndicator::default(),
+            &SessionIndicator::default(),
         ) else {
             panic!("expected HTML");
         };

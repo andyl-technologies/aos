@@ -476,7 +476,7 @@ impl Parser {
                                     "expected a value after `{} {}`",
                                     word,
                                     Token::Op(op).lexeme()
-                                )))
+                                )));
                             }
                         };
                         self.pos += 1;

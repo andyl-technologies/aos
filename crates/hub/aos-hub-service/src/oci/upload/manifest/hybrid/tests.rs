@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
-use anyhow::{bail, Result};
+use anyhow::{Result, bail};
 use aos_oci_types::{MediaType, RepositoryName};
 
 use super::*;
@@ -48,9 +48,9 @@ impl SurfaceFetch for Storage {
         descriptor: &aos_oci_types::Descriptor,
         admission: Option<&HybridOciManifestAdmission>,
     ) -> Result<Option<aos_hub_db::oci_projection::guard::VerifiedOciProjection>> {
+        use aos_hub_db::oci_projection::OciDocumentProjection;
         use aos_hub_db::oci_projection::guard::MirrorGuardIssuer;
         use aos_hub_db::oci_projection::guard::*;
-        use aos_hub_db::oci_projection::OciDocumentProjection;
         use aos_hub_db::storage_work::StorageObjectIdentity;
         use aos_hub_db::storage_work::StorageWorkKey;
         let proof = {
@@ -444,8 +444,8 @@ async fn reserve(
 async fn managed_blob_allocation_requires_direct_controls_unless_worker_proxy_is_explicit() {
     use aos_hub_db::hybrid_upload::HybridUploadMode;
     use axum::http::{
-        header::{AUTHORIZATION, LOCATION},
         Method,
+        header::{AUTHORIZATION, LOCATION},
     };
 
     for (mode, expected) in [
@@ -524,66 +524,76 @@ async fn manifest_completion_requires_exact_owner_body_and_storage_evidence() {
     let admission = reserve(&service, &registry, &repository, bytes, &storage).await;
     let digest = Sha256Digest::digest(bytes);
 
-    assert!(service
-        .verified_hybrid_manifest_staging(
-            &repository,
-            &storage.owner,
-            &admission.upload_id,
-            digest,
-            bytes.len()
-        )
-        .await
-        .is_err());
+    assert!(
+        service
+            .verified_hybrid_manifest_staging(
+                &repository,
+                &storage.owner,
+                &admission.upload_id,
+                digest,
+                bytes.len()
+            )
+            .await
+            .is_err()
+    );
     storage.objects.lock().unwrap().insert(
         admission.staging_object_key.clone(),
         b"other manifest document".to_vec(),
     );
-    assert!(service
-        .verified_hybrid_manifest_staging(
-            &repository,
-            &storage.owner,
-            &admission.upload_id,
-            digest,
-            bytes.len()
-        )
-        .await
-        .is_err());
+    assert!(
+        service
+            .verified_hybrid_manifest_staging(
+                &repository,
+                &storage.owner,
+                &admission.upload_id,
+                digest,
+                bytes.len()
+            )
+            .await
+            .is_err()
+    );
 
     storage
         .objects
         .lock()
         .unwrap()
         .insert(admission.staging_object_key.clone(), bytes.to_vec());
-    assert!(service
-        .verified_hybrid_manifest_staging(
-            &repository,
-            "another-writer",
-            &admission.upload_id,
-            digest,
-            bytes.len()
-        )
-        .await
-        .is_err());
-    assert!(service
-        .verified_hybrid_manifest_staging(
-            &repository,
-            &storage.owner,
-            &admission.upload_id,
-            Sha256Digest::digest(b"different"),
-            bytes.len()
-        )
-        .await
-        .is_err());
-    assert!(service
-        .verified_hybrid_manifest_staging(
-            &repository,
-            &storage.owner,
-            &admission.upload_id,
-            digest,
-            bytes.len() - 1
-        )
-        .await
-        .is_err());
+    assert!(
+        service
+            .verified_hybrid_manifest_staging(
+                &repository,
+                "another-writer",
+                &admission.upload_id,
+                digest,
+                bytes.len()
+            )
+            .await
+            .is_err()
+    );
+    assert!(
+        service
+            .verified_hybrid_manifest_staging(
+                &repository,
+                &storage.owner,
+                &admission.upload_id,
+                Sha256Digest::digest(b"different"),
+                bytes.len()
+            )
+            .await
+            .is_err()
+    );
+    assert!(
+        service
+            .verified_hybrid_manifest_staging(
+                &repository,
+                &storage.owner,
+                &admission.upload_id,
+                digest,
+                bytes.len() - 1
+            )
+            .await
+            .is_err()
+    );
     let (_, upload, chunks) = service
         .verified_hybrid_manifest_staging(
             &repository,
@@ -604,10 +614,18 @@ async fn manifest_preflight_rejects_size_and_quota_before_worker_put() {
     let bytes = b"manifest";
     let reference = ManifestReference::Digest(Sha256Digest::digest(bytes));
     for invalid in [preflight(b""), preflight(&vec![42; MAX_MANIFEST_BYTES + 1])] {
-        assert!(service
-            .reserve_hybrid_manifest(&registry, &repository, &storage.owner, &reference, invalid)
-            .await
-            .is_err());
+        assert!(
+            service
+                .reserve_hybrid_manifest(
+                    &registry,
+                    &repository,
+                    &storage.owner,
+                    &reference,
+                    invalid
+                )
+                .await
+                .is_err()
+        );
     }
     service
         .db
@@ -620,16 +638,18 @@ async fn manifest_preflight_rejects_size_and_quota_before_worker_put() {
         )
         .await
         .unwrap();
-    assert!(service
-        .reserve_hybrid_manifest(
-            &registry,
-            &repository,
-            &storage.owner,
-            &reference,
-            preflight(bytes)
-        )
-        .await
-        .is_err());
+    assert!(
+        service
+            .reserve_hybrid_manifest(
+                &registry,
+                &repository,
+                &storage.owner,
+                &reference,
+                preflight(bytes)
+            )
+            .await
+            .is_err()
+    );
     assert!(storage.objects.lock().unwrap().is_empty());
 }
 
@@ -640,15 +660,17 @@ fn manifest_completion_query_rejects_duplicate_and_unsafe_identities() {
         private_manifest_upload(Some(&format!("{HYBRID_OCI_MANIFEST_UPLOAD_QUERY}={id}"))).unwrap(),
         Some(id.clone())
     );
-    assert!(private_manifest_upload(Some(&format!(
-        "{HYBRID_OCI_MANIFEST_UPLOAD_QUERY}={id}&{HYBRID_OCI_MANIFEST_UPLOAD_QUERY}={id}"
-    )))
-    .is_err());
-    for value in ["../path", "", "short", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"] {
-        assert!(private_manifest_upload(Some(&format!(
-            "{HYBRID_OCI_MANIFEST_UPLOAD_QUERY}={value}"
+    assert!(
+        private_manifest_upload(Some(&format!(
+            "{HYBRID_OCI_MANIFEST_UPLOAD_QUERY}={id}&{HYBRID_OCI_MANIFEST_UPLOAD_QUERY}={id}"
         )))
-        .is_err());
+        .is_err()
+    );
+    for value in ["../path", "", "short", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"] {
+        assert!(
+            private_manifest_upload(Some(&format!("{HYBRID_OCI_MANIFEST_UPLOAD_QUERY}={value}")))
+                .is_err()
+        );
     }
 }
 
@@ -813,7 +835,10 @@ async fn runnable_manifest(
     )
     .await;
     layer.media_type = MediaType::OciLayerTar;
-    let config_bytes = format!("{{ \"os\": \"linux\", \"architecture\": \"amd64\", \"rootfs\": {{\"type\":\"layers\",\"diff_ids\":[\"{}\"]}} }}\n", layer.digest);
+    let config_bytes = format!(
+        "{{ \"os\": \"linux\", \"architecture\": \"amd64\", \"rootfs\": {{\"type\":\"layers\",\"diff_ids\":[\"{}\"]}} }}\n",
+        layer.digest
+    );
     let mut config =
         upload_dependency(&service, &repository, &storage, config_bytes.as_bytes()).await;
     config.media_type = MediaType::OciImageConfig;
@@ -978,21 +1003,23 @@ async fn completion_contract(
             });
         }
     }
-    assert!(service
-        .db
-        .index_oci_repository_catalog(&aos_hub_db::db::IndexOciRepositoryCatalog {
-            registry_id: registry.id,
-            placement_id: completed.materialization_placement_id.unwrap(),
-            repository: repository.name.clone(),
-            objects,
-            root_digest: digest,
-            tag: None,
-            source_kind: "manual".into(),
-            actor_id: storage.owner.clone(),
-            observed_at: now(),
-        })
-        .await
-        .is_err());
+    assert!(
+        service
+            .db
+            .index_oci_repository_catalog(&aos_hub_db::db::IndexOciRepositoryCatalog {
+                registry_id: registry.id,
+                placement_id: completed.materialization_placement_id.unwrap(),
+                repository: repository.name.clone(),
+                objects,
+                root_digest: digest,
+                tag: None,
+                source_kind: "manual".into(),
+                actor_id: storage.owner.clone(),
+                observed_at: now(),
+            })
+            .await
+            .is_err()
+    );
 
     // Delete only fixture staging: lost completion ACK recovers the exact
     // canonical incarnation, without staging or another quota transfer.
@@ -1088,11 +1115,13 @@ async fn completion_refuses_raw_body_changed_reference_and_invalid_stored_graph(
             .state,
         "active"
     );
-    assert!(!storage
-        .objects
-        .lock()
-        .unwrap()
-        .contains_key(&aos_hub_db::db::oci_blob_object_key(digest)));
+    assert!(
+        !storage
+            .objects
+            .lock()
+            .unwrap()
+            .contains_key(&aos_hub_db::db::oci_blob_object_key(digest))
+    );
 
     // An exact byte hash alone cannot admit malformed or incomplete metadata.
     let malformed = b"exact invalid OCI bytes";
@@ -1119,13 +1148,15 @@ async fn completion_refuses_raw_body_changed_reference_and_invalid_stored_graph(
         )
         .await;
     assert_ne!(response.status(), StatusCode::CREATED);
-    assert!(!storage
-        .objects
-        .lock()
-        .unwrap()
-        .contains_key(&aos_hub_db::db::oci_blob_object_key(Sha256Digest::digest(
-            malformed
-        ))));
+    assert!(
+        !storage
+            .objects
+            .lock()
+            .unwrap()
+            .contains_key(&aos_hub_db::db::oci_blob_object_key(Sha256Digest::digest(
+                malformed
+            )))
+    );
 }
 
 #[tokio::test]
@@ -1186,11 +1217,13 @@ async fn current_credential_revocation_after_guard_readback_refuses_materializat
             .load(std::sync::atomic::Ordering::SeqCst),
         0
     );
-    assert!(!storage
-        .objects
-        .lock()
-        .unwrap()
-        .contains_key(&aos_hub_db::db::oci_blob_object_key(digest)));
+    assert!(
+        !storage
+            .objects
+            .lock()
+            .unwrap()
+            .contains_key(&aos_hub_db::db::oci_blob_object_key(digest))
+    );
     assert_eq!(
         service
             .db
@@ -1445,18 +1478,20 @@ async fn absent_or_changed_effect_is_refused_before_quota_or_provider_reservatio
     changed.managed_effect.as_mut().unwrap().acceptance_digest = "d".repeat(64);
 
     for request in [missing, changed] {
-        assert!(service
-            .reserve_hybrid_manifest_authorized(
-                &registry,
-                &repository,
-                &storage.owner,
-                &ManifestReference::Digest(Sha256Digest::digest(bytes)),
-                request,
-                now() + 300,
-                None,
-            )
-            .await
-            .is_err());
+        assert!(
+            service
+                .reserve_hybrid_manifest_authorized(
+                    &registry,
+                    &repository,
+                    &storage.owner,
+                    &ManifestReference::Digest(Sha256Digest::digest(bytes)),
+                    request,
+                    now() + 300,
+                    None,
+                )
+                .await
+                .is_err()
+        );
     }
 
     assert_eq!(

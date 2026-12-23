@@ -4,7 +4,7 @@
 //! addresses, malformed evidence and unknown lifecycle states. Credentials are
 //! references and fingerprints; no provider credential material is accepted.
 
-use super::{pb, RpcError};
+use super::{RpcError, pb};
 use aos_hub_db::storage_authority::*;
 
 const MAX_PORTABLE_INTEGER: i64 = aos_core::json::MAX_EXACT_INTEGER as i64;

@@ -2,6 +2,7 @@
 
 use super::*;
 
+mod browse_reads;
 mod configuration_helpers;
 mod configuration_mutations_record_registry_publication_object_presence;
 mod configuration_mutations_registry_publication_class_is_complete;

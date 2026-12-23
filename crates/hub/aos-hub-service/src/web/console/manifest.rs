@@ -1,9 +1,10 @@
 //! Closed HTTP route contract for authentication and the browser console.
 //!
 //! Authentication ceremonies retain their purpose-built methods. Management
-//! deep links are GET-only application-shell routes validated against
-//! [`aos_hub_ui::ConsoleRoute`]; all management mutations use the
-//! canonical Connect API.
+//! pages are server-rendered GET routes validated against
+//! [`aos_hub_ui::ConsoleRoute`]. Every management change is one guided action
+//! at `{scope}/actions/{key}`, which accepts GET for its form and POST for
+//! checking, reviewing, and applying it.
 
 /// Methods declared for one HTTP route.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -60,6 +61,7 @@ impl RouteSpec {
                 "{org}" => "acme",
                 "{cache}" => "build",
                 "{page}" => sample_page(self.path),
+                "{action}" => "example",
                 literal => literal,
             })
             .collect::<Vec<_>>()
@@ -106,7 +108,7 @@ pub const CONSOLE_ROUTES: &[RouteSpec] = &[
     route("/oauth2/revoke", RouteMethods::Post),
     route("/login", RouteMethods::GetAndPost),
     route("/login/password", RouteMethods::Post),
-    route("/auth/magic", RouteMethods::Get),
+    route("/auth/magic", RouteMethods::GetAndPost),
     route("/auth/sso", RouteMethods::Post),
     route("/auth/oidc/start", RouteMethods::Get),
     route("/auth/oidc/callback", RouteMethods::Get),
@@ -117,6 +119,7 @@ pub const CONSOLE_ROUTES: &[RouteSpec] = &[
     route("/-/reauth", RouteMethods::GetAndPost),
     route("/-/account/sessions/revoke-all", RouteMethods::Post),
     route("/-/account/passkeys", RouteMethods::Get),
+    route("/-/account/passkeys/rename", RouteMethods::Post),
     route("/-/account/passkeys/remove", RouteMethods::Post),
     route("/-/account/passkeys/begin", RouteMethods::Post),
     route("/-/account/passkeys/finish", RouteMethods::Post),
@@ -148,12 +151,27 @@ pub const CONSOLE_ROUTES: &[RouteSpec] = &[
     route("/-/org/{org}/caches/{cache}", RouteMethods::Get),
     route("/-/org/{org}/caches/{cache}/{page}", RouteMethods::Get),
     route("/-/org/{org}/invitations/accept", RouteMethods::GetAndPost),
+    route("/-/instance/actions/{action}", RouteMethods::GetAndPost),
+    route("/-/orgs/actions/{action}", RouteMethods::GetAndPost),
+    route("/-/org/{org}/actions/{action}", RouteMethods::GetAndPost),
+    route(
+        "/-/caches/{cache}/actions/{action}",
+        RouteMethods::GetAndPost,
+    ),
+    route(
+        "/-/org/{org}/caches/{cache}/actions/{action}",
+        RouteMethods::GetAndPost,
+    ),
 ];
 
 /// Registry management shell routes. Nested registry paths use the same tail.
 pub const REGISTRY_ROUTES: &[RouteSpec] = &[
     route("/{registry}/-/settings", RouteMethods::Get),
     route("/{registry}/-/settings/{page}", RouteMethods::Get),
+    route(
+        "/{registry}/-/settings/actions/{action}",
+        RouteMethods::GetAndPost,
+    ),
 ];
 
 /// Iterates over the complete shared HTTP route contract.
@@ -171,6 +189,9 @@ pub fn declared_route(template: &str) -> Option<&'static RouteSpec> {
 /// Resolves the declared methods for one concrete request path.
 #[must_use]
 pub fn route_methods_for_path(path: &str) -> Option<RouteMethods> {
+    if aos_hub_ui::ConsoleRoute::resolve_action(path).is_some() {
+        return Some(RouteMethods::GetAndPost);
+    }
     if aos_hub_ui::ConsoleRoute::resolve(path).is_some()
         || aos_hub_ui::registry_catalog_redirect(path).is_some()
     {
@@ -218,6 +239,9 @@ fn is_management_shell_template(path: &str) -> bool {
 #[must_use]
 pub fn nested_route_methods(tail: &str) -> Option<RouteMethods> {
     let path = format!("/acme/main/-/{tail}");
+    if aos_hub_ui::ConsoleRoute::resolve_action(&path).is_some() {
+        return Some(RouteMethods::GetAndPost);
+    }
     aos_hub_ui::ConsoleRoute::resolve(&path).map(|_| RouteMethods::Get)
 }
 

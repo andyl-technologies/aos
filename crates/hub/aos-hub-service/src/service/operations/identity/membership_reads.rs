@@ -43,8 +43,7 @@ impl RpcService {
                 resource_version: record.role,
             })
             .collect();
-        let (memberships, next_page_token) =
-            paginate(memberships, req.page_size, &req.page_token)?;
+        let (memberships, next_page_token) = paginate(memberships, req.page_size, &req.page_token)?;
         Ok(pb::ListMembershipsResponse {
             memberships,
             next_page_token,

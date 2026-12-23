@@ -70,11 +70,15 @@ required-live-dialects = ["aos-hub-service/do-e2e-test-support"]
 # request-contract test. Disabled in every production build.
 test-support = []
 
+# Drives the maintainer client in one contract test. It supervises processes
+# with pidfds, so it builds only on Linux.
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+aos-registry-authoring = { workspace = true }
+
 [dev-dependencies]
 ciborium = { workspace = true }
 p256 = { workspace = true }
 lzma-rs = { workspace = true }
-aos-registry-authoring = { workspace = true }
 aos-hub-service = { workspace = true, features = ["test-fixtures"] }
 aos-oci = { workspace = true }
 aos-oci-types = { workspace = true }

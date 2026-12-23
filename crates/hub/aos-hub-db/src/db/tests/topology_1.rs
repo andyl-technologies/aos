@@ -1530,3 +1530,99 @@ async fn delete_surface_placement_rejects_sole_live_copy_and_allows_redundant_or
         "placement holding sole copy of a pinned retired publication object must not be deleted"
     );
 }
+
+#[tokio::test]
+async fn retiring_a_placement_commits_its_update_and_operation_together() {
+    let db = Database::open_in_memory().await.unwrap();
+    let org_id = db.create_org("retire", "Retire").await.unwrap();
+    let binding_id = create_test_binding(&db, org_id, "retire", "/tmp/retire").await;
+    let cache_id = db
+        .create_binary_cache(
+            Some(org_id),
+            "retire-cache",
+            "Retire",
+            "public",
+            40,
+            "zstd",
+            true,
+        )
+        .await
+        .unwrap();
+    let mut spec = topology_placement(
+        SurfaceTarget::BinaryCache(cache_id),
+        "primary",
+        "primary",
+        0,
+    );
+    spec.binding_id = binding_id;
+    let placement = db.create_surface_placement(&spec).await.unwrap();
+
+    let plan = db
+        .create_topology_plan(&NewTopologyPlan {
+            plan_id: "plan:retire".to_owned(),
+            plan_kind: "drain_placement".to_owned(),
+            actor_kind: "system".to_owned(),
+            actor_id: None,
+            actor_incarnation: None,
+            actor_label: "system:test".to_owned(),
+            scope: "instance".to_owned(),
+            input_versions_json: "{}".to_owned(),
+            effects_json: "[]".to_owned(),
+            warnings_json: "[]".to_owned(),
+            confirmation_hash: Some("hash".to_owned()),
+            request_idempotency_key: Some("request:retire".to_owned()),
+            expires_at: unix_now() + 300,
+        })
+        .await
+        .unwrap();
+    let commit = AtomicPlanCommit {
+        plan_id: &plan.plan_id,
+        plan_kind: &plan.plan_kind,
+        apply_idempotency_key: "apply:retire",
+        result_json: "{}",
+        applied_at: unix_now(),
+        actor_kind: "system",
+        actor_id: None,
+        actor_incarnation: None,
+        confirmation_hash: Some("hash"),
+        required_permission: None,
+    };
+    let update = UpdateSurfacePlacementSpec {
+        expected_version: placement.resource_version,
+        desired_state: "draining".to_owned(),
+        desired_read_enabled: false,
+        read_order: placement.read_order,
+    };
+    let operation = |version| NewTopologyOperation {
+        operation_id: "operation:retire".to_owned(),
+        operation_kind: "drain_placement".to_owned(),
+        control_permission: aos_hub_model::domain::Permission::StorageManage,
+        targets: vec![NewTopologyOperationTarget {
+            role: "primary".to_owned(),
+            target: NewTopologyOperationTargetRef::Placement(placement.id),
+            generation_key: version,
+            configuration_digest: String::new(),
+        }],
+        detail_json: "{}".to_owned(),
+        progress_total: None,
+    };
+
+    // The operation follows the placement version that the batch writes, so
+    // naming the version it replaces is refused and changes nothing.
+    let stale = operation(placement.resource_version);
+    assert!(
+        db.drain_surface_placement_with_plan(placement.id, &update, &stale, unix_now(), &commit)
+            .await
+            .is_err()
+    );
+    let next = operation(placement.resource_version + 1);
+    let created = db
+        .drain_surface_placement_with_plan(placement.id, &update, &next, unix_now(), &commit)
+        .await
+        .unwrap();
+    assert_eq!(created.state, "pending");
+
+    let retired = db.surface_placement(placement.id).await.unwrap().unwrap();
+    assert_eq!(retired.desired_state, "draining");
+    assert_eq!(retired.resource_version, placement.resource_version + 1);
+}

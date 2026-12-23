@@ -3,9 +3,15 @@
 use super::*;
 
 impl Database {
+    /// Resolves an operation target to its current identity and owner scope.
+    ///
+    /// `advanced_placement` names a placement that an earlier statement of the
+    /// same batch moves to its next version. Its target must name that next
+    /// version, because the batch checks the target again after the update.
     pub(in crate::db) async fn resolve_operation_target(
         &self,
         target: &NewTopologyOperationTarget,
+        advanced_placement: Option<i64>,
     ) -> Result<(NewTopologyOperationTargetRef, String, String, String)> {
         validate_key_bytes(&target.role, "operation target role", 32)?;
         if target.generation_key < 0 {
@@ -81,7 +87,9 @@ impl Database {
                     .await?
                     .context("operation placement target does not exist")?
                     .get(0)?;
-                if target.generation_key != resource_version
+                let expected_version =
+                    resource_version + i64::from(advanced_placement == Some(*id));
+                if target.generation_key != expected_version
                     || !target.configuration_digest.is_empty()
                 {
                     bail!("operation placement target version is stale");

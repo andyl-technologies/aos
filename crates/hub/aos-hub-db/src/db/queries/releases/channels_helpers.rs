@@ -4,18 +4,21 @@ use super::*;
 
 /// Parses a release version for monotonic channel-floor comparisons.
 ///
-/// Accepts standard SemVer (`1.2.3`, `2026.10.0-rc.1`), canonical
-/// `release-<version>` bundle release IDs (`release-2026.12.0-dev.20261217.1`),
-/// and CalVer-style dotted numeric triples with zero-padded month or patch
-/// components such as `2026.03.0` or `release-2026.03.0`, normalizing leading
-/// zeros on numeric core components so monotonic ordering matches SemVer
-/// precedence.
+/// Accepts standard SemVer (`1.2.3`, `2026.10.0-rc.1`), canonical `aos-` and
+/// `release-` bundle release identifiers (`aos-2026.9.0-rc.1`,
+/// `release-2026.12.0-dev.20261217.1`), and CalVer-style dotted numeric
+/// triples with zero-padded month or patch components such as `2026.03.0` or
+/// `release-2026.03.0`, normalizing leading zeros on numeric core components so
+/// monotonic ordering matches SemVer precedence.
 ///
 /// # Errors
 ///
 /// Returns an error if `value` cannot be parsed as a valid version.
 pub(in crate::db) fn parse_monotonic_release_version(value: &str) -> Result<semver::Version> {
-    let candidate = value.strip_prefix("release-").unwrap_or(value);
+    let candidate = value
+        .strip_prefix("release-")
+        .or_else(|| value.strip_prefix("aos-"))
+        .unwrap_or(value);
     if let Ok(version) = semver::Version::parse(candidate) {
         return Ok(version);
     }

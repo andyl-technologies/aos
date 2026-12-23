@@ -207,16 +207,15 @@ logical endpoint rather than storage coordinates.
 
 ## User actions
 
-A cache's Integrations page in the console has a "Plan an integration"
-preview
-(`crates/hub/aos-hub-console/src/workflows/cache_integration_preview.rs`). For
+A cache's Connected registries page has a "Connect a registry" action
+(`crates/hub/aos-hub-service/src/web/console/manage/pages/cache/connect.rs`). For
 one registry it takes three independent choices:
 
 1. publish this cache in the registry's signed consumer cache stack;
 2. root registry artifacts through retention selectors; and
 3. populate the cache from the registry.
 
-The preview shows the combined topology effects of the chosen relationships
+The review shows the combined topology effects of the chosen relationships
 without creating an aggregate record. Each relationship is then applied from
 its owning settings page as its own record, with its own review and audit
 entry, so leaving one out or removing it later does not undo the others.

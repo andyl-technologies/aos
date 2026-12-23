@@ -1,4 +1,4 @@
-//! Prepares optional browser-console artifacts and computes the compile-time
+//! Stages the optional browser upload engine and computes the compile-time
 //! content identity (`AOS_HUB_ASSET_VERSION`) shared by both runtimes.
 
 use std::env;
@@ -6,14 +6,10 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-/// Version marker for the handwritten wasm-bindgen bootstrap contract.
-const CONSOLE_BOOTSTRAP_VERSION: &[u8] = b"bootstrap-api=object-v1\n";
-
 fn main() -> io::Result<()> {
-    println!("cargo:rerun-if-env-changed=AOS_HUB_CONSOLE_JS");
-    println!("cargo:rerun-if-env-changed=AOS_HUB_CONSOLE_WASM");
-    println!("cargo:rerun-if-env-changed=AOS_HUB_CONSOLE_WASM_GZ");
-    println!("cargo:rerun-if-env-changed=AOS_HUB_CONSOLE_CSS");
+    println!("cargo:rerun-if-env-changed=AOS_HUB_UPLOAD_JS");
+    println!("cargo:rerun-if-env-changed=AOS_HUB_UPLOAD_WASM");
+    println!("cargo:rerun-if-env-changed=AOS_HUB_UPLOAD_WASM_GZ");
 
     let manifest_dir = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").ok_or_else(|| {
         io::Error::new(
@@ -30,37 +26,30 @@ fn main() -> io::Result<()> {
     let app_js = read_static(&manifest_dir, "src/web/static_assets/app.js")?;
     let theme_js = read_static(&manifest_dir, "src/web/static_assets/theme.js")?;
 
-    let console_js = stage(
-        "AOS_HUB_CONSOLE_JS",
-        &output.join("hub-console.js"),
-        b"document.body.textContent = 'The AOS Hub console asset is unavailable in this development build.';\n",
-    )?;
-    let console_wasm = read_optional("AOS_HUB_CONSOLE_WASM", &[])?;
-    let console_wasm_gz = match env::var_os("AOS_HUB_CONSOLE_WASM_GZ") {
-        Some(source) => {
-            println!(
-                "cargo:rerun-if-changed={}",
-                PathBuf::from(&source).display()
-            );
-            fs::read(source)?
-        }
-        None => gzip_stored(&console_wasm),
-    };
-    write_staged(&output.join("hub-console_bg.wasm.gz"), &console_wasm_gz)?;
-    let console_css = stage(
-        "AOS_HUB_CONSOLE_CSS",
-        &output.join("hub-console.css"),
-        b"/* Console CSS is supplied by the production package. */\n",
-    )?;
+    let hub_css = read_static(&manifest_dir, "src/web/static_assets/hub.css")?;
+    let hub_js = read_static(&manifest_dir, "src/web/static_assets/hub.js")?;
+    let passkey_js = read_static(&manifest_dir, "src/web/static_assets/passkey.js")?;
+
+    let upload_script = read_static(&manifest_dir, "src/web/static_assets/upload.js")?;
+    let upload_cache_script = read_static(&manifest_dir, "src/web/static_assets/upload-cache.js")?;
+    let upload_registry_script =
+        read_static(&manifest_dir, "src/web/static_assets/upload-registry.js")?;
+    let upload_css = read_static(&manifest_dir, "src/web/static_assets/upload.css")?;
+    let upload_engine = stage_upload_engine(&output)?;
 
     let mut hasher = Sha256::new();
     hasher.update(&stylesheet);
     hasher.update(&app_js);
     hasher.update(&theme_js);
-    hasher.update(&console_js);
-    hasher.update(&console_wasm);
-    hasher.update(&console_css);
-    hasher.update(CONSOLE_BOOTSTRAP_VERSION);
+    hasher.update(&hub_css);
+    hasher.update(&hub_js);
+    hasher.update(&passkey_js);
+    hasher.update(&upload_script);
+    hasher.update(&upload_cache_script);
+    hasher.update(&upload_registry_script);
+    hasher.update(&upload_css);
+    hasher.update(&upload_engine.script);
+    hasher.update(&upload_engine.module);
     let digest = hasher.finalize();
     let version = format!(
         "{:02x}{:02x}{:02x}{:02x}",
@@ -68,6 +57,35 @@ fn main() -> io::Result<()> {
     );
     println!("cargo:rustc-env=AOS_HUB_ASSET_VERSION={version}");
     Ok(())
+}
+
+/// The browser upload engine as supplied by the package build.
+struct UploadEngine {
+    script: Vec<u8>,
+    module: Vec<u8>,
+}
+
+/// Stages the upload engine, or empty files when the build supplies none.
+///
+/// `AOS_HUB_UPLOAD_ENGINE` tells the pages which it is, so a development build
+/// without WebAssembly tools offers the command line instead of a panel that
+/// cannot work.
+fn stage_upload_engine(output: &Path) -> io::Result<UploadEngine> {
+    let script = stage("AOS_HUB_UPLOAD_JS", &output.join("hub-upload.js"), &[])?;
+    let module = read_optional("AOS_HUB_UPLOAD_WASM", &[])?;
+    let compressed = match env::var_os("AOS_HUB_UPLOAD_WASM_GZ") {
+        Some(_) => read_optional("AOS_HUB_UPLOAD_WASM_GZ", &[])?,
+        None => gzip_stored(&module),
+    };
+    write_staged(&output.join("hub-upload_bg.wasm.gz"), &compressed)?;
+
+    let availability = if script.is_empty() || module.is_empty() {
+        "missing"
+    } else {
+        "present"
+    };
+    println!("cargo:rustc-env=AOS_HUB_UPLOAD_ENGINE={availability}");
+    Ok(UploadEngine { script, module })
 }
 
 fn read_static(manifest_dir: &Path, relative: &str) -> io::Result<Vec<u8>> {
@@ -109,7 +127,7 @@ fn stage(variable: &str, destination: &Path, fallback: &[u8]) -> io::Result<Vec<
 
 /// Wraps `input` in a valid RFC 1952 gzip stream using uncompressed DEFLATE
 /// stored blocks so local dev builds work without `[build-dependencies]` or
-/// an external `gzip` binary. Production Nix builds pass `AOS_HUB_CONSOLE_WASM_GZ`
+/// an external `gzip` binary. Production Nix builds pass `AOS_HUB_UPLOAD_WASM_GZ`
 /// compressed at `gzip -9`.
 fn gzip_stored(input: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(input.len() + 32);

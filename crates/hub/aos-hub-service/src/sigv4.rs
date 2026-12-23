@@ -77,7 +77,6 @@ impl std::fmt::Debug for PresignParams<'_> {
 mod direct;
 pub use direct::*;
 
-
 mod stage_read;
 pub use stage_read::presign_closed_stage_read;
 

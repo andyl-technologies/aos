@@ -9,7 +9,7 @@ use aos_hub_model::auth::jwt::OciRepositoryGrant;
 use aos_hub_model::auth::jwt::OciTokenGrant;
 use aos_oci_types::{RepositoryName, Sha256Digest};
 use axum::body::Body;
-use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 
 macro_rules! sql_values {
     ($($value:expr),* $(,)?) => {
@@ -658,13 +658,15 @@ async fn actual_outer_empty_initial_control_creates_and_replays_one_original_own
         .get("docker-upload-uuid")
         .unwrap()
         .clone();
-    assert!(fixture
-        .service
-        .db
-        .oci_repository(fixture.registry.id, &name)
-        .await
-        .unwrap()
-        .is_some());
+    assert!(
+        fixture
+            .service
+            .db
+            .oci_repository(fixture.registry.id, &name)
+            .await
+            .unwrap()
+            .is_some()
+    );
     drop(response);
 
     let replay = fixture
@@ -748,13 +750,15 @@ async fn held_empty_outer_body_iam_revocation_prevents_first_catalog_and_allocat
 
     let response = pending.await.unwrap();
     assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
-    assert!(fixture
-        .service
-        .db
-        .oci_repository(fixture.registry.id, &name)
-        .await
-        .unwrap()
-        .is_none());
+    assert!(
+        fixture
+            .service
+            .db
+            .oci_repository(fixture.registry.id, &name)
+            .await
+            .unwrap()
+            .is_none()
+    );
     for table in [
         "direct_oci_allocations",
         "oci_upload_sessions",

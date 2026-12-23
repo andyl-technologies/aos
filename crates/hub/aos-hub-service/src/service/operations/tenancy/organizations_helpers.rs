@@ -12,7 +12,7 @@ impl RpcService {
             .org_by_slug(slug)
             .await
             .map_err(RpcError::internal)?
-            .ok_or_else(|| RpcError::not_found("org"))
+            .ok_or_else(|| RpcError::not_found("organization"))
     }
 
     /// Resolves a canonical storage owner scope and requires an exact permission.

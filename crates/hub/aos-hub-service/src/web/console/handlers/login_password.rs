@@ -2,54 +2,85 @@
 //! and same-origin return-path validation.
 
 use anyhow::Context as _;
-use aos_hub_db::db::{EnforcedSsoProvider, SessionAuthentication};
+use aos_hub_db::db::{EnforcedSsoProvider, SessionAuthentication, SignupPolicy};
 use aos_hub_model::auth::session::set_cookie_header;
 use axum::extract::{Form, Query};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Redirect, Response};
 
+use crate::web::account::sign_in::{self, SignIn};
+use crate::web::chrome::SessionIndicator;
 use crate::web::console::ports::ConsoleDeps;
-use crate::web::console_render as console;
 use crate::web::session::resolve_session_from_headers;
+use crate::web::status_pages;
 
-use super::passkeys::passkey_html_response;
 use super::session::{
-    RequestStart, auth_html_response, effective_session_lifetime, internal, password_login_enabled,
-    resolved_client_ip, too_many_requests, urlencode,
+    RequestStart, auth_html_response, effective_session_lifetime, internal_page,
+    password_login_enabled, resolved_client_ip, urlencode,
 };
 
-/// `GET /login` — the email-first login form, plus the passkey sign-in button.
+/// The parts of the sign-in page that depend on what was just attempted.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct SignInAttempt<'a> {
+    /// Why the attempt did not work.
+    pub(super) error: Option<&'a str>,
+    /// Destination after signing in; validated again before use.
+    pub(super) next: Option<&'a str>,
+    /// Whether an email link was asked for explicitly.
+    pub(super) email_link: bool,
+    /// Address to keep in the form.
+    pub(super) email: Option<&'a str>,
+}
+
+/// Renders the sign-in page for this Hub's settings.
 ///
-/// Sets a per-request `script-src 'nonce-...'` CSP (via [`passkey_html_response`])
-/// so the page's first-party passkey script runs while every other inline script
-/// stays blocked.
+/// The settings only shape the page. A failed lookup falls back to a page that
+/// still works, because every sign-in route enforces the settings itself.
+pub(super) async fn sign_in_response(
+    deps: &ConsoleDeps,
+    headers: &HeaderMap,
+    attempt: SignInAttempt<'_>,
+    started: aos_hub_model::clock::Instant,
+) -> Response {
+    let options = SignIn {
+        error: attempt.error,
+        next: safe_return_path(attempt.next),
+        password: password_login_enabled(deps).await,
+        email_link: attempt.email_link,
+        // Someone may depend on this way in, so a failed lookup still offers it.
+        sso: deps.db.has_idp_config().await.unwrap_or(true),
+        invite_only: matches!(deps.db.signup_policy().await, Ok(SignupPolicy::InviteOnly)),
+        email: attempt
+            .email
+            .map(str::trim)
+            .filter(|email| !email.is_empty() && email.len() <= 320),
+        session: session_indicator(deps, headers).await,
+    };
+    auth_html_response(StatusCode::OK, sign_in::page(&options, started))
+}
+
+/// Names the account this browser is signed in as, if any.
+pub(super) async fn session_indicator(deps: &ConsoleDeps, headers: &HeaderMap) -> SessionIndicator {
+    match resolve_session_from_headers(&deps.db, headers).await {
+        Ok(Some(resolved)) => SessionIndicator::signed_in(resolved.email),
+        _ => SessionIndicator::anonymous(),
+    }
+}
+
+/// `GET /login` — the sign-in page.
 pub(crate) async fn login_form(
     deps: ConsoleDeps,
+    headers: HeaderMap,
     RequestStart(started): RequestStart,
     Query(query): Query<LoginQuery>,
 ) -> Response {
-    let nonce = crate::auth::webauthn::new_challenge();
-    let next = safe_return_path(query.next.as_deref());
-    let pw_enabled = password_login_enabled(&deps).await;
-    let magic_mode = query.mode.as_deref() == Some("magic");
-    let email_prefill = query
-        .email
-        .as_deref()
-        .map(str::trim)
-        .filter(|e| !e.is_empty() && e.len() <= 320);
-    let html = console::login_page(
-        &console::LoginPageOptions {
-            error: None,
-            passkey_nonce: Some(&nonce),
-            next,
-            password_login_enabled: pw_enabled,
-            magic_mode,
-            email_prefill,
-            session: console::SessionIndicator::default(),
-        },
-        started,
-    );
-    passkey_html_response(html, &nonce)
+    let attempt = SignInAttempt {
+        next: query.next.as_deref(),
+        email_link: query.mode.as_deref() == Some("magic"),
+        email: query.email.as_deref(),
+        ..SignInAttempt::default()
+    };
+    sign_in_response(&deps, &headers, attempt, started).await
 }
 
 /// Optional query parameters carried through browser authentication.
@@ -82,7 +113,7 @@ pub(crate) async fn login_submit(
 ) -> Response {
     login_submit_inner(deps, headers, started, form)
         .await
-        .unwrap_or_else(internal)
+        .unwrap_or_else(internal_page)
 }
 
 async fn login_submit_inner(
@@ -95,25 +126,13 @@ async fn login_submit_inner(
     let next = safe_return_path(form.next.as_deref());
     let magic_mode = form.mode.as_deref() == Some("magic");
     if email.is_empty() || !email.contains('@') {
-        let pw_enabled = password_login_enabled(&deps).await;
-        let nonce = crate::auth::webauthn::new_challenge();
-        let session = match resolve_session_from_headers(&deps.db, &headers).await {
-            Ok(Some(resolved)) => console::SessionIndicator::signed_in(resolved.email),
-            _ => console::SessionIndicator::anonymous(),
+        let attempt = SignInAttempt {
+            error: Some("Enter an email address, such as you@example.com."),
+            next,
+            email_link: magic_mode,
+            email: Some(&email),
         };
-        let html = console::login_page(
-            &console::LoginPageOptions {
-                error: Some("Enter a valid email address."),
-                passkey_nonce: Some(&nonce),
-                next,
-                password_login_enabled: pw_enabled,
-                magic_mode,
-                email_prefill: None,
-                session,
-            },
-            started,
-        );
-        return Ok(passkey_html_response(html, &nonce));
+        return Ok(sign_in_response(&deps, &headers, attempt, started).await);
     }
     // Rate-limit magic-link issuance on both the target email and the source IP.
     let now = aos_hub_model::clock::now_unix_secs();
@@ -126,7 +145,7 @@ async fn login_submit_inner(
         if let crate::ratelimit::RateDecision::Limited { retry_after } =
             deps.ratelimit.check(class, key, now).await
         {
-            return Ok(too_many_requests(retry_after));
+            return Ok(status_pages::rate_limited(retry_after));
         }
     }
     let user_id = deps.db.user_by_email(&email).await?;
@@ -148,7 +167,13 @@ async fn login_submit_inner(
         if !magic_mode {
             return Ok(auth_html_response(
                 StatusCode::OK,
-                console::login_sso_page(&email, &org_slug, &start, next, started),
+                sign_in::organization_offer(
+                    &email,
+                    &org_slug,
+                    next,
+                    &session_indicator(&deps, &headers).await,
+                    started,
+                ),
             ));
         }
     }
@@ -169,7 +194,13 @@ async fn login_submit_inner(
     let dev_link = deps.dev.then_some(link.as_str());
     Ok(auth_html_response(
         StatusCode::OK,
-        console::login_sent_page(&email, dev_link, started),
+        sign_in::link_sent(
+            &email,
+            next,
+            dev_link,
+            &session_indicator(&deps, &headers).await,
+            started,
+        ),
     ))
 }
 
@@ -191,7 +222,7 @@ pub(crate) async fn login_password(
 ) -> Response {
     login_password_inner(deps, headers, started, form)
         .await
-        .unwrap_or_else(internal)
+        .unwrap_or_else(internal_page)
 }
 
 async fn login_password_inner(
@@ -202,49 +233,28 @@ async fn login_password_inner(
 ) -> anyhow::Result<Response> {
     let email = form.email.trim().to_lowercase();
     let next = safe_return_path(form.next.as_deref());
-    let pw_enabled = password_login_enabled(&deps).await;
-    let session = match resolve_session_from_headers(&deps.db, &headers).await {
-        Ok(Some(resolved)) => console::SessionIndicator::signed_in(resolved.email),
-        _ => console::SessionIndicator::anonymous(),
-    };
     // The single generic failure render, used for every rejection path so the
     // endpoint is not an account-existence oracle.
     let invalid = || {
-        let nonce = crate::auth::webauthn::new_challenge();
-        let html = console::login_page(
-            &console::LoginPageOptions {
-                error: Some("Invalid email or password."),
-                passkey_nonce: Some(&nonce),
-                next,
-                password_login_enabled: pw_enabled,
-                magic_mode: false,
-                email_prefill: None,
-                session: session.clone(),
-            },
-            started,
-        );
-        passkey_html_response(html, &nonce)
+        let attempt = SignInAttempt {
+            error: Some("Invalid email or password."),
+            next,
+            email: Some(&email),
+            ..SignInAttempt::default()
+        };
+        sign_in_response(&deps, &headers, attempt, started)
     };
     if email.is_empty() || !email.contains('@') || form.password.is_empty() {
-        return Ok(invalid());
+        return Ok(invalid().await);
     }
-    if !pw_enabled {
-        let nonce = crate::auth::webauthn::new_challenge();
-        let html = console::login_page(
-            &console::LoginPageOptions {
-                error: Some(
-                    "Password login is disabled on this instance. Use SSO or a magic link.",
-                ),
-                passkey_nonce: Some(&nonce),
-                next,
-                password_login_enabled: false,
-                magic_mode: false,
-                email_prefill: None,
-                session,
-            },
-            started,
-        );
-        return Ok(passkey_html_response(html, &nonce));
+    if !password_login_enabled(&deps).await {
+        let attempt = SignInAttempt {
+            error: Some("This Hub doesn't accept passwords. Sign in another way."),
+            next,
+            email: Some(&email),
+            ..SignInAttempt::default()
+        };
+        return Ok(sign_in_response(&deps, &headers, attempt, started).await);
     }
     // Rate-limit on both the target email and the source IP before doing the
     // (deliberately expensive) Argon2 verify, so a spray cannot burn CPU.
@@ -258,17 +268,17 @@ async fn login_password_inner(
         if let crate::ratelimit::RateDecision::Limited { retry_after } =
             deps.ratelimit.check(class, key, now).await
         {
-            return Ok(too_many_requests(retry_after));
+            return Ok(status_pages::rate_limited(retry_after));
         }
     }
     let Some((user_id, hash)) = deps.db.user_for_password(&email).await? else {
         // Spend an Argon2id verify against a fixed dummy hash so the timing
         // matches an existing account and avoids an account-existence oracle.
         aos_hub_model::auth::password::spend_dummy_verify(&form.password);
-        return Ok(invalid());
+        return Ok(invalid().await);
     };
     if !aos_hub_model::auth::password::verify_password(&form.password, &hash) {
-        return Ok(invalid());
+        return Ok(invalid().await);
     }
     let policy = current_authentication_policy(&deps, &email, Some(user_id)).await?;
     if let Some(response) =
@@ -373,13 +383,13 @@ pub(super) fn authentication_policy_response(
         AuthenticationPolicyDecision::RequireSso(org_slug) => {
             Some(Redirect::to(&sso_start_path(org_slug, next)).into_response())
         }
-        AuthenticationPolicyDecision::IncompatibleProviders => Some(
-            (
-                StatusCode::FORBIDDEN,
-                "This account belongs to organizations with incompatible sign-in policies.",
-            )
-                .into_response(),
-        ),
+        AuthenticationPolicyDecision::IncompatibleProviders => Some(status_pages::forbidden(
+            "This account can't sign in",
+            "It belongs to organizations with incompatible sign-in policies: each requires \
+                 its own provider, and no single sign-in satisfies them all. Ask an administrator \
+                 of one of the organizations to change its policy or remove this account.",
+            &SessionIndicator::anonymous(),
+        )),
     }
 }
 
@@ -417,7 +427,7 @@ pub(super) fn sso_start_path(org_slug: &str, next: Option<&str>) -> String {
 }
 
 /// Accept only an absolute path on this origin as a post-authentication target.
-pub(super) fn safe_return_path(next: Option<&str>) -> Option<&str> {
+pub(crate) fn safe_return_path(next: Option<&str>) -> Option<&str> {
     next.map(str::trim).filter(|path| {
         path.len() <= 2_048
             && path.starts_with('/')

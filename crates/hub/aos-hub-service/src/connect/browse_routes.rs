@@ -10,7 +10,9 @@ use axum::{Extension, Router};
 
 use crate::service::RpcService;
 use crate::web::browse::{self, Rendered};
+use crate::web::chrome::SessionIndicator;
 use crate::web::host_delivery::HostRoutes;
+use crate::web::session::resolve_session_from_headers;
 
 use super::routing::{RegistryDocument, private_control_response, registry_document_path};
 use super::transport::{
@@ -167,7 +169,9 @@ pub(super) fn browse_response(rendered: Rendered) -> Response {
         Rendered::NotFound => StatusCode::NOT_FOUND.into_response(),
         Rendered::NotAcceptable => StatusCode::NOT_ACCEPTABLE.into_response(),
         Rendered::ServiceUnavailable => StatusCode::SERVICE_UNAVAILABLE.into_response(),
-        Rendered::PageUnavailable(message) => crate::web::status_pages::unavailable(message),
+        // The one page that uses this is a feature an administrator left off,
+        // so waiting and retrying would not help.
+        Rendered::PageUnavailable(message) => crate::web::status_pages::not_offered(message),
     }
 }
 
@@ -177,8 +181,96 @@ pub(super) fn browse_page_response(rendered: Rendered) -> Response {
         Rendered::ServiceUnavailable => crate::web::status_pages::unavailable(
             "We could not load the content for this page. Please try again later.",
         ),
+        Rendered::TooManyRequests(retry_after) => {
+            crate::web::status_pages::rate_limited(retry_after)
+        }
+        Rendered::BadRequest(message) => {
+            crate::web::status_pages::bad_request("This address isn't valid", &message)
+        }
         other => browse_response(other),
     }
+}
+
+/// Answers a request for missing or hidden content.
+///
+/// Browsers get a page that offers a sign-in or a search. Other clients keep
+/// the empty `404` they already handle. The answer never depends on whether
+/// the content exists.
+async fn page_not_found(svc: &RpcService, headers: &HeaderMap, path: &str) -> Response {
+    let wants_page = headers
+        .get_all(header::ACCEPT)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .any(|accept| accept.contains("text/html"));
+    if !wants_page {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+
+    let session = match resolve_session_from_headers(&svc.db, headers).await {
+        Ok(Some(resolved)) => SessionIndicator::signed_in(resolved.email),
+        _ => SessionIndicator::anonymous(),
+    };
+    let return_to = crate::web::console::safe_return_path(Some(path));
+    crate::web::status_pages::not_found(&session, return_to)
+}
+
+/// Rebuilds the encoded address of a browse page from its decoded parts.
+fn browse_path(slug: &str, rest: &str) -> String {
+    let encode = |path: &str| {
+        path.split('/')
+            .map(crate::web::listing::urlencode)
+            .collect::<Vec<_>>()
+            .join("/")
+    };
+    if rest.is_empty() {
+        format!("/{}/", encode(slug))
+    } else {
+        format!("/{}/{BROWSE_MARKER}/{}", encode(slug), encode(rest))
+    }
+}
+
+/// Renders a page whose failure must also be visible to monitors and crawlers.
+///
+/// Unlike [`browse_page_response`], unavailable content answers 503 along with
+/// the explanation, because an unreadable Hub must not look like an empty one.
+pub(super) fn failing_page_response(rendered: Rendered) -> Response {
+    let failed = matches!(rendered, Rendered::ServiceUnavailable);
+    let mut response = browse_page_response(rendered);
+    if failed {
+        *response.status_mut() = StatusCode::SERVICE_UNAVAILABLE;
+    }
+    response
+}
+
+/// Answers a search as JSON when the client accepts it, or else as a page.
+///
+/// Results depend on who asks, so no shared cache may keep either form.
+pub(super) async fn search_response(
+    svc: &RpcService,
+    headers: &HeaderMap,
+    query: Option<&str>,
+) -> Response {
+    let as_json = headers
+        .get(header::ACCEPT)
+        .and_then(|accept| accept.to_str().ok())
+        .is_some_and(|accept| accept.contains("application/json") && !accept.contains("text/html"));
+    let query = browse::BrowseQuery::parse(query);
+    let rendered = crate::web::search::search(svc, headers, query.q.as_deref(), as_json).await;
+
+    let mut response = if as_json {
+        browse_response(rendered)
+    } else {
+        failing_page_response(rendered)
+    };
+    response.headers_mut().insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("private, no-store"),
+    );
+    response.headers_mut().insert(
+        header::VARY,
+        HeaderValue::from_static("Accept, Authorization, Cookie"),
+    );
+    response
 }
 
 /// Prevents credential-dependent browse responses from entering shared caches.
@@ -252,6 +344,8 @@ pub(super) async fn browse_dispatch(
         };
         let response = if rest.starts_with("api/") {
             browse_response(rendered)
+        } else if matches!(rendered, Rendered::NotFound) {
+            page_not_found(&svc, &headers, &browse_path(&slug, &rest)).await
         } else {
             browse_page_response(rendered)
         };
@@ -380,7 +474,8 @@ pub(super) async fn browse_dispatch(
             "containers/manifest" => browse::container_manifest(&svc, &headers, &slug, &q).await,
             "channels" => browse::channels(&svc, &headers, &slug, &q).await,
             "releases" => browse::releases(&svc, &headers, &slug, &q).await,
-            "health" => browse::health(&svc, &headers, &slug).await,
+            // Diagnostics moved to settings, which checks permissions itself.
+            "health" => Rendered::Redirect(format!("/{slug}/-/settings")),
             other => {
                 if let Some(name) = other.strip_prefix("packages/").filter(|n| !n.is_empty()) {
                     browse::package(&svc, &headers, &slug, name, &q).await
@@ -424,6 +519,8 @@ pub(super) async fn browse_dispatch(
             );
         }
         response
+    } else if matches!(rendered, Rendered::NotFound) {
+        page_not_found(&svc, &headers, &browse_path(&slug, &rest)).await
     } else {
         browse_page_response(rendered)
     };
@@ -457,6 +554,15 @@ pub(super) fn mount_browse_routes(mut r: Router<SharedState>) -> Router<SharedSt
             get(runtime_documentation::viewer).post(runtime_documentation::preview),
         )
         .route(
+            "/-/search",
+            get(
+                |State(state): State<SharedState>, headers: HeaderMap, uri: axum::http::Uri| {
+                    let svc = from_state(state);
+                    send_bridge(async move { search_response(&svc, &headers, uri.query()).await })
+                },
+            ),
+        )
+        .route(
             "/-/api/runtime-documentation",
             post(runtime_documentation::inspect),
         )
@@ -467,7 +573,17 @@ pub(super) fn mount_browse_routes(mut r: Router<SharedState>) -> Router<SharedSt
         .route("/_assets/style.css", get(assets::stylesheet))
         .route("/_assets/app.js", get(assets::app_js))
         .route("/_assets/theme.js", get(assets::theme_js))
-        .route("/_assets/{asset}", get(assets::console_asset))
+        .route("/_assets/hub.css", get(assets::hub_css))
+        .route("/_assets/hub.js", get(assets::hub_js))
+        .route("/_assets/passkey.js", get(assets::passkey_js))
+        .route("/_assets/upload.js", get(assets::upload_js))
+        .route("/_assets/upload-cache.js", get(assets::upload_cache_js))
+        .route(
+            "/_assets/upload-registry.js",
+            get(assets::upload_registry_js),
+        )
+        .route("/_assets/upload.css", get(assets::upload_css))
+        .route("/_assets/{asset}", get(assets::versioned_asset))
         .route("/_assets/geist-sans-variable.woff2", get(assets::font_sans))
         .route("/_assets/geist-mono-variable.woff2", get(assets::font_mono))
         .route("/_assets/OFL.txt", get(assets::font_license));
@@ -547,9 +663,8 @@ pub(super) fn mount_browse_routes(mut r: Router<SharedState>) -> Router<SharedSt
                 send_bridge(async move {
                     let q = browse::BrowseQuery::parse(uri.query());
                     let host_routes = host_routes.map(|Extension(routes)| routes);
-                    let response = browse_page_response(
-                        browse::home(&svc, &headers, &q, host_routes.as_ref()).await,
-                    );
+                    let rendered = browse::home(&svc, &headers, &q, host_routes.as_ref()).await;
+                    let response = failing_page_response(rendered);
                     apply_browse_cache_policy(&headers, response)
                 })
             },
@@ -585,6 +700,8 @@ pub(super) fn mount_browse_routes(mut r: Router<SharedState>) -> Router<SharedSt
                     };
                     let slug = format!("{org}/{registry}");
                     let redirect_location = format!("/{encoded_org}/{encoded_registry}/");
+                    let missing_path = redirect_location.clone();
+                    let missing = page_not_found(&svc, &headers, &missing_path);
                     let (response, restricted) = match svc.db.registry_by_slug(&slug).await {
                         Ok(Some(registry)) => {
                             if browse::can_read_registry(&svc, &registry, &headers).await {
@@ -593,7 +710,7 @@ pub(super) fn mount_browse_routes(mut r: Router<SharedState>) -> Router<SharedSt
                                     registry.visibility != "public",
                                 )
                             } else {
-                                (StatusCode::NOT_FOUND.into_response(), false)
+                                (missing.await, false)
                             }
                         }
                         Ok(None) => match svc.db.binary_cache_by_slug(&slug).await {
@@ -604,10 +721,10 @@ pub(super) fn mount_browse_routes(mut r: Router<SharedState>) -> Router<SharedSt
                                         cache.visibility != "public",
                                     )
                                 } else {
-                                    (StatusCode::NOT_FOUND.into_response(), false)
+                                    (missing.await, false)
                                 }
                             }
-                            Ok(None) => (StatusCode::NOT_FOUND.into_response(), false),
+                            Ok(None) => (missing.await, false),
                             Err(_) => (StatusCode::SERVICE_UNAVAILABLE.into_response(), false),
                         },
                         Err(_) => (StatusCode::SERVICE_UNAVAILABLE.into_response(), false),
@@ -734,7 +851,7 @@ pub(super) fn mount_browse_routes(mut r: Router<SharedState>) -> Router<SharedSt
                 let marker = format!("/{BROWSE_MARKER}/");
                 if let Some((slug, rest)) = nested.split_once(&marker) {
                     if slug.is_empty() || !slug.contains('/') {
-                        return StatusCode::NOT_FOUND.into_response();
+                        return page_not_found(&svc, &headers, uri.path()).await;
                     }
                     return browse_dispatch(
                         svc,
@@ -747,7 +864,7 @@ pub(super) fn mount_browse_routes(mut r: Router<SharedState>) -> Router<SharedSt
                     .await;
                 }
                 let Some(slug) = nested.strip_suffix('/').filter(|slug| slug.contains('/')) else {
-                    return StatusCode::NOT_FOUND.into_response();
+                    return page_not_found(&svc, &headers, uri.path()).await;
                 };
                 browse_dispatch(
                     svc,

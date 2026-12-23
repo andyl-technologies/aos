@@ -8,17 +8,28 @@ use axum::http::{HeaderMap, HeaderValue, header};
 use axum::response::{IntoResponse, Redirect, Response};
 
 use crate::web::console::ports::ConsoleDeps;
-use crate::web::console_render as console;
 use crate::web::session::resolve_session_from_headers;
+use crate::web::status_pages;
 
 use super::login_password::{
-    authentication_policy_response, current_authentication_policy, safe_return_path,
+    SignInAttempt, authentication_policy_response, current_authentication_policy, safe_return_path,
+    sign_in_response,
 };
-use super::passkeys::passkey_html_response;
 use super::session::{
-    RequestStart, cookie_value, effective_session_lifetime, internal, password_login_enabled,
-    resolved_client_ip, too_many_requests,
+    RequestStart, cookie_value, effective_session_lifetime, internal_page, resolved_client_ip,
 };
+
+/// Shown for an unknown organization and one without a provider alike, so the
+/// form does not reveal which organizations exist.
+const NOT_CONFIGURED: &str =
+    "That organization doesn't have its own sign-in here. Check the name, or sign in another way.";
+
+/// Shown when the provider's answer could not be verified.
+const SIGN_IN_FAILED: &str = "Your organization's sign-in didn't finish. Try again. If it keeps failing, ask your administrator to check it.";
+
+/// Shown when the provider signed in someone other than the current account.
+const OTHER_ACCOUNT: &str =
+    "This browser is already signed in to a different account. Sign out first, then try again.";
 
 /// `POST /auth/sso` body: the org to begin an SSO login against.
 #[derive(serde::Deserialize)]
@@ -73,7 +84,7 @@ async fn begin_oidc(
 ) -> Response {
     begin_oidc_inner(deps, headers, org_slug, next, started)
         .await
-        .unwrap_or_else(internal)
+        .unwrap_or_else(internal_page)
 }
 
 async fn begin_oidc_inner(
@@ -84,16 +95,8 @@ async fn begin_oidc_inner(
     started: Instant,
 ) -> anyhow::Result<Response> {
     let next = safe_return_path(next);
-    let session_indicator = current_session_indicator(deps, headers).await;
     let Some(org) = deps.db.org_by_slug(org_slug).await? else {
-        return Ok(sso_error(
-            deps,
-            "That organization does not exist.",
-            next,
-            session_indicator,
-            started,
-        )
-        .await);
+        return Ok(sso_error(deps, headers, NOT_CONFIGURED, next, started).await);
     };
     let rate_key = format!("{}:{}", org.id, resolved_client_ip(headers));
     if let crate::ratelimit::RateDecision::Limited { retry_after } = deps
@@ -105,7 +108,7 @@ async fn begin_oidc_inner(
         )
         .await
     {
-        return Ok(too_many_requests(retry_after));
+        return Ok(status_pages::rate_limited(retry_after));
     }
     match crate::auth::oidc::begin_login(&deps.db, &deps.external_url, org.id, next).await {
         Ok(redirect) => {
@@ -117,14 +120,7 @@ async fn begin_oidc_inner(
         }
         Err(err) => {
             tracing::warn!(error = %format!("{err:#}"), org = %org_slug, "oidc begin failed");
-            Ok(sso_error(
-                deps,
-                "Single sign-on is not configured for that organization.",
-                next,
-                session_indicator,
-                started,
-            )
-            .await)
+            Ok(sso_error(deps, headers, NOT_CONFIGURED, next, started).await)
         }
     }
 }
@@ -138,7 +134,7 @@ pub(crate) async fn oidc_callback(
 ) -> Response {
     oidc_callback_inner(deps, headers, started, params)
         .await
-        .unwrap_or_else(internal)
+        .unwrap_or_else(internal_page)
 }
 
 async fn oidc_callback_inner(
@@ -157,27 +153,15 @@ async fn oidc_callback_inner(
         )
         .await
     {
-        return Ok(too_many_requests(retry_after));
+        return Ok(status_pages::rate_limited(retry_after));
     }
     let active_session = resolve_session_from_headers(&deps.db, &headers).await?;
-    let session_indicator = active_session
-        .as_ref()
-        .map_or_else(console::SessionIndicator::anonymous, |session| {
-            console::SessionIndicator::signed_in(&session.email)
-        });
     let Ok(cookie_name) = crate::auth::oidc::browser_binding_cookie_name(&params.state) else {
-        return Ok(sso_error(
-            &deps,
-            "Sign-in could not be completed. Please try again.",
-            None,
-            session_indicator,
-            started,
-        )
-        .await);
+        return Ok(sso_error(&deps, &headers, SIGN_IN_FAILED, None, started).await);
     };
     let clear_binding = clear_oidc_browser_binding_cookie(&cookie_name);
     let Some(browser_binding) = cookie_value(&headers, &cookie_name) else {
-        return Ok(oidc_callback_error(&deps, session_indicator, started, &clear_binding).await);
+        return Ok(oidc_callback_error(&deps, &headers, started, &clear_binding).await);
     };
     let active_user_id = active_session.as_ref().map(|session| session.auth.user_id);
     let verified = match crate::auth::oidc::verify_callback(
@@ -197,22 +181,13 @@ async fn oidc_callback_inner(
                 .downcast_ref::<crate::auth::oidc::CrossAccountLoginError>()
                 .is_some() =>
         {
-            let mut response = sso_error(
-                &deps,
-                "Sign out before signing in as a different account.",
-                None,
-                session_indicator,
-                started,
-            )
-            .await;
+            let mut response = sso_error(&deps, &headers, OTHER_ACCOUNT, None, started).await;
             append_set_cookie(&mut response, &clear_binding)?;
             return Ok(response);
         }
         Err(err) => {
             tracing::warn!(error = %format!("{err:#}"), "oidc callback failed");
-            return Ok(
-                oidc_callback_error(&deps, session_indicator, started, &clear_binding).await,
-            );
+            return Ok(oidc_callback_error(&deps, &headers, started, &clear_binding).await);
         }
     };
     if let Some(existing_user_id) = verified.existing_user_id()
@@ -220,9 +195,9 @@ async fn oidc_callback_inner(
     {
         let mut response = sso_error(
             &deps,
-            "Sign out before signing in as a different account.",
+            &headers,
+            OTHER_ACCOUNT,
             safe_return_path(verified.redirect_after()),
-            session_indicator,
             started,
         )
         .await;
@@ -231,7 +206,7 @@ async fn oidc_callback_inner(
     }
 
     let Some(email) = verified.policy_email() else {
-        return Ok(oidc_callback_error(&deps, session_indicator, started, &clear_binding).await);
+        return Ok(oidc_callback_error(&deps, &headers, started, &clear_binding).await);
     };
     let mut policy =
         current_authentication_policy(&deps, email, verified.existing_user_id()).await?;
@@ -271,15 +246,11 @@ async fn oidc_callback_inner(
     {
         Ok((login, Some(secret))) => (login, secret),
         Ok((_, None)) => {
-            return Ok(
-                oidc_callback_error(&deps, session_indicator, started, &clear_binding).await,
-            );
+            return Ok(oidc_callback_error(&deps, &headers, started, &clear_binding).await);
         }
         Err(err) => {
             tracing::warn!(error = %format!("{err:#}"), "oidc callback commit failed");
-            return Ok(
-                oidc_callback_error(&deps, session_indicator, started, &clear_binding).await,
-            );
+            return Ok(oidc_callback_error(&deps, &headers, started, &clear_binding).await);
         }
     };
     let cookie = set_cookie_header(&secret, lifetime);
@@ -310,32 +281,15 @@ fn append_set_cookie(response: &mut Response, cookie: &str) -> anyhow::Result<()
     Ok(())
 }
 
-async fn current_session_indicator(
-    deps: &ConsoleDeps,
-    headers: &HeaderMap,
-) -> console::SessionIndicator {
-    match resolve_session_from_headers(&deps.db, headers).await {
-        Ok(Some(session)) => console::SessionIndicator::signed_in(session.email),
-        _ => console::SessionIndicator::anonymous(),
-    }
-}
-
 async fn oidc_callback_error(
     deps: &ConsoleDeps,
-    session: console::SessionIndicator,
+    headers: &HeaderMap,
     started: Instant,
     clear_binding: &str,
 ) -> Response {
-    let mut response = sso_error(
-        deps,
-        "Sign-in could not be completed. Please try again.",
-        None,
-        session,
-        started,
-    )
-    .await;
+    let mut response = sso_error(deps, headers, SIGN_IN_FAILED, None, started).await;
     if let Err(err) = append_set_cookie(&mut response, clear_binding) {
-        return internal(err);
+        return internal_page(err);
     }
     response
 }
@@ -347,28 +301,18 @@ pub(super) fn allows_oidc_session_transition(
     current_user_id.is_none_or(|current_user_id| current_user_id == login_user_id)
 }
 
-/// Render a clean SSO error page (no stack traces) honoring instance login
-/// settings, passkey nonce, return destination, and active session indicator.
+/// Renders the sign-in page with a plain explanation of what went wrong.
 async fn sso_error(
     deps: &ConsoleDeps,
+    headers: &HeaderMap,
     message: &str,
     next: Option<&str>,
-    session: console::SessionIndicator,
     started: Instant,
 ) -> Response {
-    let nonce = crate::auth::webauthn::new_challenge();
-    let pw_enabled = password_login_enabled(deps).await;
-    let html = console::login_page(
-        &console::LoginPageOptions {
-            error: Some(message),
-            passkey_nonce: Some(&nonce),
-            next,
-            password_login_enabled: pw_enabled,
-            magic_mode: false,
-            email_prefill: None,
-            session,
-        },
-        started,
-    );
-    passkey_html_response(html, &nonce)
+    let attempt = SignInAttempt {
+        error: Some(message),
+        next,
+        ..SignInAttempt::default()
+    };
+    sign_in_response(deps, headers, attempt, started).await
 }

@@ -12,7 +12,7 @@ load(
 package(default_visibility = ["//visibility:public"])
 
 exports_files([
-    "paths.bzl", "closure.json", "bin/rustc",
+    "paths.bzl", "closure.json", "bin/rustc", "bin/python3",
     "developer/bin/rust-analyzer", "developer/bin/proc-macro-srv",
 ])
 
