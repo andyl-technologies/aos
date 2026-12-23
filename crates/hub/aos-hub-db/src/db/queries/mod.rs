@@ -11,3 +11,5 @@ mod runtime;
 mod tenancy;
 mod topology;
 mod webhooks;
+
+pub(in crate::db) use releases::normalize_release_semver;

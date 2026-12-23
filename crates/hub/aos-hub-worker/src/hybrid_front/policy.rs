@@ -12,6 +12,10 @@ pub(crate) const BROWSE_HTML_CACHE_AGE_SECS: i64 = 10;
 pub(crate) const PUBLICATION_REVISION_HEADER: &str = "x-aos-publication-revision";
 /// Optional header carrying the surface's visibility revision.
 pub(crate) const VISIBILITY_REVISION_HEADER: &str = "x-aos-visibility-revision";
+/// Header advertising OCI direct-upload readiness on Distribution `HEAD` probes.
+pub(crate) const DIRECT_UPLOAD_READINESS_HEADER: &str = "aos-direct-upload";
+/// Header carrying the owning registry's stable ID for OCI direct-upload discovery.
+pub(crate) const DIRECT_UPLOAD_REGISTRY_ID_HEADER: &str = "aos-registry-id";
 
 /// Admission decision for one front-door public response cache entry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -39,6 +43,30 @@ impl FrontCachePolicy {
 pub(crate) fn is_internal_revision_header(name: &str) -> bool {
     name.eq_ignore_ascii_case(PUBLICATION_REVISION_HEADER)
         || name.eq_ignore_ascii_case(VISIBILITY_REVISION_HEADER)
+}
+
+/// Extracts exact single-valued OCI direct-upload readiness headers from an
+/// origin response so storage-backed `HEAD` delivery preserves them verbatim.
+#[must_use]
+pub(crate) fn direct_upload_readiness_headers(headers: &HeaderMap) -> Vec<(&'static str, String)> {
+    let single = |name: &str| {
+        let mut values = headers.get_all(name).iter();
+        let value = values.next()?.to_str().ok()?;
+        if values.next().is_some() {
+            return None;
+        }
+        Some(value.to_owned())
+    };
+    let Some(readiness) = single(DIRECT_UPLOAD_READINESS_HEADER) else {
+        return Vec::new();
+    };
+    let Some(registry_id) = single(DIRECT_UPLOAD_REGISTRY_ID_HEADER) else {
+        return Vec::new();
+    };
+    vec![
+        (DIRECT_UPLOAD_READINESS_HEADER, readiness),
+        (DIRECT_UPLOAD_REGISTRY_ID_HEADER, registry_id),
+    ]
 }
 
 /// Returns whether an origin-proxied request must carry an explicit

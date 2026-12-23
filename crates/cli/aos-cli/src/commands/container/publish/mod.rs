@@ -354,7 +354,14 @@ async fn resolve_publish_access(
         Some(registry_token),
     )?;
     #[cfg(unix)]
-    let registry_client = registry_client.with_direct_upload_options(input.direct.options());
+    let registry_client = {
+        let mut client = registry_client.with_direct_upload_options(input.direct.options());
+        if let Some((control_origin, control_token)) = &control_access {
+            client =
+                client.with_direct_control_origin(control_origin, Some(control_token.clone()))?;
+        }
+        client
+    };
 
     Ok(ResolvedPublishAccess {
         control_access,

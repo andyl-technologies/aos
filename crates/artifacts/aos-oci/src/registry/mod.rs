@@ -170,6 +170,15 @@ pub struct RegistryClient {
     inner: Arc<ClientInner>,
     #[cfg(unix)]
     direct_options: aos_hub_client::DirectUploadOptions,
+    #[cfg(unix)]
+    direct_control: Option<DirectControlConfig>,
+}
+
+#[cfg(unix)]
+#[derive(Clone)]
+struct DirectControlConfig {
+    origin: Url,
+    token: Option<Zeroizing<String>>,
 }
 
 type CredentialProvider = Arc<dyn Fn() -> BoxFuture<'static, Result<Option<String>>> + Send + Sync>;
@@ -260,6 +269,8 @@ impl RegistryClient {
             }),
             #[cfg(unix)]
             direct_options: aos_hub_client::DirectUploadOptions::default(),
+            #[cfg(unix)]
+            direct_control: None,
         })
     }
 
@@ -567,6 +578,45 @@ impl RegistryClient {
     ) -> Self {
         self.direct_options = options;
         self
+    }
+
+    /// Sets an explicit Hub Connect control-plane origin and optional Hub bearer
+    /// token for `DirectUploadService/*` RPCs when the OCI Distribution origin
+    /// differs from the Hub control plane (for example a canonical CDN hostname).
+    ///
+    /// When unset, `DirectUploadService/*` defaults to the Distribution origin.
+    /// Distribution blob allocations (`POST /v2/.../blobs/uploads/`) and manifest
+    /// uploads (`PUT /v2/.../manifests/...`) always remain bound to the
+    /// Distribution origin and its repository-scoped OCI bearer token.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when `origin` is not a root-mounted HTTP(S) origin or
+    /// uses non-loopback plaintext HTTP.
+    pub fn with_direct_control_origin(
+        mut self,
+        origin: &str,
+        token: Option<String>,
+    ) -> Result<Self> {
+        let parsed = Url::parse(origin).context("parsing direct control origin")?;
+        validate_control_origin(&parsed)?;
+        self.direct_control = Some(DirectControlConfig {
+            origin: parsed,
+            token: token.map(Zeroizing::new),
+        });
+        Ok(self)
+    }
+
+    pub(super) fn direct_control_origin(&self) -> &Url {
+        self.direct_control
+            .as_ref()
+            .map_or(&self.inner.origin, |config| &config.origin)
+    }
+
+    pub(super) fn direct_control_token(&self) -> Option<&Zeroizing<String>> {
+        self.direct_control
+            .as_ref()
+            .and_then(|config| config.token.as_ref())
     }
 }
 

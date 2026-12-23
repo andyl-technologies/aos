@@ -32,7 +32,18 @@ async fn fixture_with_mode(
     hybrid_delivery: bool,
     mode: aos_hub_db::hybrid_upload::HybridUploadMode,
 ) -> Fixture {
-    let (service, db) = cache_upload_tests::delivery_test_service().await;
+    fixture_with_mode_and_surface(hybrid_delivery, mode, None).await
+}
+
+async fn fixture_with_mode_and_surface(
+    hybrid_delivery: bool,
+    mode: aos_hub_db::hybrid_upload::HybridUploadMode,
+    surface: Option<Arc<dyn crate::fetch::SurfaceProvider>>,
+) -> Fixture {
+    let (mut service, db) = cache_upload_tests::delivery_test_service().await;
+    if let Some(surface) = surface {
+        service.surface = surface;
+    }
     let service = if hybrid_delivery {
         service.with_hybrid_delivery()
     } else {
@@ -962,6 +973,278 @@ async fn cross_repository_mount_localizes_from_and_prefixes_location() {
             digest.to_string(),
             "hybrid={hybrid}"
         );
+    }
+}
+
+#[derive(Clone, Default)]
+struct SeededBlobSurface {
+    objects: Arc<std::sync::Mutex<std::collections::HashMap<String, Vec<u8>>>>,
+}
+
+impl SeededBlobSurface {
+    fn insert(&self, digest: Sha256Digest, bytes: &[u8]) {
+        self.objects
+            .lock()
+            .unwrap()
+            .insert(aos_hub_db::db::oci_blob_object_key(digest), bytes.to_vec());
+    }
+}
+
+#[async_trait::async_trait]
+impl crate::fetch::SurfaceFetch for SeededBlobSurface {
+    async fn fetch(&self, path: &str) -> anyhow::Result<Option<Vec<u8>>> {
+        Ok(self.objects.lock().unwrap().get(path).cloned())
+    }
+
+    async fn delivery_head(
+        &self,
+        path: &str,
+    ) -> anyhow::Result<Option<crate::fetch::SurfaceDeliveryHead>> {
+        Ok(self
+            .objects
+            .lock()
+            .unwrap()
+            .get(path)
+            .map(|bytes| crate::fetch::SurfaceDeliveryHead {
+                size: bytes.len() as u64,
+                strong_etag: "\"seeded-etag\"".into(),
+            }))
+    }
+
+    async fn fetch_stream(
+        &self,
+        path: &str,
+        range: Option<(u64, u64)>,
+    ) -> anyhow::Result<Option<crate::fetch::StreamedRead>> {
+        let Some(bytes) = self.objects.lock().unwrap().get(path).cloned() else {
+            return Ok(None);
+        };
+        let total = bytes.len() as u64;
+        let slice = match range {
+            Some((start, end)) => bytes[start as usize..=end as usize].to_vec(),
+            None => bytes,
+        };
+        Ok(Some(crate::fetch::StreamedRead {
+            body: Body::from(slice),
+            total,
+            range,
+            strong_etag: Some("\"seeded-etag\"".into()),
+            snapshot_lease_id: None,
+        }))
+    }
+
+    fn describe(&self) -> String {
+        "seeded-blob-surface".into()
+    }
+}
+
+#[async_trait::async_trait]
+impl crate::fetch::SurfaceProvider for SeededBlobSurface {
+    async fn placement_fetcher(
+        &self,
+        _placement: &aos_hub_db::db::SurfacePlacementRecord,
+    ) -> anyhow::Result<Box<dyn crate::fetch::SurfaceFetch>> {
+        Ok(Box::new(self.clone()))
+    }
+}
+
+#[tokio::test]
+async fn head_blob_emits_direct_upload_readiness_only_when_direct_mode_is_required() {
+    let direct_surface = SeededBlobSurface::default();
+    let direct_fixture = fixture_with_mode_and_surface(
+        true,
+        aos_hub_db::hybrid_upload::HybridUploadMode::Direct,
+        Some(Arc::new(direct_surface.clone())),
+    )
+    .await;
+    let existing_repo = direct_fixture.repository.name.clone();
+    let fresh_repo = RepositoryName::parse("brand/new").unwrap();
+    let existing_bytes = b"already-present-blob";
+    let existing_digest =
+        seed_repository_blob(&direct_fixture, &existing_repo, existing_bytes).await;
+    direct_surface.insert(existing_digest, existing_bytes);
+    let missing_digest = Sha256Digest::digest(b"absent-blob");
+
+    let blob_route = |fixture: &Fixture, repository: &RepositoryName, digest: Sha256Digest| {
+        crate::oci::ResolvedOciRoute {
+            registry_id: Some(fixture.registry.id),
+            authority: "registry.example.test".into(),
+            scheme: "https".into(),
+            access_policy_kind: "public".into(),
+            repository_prefix: None,
+            request: crate::oci::OciRequest::Blob {
+                repository: repository.clone(),
+                digest,
+            },
+        }
+    };
+
+    let pull_push_headers = |fixture: &Fixture, repository: &RepositoryName| {
+        headers_for_grants(
+            fixture,
+            vec![OciRepositoryGrant {
+                repository: repository.clone(),
+                actions: vec!["pull".into(), "push".into()],
+            }],
+        )
+    };
+
+    // Direct mode: HEAD 200 (existing blob), HEAD 404 (missing blob), and
+    // HEAD 404 (brand-new repository) all advertise direct upload readiness.
+    let head_ok = direct_fixture
+        .service
+        .clone()
+        .serve_oci(
+            blob_route(&direct_fixture, &existing_repo, existing_digest),
+            axum::http::Method::HEAD,
+            pull_push_headers(&direct_fixture, &existing_repo),
+            None,
+            Body::empty(),
+        )
+        .await;
+    assert_eq!(head_ok.status(), StatusCode::OK);
+    assert_eq!(
+        head_ok
+            .headers()
+            .get(crate::oci::DIRECT_UPLOAD_HEADER)
+            .and_then(|v| v.to_str().ok()),
+        Some("1")
+    );
+    assert_eq!(
+        head_ok
+            .headers()
+            .get(crate::oci::REGISTRY_ID_HEADER)
+            .and_then(|v| v.to_str().ok()),
+        Some(direct_fixture.registry.stable_id.as_str())
+    );
+
+    let head_missing_blob = direct_fixture
+        .service
+        .clone()
+        .serve_oci(
+            blob_route(&direct_fixture, &existing_repo, missing_digest),
+            axum::http::Method::HEAD,
+            pull_push_headers(&direct_fixture, &existing_repo),
+            None,
+            Body::empty(),
+        )
+        .await;
+    assert_eq!(head_missing_blob.status(), StatusCode::NOT_FOUND);
+    assert_eq!(
+        head_missing_blob
+            .headers()
+            .get(crate::oci::DIRECT_UPLOAD_HEADER)
+            .and_then(|v| v.to_str().ok()),
+        Some("1")
+    );
+    assert_eq!(
+        head_missing_blob
+            .headers()
+            .get(crate::oci::REGISTRY_ID_HEADER)
+            .and_then(|v| v.to_str().ok()),
+        Some(direct_fixture.registry.stable_id.as_str())
+    );
+
+    let head_missing_repo = direct_fixture
+        .service
+        .clone()
+        .serve_oci(
+            blob_route(&direct_fixture, &fresh_repo, missing_digest),
+            axum::http::Method::HEAD,
+            pull_push_headers(&direct_fixture, &fresh_repo),
+            None,
+            Body::empty(),
+        )
+        .await;
+    assert_eq!(head_missing_repo.status(), StatusCode::NOT_FOUND);
+    assert_eq!(
+        head_missing_repo
+            .headers()
+            .get(crate::oci::DIRECT_UPLOAD_HEADER)
+            .and_then(|v| v.to_str().ok()),
+        Some("1")
+    );
+    assert_eq!(
+        head_missing_repo
+            .headers()
+            .get(crate::oci::REGISTRY_ID_HEADER)
+            .and_then(|v| v.to_str().ok()),
+        Some(direct_fixture.registry.stable_id.as_str())
+    );
+
+    // Non-HEAD requests do not advertise readiness.
+    let get_missing_blob = direct_fixture
+        .service
+        .clone()
+        .serve_oci(
+            blob_route(&direct_fixture, &existing_repo, missing_digest),
+            axum::http::Method::GET,
+            pull_push_headers(&direct_fixture, &existing_repo),
+            None,
+            Body::empty(),
+        )
+        .await;
+    assert_eq!(get_missing_blob.status(), StatusCode::NOT_FOUND);
+    assert!(
+        get_missing_blob
+            .headers()
+            .get(crate::oci::DIRECT_UPLOAD_HEADER)
+            .is_none()
+    );
+    assert!(
+        get_missing_blob
+            .headers()
+            .get(crate::oci::REGISTRY_ID_HEADER)
+            .is_none()
+    );
+
+    // WorkerProxy mode and non-hybrid legacy mode must NOT emit readiness headers.
+    for (hybrid, mode) in [
+        (
+            true,
+            aos_hub_db::hybrid_upload::HybridUploadMode::WorkerProxy,
+        ),
+        (false, aos_hub_db::hybrid_upload::HybridUploadMode::Direct),
+    ] {
+        let non_direct_surface = SeededBlobSurface::default();
+        let non_direct =
+            fixture_with_mode_and_surface(hybrid, mode, Some(Arc::new(non_direct_surface.clone())))
+                .await;
+        let repo = non_direct.repository.name.clone();
+        let proxy_bytes = b"proxy-blob";
+        let digest = seed_repository_blob(&non_direct, &repo, proxy_bytes).await;
+        non_direct_surface.insert(digest, proxy_bytes);
+        for (target_digest, expected_status) in [
+            (digest, StatusCode::OK),
+            (missing_digest, StatusCode::NOT_FOUND),
+        ] {
+            let response = non_direct
+                .service
+                .clone()
+                .serve_oci(
+                    blob_route(&non_direct, &repo, target_digest),
+                    axum::http::Method::HEAD,
+                    pull_push_headers(&non_direct, &repo),
+                    None,
+                    Body::empty(),
+                )
+                .await;
+            assert_eq!(response.status(), expected_status, "hybrid={hybrid}");
+            assert!(
+                response
+                    .headers()
+                    .get(crate::oci::DIRECT_UPLOAD_HEADER)
+                    .is_none(),
+                "hybrid={hybrid} must not emit Aos-Direct-Upload"
+            );
+            assert!(
+                response
+                    .headers()
+                    .get(crate::oci::REGISTRY_ID_HEADER)
+                    .is_none(),
+                "hybrid={hybrid} must not emit Aos-Registry-Id"
+            );
+        }
     }
 }
 

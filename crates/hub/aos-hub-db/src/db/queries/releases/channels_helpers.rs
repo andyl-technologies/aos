@@ -2,6 +2,16 @@
 
 use super::*;
 
+/// Strips the canonical `release-` or `aos-` bundle prefix to match the bare
+/// Git release tag stored in `releases.semver`.
+#[must_use]
+pub(in crate::db) fn normalize_release_semver(value: &str) -> &str {
+    value
+        .strip_prefix("release-")
+        .or_else(|| value.strip_prefix("aos-"))
+        .unwrap_or(value)
+}
+
 /// Parses a release version for monotonic channel-floor comparisons.
 ///
 /// Accepts standard SemVer (`1.2.3`, `2026.10.0-rc.1`), canonical `aos-` and
@@ -15,10 +25,7 @@ use super::*;
 ///
 /// Returns an error if `value` cannot be parsed as a valid version.
 pub(in crate::db) fn parse_monotonic_release_version(value: &str) -> Result<semver::Version> {
-    let candidate = value
-        .strip_prefix("release-")
-        .or_else(|| value.strip_prefix("aos-"))
-        .unwrap_or(value);
+    let candidate = normalize_release_semver(value);
     if let Ok(version) = semver::Version::parse(candidate) {
         return Ok(version);
     }

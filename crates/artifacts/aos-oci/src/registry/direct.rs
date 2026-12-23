@@ -106,9 +106,10 @@ pub(super) async fn upload_blobs_if_required(
         scope: scope.to_owned(),
         probe,
         cancellation: options.cancellation.clone(),
+        hub_authentication: client.direct_options.authentication.clone(),
     });
-    let origin = client.inner.origin.as_str();
-    let (hub, initial_token) = authentication.owned_credentials(origin).await?;
+    let control_origin = client.direct_control_origin().as_str();
+    let (hub, initial_token) = authentication.owned_credentials(control_origin).await?;
     let capabilities = DirectHubControl::new(&hub)?
         .with_metrics(client.direct_options.metrics.clone())
         .capabilities(&DirectCapabilitiesTarget::OciRepository {
@@ -280,6 +281,7 @@ struct OciAuthentication {
     scope: String,
     probe: url::Url,
     cancellation: CancellationToken,
+    hub_authentication: Option<Arc<dyn aos_hub_client::DirectHubAuthentication>>,
 }
 
 impl std::fmt::Debug for OciAuthentication {
@@ -293,7 +295,7 @@ impl OciAuthentication {
         &self,
         canonical_hub: &str,
     ) -> Result<(HubClient, zeroize::Zeroizing<String>), DirectClientError> {
-        if canonical_hub != self.client.inner.origin.as_str() {
+        if canonical_hub != self.client.direct_control_origin().as_str() {
             return Err(DirectClientError::Invalid);
         }
         let response = self
@@ -311,16 +313,46 @@ impl OciAuthentication {
         if !matches!(response.status(), StatusCode::OK | StatusCode::NOT_FOUND) {
             return Err(DirectClientError::Denied);
         }
-        let token = self
+        let oci_token = match self
             .client
             .token_for_scope(&self.scope)
             .map_err(|_| DirectClientError::Denied)?
-            .ok_or(DirectClientError::Denied)?;
-        // Discovery proves this exact owned token after the shared-cache read.
-        // No later control dispatch may read the shared cache again.
-        let hub = HubClient::connect_with_token(canonical_hub, &token)
-            .map_err(|_| DirectClientError::Invalid)?;
-        Ok((hub, token))
+        {
+            Some(token) => token,
+            None => self
+                .client
+                .deferred_credential(&self.cancellation)
+                .await
+                .map_err(|_| DirectClientError::Denied)?
+                .ok_or(DirectClientError::Denied)?,
+        };
+        // `DirectUploadService/*` lives on the Hub control-plane origin and
+        // authenticates with a Hub JWT, while Distribution `/v2/*` endpoints
+        // authenticate with the repository-scoped OCI bearer token on the
+        // Distribution origin.
+        let hub = if let Some(control_token) = self.client.direct_control_token() {
+            HubClient::connect_with_token(canonical_hub, control_token)
+                .map_err(|_| DirectClientError::Invalid)?
+        } else if let Some(hub_auth) = &self.hub_authentication {
+            hub_auth.authenticate(canonical_hub).await?
+        } else if super::same_authority(
+            self.client.direct_control_origin(),
+            &self.client.inner.origin,
+        ) {
+            let control_token = self
+                .client
+                .seed_or_deferred_token(&self.cancellation)
+                .await
+                .map_err(|_| DirectClientError::Denied)?
+                .unwrap_or_else(|| oci_token.clone());
+            HubClient::connect_with_token(canonical_hub, &control_token)
+                .map_err(|_| DirectClientError::Invalid)?
+        } else {
+            // Never send a Distribution bearer token to a separate Hub control
+            // origin without explicit Hub credentials.
+            return Err(DirectClientError::Denied);
+        };
+        Ok((hub, oci_token))
     }
 }
 
@@ -364,7 +396,7 @@ impl DirectOciAuthority {
         {
             let (hub, token) = self
                 .authentication
-                .owned_credentials(client.inner.origin.as_str())
+                .owned_credentials(client.direct_control_origin().as_str())
                 .await?;
             let proved = DirectHubControl::new(&hub)?
                 .with_metrics(client.direct_options.metrics.clone())
@@ -437,6 +469,8 @@ impl DirectOciAuthority {
                     StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
                 )
             {
+                self.refresh_from_challenge_if_present(client, &response, cancellation)
+                    .await?;
                 continue;
             }
             return Ok(response);
@@ -478,11 +512,39 @@ impl DirectOciAuthority {
                     StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
                 )
             {
+                self.refresh_from_challenge_if_present(client, &response, cancellation)
+                    .await?;
                 continue;
             }
             return Ok((response, token));
         }
         anyhow::bail!("OCI direct allocation authorization failed")
+    }
+
+    /// Exchanges a same-origin `WWW-Authenticate` Bearer challenge when an
+    /// anonymous `HEAD` probe on a public registry did not mint a push token.
+    async fn refresh_from_challenge_if_present(
+        &self,
+        client: &RegistryClient,
+        response: &reqwest::Response,
+        cancellation: &CancellationToken,
+    ) -> Result<()> {
+        if response.status() != StatusCode::UNAUTHORIZED {
+            return Ok(());
+        }
+        let Some(challenge) = response
+            .headers()
+            .get(reqwest::header::WWW_AUTHENTICATE)
+            .and_then(|value| value.to_str().ok())
+        else {
+            return Ok(());
+        };
+        let scopes = [self.authentication.scope.clone()];
+        let token = client
+            .authorize(challenge, &scopes, cancellation, false)
+            .await?;
+        client.store_scoped_token(&self.authentication.scope, token)?;
+        Ok(())
     }
 }
 

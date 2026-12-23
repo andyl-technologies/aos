@@ -374,12 +374,15 @@ impl Database {
         release: &str,
         commit: &str,
     ) -> Result<bool> {
+        let normalized_release = crate::db::queries::normalize_release_semver(release);
         Ok(self
             .backend
             .query_opt(
-                "SELECT 1 FROM releases WHERE registry_id = ?1 AND semver = ?2
-               AND commit_oid = ?3 AND pack_present = 1 LIMIT 1",
-                &vals![registry_id, release, commit],
+                "SELECT 1 FROM releases
+                  WHERE registry_id = ?1
+                    AND (semver = ?2 OR semver = ?4)
+                    AND commit_oid = ?3 AND pack_present = 1 LIMIT 1",
+                &vals![registry_id, release, commit, normalized_release],
             )
             .await?
             .is_some())

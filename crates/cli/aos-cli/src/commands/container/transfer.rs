@@ -220,9 +220,7 @@ pub(super) async fn push_layout(
         token,
         direct,
     } = request;
-    let client = registry_client(reference, hub, token)?;
-    #[cfg(unix)]
-    let client = client.with_direct_upload_options(direct.options());
+    let client = push_registry_client(reference, hub, token, direct).await?;
     let cancellation = CancellationToken::new();
     let signal = cancellation_on_signal(cancellation.clone());
     let (events, reporter) = progress_reporter(printer, "Pushing");
@@ -241,6 +239,65 @@ pub(super) async fn push_layout(
     finish_reporter(reporter).await?;
     signal.abort();
     result
+}
+
+async fn push_registry_client(
+    reference: &RegistryReference,
+    hub: Option<&str>,
+    token: Option<&str>,
+    direct: &crate::cli::DirectUploadArgs,
+) -> Result<RegistryClient> {
+    let env_hub = env::var("AOS_HUB").ok().filter(|value| !value.is_empty());
+    let hub_matches_reference =
+        hub.is_some_and(|origin| origin_matches_reference(origin, reference));
+    let registry_origin = if hub_matches_reference { hub } else { None };
+    let direct_control_origin = if hub.is_some() && !hub_matches_reference {
+        hub.map(str::to_owned)
+    } else {
+        env_hub.or_else(|| hub.map(str::to_owned))
+    };
+
+    let client = registry_client(reference, registry_origin, token)?;
+    #[cfg(unix)]
+    let client = {
+        let mut client = client.with_direct_upload_options(direct.options());
+        if let Some(control_origin) = direct_control_origin {
+            let control_token = match crate::commands::auth::resolve_hub_token(token) {
+                Some(token) => Some(token),
+                None => {
+                    let _ = crate::commands::auth::prepare_hub_access(Some(&control_origin), None)
+                        .await;
+                    crate::commands::auth::resolve_access(Some(&control_origin), None)
+                        .ok()
+                        .and_then(|(_, resolved)| resolved)
+                }
+            };
+            client = client.with_direct_control_origin(&control_origin, control_token)?;
+        }
+        client
+    };
+    #[cfg(not(unix))]
+    let _ = (direct, direct_control_origin);
+    Ok(client)
+}
+
+fn origin_matches_reference(origin: &str, reference: &RegistryReference) -> bool {
+    let Ok(parsed) = url::Url::parse(origin) else {
+        return false;
+    };
+    let Some(host) = parsed.host() else {
+        return false;
+    };
+    let rendered = match host {
+        url::Host::Ipv6(address) => format!("[{address}]"),
+        url::Host::Ipv4(address) => address.to_string(),
+        url::Host::Domain(domain) => domain.to_ascii_lowercase(),
+    };
+    let authority = match parsed.port() {
+        Some(port) => format!("{rendered}:{port}"),
+        None => rendered,
+    };
+    authority == reference.authority()
 }
 
 pub(super) fn render_push_result(
@@ -587,4 +644,39 @@ pub(super) fn output_parent(path: &Path) -> &Path {
     path.parent()
         .filter(|parent| !parent.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."))
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn origin_matches_reference_distinguishes_same_and_split_hub_origins() {
+        let cdn_ref =
+            RegistryReference::parse("cdn.example.test/aos:latest").expect("parse cdn ref");
+        assert!(origin_matches_reference(
+            "https://cdn.example.test",
+            &cdn_ref
+        ));
+        assert!(origin_matches_reference(
+            "https://CDN.EXAMPLE.TEST/",
+            &cdn_ref
+        ));
+        assert!(!origin_matches_reference(
+            "https://hub.example.test",
+            &cdn_ref
+        ));
+
+        let loopback_ref =
+            RegistryReference::parse("127.0.0.1:8080/aos:latest").expect("parse loopback ref");
+        assert!(origin_matches_reference(
+            "http://127.0.0.1:8080",
+            &loopback_ref
+        ));
+        assert!(!origin_matches_reference(
+            "http://127.0.0.1:9090",
+            &loopback_ref
+        ));
+    }
 }

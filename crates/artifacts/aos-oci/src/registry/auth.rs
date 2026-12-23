@@ -36,7 +36,7 @@ impl RegistryClient {
         Ok(())
     }
 
-    async fn deferred_credential(
+    pub(super) async fn deferred_credential(
         &self,
         cancellation: &CancellationToken,
     ) -> Result<Option<Zeroizing<String>>> {
@@ -50,6 +50,17 @@ impl RegistryClient {
             }) => seed?,
         };
         Ok(seed.clone())
+    }
+
+    #[cfg(unix)]
+    pub(super) async fn seed_or_deferred_token(
+        &self,
+        cancellation: &CancellationToken,
+    ) -> Result<Option<Zeroizing<String>>> {
+        if let Some(seed) = &self.inner.seed_token {
+            return Ok(Some(seed.clone()));
+        }
+        self.deferred_credential(cancellation).await
     }
 
     pub(super) async fn authorize(
