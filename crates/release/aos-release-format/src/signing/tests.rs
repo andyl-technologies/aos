@@ -318,12 +318,19 @@ fn container_signer_role_and_context_round_trip_and_enforce_policy() -> Result<(
     bad_role.role = SignerRole::Provenance;
     assert!(bad_role.validate().is_err());
 
-    let mut bad_tag = req;
+    let mut bad_tag = req.clone();
     bad_tag.context = SigningContext::Container {
         repository: "aos".to_owned(),
         image: "aos".to_owned(),
         release_tag: "v2026.12.0".to_owned(),
     };
     assert!(bad_tag.validate().is_err());
+
+    // SignerRole::Container must not use generic Payload context.
+    let mut bad_ctx = req;
+    bad_ctx.context = SigningContext::Payload {
+        artifact_kind: "container-provenance-dsse".to_owned(),
+    };
+    assert!(bad_ctx.validate().is_err());
     Ok(())
 }

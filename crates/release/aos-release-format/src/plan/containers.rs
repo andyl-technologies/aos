@@ -338,6 +338,15 @@ mod tests {
         plan.containers[0].oci_tags = vec![other_tag];
         assert!(plan.validate().is_err());
 
+        // More than one container plan fails closed until multi-container
+        // sidecar authoring is wired.
+        plan.containers[0].oci_tags = vec![version.oci_tag()];
+        let mut second = sample_container_plan(&version);
+        second.repository = "aos-extra".to_owned();
+        plan.containers.push(second);
+        let multi_err = plan.validate().unwrap_err().to_string();
+        assert!(multi_err.contains("at most one container"), "{multi_err}");
+
         Ok(())
     }
 }

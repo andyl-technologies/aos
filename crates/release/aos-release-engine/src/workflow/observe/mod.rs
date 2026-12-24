@@ -123,9 +123,9 @@ pub(super) fn release(session: &Session) -> Result<Observation> {
 
     let mut containers = Vec::new();
     for container in &plan.containers {
-        let work_dir = work.container_work(&container.image);
+        let work_dir = work.container_work(&container.repository, &container.image);
         let finalized_release = work
-            .container_finalized(&container.image)
+            .container_finalized(&container.repository, &container.image)
             .join("container-release.json");
         let output = if finalized_release.is_file() {
             Output::Complete

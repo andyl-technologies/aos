@@ -510,6 +510,13 @@ impl ReleasePlan {
             bail!("complete-matrix releases require the Linux image matrix");
         }
 
+        if self.containers.len() > 1 {
+            bail!(
+                "release plan declares {} containers; canonical release authoring supports at \
+                 most one container per release",
+                self.containers.len()
+            );
+        }
         let mut container_keys = BTreeSet::new();
         for container in &self.containers {
             if !container_keys.insert((container.repository.as_str(), container.image.as_str())) {

@@ -232,14 +232,17 @@ impl WorkDir {
         self.join("inputs/container")
     }
 
-    /// Returns the per-image work directory for a first-class planned OCI container.
-    pub(super) fn container_work(&self, image: &str) -> PathBuf {
-        self.join("containers").join(image)
+    /// Returns the per-container work directory for a first-class planned OCI
+    /// container, keyed by both repository and image to avoid collisions.
+    pub(super) fn container_work(&self, repository: &str, image: &str) -> PathBuf {
+        self.join("containers")
+            .join(destination_slug(repository))
+            .join(image)
     }
 
     /// Returns the finalized OCI bundle directory for a first-class planned container.
-    pub(super) fn container_finalized(&self, image: &str) -> PathBuf {
-        self.container_work(image).join("finalized")
+    pub(super) fn container_finalized(&self, repository: &str, image: &str) -> PathBuf {
+        self.container_work(repository, image).join("finalized")
     }
 
     /// Returns the operator-supplied reviewed advisory disposition.

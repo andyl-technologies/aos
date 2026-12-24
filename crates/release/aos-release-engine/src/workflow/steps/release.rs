@@ -181,7 +181,7 @@ impl Driver<'_> {
         let work = &self.session.work;
         let container_key = keys::single(config, SignerRole::Container)?;
         for target in targets {
-            let output = work.container_finalized(&target.image);
+            let output = work.container_finalized(&target.repository, &target.image);
             finalize_container::run(
                 &finalize_container::FinalizeContainerArgs {
                     plan: work.plan(),
@@ -297,7 +297,10 @@ impl Driver<'_> {
     /// is empty.
     fn resolved_container_bundle(&self) -> (Option<PathBuf>, Option<String>) {
         if let Some(planned) = self.session.plan.containers.first() {
-            let dir = self.session.work.container_finalized(&planned.image);
+            let dir = self
+                .session
+                .work
+                .container_finalized(&planned.repository, &planned.image);
             if dir.is_dir() {
                 return (Some(dir), Some(planned.repository.clone()));
             }

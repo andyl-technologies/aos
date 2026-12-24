@@ -192,10 +192,8 @@ impl SigningContext {
                 {
                     bail!("provenance signing requires package or container DSSE payloads");
                 }
-                if matches!(role, SignerRole::Container)
-                    && artifact_kind != "container-provenance-dsse"
-                {
-                    bail!("container signing requires container-provenance-dsse payloads");
+                if matches!(role, SignerRole::Container) {
+                    bail!("container signing must use SigningContext::Container");
                 }
                 if matches!(role, SignerRole::Cache) && artifact_kind != "narinfo-fingerprint" {
                     bail!("cache signing requires narinfo-fingerprint payloads");

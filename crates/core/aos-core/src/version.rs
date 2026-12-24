@@ -626,7 +626,7 @@ impl LegacyChannelFloor {
 
 impl PartialEq for LegacyChannelFloor {
     fn eq(&self, other: &Self) -> bool {
-        self.semver == other.semver
+        self.semver.cmp_precedence(&other.semver) == Ordering::Equal
     }
 }
 
@@ -640,7 +640,7 @@ impl PartialOrd for LegacyChannelFloor {
 
 impl Ord for LegacyChannelFloor {
     fn cmp(&self, other: &Self) -> Ordering {
-        self.semver.cmp(&other.semver)
+        self.semver.cmp_precedence(&other.semver)
     }
 }
 
@@ -1144,6 +1144,12 @@ mod tests {
         assert!(padded < aos_rc);
         assert!(aos_rc < canonical_final);
         assert!(canonical_final < canonical_next);
+
+        // SemVer +build metadata must not skew channel-floor precedence.
+        let with_build_a = LegacyChannelFloor::parse("1.2.3+meta.a").expect("build meta a");
+        let with_build_b = LegacyChannelFloor::parse("1.2.3+meta.b").expect("build meta b");
+        assert_eq!(with_build_a, with_build_b);
+        assert_eq!(with_build_a.cmp(&bare_old), Ordering::Equal);
 
         for invalid in [
             "",
