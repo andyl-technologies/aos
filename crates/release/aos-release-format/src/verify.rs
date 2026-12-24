@@ -217,6 +217,7 @@ pub fn verify_journal_for_plan(
     for entry in rest {
         if let Some(destination) = &entry.destination
             && entry.new_state == crate::state::ReleaseState::Published
+            && !entry.is_audit_event()
         {
             replay.can_publish(plan, destination)?;
         }

@@ -196,6 +196,7 @@ fn require_next_ring(journal: &Journal, destination: &PlannedDestination, ring: 
         .filter(|entry| {
             entry.new_state == ReleaseState::Rolling
                 && entry.destination.as_deref() == Some(destination.name.as_str())
+                && !entry.is_audit_event()
         })
         .count();
     if usize::from(ring) != advanced + 1 {

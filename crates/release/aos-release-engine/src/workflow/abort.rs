@@ -103,8 +103,24 @@ pub(super) fn run(args: &ReleaseAbortArgs, printer: &Printer) -> Result<()> {
         ],
         "release abort",
     )?;
-    let abort_journal = session.work.abort_journal();
-    session.work.record_latest_journal(&abort_journal)?;
+    let abort_entries = aos_release_format::state::parse_journal(&successor)?;
+    let mut db = super::state_db::StateDb::open_or_init(
+        &session.work.state_db(),
+        &session.plan,
+        plan_digest,
+        &session.index.created_at,
+    )?;
+    db.ingest_and_export_journal(&session.plan, &abort_entries, &session.work.journal())?;
+    db.record_stage_transition(
+        super::state_db::ReleaseStage::Promote,
+        None,
+        super::state_db::StageStatus::Failed,
+        &plan_digest.to_string(),
+        reason,
+        &aborted_at,
+    )?;
+    let canonical_journal = session.work.journal();
+    session.work.record_latest_journal(&canonical_journal)?;
 
     if printer.json_if_active(&serde_json::json!({
         "schema_version": "aos.release.porcelain-abort/v1",
@@ -113,7 +129,7 @@ pub(super) fn run(args: &ReleaseAbortArgs, printer: &Printer) -> Result<()> {
         "state": "failed",
         "reason": reason,
         "aborted_at": aborted_at,
-        "journal": session.work.relative(&abort_journal),
+        "journal": session.work.relative(&canonical_journal),
         "output": abort_dir,
     })) {
         return Ok(());
@@ -121,7 +137,7 @@ pub(super) fn run(args: &ReleaseAbortArgs, printer: &Printer) -> Result<()> {
     printer.success(&format!(
         "Aborted release {} (state: failed); recorded {}",
         session.plan.release_id,
-        session.work.relative(&abort_journal)
+        session.work.relative(&canonical_journal)
     ));
     Ok(())
 }

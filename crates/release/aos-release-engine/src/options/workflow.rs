@@ -1,4 +1,8 @@
 //! Top-level porcelain workflow options for `aos maintain release`.
+//!
+//! Includes the unified 6-stage resumable driver (`ReleaseRunArgs`), operational
+//! recovery commands (`ReleaseHaltArgs`, `ReleaseRevertArgs`,
+//! `ReleaseEmergencyOverrideArgs`), and the explicit lifecycle subcommands.
 
 use std::path::PathBuf;
 
@@ -8,12 +12,20 @@ use super::{ReleaseDirectUploadArgs, ReleaseStepCommand};
 #[derive(Clone, Debug)]
 #[cfg_attr(feature = "clap", derive(clap::Subcommand))]
 pub enum ReleaseCommand {
+    /// Execute the 6-stage resumable release pipeline (plan, build, sign, publish, verify, promote)
+    Run(ReleaseRunArgs),
     /// Derive a release's plan request from the maintainer configuration and freeze the plan
     New(ReleaseNewArgs),
     /// Run every automated step toward a destination until it completes or needs a person
     Advance(ReleaseAdvanceArgs),
     /// Publish a fully uploaded destination after explicit review
     Publish(ReleaseDestinationArgs),
+    /// Halt further rollout ring expansion for a destination with an audited reason
+    Halt(ReleaseHaltArgs),
+    /// Prepare a monotonically higher fix-forward patch release from a known-good commit
+    Revert(ReleaseRevertArgs),
+    /// Record an audited emergency override reason and justification in the release ledger
+    OverrideEmergency(ReleaseEmergencyOverrideArgs),
     /// Show the release state, each destination's state, and the next step
     Status(ReleaseWorkArgs),
     /// List all releases under work_root with their states and pending actions
@@ -130,6 +142,10 @@ pub struct ReleaseAdvanceArgs {
     #[cfg_attr(feature = "clap", arg(long, alias = "full-readback"))]
     pub verify_all_objects: bool,
 
+    /// Force full Nix --check, narinfo signing, and image finalization without predecessor reuse
+    #[cfg_attr(feature = "clap", arg(long))]
+    pub no_delta_reuse: bool,
+
     /// Work directory [default: sole active release under work_root]
     #[cfg_attr(feature = "clap", arg(long))]
     pub work: Option<PathBuf>,
@@ -159,6 +175,10 @@ pub struct ReleaseDestinationArgs {
     /// sampling immutable payloads
     #[cfg_attr(feature = "clap", arg(long, alias = "full-readback"))]
     pub verify_all_objects: bool,
+
+    /// Force full Nix --check, narinfo signing, and image finalization without predecessor reuse
+    #[cfg_attr(feature = "clap", arg(long))]
+    pub no_delta_reuse: bool,
 
     /// Work directory [default: sole active release under work_root]
     #[cfg_attr(feature = "clap", arg(long))]
@@ -543,6 +563,202 @@ pub struct ReleaseFitnessRunArgs {
 #[derive(Clone, Debug, Default)]
 #[cfg_attr(feature = "clap", derive(clap::Args))]
 pub struct ReleaseFitnessStatusArgs {
+    /// Maintainer configuration [default: $AOS_RELEASE_CONFIG or the standard search]
+    #[cfg_attr(feature = "clap", arg(long))]
+    pub config: Option<PathBuf>,
+}
+
+#[derive(Clone, Debug, Default)]
+#[cfg_attr(feature = "clap", derive(clap::Args))]
+pub struct ReleaseRunArgs {
+    /// Destination to drive [default: all planned destinations in order]
+    #[cfg_attr(feature = "clap", arg(long))]
+    pub to: Option<String>,
+
+    /// Registry to plan when starting a new release [default: configured registry]
+    #[cfg_attr(feature = "clap", arg(long))]
+    pub registry: Option<String>,
+
+    /// Calendar release version to start a new release before resuming stages
+    #[cfg_attr(feature = "clap", arg(long))]
+    pub version: Option<String>,
+
+    /// Release identity when starting a new release [default: release-<version>]
+    #[cfg_attr(
+        feature = "clap",
+        arg(long, help = "Release identity [default: release-<version>]")
+    )]
+    pub release_id: Option<String>,
+
+    /// Reviewed Linux image decisions JSON when starting a new release
+    #[cfg_attr(feature = "clap", arg(long))]
+    pub images: Option<PathBuf>,
+
+    /// Maintainer branch prefix for overridden hotfix branches [env: AOS_BRANCH_PREFIX]
+    #[cfg_attr(feature = "clap", arg(long))]
+    pub branch_prefix: Option<String>,
+
+    /// Plan a registry's first release from its root commit
+    #[cfg_attr(feature = "clap", arg(long, requires = "source_registry"))]
+    pub first_release: bool,
+
+    /// Clean single-commit authoring clone for --first-release
+    #[cfg_attr(
+        feature = "clap",
+        arg(long, value_name = "DIR", requires = "first_release")
+    )]
+    pub source_registry: Option<PathBuf>,
+
+    /// Stop after this one-based rollout ring
+    #[cfg_attr(feature = "clap", arg(long))]
+    pub ring: Option<u16>,
+
+    /// Signed profile-override envelopes directory
+    #[cfg_attr(feature = "clap", arg(long = "override", value_name = "DIR"))]
+    pub override_dir: Option<PathBuf>,
+
+    /// Stop after uploading immutable artifacts, before release visibility changes
+    #[cfg_attr(feature = "clap", arg(long))]
+    pub stop_after_upload: bool,
+
+    /// Expected current candidate revision when updating an immutable upload
+    #[cfg_attr(feature = "clap", arg(long, requires = "stop_after_upload"))]
+    pub stage_revision: Option<u64>,
+
+    /// Accept the reviewed isolated registry transaction and continue
+    #[cfg_attr(feature = "clap", arg(long))]
+    pub accept_transaction: bool,
+
+    /// Verify every published object byte-for-byte on public read-back
+    #[cfg_attr(feature = "clap", arg(long, alias = "full-readback"))]
+    pub verify_all_objects: bool,
+
+    /// Force full Nix --check, narinfo signing, and image finalization without predecessor reuse
+    #[cfg_attr(feature = "clap", arg(long))]
+    pub no_delta_reuse: bool,
+
+    /// Record an audited emergency override before advancing (never weakens crypto or anti-rollback)
+    #[cfg_attr(
+        feature = "clap",
+        arg(
+            long,
+            requires_all = ["emergency_reason", "emergency_justification"]
+        )
+    )]
+    pub emergency_override: bool,
+
+    /// Incident identifier or concise reason for --emergency-override
+    #[cfg_attr(feature = "clap", arg(long, requires = "emergency_override"))]
+    pub emergency_reason: Option<String>,
+
+    /// Operational justification recorded with --emergency-override
+    #[cfg_attr(feature = "clap", arg(long, requires = "emergency_override"))]
+    pub emergency_justification: Option<String>,
+
+    /// Skip interactive confirmation for audited override recording
+    #[cfg_attr(feature = "clap", arg(long))]
+    pub yes: bool,
+
+    /// Work directory [default: sole active release under work_root]
+    #[cfg_attr(feature = "clap", arg(long))]
+    pub work: Option<PathBuf>,
+
+    /// Maintainer configuration [default: $AOS_RELEASE_CONFIG or the standard search]
+    #[cfg_attr(feature = "clap", arg(long))]
+    pub config: Option<PathBuf>,
+
+    /// Optional Hub direct-upload policy and retry-journal overrides
+    #[cfg_attr(feature = "clap", command(flatten))]
+    pub direct_upload: ReleaseDirectUploadArgs,
+}
+
+#[derive(Clone, Debug)]
+#[cfg_attr(feature = "clap", derive(clap::Args))]
+pub struct ReleaseHaltArgs {
+    /// Destination whose rollout expansion is halted, such as production/stable
+    #[cfg_attr(feature = "clap", arg(long))]
+    pub to: String,
+
+    /// Operator reason recorded in the halt ledger and audit journal
+    #[cfg_attr(feature = "clap", arg(long))]
+    pub reason: String,
+
+    /// Skip interactive confirmation
+    #[cfg_attr(feature = "clap", arg(long))]
+    pub yes: bool,
+
+    /// Work directory [default: sole active release under work_root]
+    #[cfg_attr(feature = "clap", arg(long))]
+    pub work: Option<PathBuf>,
+
+    /// Maintainer configuration [default: $AOS_RELEASE_CONFIG or the standard search]
+    #[cfg_attr(feature = "clap", arg(long))]
+    pub config: Option<PathBuf>,
+}
+
+#[derive(Clone, Debug)]
+#[cfg_attr(feature = "clap", derive(clap::Args))]
+pub struct ReleaseRevertArgs {
+    /// Canonical release identifier of the bad release to supersede (release-<version>)
+    #[cfg_attr(feature = "clap", arg(long))]
+    pub bad: String,
+
+    /// Known-good Git commit SHA to build the fix-forward patch release from
+    #[cfg_attr(feature = "clap", arg(long))]
+    pub to_commit: String,
+
+    /// Explicit fix-forward canonical version [default: next patch version above --bad]
+    #[cfg_attr(feature = "clap", arg(long))]
+    pub version: Option<String>,
+
+    /// Reviewed Linux image decisions JSON (omit to auto-derive from Nix)
+    #[cfg_attr(feature = "clap", arg(long))]
+    pub images: Option<PathBuf>,
+
+    /// Signed profile-override directory for accelerated fix-forward rollout
+    #[cfg_attr(feature = "clap", arg(long = "override", value_name = "DIR"))]
+    pub override_dir: Option<PathBuf>,
+
+    /// Maintainer branch prefix for hotfix branches [env: AOS_BRANCH_PREFIX]
+    #[cfg_attr(feature = "clap", arg(long))]
+    pub branch_prefix: Option<String>,
+
+    /// Write the revert metadata and work directory without running Nix planning yet
+    #[cfg_attr(feature = "clap", arg(long))]
+    pub prepare_only: bool,
+
+    /// Work directory [default: <work_root>/<target_release_id>]
+    #[cfg_attr(feature = "clap", arg(long))]
+    pub work: Option<PathBuf>,
+
+    /// Maintainer configuration [default: $AOS_RELEASE_CONFIG or the standard search]
+    #[cfg_attr(feature = "clap", arg(long))]
+    pub config: Option<PathBuf>,
+}
+
+#[derive(Clone, Debug)]
+#[cfg_attr(feature = "clap", derive(clap::Args))]
+pub struct ReleaseEmergencyOverrideArgs {
+    /// Destination covered by this emergency override, such as production/stable
+    #[cfg_attr(feature = "clap", arg(long))]
+    pub to: String,
+
+    /// Incident identifier or concise reason for the emergency override
+    #[cfg_attr(feature = "clap", arg(long))]
+    pub reason: String,
+
+    /// Detailed operational justification recorded in state.sqlite and journal.jsonl
+    #[cfg_attr(feature = "clap", arg(long))]
+    pub justification: String,
+
+    /// Skip interactive confirmation
+    #[cfg_attr(feature = "clap", arg(long))]
+    pub yes: bool,
+
+    /// Work directory [default: sole active release under work_root]
+    #[cfg_attr(feature = "clap", arg(long))]
+    pub work: Option<PathBuf>,
+
     /// Maintainer configuration [default: $AOS_RELEASE_CONFIG or the standard search]
     #[cfg_attr(feature = "clap", arg(long))]
     pub config: Option<PathBuf>,

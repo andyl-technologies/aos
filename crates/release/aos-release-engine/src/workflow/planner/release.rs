@@ -23,13 +23,6 @@ pub(in super::super) fn overlap_registry_steps(
     if release.global != Some(ReleaseState::Built) {
         return Vec::new();
     }
-    if release
-        .images
-        .iter()
-        .any(|image| image.output == Output::Incomplete)
-    {
-        return Vec::new();
-    }
     if !release
         .images
         .iter()
@@ -95,18 +88,6 @@ pub(in super::super) fn next_release_step(
 
 /// Orders the signing and assembly steps between `built` and `finalized`.
 fn built_step(release: &ReleaseFacts, options: &Options) -> Result<Next> {
-    // Fail closed if any image directory holds a retained failed attempt before
-    // launching any remaining image targets.
-    for image in &release.images {
-        if image.output == Output::Incomplete {
-            bail!(
-                "images/{}/{} holds a failed finalization attempt without finalized/; \
-                 retain it elsewhere, remove it from the work directory, and rerun",
-                image.platform,
-                image.system_variant
-            );
-        }
-    }
     let pending_images: Vec<FinalizeImageTarget> = release
         .images
         .iter()
@@ -118,15 +99,6 @@ fn built_step(release: &ReleaseFacts, options: &Options) -> Result<Next> {
         .collect();
     if !pending_images.is_empty() {
         return Ok(Next::Run(Step::FinalizeImages(pending_images)));
-    }
-    for container in &release.containers {
-        if container.output == Output::Incomplete {
-            bail!(
-                "containers/{} holds a failed finalization attempt without finalized/; \
-                 retain it elsewhere, remove it from the work directory, and rerun",
-                container.image
-            );
-        }
     }
     let pending_containers: Vec<FinalizeContainerTarget> = release
         .containers

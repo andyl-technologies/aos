@@ -246,3 +246,58 @@ fn can_publish_follows_the_plan_and_contract_after_roles() -> anyhow::Result<()>
     assert!(failed.can_publish(&plan, "staging/stable").is_err());
     Ok(())
 }
+
+#[test]
+fn audited_halt_and_emergency_override_entries_preserve_state_and_reject_forged_same_state()
+-> anyhow::Result<()> {
+    let (plan, _) = crate::verify::tests::qualification_fixture()?;
+    let digest = Sha256Digest::of_bytes(crate::canonical::to_vec(&plan)?);
+    let mut journal = Journal::finalized(digest);
+
+    // Global emergency-override audit entry while Finalized succeeds with evidence.
+    let override_digest = Sha256Digest::of_bytes("emergency-override-record");
+    let mut global_audit =
+        journal.entry(ReleaseState::Finalized, None, Some(ReleaseState::Finalized));
+    global_audit.operation_ids = vec![format!("emergency-override:{override_digest}")];
+    global_audit.attachments = vec![override_digest];
+    assert!(global_audit.is_audit_event());
+    journal.entries.push(global_audit);
+    let summary = verify_journal_for_plan(&plan, &journal.entries)?;
+    assert_eq!(summary.global, ReleaseState::Finalized);
+
+    // Per-destination rollout-halt audit entry while Published succeeds without re-running can_publish.
+    journal.push(ReleaseState::Published, Some("staging/stable"));
+    let halt_digest = Sha256Digest::of_bytes("rollout-halt-record");
+    let mut dest_halt = journal.entry(
+        ReleaseState::Published,
+        Some("staging/stable"),
+        Some(ReleaseState::Published),
+    );
+    dest_halt.operation_ids = vec![format!("rollout-halt:{halt_digest}")];
+    dest_halt.attachments = vec![halt_digest];
+    assert!(dest_halt.is_audit_event());
+    journal.entries.push(dest_halt);
+    let summary = verify_journal_for_plan(&plan, &journal.entries)?;
+    assert_eq!(
+        summary.state_of("staging/stable"),
+        Some(ReleaseState::Published)
+    );
+
+    // Missing evidence attachment or non-audit operation_id must still fail closed.
+    let mut without_evidence = journal.entry(
+        ReleaseState::Published,
+        Some("staging/stable"),
+        Some(ReleaseState::Published),
+    );
+    without_evidence.operation_ids = vec![format!("rollout-halt:{halt_digest}")];
+    assert!(!without_evidence.is_audit_event());
+    assert!(verify_journal(&journal.with(without_evidence)).is_err());
+
+    let mut wrong_prefix =
+        journal.entry(ReleaseState::Finalized, None, Some(ReleaseState::Finalized));
+    wrong_prefix.operation_ids = vec!["custom:123".to_owned()];
+    wrong_prefix.attachments = vec![halt_digest];
+    assert!(!wrong_prefix.is_audit_event());
+    assert!(verify_journal(&journal.with(wrong_prefix)).is_err());
+    Ok(())
+}

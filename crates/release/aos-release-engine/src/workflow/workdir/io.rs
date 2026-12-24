@@ -1,6 +1,6 @@
 //! Durable no-clobber file installation, retirement naming, and digest helpers.
 
-use std::fs::File;
+use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, Result};
@@ -9,6 +9,61 @@ use aos_release_format::digest::Sha256Digest;
 use serde::Serialize;
 
 pub(crate) use crate::write_new_file;
+
+/// Directory name prefixes owned exclusively by uncommitted sibling staging
+/// temporary directories that are safe to remove on resume or retry.
+const ORPHANED_STAGING_PREFIXES: [&str; 3] =
+    [".tmp-", ".aos-release-", ".aos-container-finalize-stage-"];
+
+/// Removes orphaned uncommitted staging temporary directories (`.tmp-*`,
+/// `.aos-release-*`, `.aos-container-finalize-stage-*`) directly beneath
+/// `parent`, leaving every committed file and directory untouched.
+///
+/// Unpacked read-only image trees inside orphaned staging directories are made
+/// owner-writable first so cleanup never fails with `EACCES`. Returns the
+/// number of orphaned staging directories removed.
+///
+/// # Errors
+///
+/// Returns an error if an existing `parent` directory cannot be read or an
+/// orphaned staging directory cannot be removed.
+pub(crate) fn cleanup_orphaned_staging_in(parent: &Path) -> Result<usize> {
+    let entries = match fs::read_dir(parent) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(error) => {
+            return Err(error)
+                .with_context(|| format!("scanning {} for orphaned staging", parent.display()));
+        }
+    };
+
+    let mut removed: usize = 0;
+    for entry in entries {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if !ORPHANED_STAGING_PREFIXES
+            .iter()
+            .any(|prefix| name_str.starts_with(prefix))
+        {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !meta.file_type().is_dir() {
+            continue;
+        }
+        let _ = aos_image_finalizer::filesystem::make_tree_owner_writable(&path);
+        fs::remove_dir_all(&path)
+            .with_context(|| format!("removing orphaned staging directory {}", path.display()))?;
+        removed = removed.saturating_add(1);
+    }
+    Ok(removed)
+}
 
 /// Returns the first free `<name>.retired-<n>` sibling path beside `path`.
 ///

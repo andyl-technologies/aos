@@ -17,12 +17,15 @@ use std::time::SystemTime;
 use anyhow::{Context as _, Result, bail, ensure};
 use aos_cli_ui::output::Printer;
 use aos_nix::NixRunner;
+use aos_release_format::digest::Sha256Digest;
 use aos_release_format::plan::SurfaceRole;
 use aos_release_format::signing::SignerRole;
 
 use super::super::tooling::ToolingEnvironment;
 use super::super::{capture, plan};
 use super::planner::{self, Next, Options, Step};
+use super::run::{DriveOptions, DriveOutcome, drive_destination, sync_step_journal};
+use super::state_db::StateDb;
 use super::steps::Driver;
 use super::workdir::{self, Phase, WorkDir, digest_string};
 use super::{Session, keys, observe, print_waiting};
@@ -47,6 +50,7 @@ pub(super) async fn run(
     let mut session = Session::open(args.config.as_deref(), args.work.as_deref())?;
     session.direct_upload = args.direct_upload.options();
     session.read_back_policy = read_back_policy(args.verify_all_objects);
+    session.no_delta_reuse = args.no_delta_reuse;
     let destination = session.destination(&args.to)?.clone();
     if let Some(ring) = args.ring
         && (ring == 0 || usize::from(ring) > destination.rings.len())
@@ -65,105 +69,70 @@ pub(super) async fn run(
         require_unpublished_upload_target(prior_state, &destination.name)?;
     }
 
+    let cleaned = session.work.cleanup_orphaned_staging()?;
+    if cleaned > 0 {
+        printer.info(&format!(
+            "Cleaned {cleaned} orphaned .tmp-* staging director(y/ies) before advancing"
+        ));
+    }
+
     warn_on_config_drift(&session, printer)?;
     if let Some(directory) = &args.override_dir {
         refreeze_with_override(&session, directory, nix, printer)?;
         session = Session::open(args.config.as_deref(), args.work.as_deref())?;
         session.direct_upload = args.direct_upload.options();
         session.read_back_policy = read_back_policy(args.verify_all_objects);
+        session.no_delta_reuse = args.no_delta_reuse;
     }
+
+    let plan_digest = Sha256Digest::of_bytes(&session.plan_bytes);
+    let mut db = StateDb::open_or_init(
+        &session.work.state_db(),
+        &session.plan,
+        plan_digest,
+        &session.index.created_at,
+    )?;
 
     let driver = Driver {
         session: &session,
         nix: Some(nix),
         printer,
     };
-    let mut previous: Option<Step> = None;
-    for _ in 0..MAX_STEPS {
-        let observation = observe::release(&session)?;
-        if let Some((path, _)) = &observation.journal {
-            session.work.record_latest_journal(path)?;
-        }
-        let facts = observe::destination(&session, &observation, &destination)?;
-        let options = Options {
+    match drive_destination(
+        &driver,
+        &mut db,
+        &destination,
+        DriveOptions {
             accept_transaction: args.accept_transaction,
-            ring_limit: args.ring,
-            allow_uploaded_candidate: args.stop_after_upload,
-            now: SystemTime::now(),
-        };
-        match planner::next(&observation.release, &facts, &options)? {
-            Next::Run(Step::Publish) if args.stop_after_upload => {
-                super::steps::publish_destination(
-                    &session,
-                    &destination,
-                    &observation,
-                    true,
-                    args.stage_revision,
-                    printer,
-                )
-                .await?;
-                printer.success(&format!(
-                    "{} is fully uploaded and unreleased; run aos maintain release publish --to {} --work {}",
-                    destination.name,
-                    destination.name,
-                    session.work.root().display()
-                ));
-                return Ok(());
-            }
-            Next::Run(step) => {
-                let label = step.describe(&destination.name);
-                if previous.as_ref() == Some(&step) {
-                    bail!(
-                        "{label} completed without changing the release state; inspect the work directory"
-                    );
-                }
-                if let Step::FinalizeImages(targets) = &step {
-                    let registry_chain =
-                        planner::overlap_registry_steps(&observation.release, &options);
-                    if !registry_chain.is_empty() {
-                        let chain_labels = registry_chain
-                            .iter()
-                            .map(|item| item.describe(&destination.name))
-                            .collect::<Vec<_>>()
-                            .join(" -> ");
-                        printer.info(&format!("Running {label} concurrently with {chain_labels}"));
-                        driver
-                            .execute_images_with_registry_chain(
-                                targets,
-                                &registry_chain,
-                                &destination,
-                                &observation,
-                            )
-                            .await?;
-                        previous = Some(step);
-                        continue;
-                    }
-                }
-                printer.info(&format!("Running {label}"));
-                driver
-                    .execute(&step, &destination, &observation)
-                    .await
-                    .with_context(|| failure_context(&session, &destination.name, &step, &label))?;
-                previous = Some(step);
-            }
-            Next::Wait(instruction) => {
-                print_waiting(printer, &instruction);
-                return Ok(());
-            }
-            Next::Done(message) => {
-                printer.success(&message);
-                return Ok(());
-            }
+            ring: args.ring,
+            stop_after_upload: args.stop_after_upload,
+            stage_revision: args.stage_revision,
+        },
+    )
+    .await?
+    {
+        DriveOutcome::Done(message) => {
+            printer.success(&message);
+            Ok(())
         }
+        DriveOutcome::Waiting(instruction) => {
+            print_waiting(printer, &instruction);
+            Ok(())
+        }
+        DriveOutcome::UploadedCandidate => Ok(()),
     }
-    bail!("advance ran {MAX_STEPS} steps without reaching a stopping point")
 }
 
 /// Names the failed step and, for a failed admission, how to recollect.
 ///
 /// A collected report can expire before it is admitted (rollout reports
 /// must be reviewed promptly); the driver never discards it on its own.
-fn failure_context(session: &Session, destination: &str, step: &Step, label: &str) -> String {
+pub(super) fn failure_context(
+    session: &Session,
+    destination: &str,
+    step: &Step,
+    label: &str,
+) -> String {
     match step {
         Step::Admit(phase) => {
             let directory = session.work.phase(destination, *phase);
@@ -209,7 +178,7 @@ fn failure_context(session: &Session, destination: &str, step: &Step, label: &st
 ///
 /// Credentials and executors may legitimately change during a release, so
 /// this is advisory; everything the plan binds is rechecked by the leaves.
-fn warn_on_config_drift(session: &Session, printer: &Printer) -> Result<()> {
+pub(super) fn warn_on_config_drift(session: &Session, printer: &Printer) -> Result<()> {
     let bytes = capture::control_file(&session.config_path, "maintainer configuration")?;
     if digest_string(&bytes) != session.index.config_digest {
         printer.warning(&format!(
@@ -224,7 +193,7 @@ fn warn_on_config_drift(session: &Session, printer: &Printer) -> Result<()> {
 ///
 /// Accepted only before the build: the build journal binds the plan digest,
 /// so a later plan change would orphan every output.
-fn refreeze_with_override(
+pub(super) fn refreeze_with_override(
     session: &Session,
     directory: &Path,
     nix: &NixRunner,
@@ -330,6 +299,13 @@ pub(super) async fn publish(args: &ReleaseDestinationArgs, printer: &Printer) ->
         );
     }
 
+    let plan_digest = Sha256Digest::of_bytes(&session.plan_bytes);
+    let mut db = StateDb::open_or_init(
+        &session.work.state_db(),
+        &session.plan,
+        plan_digest,
+        &session.index.created_at,
+    )?;
     let driver = Driver {
         session: &session,
         nix: None,
@@ -338,8 +314,11 @@ pub(super) async fn publish(args: &ReleaseDestinationArgs, printer: &Printer) ->
     let mut previous: Option<Step> = None;
     for _ in 0..MAX_STEPS {
         let observation = observe::release(&session)?;
-        if let Some((path, _)) = &observation.journal {
-            session.work.record_latest_journal(path)?;
+        if let Some((_, journal)) = &observation.journal {
+            db.ingest_and_export_journal(&session.plan, &journal.entries, &session.work.journal())?;
+            session
+                .work
+                .record_latest_journal(&session.work.journal())?;
         }
         let facts = observe::destination(&session, &observation, &destination)?;
         if facts.state.is_some()
@@ -375,6 +354,7 @@ pub(super) async fn publish(args: &ReleaseDestinationArgs, printer: &Printer) ->
                         printer,
                     )
                     .await?;
+                    sync_step_journal(&session, &mut db, &step, &destination.name)?;
                 } else {
                     driver.execute(&step, &destination, &observation).await?;
                 }
@@ -418,7 +398,9 @@ pub(super) fn publication_step(step: &Step) -> bool {
     )
 }
 
-fn read_back_policy(verify_all_objects: bool) -> aos_release_coordinator::readback::ReadBackPolicy {
+pub(super) fn read_back_policy(
+    verify_all_objects: bool,
+) -> aos_release_coordinator::readback::ReadBackPolicy {
     if verify_all_objects {
         aos_release_coordinator::readback::ReadBackPolicy::Exhaustive
     } else {
@@ -427,7 +409,7 @@ fn read_back_policy(verify_all_objects: bool) -> aos_release_coordinator::readba
 }
 
 /// Rejects upload-only continuation once a destination is publicly released.
-fn require_unpublished_upload_target(
+pub(super) fn require_unpublished_upload_target(
     state: Option<aos_release_format::state::ReleaseState>,
     destination: &str,
 ) -> Result<()> {

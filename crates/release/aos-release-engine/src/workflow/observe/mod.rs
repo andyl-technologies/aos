@@ -91,8 +91,6 @@ pub(super) fn release(session: &Session) -> Result<Observation> {
             let path = work.image_work(cell.platform, &image.system_variant);
             let output = if path.join("finalized/finalized-image-set.json").is_file() {
                 Output::Complete
-            } else if path.exists() {
-                Output::Incomplete
             } else {
                 Output::Absent
             };
@@ -123,14 +121,11 @@ pub(super) fn release(session: &Session) -> Result<Observation> {
 
     let mut containers = Vec::new();
     for container in &plan.containers {
-        let work_dir = work.container_work(&container.repository, &container.image);
         let finalized_release = work
             .container_finalized(&container.repository, &container.image)
             .join("container-release.json");
         let output = if finalized_release.is_file() {
             Output::Complete
-        } else if work_dir.exists() {
-            Output::Incomplete
         } else {
             Output::Absent
         };
@@ -283,10 +278,13 @@ pub(super) fn destination(
         None
     };
 
+    let halt_blocker = observe_halt_blocker(work, name)?;
+
     Ok(DestinationFacts {
         name: name.to_owned(),
         surface: destination.surface,
         state,
+        halt_blocker,
         uploaded_candidate,
         after_blocker: match state {
             None => after_blocker(session, observation, destination)?,
@@ -348,6 +346,40 @@ pub(super) fn observe_uploaded_candidate(
             diagnostic: Some(format!("{error:#}")),
         }),
     }
+}
+
+/// Returns an active rollout halt reason for `destination` from
+/// `<work>/state.sqlite` (falling back to `channels/<slug>/halt-*.json` as
+/// defense-in-depth).
+fn observe_halt_blocker(work: &WorkDir, destination: &str) -> Result<Option<String>> {
+    if let Some(db) = super::state_db::StateDb::open_read_only(&work.state_db())?
+        && let Some(halt) = db.active_halt(destination)?
+    {
+        return Ok(Some(format!(
+            "{} (halted by {} at {})",
+            halt.reason, halt.operator_identity, halt.recorded_at
+        )));
+    }
+    let halt_files = files_matching(&work.channels(destination), "halt-", ".json")?;
+    if let Some(latest) = halt_files.last() {
+        let bytes = capture::control_file(latest, "rollout halt record")?;
+        let value: serde_json::Value =
+            aos_release_format::canonical::from_slice(&bytes, "rollout halt record")?;
+        let reason = value
+            .get("reason")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("rollout halted");
+        let operator = value
+            .get("operator_identity")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("operator");
+        let at = value
+            .get("halted_at")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("unknown");
+        return Ok(Some(format!("{reason} (halted by {operator} at {at})")));
+    }
+    Ok(None)
 }
 
 /// Returns the planned release-evidence threshold.

@@ -9,7 +9,7 @@ use aos_release_format::digest::Sha256Digest;
 
 use super::discovery::select_implicit;
 use super::{
-    JOURNAL_LINK, Phase, ReleaseIndex, SelectionMode, WORK_INDEX, WorkDir, destination_slug,
+    JOURNAL_FILE, Phase, ReleaseIndex, SelectionMode, WORK_INDEX, WorkDir, destination_slug,
     digest_string, rename_noreplace, write_new_file,
 };
 
@@ -124,7 +124,6 @@ fn implicit_selection_fails_closed_when_multiple_active_releases_exist() -> Resu
         newer.read_index()?.latest_journal.as_deref(),
         Some("build/release-journal.jsonl")
     );
-    assert!(newer.join(JOURNAL_LINK).symlink_metadata().is_ok());
 
     // Once the only release becomes terminal (Failed), ActiveOnly and
     // ReadOnly (which only falls back to Completed) both fail closed with
@@ -166,9 +165,58 @@ fn implicit_selection_fails_closed_when_multiple_active_releases_exist() -> Resu
     }
     write_new_file(&newer.abort_journal(), &lines)?;
     newer.record_latest_journal(&newer.abort_journal())?;
+    assert_eq!(
+        newer.read_index()?.latest_journal.as_deref(),
+        Some(JOURNAL_FILE)
+    );
+    assert!(newer.journal().is_file());
+    assert!(!newer.journal().symlink_metadata()?.file_type().is_symlink());
 
     assert!(select_implicit(root.path(), SelectionMode::ActiveOnly).is_err());
     assert!(select_implicit(root.path(), SelectionMode::ReadOnly).is_err());
+    Ok(())
+}
+
+#[test]
+fn orphaned_tmp_staging_dirs_are_cleaned_without_touching_committed_outputs() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let work = WorkDir::new(&root.path().join("release-2026.10.0"))?;
+    fs::create_dir_all(work.join("images/x86_64-linux/.tmp-image-orphan/nested"))?;
+    fs::write(
+        work.join("images/x86_64-linux/.tmp-image-orphan/nested/part"),
+        b"partial",
+    )?;
+    fs::create_dir_all(work.join("images/x86_64-linux/server/finalized"))?;
+    fs::write(
+        work.join("images/x86_64-linux/server/finalized/finalized-image-set.json"),
+        b"{}",
+    )?;
+    fs::create_dir_all(work.join("containers/aos/aos/.tmp-container-orphan"))?;
+    fs::create_dir_all(work.join("containers/aos/aos/finalized"))?;
+    fs::write(
+        work.join("containers/aos/aos/finalized/container-release.json"),
+        b"{}",
+    )?;
+    fs::create_dir_all(work.join(".tmp-cache-orphan"))?;
+
+    let removed = work.cleanup_orphaned_staging()?;
+    assert_eq!(removed, 3);
+    assert!(!work.join("images/x86_64-linux/.tmp-image-orphan").exists());
+    assert!(
+        !work
+            .join("containers/aos/aos/.tmp-container-orphan")
+            .exists()
+    );
+    assert!(!work.join(".tmp-cache-orphan").exists());
+    // Committed immutable outputs remain intact.
+    assert!(
+        work.join("images/x86_64-linux/server/finalized/finalized-image-set.json")
+            .is_file()
+    );
+    assert!(
+        work.join("containers/aos/aos/finalized/container-release.json")
+            .is_file()
+    );
     Ok(())
 }
 

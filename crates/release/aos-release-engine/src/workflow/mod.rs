@@ -33,17 +33,22 @@
 mod abort;
 mod advance;
 mod discard;
+mod emergency;
 mod evidence;
 mod explain;
 mod fitness;
+mod halt;
 mod keys;
 mod list;
 mod new;
 mod observe;
 mod planner;
 mod retire;
+mod revert;
 mod review;
+mod run;
 mod sign;
+pub mod state_db;
 mod status;
 mod steps;
 mod surface_metadata;
@@ -65,12 +70,17 @@ use aos_release_format::plan::{ReleasePlan, ReleasePlanRequest};
 
 use super::capture;
 use super::config::MaintainerConfig;
-use crate::options::{ReleaseCommand, ReleaseFitnessCommand};
+use crate::options::{ReleaseCommand, ReleaseFitnessCommand, ReleaseRevertArgs};
 use workdir::{ReleaseIndex, SelectionMode, WorkDir};
 
 /// Returns whether a `fitness` subcommand needs a Nix environment to export the contract.
 pub(super) fn fitness_requires_nix(command: &ReleaseFitnessCommand) -> bool {
     fitness::requires_nix(command)
+}
+
+/// Returns whether a `revert` invocation needs a Nix environment.
+pub(super) const fn revert_requires_nix(args: &ReleaseRevertArgs) -> bool {
+    revert::requires_nix(args)
 }
 
 /// Runs a porcelain command that needs no Nix environment.
@@ -80,6 +90,9 @@ pub(super) fn fitness_requires_nix(command: &ReleaseFitnessCommand) -> bool {
 pub(super) async fn run_offline(command: &ReleaseCommand, printer: &Printer) -> Result<()> {
     match command {
         ReleaseCommand::Publish(args) => advance::publish(args, printer).await,
+        ReleaseCommand::Halt(args) => halt::run(args, printer),
+        ReleaseCommand::Revert(args) if args.prepare_only => revert::run(args, None, printer).await,
+        ReleaseCommand::OverrideEmergency(args) => emergency::run(args, printer),
         ReleaseCommand::Status(args) => status::run(args, printer),
         ReleaseCommand::List(args) => list::run(args, printer),
         ReleaseCommand::Explain(args) => explain::run(args, printer),
@@ -93,7 +106,10 @@ pub(super) async fn run_offline(command: &ReleaseCommand, printer: &Printer) -> 
             ReleaseFitnessCommand::Run(args) => fitness::run(args, None, printer).await,
             ReleaseFitnessCommand::Status(args) => fitness::status(args, None, printer),
         },
-        ReleaseCommand::New(_) | ReleaseCommand::Advance(_) => {
+        ReleaseCommand::Run(_)
+        | ReleaseCommand::New(_)
+        | ReleaseCommand::Advance(_)
+        | ReleaseCommand::Revert(_) => {
             bail!("this release command evaluates Nix and must use the Nix dispatcher")
         }
         ReleaseCommand::Step(_) => bail!("release steps are not workflow commands"),
@@ -110,13 +126,17 @@ pub(super) async fn run_with_nix(
     printer: &Printer,
 ) -> Result<()> {
     match command {
-        ReleaseCommand::New(args) => new::run(args, nix, printer).await,
-        ReleaseCommand::Advance(args) => advance::run(args, nix, printer).await,
+        ReleaseCommand::Run(args) => Box::pin(run::run(args, nix, printer)).await,
+        ReleaseCommand::New(args) => Box::pin(new::run(args, nix, printer)).await,
+        ReleaseCommand::Advance(args) => Box::pin(advance::run(args, nix, printer)).await,
+        ReleaseCommand::Revert(args) => Box::pin(revert::run(args, Some(nix), printer)).await,
         ReleaseCommand::Fitness(command) => match command {
-            ReleaseFitnessCommand::Run(args) => fitness::run(args, Some(nix), printer).await,
+            ReleaseFitnessCommand::Run(args) => {
+                Box::pin(fitness::run(args, Some(nix), printer)).await
+            }
             ReleaseFitnessCommand::Status(args) => fitness::status(args, Some(nix), printer),
         },
-        _ => run_offline(command, printer).await,
+        _ => Box::pin(run_offline(command, printer)).await,
     }
 }
 
@@ -141,6 +161,8 @@ struct Session {
     direct_upload: aos_hub_client::DirectUploadOptions,
     /// Post-publish anonymous read-back policy (`Sampled` by default).
     read_back_policy: aos_release_coordinator::readback::ReadBackPolicy,
+    /// When `true`, disables predecessor delta `--check`, `.narinfo`, and image reuse.
+    no_delta_reuse: bool,
 }
 
 impl Session {
@@ -211,6 +233,7 @@ impl Session {
             first_release,
             direct_upload: aos_hub_client::DirectUploadOptions::default(),
             read_back_policy: aos_release_coordinator::readback::ReadBackPolicy::Sampled,
+            no_delta_reuse: false,
         })
     }
 

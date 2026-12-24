@@ -1701,6 +1701,7 @@ dependencies = [
  "humantime",
  "rand 0.9.4",
  "reqwest",
+ "rusqlite",
  "rustix",
  "semver",
  "serde",

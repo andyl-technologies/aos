@@ -117,6 +117,18 @@ pub(super) async fn prepare(
     // Hub destinations are owner/name pairs; local authoring uses the name
     // committed in the source registry's manifest.
     let authoring_registry = local_registry_name(&args.source_registry)?;
+    require_new_path(&args.output, "prepared registry")?;
+    let output_parent = args
+        .output
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(output_parent)?;
+    let staging = tempfile::Builder::new()
+        .prefix(".tmp-registry-")
+        .tempdir_in(output_parent)?;
+    let staged_output = staging.path().join("prepared");
+
     let (transaction, prepared) = {
         let mut author = CanonicalRegistryEntryAuthor::new(
             &config,
@@ -129,7 +141,7 @@ pub(super) async fn prepare(
         intent
             .prepare_with_metadata_signer_and_container_graph(
                 &args.source_registry,
-                &args.output,
+                &staged_output,
                 &mut author,
                 container_release
                     .as_ref()
@@ -139,6 +151,16 @@ pub(super) async fn prepare(
             )
             .await?
     };
+    fs::File::open(&staged_output)?.sync_all()?;
+    rustix::fs::renameat_with(
+        rustix::fs::CWD,
+        &staged_output,
+        rustix::fs::CWD,
+        &args.output,
+        rustix::fs::RenameFlags::NOREPLACE,
+    )
+    .with_context(|| format!("installing prepared registry {}", args.output.display()))?;
+    fs::File::open(output_parent)?.sync_all()?;
     let transaction_bytes = canonical::to_vec(&transaction)?;
     crate::write_new_file(&args.transaction, &transaction_bytes)?;
 
@@ -148,7 +170,7 @@ pub(super) async fn prepare(
         "release": prepared.release,
         "entry_count": prepared.entry_count,
         "surfaces": prepared.surfaces,
-        "directory": prepared.directory,
+        "directory": args.output,
         "transaction": args.transaction,
     })) {
         return Ok(());

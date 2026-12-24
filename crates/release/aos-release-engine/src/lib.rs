@@ -108,12 +108,15 @@ pub fn requires_nix(command: &ReleaseCommand) -> bool {
                 | ReleaseStepCommand::Assemble(_)
                 | ReleaseStepCommand::FinalizeImage(_)
         ),
-        // `new` exports the contract and plans; `advance` builds, finalizes
-        // images, and assembles through Nix.
-        ReleaseCommand::New(_) | ReleaseCommand::Advance(_) => true,
+        // `new`, `run`, and `advance` evaluate Nix for planning, build, images, and assembly.
+        ReleaseCommand::Run(_) | ReleaseCommand::New(_) | ReleaseCommand::Advance(_) => true,
+        // `revert` only needs Nix when planning (not under `--prepare-only`).
+        ReleaseCommand::Revert(args) => workflow::revert_requires_nix(args),
         // `fitness` only needs Nix when no frozen plan or contract.json exists under work_root.
         ReleaseCommand::Fitness(command) => workflow::fitness_requires_nix(command),
         ReleaseCommand::Publish(_)
+        | ReleaseCommand::Halt(_)
+        | ReleaseCommand::OverrideEmergency(_)
         | ReleaseCommand::Status(_)
         | ReleaseCommand::List(_)
         | ReleaseCommand::Explain(_)

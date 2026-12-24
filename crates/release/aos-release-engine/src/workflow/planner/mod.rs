@@ -210,15 +210,13 @@ pub(super) enum Next {
     Done(String),
 }
 
-/// State of an output directory a leaf creates atomically.
+/// State of an output directory a leaf installs atomically via sibling tempdir staging.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum Output {
-    /// Nothing exists yet.
+    /// Nothing committed yet (any orphaned `.tmp-*` staging dir is cleaned on resume).
     Absent,
-    /// The complete output exists.
+    /// The complete immutable output exists.
     Complete,
-    /// A path exists without the complete output (a retained failed attempt).
-    Incomplete,
 }
 
 /// One planned Linux image cell and its finalization output.
@@ -366,6 +364,8 @@ pub(super) struct DestinationFacts {
     pub(super) surface: SurfaceRole,
     /// Journal state; `None` while unpublished.
     pub(super) state: Option<ReleaseState>,
+    /// Active rollout halt reason blocking further publication or ring expansion.
+    pub(super) halt_blocker: Option<String>,
     /// Active unpublished `--stop-after-upload` candidate, if any.
     pub(super) uploaded_candidate: Option<UploadedCandidate>,
     /// Why the destination may not be published yet (`after`), if blocked.

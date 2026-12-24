@@ -148,3 +148,37 @@ targets carry system images and recovery artifacts; a Darwin image cell is
 invalid. Package eligibility is a fail-closed, Nix-derived inventory
 (`inventory/`); a profile that requires a complete matrix (`soak`) admits a
 release only when every cell is present and qualified.
+
+## Six-stage resumable engine and incremental fast path
+
+The porcelain executes releases through a six-stage state machine —
+`plan -> build -> sign -> publish -> verify -> promote` — driven by
+`aos maintain release run` (with `new`, `advance`, `publish`, `status`,
+`explain`, and `abort` retained as explicit entry points). Each work directory
+stores its authoritative stage transitions, resumable item checkpoints, rollout
+halts, emergency overrides, and hash-chained journal rows in `<work>/state.sqlite`
+and exports one canonical `<work>/journal.jsonl`.
+
+Local build, image, container, registry, and cache outputs stage inside sibling
+`.tmp-*` directories and install atomically via `renameat_with(..., NOREPLACE)`
+plus parent `fsync`; interrupted runs automatically clean orphaned `.tmp-*`
+directories on resume without ever overwriting committed outputs.
+
+When a cryptographically verified `qualification_predecessor` bundle is
+configured (and `--no-delta-reuse` is not set), planning evaluates per-platform
+Nix inventories in parallel with deterministic ordering, `build` reuses
+verified predecessor `--check` attestations for unchanged reproduced
+derivations, `finalize-cache` reuses active-key-verified `.narinfo` signatures
+for unchanged store paths, and `finalize-image` reuses verified finalized image
+sets when the unsigned assembly digest, platform, and active signing keys match
+exactly. Any single-byte input change, key rotation, or corrupted predecessor
+signature fails closed.
+
+Operational recovery preserves monotonic anti-rollback and signature custody:
+`aos maintain release halt --to <dest> --reason <text>` records an audited halt
+in `<work>/state.sqlite` and `<work>/journal.jsonl` that immediately stops
+further ring expansion; `aos maintain release revert --bad <release-id> --to-commit <sha>`
+prepares a strictly higher fix-forward patch release from a known-good commit;
+and `aos maintain release override-emergency` (or `run --emergency-override`)
+records explicit operator reason and justification without weakening
+cryptographic verification or TUF floors.

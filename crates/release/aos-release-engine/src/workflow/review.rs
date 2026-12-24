@@ -582,6 +582,7 @@ mod tests {
             name: "production/stable".to_owned(),
             surface: SurfaceRole::Production,
             state: Some(ReleaseState::Rolling),
+            halt_blocker: None,
             uploaded_candidate: None,
             after_blocker: None,
             bootstrap_blocker: None,

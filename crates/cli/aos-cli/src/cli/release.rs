@@ -4,9 +4,13 @@
 //! and a work directory:
 //!
 //! ```text
-//! aos maintain release new --registry R --version V --images PATH [--release-id ID] [--branch-prefix PREFIX] [--override DIR] [--work DIR] [--config PATH]
-//! aos maintain release advance --to <destination> [--stop-after-upload] [--stage-revision N] [--ring N] [--override DIR] [--accept-transaction] [--work DIR] [--config PATH]
+//! aos maintain release run [--to <destination>] [--version V] [--ring N] [--override DIR] [--accept-transaction] [--no-delta-reuse] [--emergency-override --emergency-reason TEXT --emergency-justification TEXT] [--work DIR] [--config PATH]
+//! aos maintain release new --registry R --version V [--images PATH] [--release-id ID] [--branch-prefix PREFIX] [--override DIR] [--work DIR] [--config PATH]
+//! aos maintain release advance --to <destination> [--stop-after-upload] [--stage-revision N] [--ring N] [--override DIR] [--accept-transaction] [--no-delta-reuse] [--work DIR] [--config PATH]
 //! aos maintain release publish --to <destination> [--stage-revision N] [--work DIR] [--config PATH]
+//! aos maintain release halt --to <destination> --reason TEXT [--yes] [--work DIR] [--config PATH]
+//! aos maintain release revert --bad <release-id> --to-commit <sha> [--version V] [--prepare-only] [--work DIR] [--config PATH]
+//! aos maintain release override-emergency --to <destination> --reason TEXT --justification TEXT [--yes] [--work DIR] [--config PATH]
 //! aos maintain release status [--work DIR] [--config PATH]
 //! aos maintain release list [--config PATH]
 //! aos maintain release explain --to <destination> [--work DIR] [--config PATH]

@@ -41,12 +41,21 @@ const WORK_VERIFICATION: &str = "aos.release.work-verification/v1";
 
 impl Driver<'_> {
     pub(super) fn build(&self) -> Result<()> {
+        let config = &self.session.config;
         let work = &self.session.work;
+        let predecessor_trusted_keys = if config.predecessor_bundle.is_some() {
+            keys::trusted(config)?
+        } else {
+            Vec::new()
+        };
         build::run(
             &ReleaseBuildArgs {
                 plan: work.plan(),
                 output: work.build(),
                 started_at: now(),
+                predecessor_bundle: config.predecessor_bundle.clone(),
+                predecessor_trusted_keys,
+                no_delta_reuse: self.session.no_delta_reuse,
             },
             self.nix()?,
             self.printer,
@@ -131,6 +140,11 @@ impl Driver<'_> {
         .into_iter()
         .map(|(name, role)| Ok(format!("{name}={}", keys::single(config, role)?.key_id)))
         .collect::<Result<Vec<_>>>()?;
+        let predecessor_trusted_keys = if config.predecessor_bundle.is_some() {
+            keys::trusted(config)?
+        } else {
+            Vec::new()
+        };
         finalize_image::run(
             &ReleaseFinalizeImageArgs {
                 plan: work.plan(),
@@ -139,6 +153,9 @@ impl Driver<'_> {
                 signer_config: config.signer.config.clone(),
                 signer_keys,
                 signer_timeout_seconds: IMAGE_SIGNER_TIMEOUT_SECONDS,
+                predecessor_bundle: config.predecessor_bundle.clone(),
+                predecessor_trusted_keys,
+                no_delta_reuse: self.session.no_delta_reuse,
                 work: output,
             },
             self.nix()?,
@@ -342,6 +359,7 @@ impl Driver<'_> {
                 priority: CACHE_PRIORITY,
                 jobs: None,
                 predecessor_cache: config.predecessor_bundle.clone(),
+                no_delta_reuse: self.session.no_delta_reuse,
                 output: work.cache(),
             },
             self.printer,
@@ -447,12 +465,17 @@ impl Driver<'_> {
     pub(in super::super) async fn prepare_finalize_signing(&self) -> Result<()> {
         let config = &self.session.config;
         let work = &self.session.work;
+        let journal = if work.journal().is_file() {
+            work.journal()
+        } else {
+            work.build_journal()
+        };
         finalize::run(
             &ReleaseFinalizeArgs {
                 plan: work.plan(),
                 payload: work.assembled().join("payload"),
                 manifest_payload: work.assembled().join("release-manifest-payload.json"),
-                journal: work.build_journal(),
+                journal,
                 signing_keys: Vec::new(),
                 verification_identities: Vec::new(),
                 prepare_only: true,
@@ -495,12 +518,17 @@ impl Driver<'_> {
             )
         };
 
+        let journal = if work.journal().is_file() {
+            work.journal()
+        } else {
+            work.build_journal()
+        };
         finalize::run(
             &ReleaseFinalizeArgs {
                 plan: work.plan(),
                 payload: work.assembled().join("payload"),
                 manifest_payload: work.assembled().join("release-manifest-payload.json"),
-                journal: work.build_journal(),
+                journal,
                 signing_keys: signers.iter().map(keys::spec).collect(),
                 verification_identities: signers
                     .iter()
@@ -522,11 +550,16 @@ impl Driver<'_> {
     /// Verifies the finalized bundle offline and records the verification.
     pub(super) fn verify(&self) -> Result<()> {
         let work = &self.session.work;
+        let journal = if work.journal().is_file() {
+            work.journal()
+        } else {
+            work.finalized_journal()
+        };
         let finalized_journal_digest = verify::run_with_journal_digest(
             &ReleaseVerifyArgs {
                 bundle: work.bundle(),
                 trusted_keys: keys::trusted(&self.session.config)?,
-                journal: Some(work.finalized_journal()),
+                journal: Some(journal),
             },
             self.printer,
         )?

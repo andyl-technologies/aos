@@ -120,6 +120,18 @@ impl JournalEntry {
         Sha256Digest::of_canonical(&self.schema_version, self)
     }
 
+    /// Returns whether this entry is a non-transitional audited operator event
+    /// (rollout halt or emergency override) bound by non-empty evidence digests.
+    #[must_use]
+    pub fn is_audit_event(&self) -> bool {
+        !self.operation_ids.is_empty()
+            && !self.attachments.is_empty()
+            && self
+                .operation_ids
+                .iter()
+                .all(|id| id.starts_with("rollout-halt:") || id.starts_with("emergency-override:"))
+    }
+
     /// Validates the entry independently of its predecessor.
     ///
     /// # Errors
@@ -221,6 +233,13 @@ impl JournalSummary {
                 self.require_after_satisfied(destination, entry.sequence)?;
                 true
             }
+            (Some(existing), next)
+                if existing == next
+                    && existing != ReleaseState::Complete
+                    && entry.is_audit_event() =>
+            {
+                true
+            }
             (Some(ReleaseState::Published | ReleaseState::Rolling), ReleaseState::Rolling)
             | (Some(ReleaseState::Rolling), ReleaseState::Complete) => true,
             _ => false,
@@ -241,6 +260,11 @@ impl JournalSummary {
         let legal = match (self.global, entry.new_state) {
             (ReleaseState::Planned, ReleaseState::Built)
             | (ReleaseState::Built, ReleaseState::Finalized) => true,
+            (current, next)
+                if current == next && current != ReleaseState::Failed && entry.is_audit_event() =>
+            {
+                true
+            }
             (current, ReleaseState::Failed) => current != ReleaseState::Failed,
             _ => false,
         };

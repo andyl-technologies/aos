@@ -19,6 +19,12 @@ pub(super) fn next_destination_step(
     options: &Options,
 ) -> Result<Next> {
     let name = destination.name.as_str();
+    if let Some(reason) = &destination.halt_blocker {
+        return Ok(Next::Wait(format!(
+            "rollout halted for {name}: {reason}; prepare a fix-forward release with \
+             aos maintain release revert --bad <release-id> --to-commit <sha>"
+        )));
+    }
     match destination.state {
         Some(ReleaseState::Complete) => Ok(Next::Done(format!("{name} is complete"))),
         None => Ok(publication_step(destination, options)),

@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, Result, bail};
 use aos_cli_ui::output::Printer;
+use aos_nar::cache::canonical_sha256_hex;
 use aos_nix::{CheckReport, NixRunner};
 use aos_release_format::build::{
     BUILD_REPORT_V1, BuildOutputEvidence, BuildReportV1, BuildSourceEvidence, PlannedNixOutput,
@@ -65,18 +66,65 @@ pub(super) fn run(args: &ReleaseBuildArgs, nix: &NixRunner, printer: &Printer) -
 
     instantiate_planned_roots(nix, &plan, &derivations, printer)?;
 
-    let repeat_build = if tier.requires_repeat_build_check() {
+    let (repeat_build, reused_check_count, checked_count) = if tier.requires_repeat_build_check() {
         printer.info(&format!(
             "Realizing {} exact outputs from {} derivations...",
             planned.len(),
             derivations.len()
         ));
         nix.realise_derivations(&derivations, false)?;
-        printer.info("Repeat-building planned derivations with Nix --check...");
-        let checks = nix.check_derivations(&derivations)?;
-        let unreproduced = admit_check_failures(tier, &checks)?;
-        warn_unreproduced(printer, tier, &unreproduced);
-        RepeatBuild::Checked(unreproduced)
+
+        let (reused_derivations, derivations_to_check) = if !args.no_delta_reuse
+            && plan.qualification_predecessor.is_some()
+        {
+            if let Some(bundle) = args.predecessor_bundle.as_deref() {
+                let predecessor_report = load_verified_predecessor_build_report(
+                    &plan,
+                    bundle,
+                    &args.predecessor_trusted_keys,
+                )?;
+                let planned_store_paths = planned
+                    .values()
+                    .map(|output| PathBuf::from(output.store_path))
+                    .collect::<Vec<_>>();
+                let realized_info = nix.path_info_json(&planned_store_paths)?;
+                let realized_digests = extract_realized_digests(&planned, &realized_info)?;
+                partition_delta_check_derivations(&planned, &realized_digests, &predecessor_report)?
+            } else {
+                (Vec::new(), derivations.clone())
+            }
+        } else {
+            (Vec::new(), derivations.clone())
+        };
+
+        let unreproduced = if derivations_to_check.is_empty() {
+            printer.info(&format!(
+                "Reused verified predecessor --check attestations for all {} derivation(s); \
+                 no changed derivations require repeat builds",
+                reused_derivations.len()
+            ));
+            BTreeMap::new()
+        } else {
+            if !reused_derivations.is_empty() {
+                printer.info(&format!(
+                    "Repeat-building {} changed/new derivation(s) with Nix --check \
+                     ({} unchanged derivation(s) attested by verified predecessor)...",
+                    derivations_to_check.len(),
+                    reused_derivations.len()
+                ));
+            } else {
+                printer.info("Repeat-building planned derivations with Nix --check...");
+            }
+            let checks = nix.check_derivations(&derivations_to_check)?;
+            let unreproduced = admit_check_failures(tier, &checks)?;
+            warn_unreproduced(printer, tier, &unreproduced);
+            unreproduced
+        };
+        (
+            RepeatBuild::Checked(unreproduced),
+            reused_derivations.len(),
+            derivations_to_check.len(),
+        )
     } else {
         let planned_output_paths = planned
             .values()
@@ -108,7 +156,7 @@ pub(super) fn run(args: &ReleaseBuildArgs, nix: &NixRunner, printer: &Printer) -
             "Skipping the Nix --check repeat build: the {tier} registry tier records \
              outputs as not checked"
         ));
-        RepeatBuild::Skipped
+        (RepeatBuild::Skipped, 0, 0)
     };
     let unreproduced = match &repeat_build {
         RepeatBuild::Checked(unreproduced) => unreproduced.clone(),
@@ -232,6 +280,8 @@ pub(super) fn run(args: &ReleaseBuildArgs, nix: &NixRunner, printer: &Printer) -
         "plan_digest": plan_digest,
         "outputs": report.outputs.len(),
         "derivations": derivations.len(),
+        "checked_derivations": checked_count,
+        "reused_check_derivations": reused_check_count,
         "not_reproduced": unreproduced,
         "output": args.output,
     })) {
@@ -253,6 +303,176 @@ pub(super) fn run(args: &ReleaseBuildArgs, nix: &NixRunner, printer: &Printer) -
         args.output.display()
     ));
     Ok(())
+}
+
+/// Cryptographically verifies a predecessor release bundle offline against
+/// `trusted_key_specs`, checks its exact binding to
+/// `plan.qualification_predecessor`, and returns its validated build report.
+///
+/// Fails closed if the predecessor bundle signature, manifest, artifact
+/// digests, predecessor identity, or build report validation fail.
+fn load_verified_predecessor_build_report(
+    plan: &ReleasePlan,
+    bundle: &Path,
+    trusted_key_specs: &[String],
+) -> Result<BuildReportV1> {
+    let expected = plan
+        .qualification_predecessor
+        .as_ref()
+        .context("delta --check reuse requires plan.qualification_predecessor")?;
+    if trusted_key_specs.is_empty() {
+        bail!(
+            "verifying predecessor bundle {} requires at least one --predecessor-trusted-key",
+            bundle.display()
+        );
+    }
+
+    let captured = capture::bundle(bundle)
+        .with_context(|| format!("capturing predecessor bundle {}", bundle.display()))?;
+    let trusted = super::verify::load_trusted_keys(trusted_key_specs)?;
+    let summary = aos_release_format::verify::verify_release(
+        &captured.plan_bytes,
+        &captured.manifest_bytes,
+        &captured.files,
+        &trusted,
+    )
+    .with_context(|| format!("verifying predecessor bundle {}", bundle.display()))?;
+
+    let predecessor_plan: ReleasePlan =
+        canonical::from_slice(&captured.plan_bytes, "predecessor release plan")?;
+    if predecessor_plan.registry != expected.registry
+        || summary.release_id != expected.release_id
+        || summary.manifest_digest != expected.manifest_digest
+    {
+        bail!(
+            "predecessor bundle {} ({} / {} / {}) does not match planned qualification_predecessor ({} / {} / {})",
+            bundle.display(),
+            predecessor_plan.registry,
+            summary.release_id,
+            summary.manifest_digest,
+            expected.registry,
+            expected.release_id,
+            expected.manifest_digest
+        );
+    }
+
+    let report_path = bundle.join("evidence/build-report.json");
+    let report_bytes = capture::control_file(&report_path, "predecessor build report")?;
+    canonical::require_canonical(&report_bytes, "predecessor build report")?;
+    let captured_entry = captured
+        .files
+        .iter()
+        .find(|file| file.path.as_str() == "evidence/build-report.json")
+        .context("verified predecessor bundle lacks evidence/build-report.json")?;
+    if Sha256Digest::of_bytes(&report_bytes) != captured_entry.sha256 {
+        bail!("predecessor build report changed after bundle verification");
+    }
+
+    let report: BuildReportV1 = canonical::from_slice(&report_bytes, "predecessor build report")?;
+    let predecessor_plan_digest = Sha256Digest::of_bytes(&captured.plan_bytes);
+    report
+        .validate(&predecessor_plan, predecessor_plan_digest)
+        .context("validating verified predecessor build report")?;
+    Ok(report)
+}
+
+/// Realized NAR identity of one planned store path before `--check` selection.
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct RealizedOutputDigest {
+    nar_hash: String,
+    nar_size: u64,
+}
+
+/// Extracts realized `(nar_hash, nar_size)` facts for every planned output from
+/// a `nix path-info --json` response.
+fn extract_realized_digests<'a>(
+    planned: &BTreeMap<&'a str, PlannedNixOutput<'a>>,
+    path_info: &serde_json::Value,
+) -> Result<BTreeMap<String, RealizedOutputDigest>> {
+    let object = path_info
+        .as_object()
+        .context("Nix path-info response is not an object")?;
+    let mut digests = BTreeMap::new();
+    for expected in planned.values() {
+        let value = object
+            .get(expected.store_path)
+            .with_context(|| format!("Nix omitted planned store path {}", expected.store_path))?;
+        let info: NixPathInfo = serde_json::from_value(value.clone())
+            .with_context(|| format!("decoding Nix facts for {}", expected.store_path))?;
+        digests.insert(
+            expected.store_path.to_owned(),
+            RealizedOutputDigest {
+                nar_hash: info.nar_hash,
+                nar_size: info.nar_size,
+            },
+        );
+    }
+    Ok(digests)
+}
+
+/// Partitions planned derivations into `(reused_from_predecessor, must_check)`.
+///
+/// A derivation may reuse the verified predecessor's `--check` attestation only
+/// when **every** planned output owned by that derivation matches an entry in
+/// `predecessor` on exact `(derivation, output, store_path)`, canonical NAR
+/// SHA-256 digest, NAR byte size, and [`ReproducibilityResult::Reproduced`].
+/// Any new, changed, missing, or non-reproduced output forces a fresh `--check`.
+fn partition_delta_check_derivations<'a>(
+    planned: &BTreeMap<&'a str, PlannedNixOutput<'a>>,
+    realized: &BTreeMap<String, RealizedOutputDigest>,
+    predecessor: &BuildReportV1,
+) -> Result<(Vec<PathBuf>, Vec<PathBuf>)> {
+    let mut attested: BTreeMap<(&str, &str, &str), (String, u64)> = BTreeMap::new();
+    for output in &predecessor.outputs {
+        if output.reproducibility != ReproducibilityResult::Reproduced {
+            continue;
+        }
+        let hash_hex = canonical_sha256_hex(&output.nar_hash)?;
+        attested.insert(
+            (
+                output.derivation.as_str(),
+                output.output.as_str(),
+                output.store_path.as_str(),
+            ),
+            (hash_hex, output.nar_size),
+        );
+    }
+
+    let mut by_derivation: BTreeMap<&str, Vec<&PlannedNixOutput<'a>>> = BTreeMap::new();
+    for output in planned.values() {
+        by_derivation
+            .entry(output.derivation)
+            .or_default()
+            .push(output);
+    }
+
+    let mut reused = Vec::new();
+    let mut must_check = Vec::new();
+    for (derivation, outputs) in by_derivation {
+        let mut all_matched = !outputs.is_empty();
+        for output in outputs {
+            let Some(current) = realized.get(output.store_path) else {
+                all_matched = false;
+                break;
+            };
+            let current_hash = canonical_sha256_hex(&current.nar_hash)?;
+            let matched = attested
+                .get(&(output.derivation, output.output, output.store_path))
+                .is_some_and(|(pred_hash, pred_size)| {
+                    *pred_hash == current_hash && *pred_size == current.nar_size
+                });
+            if !matched {
+                all_matched = false;
+                break;
+            }
+        }
+        if all_matched {
+            reused.push(PathBuf::from(derivation));
+        } else {
+            must_check.push(PathBuf::from(derivation));
+        }
+    }
+    Ok((reused, must_check))
 }
 
 /// Maximum number of store paths checked per `nix path-info` validity batch.
@@ -747,7 +967,7 @@ fn persist_build_tree(
         .unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(parent)?;
     let temporary = tempfile::Builder::new()
-        .prefix(".aos-release-build-")
+        .prefix(".tmp-build-")
         .tempdir_in(parent)?;
     let root = temporary.path().join("tree");
     fs::create_dir_all(root.join("evidence"))?;
@@ -1394,5 +1614,217 @@ mod tests {
             select_unrealized_derivations(&planned, &none_valid).len(),
             3
         );
+    }
+
+    #[test]
+    fn delta_check_reuses_unchanged_reproduced_derivations_and_checks_any_change() -> Result<()> {
+        let unchanged_drv = "/nix/store/11111111111111111111111111111111-unchanged.drv";
+        let unchanged_out = "/nix/store/11111111111111111111111111111111-unchanged";
+        let hash_changed_drv = "/nix/store/22222222222222222222222222222222-hash-changed.drv";
+        let hash_changed_out = "/nix/store/22222222222222222222222222222222-hash-changed";
+        let not_repro_drv = "/nix/store/33333333333333333333333333333333-not-repro.drv";
+        let not_repro_out = "/nix/store/33333333333333333333333333333333-not-repro";
+        let new_drv = "/nix/store/44444444444444444444444444444444-brand-new.drv";
+        let new_out = "/nix/store/44444444444444444444444444444444-brand-new";
+        let multi_drv = "/nix/store/55555555555555555555555555555555-multi.drv";
+        let multi_out_a = "/nix/store/55555555555555555555555555555555-multi";
+        let multi_out_b = "/nix/store/55555555555555555555555555555555-multi-dev";
+
+        let make_planned =
+            |drv: &'static str, out: &'static str, store_path: &'static str| PlannedNixOutput {
+                package: "pkg",
+                version: "1.0.0",
+                license_expression: "Apache-2.0",
+                source_store_paths: &[],
+                platform: Platform::X86_64Linux,
+                derivation: drv,
+                output: out,
+                store_path,
+            };
+
+        let planned = BTreeMap::from([
+            (
+                "unchanged/out",
+                make_planned(unchanged_drv, "out", unchanged_out),
+            ),
+            (
+                "hash-changed/out",
+                make_planned(hash_changed_drv, "out", hash_changed_out),
+            ),
+            (
+                "not-repro/out",
+                make_planned(not_repro_drv, "out", not_repro_out),
+            ),
+            ("new/out", make_planned(new_drv, "out", new_out)),
+            ("multi/out", make_planned(multi_drv, "out", multi_out_a)),
+            ("multi/dev", make_planned(multi_drv, "dev", multi_out_b)),
+        ]);
+
+        let hash_a = format!("sha256:{}", "aa".repeat(32));
+        let hash_b = format!("sha256:{}", "bb".repeat(32));
+        let hash_c = format!("sha256:{}", "cc".repeat(32));
+
+        let make_evidence = |id: &str,
+                             drv: &str,
+                             out: &str,
+                             store_path: &str,
+                             nar_hash: &str,
+                             nar_size: u64,
+                             repro: ReproducibilityResult| {
+            BuildOutputEvidence {
+                id: id.to_owned(),
+                package: "pkg".to_owned(),
+                version: "1.0.0".to_owned(),
+                license_expression: "Apache-2.0".to_owned(),
+                source_store_paths: Vec::new(),
+                platform: Platform::X86_64Linux,
+                derivation: drv.to_owned(),
+                output: out.to_owned(),
+                store_path: store_path.to_owned(),
+                nar_hash: nar_hash.to_owned(),
+                nar_size,
+                closure_size: nar_size,
+                references: Vec::new(),
+                reproducibility: repro,
+            }
+        };
+
+        let predecessor = BuildReportV1 {
+            schema_version: BUILD_REPORT_V1.to_owned(),
+            plan_digest: Sha256Digest::of_bytes(b"predecessor-plan"),
+            source_commit: "0".repeat(40),
+            outputs: vec![
+                make_evidence(
+                    "unchanged/out",
+                    unchanged_drv,
+                    "out",
+                    unchanged_out,
+                    &hash_a,
+                    100,
+                    ReproducibilityResult::Reproduced,
+                ),
+                make_evidence(
+                    "hash-changed/out",
+                    hash_changed_drv,
+                    "out",
+                    hash_changed_out,
+                    &hash_a,
+                    200,
+                    ReproducibilityResult::Reproduced,
+                ),
+                make_evidence(
+                    "not-repro/out",
+                    not_repro_drv,
+                    "out",
+                    not_repro_out,
+                    &hash_a,
+                    300,
+                    ReproducibilityResult::NotReproduced,
+                ),
+                // Multi-output derivation: `out` matches, `dev` has different nar_size.
+                make_evidence(
+                    "multi/out",
+                    multi_drv,
+                    "out",
+                    multi_out_a,
+                    &hash_a,
+                    400,
+                    ReproducibilityResult::Reproduced,
+                ),
+                make_evidence(
+                    "multi/dev",
+                    multi_drv,
+                    "dev",
+                    multi_out_b,
+                    &hash_b,
+                    500,
+                    ReproducibilityResult::Reproduced,
+                ),
+            ],
+            sources: Vec::new(),
+            completed_at: "2026-10-01T00:00:00Z".to_owned(),
+        };
+
+        let realized = BTreeMap::from([
+            (
+                unchanged_out.to_owned(),
+                RealizedOutputDigest {
+                    nar_hash: hash_a.clone(),
+                    nar_size: 100,
+                },
+            ),
+            (
+                hash_changed_out.to_owned(),
+                RealizedOutputDigest {
+                    nar_hash: hash_c.clone(),
+                    nar_size: 200,
+                },
+            ),
+            (
+                not_repro_out.to_owned(),
+                RealizedOutputDigest {
+                    nar_hash: hash_a.clone(),
+                    nar_size: 300,
+                },
+            ),
+            (
+                new_out.to_owned(),
+                RealizedOutputDigest {
+                    nar_hash: hash_a.clone(),
+                    nar_size: 350,
+                },
+            ),
+            (
+                multi_out_a.to_owned(),
+                RealizedOutputDigest {
+                    nar_hash: hash_a,
+                    nar_size: 400,
+                },
+            ),
+            (
+                multi_out_b.to_owned(),
+                RealizedOutputDigest {
+                    nar_hash: hash_b,
+                    // Single-byte size change forces fresh check of the entire derivation.
+                    nar_size: 501,
+                },
+            ),
+        ]);
+
+        let (reused, must_check) =
+            partition_delta_check_derivations(&planned, &realized, &predecessor)?;
+        assert_eq!(reused, vec![PathBuf::from(unchanged_drv)]);
+        assert_eq!(
+            must_check,
+            vec![
+                PathBuf::from(hash_changed_drv),
+                PathBuf::from(not_repro_drv),
+                PathBuf::from(new_drv),
+                PathBuf::from(multi_drv),
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn predecessor_build_report_loader_fails_closed_on_missing_keys_or_tampered_bundle()
+    -> Result<()> {
+        let plan = crate::workflow::testing::sample_plan("release-2026.10.0-dev.20261001.1")?;
+        let dir = tempfile::tempdir()?;
+
+        // Missing trusted keys fails closed.
+        let err = load_verified_predecessor_build_report(&plan, dir.path(), &[])
+            .expect_err("must require trusted keys");
+        assert!(err.to_string().contains("--predecessor-trusted-key"));
+
+        // Corrupt/unverified bundle fails closed.
+        let key_path = dir.path().join("key.pub");
+        let pub_bytes = ed25519_dalek::SigningKey::from_bytes(&[7_u8; 32])
+            .verifying_key()
+            .to_bytes();
+        fs::write(&key_path, pub_bytes)?;
+        let spec = format!("evidence-1={}", key_path.display());
+        assert!(load_verified_predecessor_build_report(&plan, dir.path(), &[spec]).is_err());
+        Ok(())
     }
 }

@@ -14,7 +14,7 @@ aos-advisory.workspace = true
 aos-cli-ui.workspace = true
 aos-core.workspace = true
 aos-crypto.workspace = true
-aos-fs.workspace = true
+aos-fs = { workspace = true, features = ["sqlite"] }
 aos-http.workspace = true
 aos-hub-api.workspace = true
 aos-hub-client.workspace = true
@@ -39,6 +39,7 @@ hex.workspace = true
 humantime.workspace = true
 rand.workspace = true
 reqwest.workspace = true
+rusqlite.workspace = true
 rustix = { workspace = true, features = ["process"] }
 semver.workspace = true
 serde.workspace = true
