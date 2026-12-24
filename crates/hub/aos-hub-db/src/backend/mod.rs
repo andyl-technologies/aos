@@ -604,6 +604,8 @@ pub fn prepare(dialect: Dialect, sql: &str, params: &[Value]) -> Result<(String,
 mod sqlx;
 #[cfg(not(target_arch = "wasm32"))]
 pub use sqlx::SqlxBackend;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use sqlx::TempSqliteFile;
 
 #[cfg(not(target_arch = "wasm32"))]
 pub mod sqlite_snapshot;

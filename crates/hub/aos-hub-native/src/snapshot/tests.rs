@@ -96,20 +96,18 @@ fn budget() -> SnapshotBudget {
 
 async fn source(directory: &Path) -> PathBuf {
     let path = directory.join("hub.db");
+    let template = SqlxBackend::sqlite_template_bytes().await.unwrap();
+    fs::write(&path, template).unwrap();
     let pool = SqlitePoolOptions::new()
         .max_connections(2)
         .connect_with(
             SqliteConnectOptions::new()
                 .filename(&path)
-                .create_if_missing(true)
+                .create_if_missing(false)
                 .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal),
         )
         .await
         .unwrap();
-    let database = Database::with_backend(Box::new(SqlxBackend::Sqlite(pool.clone())))
-        .await
-        .unwrap();
-    drop(database);
     sqlx::raw_sql("INSERT INTO users(id,email,password_hash,created_at) VALUES (17,'fixture@example.invalid','private-credential-NEVER-PRINT',1); INSERT INTO sessions(id_hash,user_id,created_at,last_seen_at,expires_at,last_authenticated_at) VALUES ('omitted-session-NEVER-PRINT',17,1,1,2,1)")
         .execute(&pool).await.unwrap();
     // Tests later copy/rename the main file. Checkpoint this test-owned writer

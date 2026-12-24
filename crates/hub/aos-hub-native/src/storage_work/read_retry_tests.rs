@@ -91,11 +91,14 @@ async fn lost_response_case(change_placement: bool, mutation: bool) {
     let server = tokio::spawn(async move {
         let (stream, _) = listener.accept().await.unwrap();
         let (stream, first) = receive_plan(stream).await;
+        let first_expires_at = first.expires_at;
         server_received.lock().await.push(first);
 
         // The request was authenticated while fresh. Its connection disappears
-        // after its original window, as a delayed or lost Worker reply can do.
-        tokio::time::sleep(Duration::from_secs(3)).await;
+        // just past its original window, as a delayed or lost Worker reply can do.
+        while aos_hub_model::clock::now_unix_secs() <= first_expires_at {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
         if change_placement {
             server_db
                 .update_surface_placement(
@@ -164,7 +167,7 @@ async fn lost_response_case(change_placement: bool, mutation: bool) {
             aos_hub_model::clock::now_unix_secs(),
         )
         .unwrap();
-    original.issued_at -= 28;
+    original.issued_at -= 29;
     original.expires_at = original.issued_at + 30;
     let unchanged = original.clone();
 

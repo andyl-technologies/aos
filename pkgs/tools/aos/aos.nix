@@ -812,8 +812,14 @@
         cleanup_pinned_bus
         trap - EXIT HUP INT TERM
 
-        # Nextest does not execute public documentation examples.
-        cargo test --doc --frozen --offline -j$NIX_BUILD_CORES ${applicationTestFlags}
+        # Nextest does not execute public documentation examples. Bound libtest's
+        # thread pool on high-core-count hosts while still compiling with all cores.
+        doctest_threads="$NIX_BUILD_CORES"
+        if [ "$doctest_threads" -gt 16 ]; then
+          doctest_threads=16
+        fi
+        RUST_TEST_THREADS="''${RUST_TEST_THREADS:-$doctest_threads}" \
+          cargo test --doc --frozen --offline -j$NIX_BUILD_CORES ${applicationTestFlags}
       fi
     '';
 

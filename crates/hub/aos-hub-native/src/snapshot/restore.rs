@@ -855,7 +855,10 @@ impl StagedSqliteRestore {
         )?;
         connection.pragma_update(None, "ignore_check_constraints", "OFF")?;
 
-        // Create the exact compiled production schema objects (no default seed rows).
+        // Create the exact compiled production schema objects and canonical
+        // lineage markers inside one transaction instead of auto-committing
+        // ~440 individual DDL statements under synchronous=FULL.
+        connection.execute_batch("BEGIN IMMEDIATE;")?;
         for kind in [ObjectKind::Table, ObjectKind::Index, ObjectKind::View] {
             for definition in catalogue.definitions() {
                 if definition.kind() == kind
@@ -876,6 +879,7 @@ impl StagedSqliteRestore {
             "INSERT INTO hub_schema_identity(identity) VALUES (?1)",
             [identity.as_str()],
         )?;
+        connection.execute_batch("COMMIT;")?;
 
         let mut tables = BTreeMap::new();
         for table in &catalogue.schema().tables {

@@ -71,6 +71,19 @@ pub struct DatabaseCaptureOutput<M, P> {
     pub counts: DatabaseCaptureCounts,
 }
 
+#[cfg(any(test, feature = "test-fixtures"))]
+impl DatabaseCaptureOutput<Vec<u8>, Vec<u8>> {
+    /// Clones the captured archive output buffers for test fixture reuse.
+    pub fn clone_for_test(&self) -> Self {
+        Self {
+            metadata: self.metadata.clone(),
+            private: self.private.clone(),
+            root: self.root.clone_for_test(),
+            counts: self.counts.clone(),
+        }
+    }
+}
+
 impl<M, P> fmt::Debug for DatabaseCaptureOutput<M, P> {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter

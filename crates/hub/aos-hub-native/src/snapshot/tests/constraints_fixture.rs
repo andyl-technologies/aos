@@ -5,9 +5,8 @@ use std::time::Duration;
 
 use anyhow::Result;
 
-use aos_hub_db::backend::sqlite_snapshot::*;
 use aos_hub_db::backend::SqlxBackend;
-use aos_hub_db::db::Database;
+use aos_hub_db::backend::sqlite_snapshot::*;
 use aos_hub_db::snapshot::archive::records::*;
 use aos_hub_db::snapshot::archive::root::*;
 use aos_hub_db::snapshot::archive::*;
@@ -39,20 +38,18 @@ pub(super) fn options() -> SqliteCaptureOptions {
 pub(super) async fn source() -> (TempDir, std::path::PathBuf, sqlx::SqlitePool) {
     let dir = TempDir::new().unwrap();
     let path = dir.path().join("hub.db");
+    let template = SqlxBackend::sqlite_template_bytes().await.unwrap();
+    std::fs::write(&path, template).unwrap();
     let pool = SqlitePoolOptions::new()
         .max_connections(2)
         .connect_with(
             SqliteConnectOptions::new()
                 .filename(&path)
-                .create_if_missing(true)
+                .create_if_missing(false)
                 .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal),
         )
         .await
         .unwrap();
-    let database = Database::with_backend(Box::new(SqlxBackend::Sqlite(pool.clone())))
-        .await
-        .unwrap();
-    drop(database);
     sqlx::raw_sql("INSERT INTO users(id,email,password_hash,created_at) VALUES (17,'a@example.invalid','private-credential-RAW',1),(18,'b@example.invalid','private-credential-TWO',2); INSERT INTO sessions(id_hash,user_id,created_at,last_seen_at,expires_at,last_authenticated_at) VALUES ('transient-NOT-EXPORTED',17,1,1,2,1)")
         .execute(&pool).await.unwrap();
     sqlx::raw_sql("INSERT INTO user_identities(user_id,issuer,subject,email,last_login) VALUES (17,'issuer','subject-a',NULL,NULL),(18,'issuer','subject-b','b@example.invalid',2); INSERT INTO egress_request_nonces(nonce,request_digest,accepted_at,expires_at) VALUES ('nonce-one','digest-one',1,2); INSERT INTO route_url_reservations(id,digest_scheme,reservation_key_version,reservation_digest,created_at) VALUES ('reservation-one','hmac_sha256_v1',1,X'000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f',1)")
@@ -61,10 +58,28 @@ pub(super) async fn source() -> (TempDir, std::path::PathBuf, sqlx::SqlitePool) 
 }
 
 pub(super) async fn fixture() -> Fixture {
-    let (_dir, path, pool) = source().await;
-    let output = capture_path(&path, options()).await;
-    pool.close().await;
-    output
+    static CACHED: tokio::sync::OnceCell<DatabaseCaptureOutput<Vec<u8>, Vec<u8>>> =
+        tokio::sync::OnceCell::const_new();
+    let output = CACHED
+        .get_or_init(|| async {
+            let (_dir, path, pool) = source().await;
+            let captured = capture_path(&path, options()).await;
+            pool.close().await;
+            captured.output
+        })
+        .await
+        .clone_for_test();
+    let signer = ArchiveSigningKey::from_seed("snapshot-operator", [1; 32]).unwrap();
+    let wrapping = ArchiveWrappingKeys::new(
+        ArchiveWrappingKey::from_bytes("metadata-wrap", [2; 32]).unwrap(),
+        ArchiveWrappingKey::from_bytes("private-wrap", [3; 32]).unwrap(),
+    )
+    .unwrap();
+    Fixture {
+        output,
+        signer,
+        wrapping,
+    }
 }
 
 pub(super) async fn capture_path(path: &std::path::Path, options: SqliteCaptureOptions) -> Fixture {

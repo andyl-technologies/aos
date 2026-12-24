@@ -530,6 +530,18 @@
                 # they run directly without an LD_LIBRARY_PATH that would poison
                 # the `nix` subprocesses they launch.
                 export ${cargoHostRustflagsVar}="-C link-arg=-Wl,-rpath,${aos.pkgs.openssl}/lib -C link-arg=-Wl,-rpath,${aos.pkgs.sqlite}/lib -C link-arg=-Wl,-rpath,${aos.pkgs.libssh2}/lib -C link-arg=-Wl,-rpath,${aos.pkgs.zlib}/lib"
+                # Bound libtest's default thread pool on high-core-count hosts
+                # so single-process `cargo test` runs do not spawn hundreds of
+                # threads contending on SQLite and allocator mutexes. Leave any
+                # caller-supplied RUST_TEST_THREADS untouched.
+                if [ -z "''${RUST_TEST_THREADS:-}" ]; then
+                  aos_test_threads=$(${aos.pkgs.coreutils}/bin/nproc 2>/dev/null || echo 8)
+                  if [ "$aos_test_threads" -gt 8 ]; then
+                    aos_test_threads=8
+                  fi
+                  export RUST_TEST_THREADS="$aos_test_threads"
+                  unset aos_test_threads
+                fi
               '';
           };
       in

@@ -271,19 +271,29 @@ impl Dialect {
             // marker (see the mysql/postgres branch), and its `TEXT` is already
             // case-sensitive (byte-exact), so map `IDTEXT` to plain `TEXT` for a
             // clean on-disk schema.
-            let mut s = sql.to_string();
-            for marker in [
-                "KEYTEXT16",
-                "KEYTEXT32",
-                "KEYTEXT64",
-                "KEYTEXT128",
-                "KEYTEXT255",
-                "KEYTEXT512",
-                "KEYTEXT1024",
-            ] {
-                s = replace_word(&s, marker, "TEXT COLLATE BINARY");
+            if !sql.contains("KEYTEXT") && !sql.contains("IDTEXT") {
+                return sql.to_string();
             }
-            return replace_word(&s, "IDTEXT", "TEXT");
+            let mut s = sql.to_string();
+            if s.contains("KEYTEXT") {
+                for marker in [
+                    "KEYTEXT16",
+                    "KEYTEXT32",
+                    "KEYTEXT64",
+                    "KEYTEXT128",
+                    "KEYTEXT255",
+                    "KEYTEXT512",
+                    "KEYTEXT1024",
+                ] {
+                    if s.contains(marker) {
+                        s = replace_word(&s, marker, "TEXT COLLATE BINARY");
+                    }
+                }
+            }
+            if s.contains("IDTEXT") {
+                s = replace_word(&s, "IDTEXT", "TEXT");
+            }
+            return s;
         }
         // Order matters: the autoincrement PK must be matched before the bare
         // INTEGER rule, and AUTOINCREMENT removed regardless.
@@ -501,6 +511,10 @@ GENERATED ALWAYS AS (UNHEX(SHA2(committed_url, 256))) STORED,",
 /// Thus `release` in `channel_partitions`' column list is replaced but
 /// `releases`, `release_id`, `'release'`, and `"release"` are not.
 fn replace_word(sql: &str, word: &str, repl: &str) -> String {
+    if !sql.contains(word) {
+        return sql.to_string();
+    }
+
     #[derive(Clone, Copy)]
     enum State {
         Sql,

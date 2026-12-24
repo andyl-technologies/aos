@@ -483,5 +483,103 @@ async fn concurrent_database_open_serializes_startup_backfills() {
     assert!(reservation.is_some());
 }
 
+#[tokio::test]
+async fn in_memory_bootstrap_matches_full_migration_and_isolates_instances() {
+    let full = crate::db::Database::with_backend(Box::new(
+        SqlxBackend::connect_sqlite(":memory:").await.unwrap(),
+    ))
+    .await
+    .unwrap();
+    let bootstrapped = crate::db::Database::open_in_memory().await.unwrap();
+    let isolated = crate::db::Database::open_in_memory().await.unwrap();
+
+    // Foreign keys must be enforced on every bootstrapped in-memory connection.
+    let fk = bootstrapped
+        .fixture_backend()
+        .query("PRAGMA foreign_keys", &[])
+        .await
+        .unwrap();
+    assert_eq!(fk[0].get::<i64>(0).unwrap(), 1);
+
+    // Schema objects, version ledger, identity ledger, and config must match
+    // the full production migration path identically.
+    async fn query_schema(
+        db: &crate::db::Database,
+    ) -> (
+        Vec<crate::value::Row>,
+        Vec<crate::value::Row>,
+        Vec<crate::value::Row>,
+        Vec<crate::value::Row>,
+    ) {
+        let schema = db
+            .fixture_backend()
+            .query(
+                "SELECT type, name, tbl_name, sql FROM sqlite_schema ORDER BY type, name",
+                &[],
+            )
+            .await
+            .unwrap();
+        let version = db
+            .fixture_backend()
+            .query("SELECT version FROM schema_version", &[])
+            .await
+            .unwrap();
+        let identity = db
+            .fixture_backend()
+            .query("SELECT identity FROM hub_schema_identity", &[])
+            .await
+            .unwrap();
+        let config = db
+            .fixture_backend()
+            .query(
+                "SELECT config_key, value FROM instance_config ORDER BY config_key",
+                &[],
+            )
+            .await
+            .unwrap();
+        (schema, version, identity, config)
+    }
+    assert_eq!(query_schema(&bootstrapped).await, query_schema(&full).await);
+
+    // Re-running full schema migration and startup validators must be a no-op.
+    let before_changes = bootstrapped
+        .fixture_backend()
+        .query("SELECT total_changes()", &[])
+        .await
+        .unwrap()[0]
+        .get::<i64>(0)
+        .unwrap();
+    bootstrapped
+        .fixture_backend()
+        .migrate_schema()
+        .await
+        .unwrap();
+    let after_changes = bootstrapped
+        .fixture_backend()
+        .query("SELECT total_changes()", &[])
+        .await
+        .unwrap()[0]
+        .get::<i64>(0)
+        .unwrap();
+    assert_eq!(after_changes, before_changes);
+    bootstrapped.require_schema_identity().await.unwrap();
+    bootstrapped
+        .validate_binding_identity_reservations()
+        .await
+        .unwrap();
+
+    // Two bootstrapped in-memory databases must remain strictly isolated.
+    bootstrapped
+        .create_user("isolated@example.test", Some("Isolated"))
+        .await
+        .unwrap();
+    let other_users = isolated
+        .fixture_backend()
+        .query("SELECT email FROM users", &[])
+        .await
+        .unwrap();
+    assert!(other_users.is_empty());
+}
+
 #[cfg(any(feature = "postgres", feature = "mysql"))]
 mod dialects;
