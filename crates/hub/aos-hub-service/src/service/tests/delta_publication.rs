@@ -646,3 +646,175 @@ async fn connect_router_dispatches_begin_delta_registry_publication() {
     assert_eq!(decoded.upload_objects.len(), 1);
     assert_eq!(decoded.upload_objects[0].path, "objects/bb/added");
 }
+
+#[tokio::test]
+async fn delta_publication_retry_rejects_altered_delta_conflicting_generation_and_unsealed_session()
+{
+    let (service, db, _lease, auth) =
+        injected_service_with_reindexer(Arc::new(RecordingCommitReindexer {
+            commit: "4".repeat(64),
+            calls: Arc::new(AtomicUsize::new(0)),
+        }))
+        .await;
+    let (_registry_id, placement_id) =
+        seed_registry_with_ready_placement(&db, "delta-retry", "main").await;
+
+    let head = object_input("HEAD", b"ref: refs/heads/stable\n", "mutable_pointer");
+    let keep = object_input("objects/aa/keep", b"keep-bytes", "immutable");
+    let removable = object_input("objects/bb/remove", b"remove-bytes", "immutable");
+    let parent = service
+        .begin_registry_publication(
+            Some(&auth),
+            pb::BeginRegistryPublicationRequest {
+                registry: "delta-retry/main".into(),
+                generation: "gen-1".into(),
+                refs_digest: sha256_hex(b"refs-1"),
+                default_commit: "1".repeat(64),
+                parent_publication_id: String::new(),
+                objects: vec![head.clone(), keep.clone(), removable.clone()],
+            },
+        )
+        .await
+        .unwrap();
+    mark_objects_present(
+        &db,
+        &parent.publication_id,
+        placement_id,
+        &parent.objects,
+        10,
+    )
+    .await;
+    service
+        .commit_registry_publication(
+            Some(&auth),
+            pb::CommitRegistryPublicationRequest {
+                publication_id: parent.publication_id.clone(),
+            },
+        )
+        .await
+        .unwrap();
+
+    let added = object_input("objects/cc/added", b"added-bytes", "immutable");
+    let expected_digest = canonical_registry_publication_manifest_digest(&[
+        head.clone(),
+        keep.clone(),
+        added.clone(),
+    ])
+    .unwrap();
+    let valid_req = pb::BeginDeltaRegistryPublicationRequest {
+        registry: "delta-retry/main".into(),
+        generation: "gen-delta-2".into(),
+        refs_digest: sha256_hex(b"refs-2"),
+        default_commit: "4".repeat(64),
+        parent_publication_id: parent.publication_id.clone(),
+        idempotency_key: "gen-delta-2".into(),
+        expected_inventory_digest: expected_digest.clone(),
+        added_or_updated_objects: vec![added.clone()],
+        removed_paths: vec![removable.path.clone()],
+    };
+    let created = service
+        .begin_delta_registry_publication(Some(&auth), valid_req.clone())
+        .await
+        .unwrap();
+    let created_id = created.publication.as_ref().unwrap().publication_id.clone();
+
+    // 1. Retry with same (generation, expected_inventory_digest, parent) but altered
+    // added_or_updated_objects or altered removed_paths must fail closed.
+    let mut altered_added = valid_req.clone();
+    altered_added.added_or_updated_objects = vec![object_input(
+        "objects/cc/sneaky",
+        b"sneaky-bytes",
+        "immutable",
+    )];
+    assert!(matches!(
+        service
+            .begin_delta_registry_publication(Some(&auth), altered_added)
+            .await,
+        Err(RpcError::FailedPrecondition(_))
+    ));
+
+    let mut altered_removed = valid_req.clone();
+    altered_removed.removed_paths = Vec::new();
+    assert!(matches!(
+        service
+            .begin_delta_registry_publication(Some(&auth), altered_removed)
+            .await,
+        Err(RpcError::FailedPrecondition(_))
+    ));
+
+    // 2. Retry with same generation but different digest or parent fails closed.
+    let mut diff_digest = valid_req.clone();
+    diff_digest.expected_inventory_digest = "e".repeat(64);
+    assert!(matches!(
+        service
+            .begin_delta_registry_publication(Some(&auth), diff_digest)
+            .await,
+        Err(RpcError::FailedPrecondition(_))
+    ));
+
+    let mut diff_parent = valid_req.clone();
+    diff_parent.parent_publication_id = "pub-wrong-parent".into();
+    assert!(matches!(
+        service
+            .begin_delta_registry_publication(Some(&auth), diff_parent)
+            .await,
+        Err(RpcError::FailedPrecondition(_))
+    ));
+
+    // Exact retry still succeeds cleanly and returns the same publication.
+    let exact_retry = service
+        .begin_delta_registry_publication(Some(&auth), valid_req)
+        .await
+        .unwrap();
+    assert_eq!(
+        exact_retry.publication.as_ref().unwrap().publication_id,
+        created_id
+    );
+
+    // 3. BeginDeltaRegistryPublication against an unsealed (`accepting`) chunked
+    // manifest session for the same `(registry_id, generation)` fails closed.
+    let chunked_added = object_input("objects/dd/chunked", b"chunked-bytes", "immutable");
+    let chunked_digest = canonical_registry_publication_manifest_digest(&[
+        head,
+        keep,
+        removable,
+        chunked_added.clone(),
+    ])
+    .unwrap();
+    service
+        .begin_registry_publication_manifest(
+            Some(&auth),
+            pb::BeginRegistryPublicationManifestRequest {
+                registry: "delta-retry/main".into(),
+                generation: "gen-chunked-open".into(),
+                refs_digest: sha256_hex(b"refs-chunked"),
+                default_commit: "5".repeat(64),
+                parent_publication_id: parent.publication_id.clone(),
+                manifest_digest: chunked_digest.clone(),
+                object_count: 4,
+            },
+        )
+        .await
+        .unwrap();
+    let against_open_chunked = service
+        .begin_delta_registry_publication(
+            Some(&auth),
+            pb::BeginDeltaRegistryPublicationRequest {
+                registry: "delta-retry/main".into(),
+                generation: "gen-chunked-open".into(),
+                refs_digest: sha256_hex(b"refs-chunked"),
+                default_commit: "5".repeat(64),
+                parent_publication_id: parent.publication_id,
+                idempotency_key: "gen-chunked-open".into(),
+                expected_inventory_digest: chunked_digest,
+                added_or_updated_objects: vec![chunked_added],
+                removed_paths: Vec::new(),
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        against_open_chunked,
+        RpcError::FailedPrecondition(_)
+    ));
+}

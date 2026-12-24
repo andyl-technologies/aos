@@ -321,13 +321,14 @@ impl Database {
             .await
             .map_err(|e| DeltaPublicationDbError::Conflict(format!("{e:#}")))?;
 
-        // Idempotent retry check on `(registry_id, generation)` runs before
-        // checking current head so retrying an already-committed delta
-        // publication returns its exact metadata cleanly.
-        if let Some(existing) = self
+        // Check for an existing `(registry_id, generation)` row before enforcing
+        // current-head preconditions (so an exact retry after commit remains
+        // idempotent), but NEVER return before validating the parent inventory,
+        // full delta-to-digest parity, and sealed manifest session state.
+        let existing = self
             .registry_publication_by_generation(input.registry_id, &input.generation)
-            .await?
-        {
+            .await?;
+        if let Some(existing) = existing.as_ref() {
             if existing.manifest_digest != input.expected_inventory_digest
                 || existing.refs_digest != input.refs_digest
                 || existing.default_commit != input.default_commit
@@ -344,28 +345,12 @@ impl Database {
                     existing.state
                 )));
             }
-            if existing.state == "preparing" {
-                self.inherit_registry_publication_object_evidence(
-                    &existing.publication_id,
-                    input.now,
-                )
-                .await?;
-            }
-            let (reused_object_count, total_object_count) = self
-                .delta_publication_object_counts(
-                    &existing.publication_id,
-                    &input.parent_publication_id,
-                )
-                .await?;
-            return Ok(DeltaRegistryPublicationResult {
-                publication_id: existing.publication_id,
-                reused_object_count,
-                total_object_count,
-            });
         }
 
-        // Validate parent belongs to the same registry, is committed (`ready`),
-        // and matches the registry's current publication head.
+        // Validate parent belongs to the same registry. Fresh publications
+        // require a committed (`ready`) parent that is the current head;
+        // idempotent retries allow a parent that was later `retired` after the
+        // child committed.
         let parent = self
             .registry_publication(&input.parent_publication_id)
             .await?
@@ -377,27 +362,36 @@ impl Database {
                 "parent publication does not belong to this registry".into(),
             ));
         }
-        if parent.state != "ready" {
-            return Err(DeltaPublicationDbError::ParentMismatch(format!(
-                "parent publication must be committed (ready), found state '{}'",
-                parent.state
-            )));
-        }
-        let head = self.registry_publication_state(input.registry_id).await?;
-        if head
-            .as_ref()
-            .and_then(|state| state.current_publication_id.as_deref())
-            != Some(input.parent_publication_id.as_str())
-        {
-            return Err(DeltaPublicationDbError::ParentMismatch(
-                "parent publication is no longer the current committed head of this registry"
-                    .into(),
-            ));
+        if existing.is_some() {
+            if !matches!(parent.state.as_str(), "ready" | "retired") {
+                return Err(DeltaPublicationDbError::ParentMismatch(format!(
+                    "parent publication must be committed (ready or retired), found state '{}'",
+                    parent.state
+                )));
+            }
+        } else {
+            if parent.state != "ready" {
+                return Err(DeltaPublicationDbError::ParentMismatch(format!(
+                    "parent publication must be committed (ready), found state '{}'",
+                    parent.state
+                )));
+            }
+            let head = self.registry_publication_state(input.registry_id).await?;
+            if head
+                .as_ref()
+                .and_then(|state| state.current_publication_id.as_deref())
+                != Some(input.parent_publication_id.as_str())
+            {
+                return Err(DeltaPublicationDbError::ParentMismatch(
+                    "parent publication is no longer the current committed head of this registry"
+                        .into(),
+                ));
+            }
         }
 
         // Load parent's immutable committed inventory to verify `removed_paths`,
         // detect immutable conflicts, and verify `expected_inventory_digest`
-        // before modifying any table.
+        // for BOTH fresh admissions and idempotent retries.
         let parent_rows = self
             .load_parent_publication_objects(&input.parent_publication_id, input.registry_id)
             .await?;
@@ -475,6 +469,20 @@ impl Database {
             return Err(DeltaPublicationDbError::InvalidInput(
                 "delta publication object accounting mismatch".into(),
             ));
+        }
+
+        // Only after full delta-to-digest verification succeeds may an
+        // existing `(registry_id, generation)` row be resumed, and only when
+        // any `preparing` publication has an exact `sealed` manifest session.
+        if let Some(existing) = existing {
+            return self
+                .verify_and_resume_existing_delta_publication(
+                    &existing,
+                    &input.parent_publication_id,
+                    total_object_count,
+                    input.now,
+                )
+                .await;
         }
 
         let owner_tag =
@@ -681,6 +689,8 @@ impl Database {
         if let Err(error) = self.backend.checked_batch(&statements).await {
             // Re-check for a concurrent identical idempotent call on
             // `(registry_id, generation)` before surfacing a conflict error.
+            // Delta-to-digest parity has already been verified above; verify
+            // exact metadata and sealed manifest-session state before resuming.
             if let Ok(Some(existing)) = self
                 .registry_publication_by_generation(input.registry_id, &input.generation)
                 .await
@@ -691,23 +701,74 @@ impl Database {
                     == Some(input.parent_publication_id.as_str())
                 && !matches!(existing.state.as_str(), "retired" | "failed")
             {
-                let (reused, total) = self
-                    .delta_publication_object_counts(
-                        &existing.publication_id,
+                return self
+                    .verify_and_resume_existing_delta_publication(
+                        &existing,
                         &input.parent_publication_id,
+                        total_object_count,
+                        input.now,
                     )
-                    .await?;
-                return Ok(DeltaRegistryPublicationResult {
-                    publication_id: existing.publication_id,
-                    reused_object_count: reused,
-                    total_object_count: total,
-                });
+                    .await;
             }
             return Err(DeltaPublicationDbError::Conflict(format!("{error:#}")));
         }
 
         Ok(DeltaRegistryPublicationResult {
             publication_id: input.publication_id.clone(),
+            reused_object_count,
+            total_object_count,
+        })
+    }
+
+    async fn verify_and_resume_existing_delta_publication(
+        &self,
+        existing: &super::RegistryPublicationRecord,
+        parent_publication_id: &str,
+        expected_total_object_count: usize,
+        now: i64,
+    ) -> std::result::Result<DeltaRegistryPublicationResult, DeltaPublicationDbError> {
+        let expected_total_i64 = i64::try_from(expected_total_object_count)
+            .context("delta publication object count exceeds i64")?;
+        if existing.state == "preparing" {
+            let session = self
+                .registry_publication_manifest_session(&existing.publication_id)
+                .await?;
+            match session {
+                Some(session)
+                    if session.state == "sealed"
+                        && session.admitted_object_count == expected_total_i64
+                        && session.expected_object_count == expected_total_i64
+                        && session.manifest_digest == existing.manifest_digest => {}
+                Some(session) => {
+                    return Err(DeltaPublicationDbError::Conflict(format!(
+                        "publication generation '{}' has an incompatible or unsealed manifest session (state='{}', admitted={}/{})",
+                        existing.generation,
+                        session.state,
+                        session.admitted_object_count,
+                        session.expected_object_count
+                    )));
+                }
+                None => {
+                    return Err(DeltaPublicationDbError::Conflict(format!(
+                        "publication generation '{}' has no sealed manifest session",
+                        existing.generation
+                    )));
+                }
+            }
+            self.inherit_registry_publication_object_evidence(&existing.publication_id, now)
+                .await?;
+        }
+        let (reused_object_count, total_object_count) = self
+            .delta_publication_object_counts(&existing.publication_id, parent_publication_id)
+            .await?;
+        if total_object_count != expected_total_object_count {
+            return Err(DeltaPublicationDbError::Conflict(format!(
+                "publication generation '{}' object count ({total_object_count}) does not match validated delta ({expected_total_object_count})",
+                existing.generation
+            )));
+        }
+        Ok(DeltaRegistryPublicationResult {
+            publication_id: existing.publication_id.clone(),
             reused_object_count,
             total_object_count,
         })
@@ -1575,5 +1636,168 @@ mod tests {
                 assert!(translated.param_order.len() >= stmt.statement.params.len());
             }
         }
+    }
+
+    #[tokio::test]
+    async fn delta_publication_retry_fails_closed_on_altered_delta_conflict_or_unsealed_session() {
+        let db = Database::open_in_memory().await.unwrap();
+        let head = RegistryPublicationManifestObject {
+            object_key: "HEAD".into(),
+            expected_hash: hash_for("head-retry"),
+            expected_size: 20,
+            object_kind: "mutable_pointer".into(),
+        };
+        let keep = RegistryPublicationManifestObject {
+            object_key: "objects/aa/keep".into(),
+            expected_hash: hash_for("keep-retry"),
+            expected_size: 16,
+            object_kind: "immutable".into(),
+        };
+        let removable = RegistryPublicationManifestObject {
+            object_key: "objects/bb/removable".into(),
+            expected_hash: hash_for("removable-retry"),
+            expected_size: 18,
+            object_kind: "immutable".into(),
+        };
+        let parent_id = "pubretrypar000000000000000000001";
+        let (registry_id, placement_id) = seed_registry_and_committed_parent(
+            &db,
+            "delta-retry-hardening",
+            parent_id,
+            &[head.clone(), keep.clone(), removable.clone()],
+        )
+        .await;
+
+        let new_obj = RegistryPublicationManifestObject {
+            object_key: "objects/cc/new".into(),
+            expected_hash: hash_for("new-retry"),
+            expected_size: 24,
+            object_kind: "immutable".into(),
+        };
+        let v2_digest = compute_digest(&[head.clone(), keep.clone(), new_obj.clone()]);
+        let valid_req = NewDeltaRegistryPublication {
+            publication_id: "pubretrydelta0000000000000000002".into(),
+            registry_id,
+            generation: "gen-retry-2".into(),
+            refs_digest: hash_for("refs-retry-2"),
+            default_commit: Some(hash_for("commit-retry-2")),
+            parent_publication_id: parent_id.into(),
+            expected_inventory_digest: v2_digest.clone(),
+            caller_scope_token: "caller-retry".into(),
+            added_or_updated_objects: vec![new_obj.clone()],
+            removed_paths: vec![removable.object_key.clone()],
+            placement_ids: vec![placement_id],
+            now: 20,
+        };
+        let created = db
+            .begin_delta_registry_publication(&valid_req)
+            .await
+            .unwrap();
+        assert_eq!(created.publication_id, "pubretrydelta0000000000000000002");
+
+        // 1a. Retry with SAME (generation, expected_inventory_digest, parent)
+        // but altered `added_or_updated_objects` fails closed with DigestMismatch!
+        let mut altered_added = valid_req.clone();
+        altered_added.added_or_updated_objects = vec![RegistryPublicationManifestObject {
+            object_key: "objects/cc/other".into(),
+            expected_hash: hash_for("other-retry"),
+            expected_size: 24,
+            object_kind: "immutable".into(),
+        }];
+        assert!(matches!(
+            db.begin_delta_registry_publication(&altered_added).await,
+            Err(DeltaPublicationDbError::DigestMismatch { .. })
+        ));
+
+        // 1b. Retry with SAME (generation, expected_inventory_digest, parent)
+        // but altered `removed_paths` (omitting removal) fails closed with DigestMismatch!
+        let mut altered_removed = valid_req.clone();
+        altered_removed.removed_paths = vec![];
+        assert!(matches!(
+            db.begin_delta_registry_publication(&altered_removed).await,
+            Err(DeltaPublicationDbError::DigestMismatch { .. })
+        ));
+
+        // 1c. Retry with SAME (generation, expected_inventory_digest, parent)
+        // but nonexistent `removed_paths` fails closed with InvalidInput!
+        let mut missing_removed = valid_req.clone();
+        missing_removed.removed_paths = vec!["objects/zz/nonexistent".into()];
+        assert!(matches!(
+            db.begin_delta_registry_publication(&missing_removed).await,
+            Err(DeltaPublicationDbError::InvalidInput(_))
+        ));
+
+        // 2a. Retry with SAME generation but different expected_inventory_digest fails closed with Conflict!
+        let mut diff_digest = valid_req.clone();
+        diff_digest.expected_inventory_digest = "a".repeat(64);
+        assert!(matches!(
+            db.begin_delta_registry_publication(&diff_digest).await,
+            Err(DeltaPublicationDbError::Conflict(_))
+        ));
+
+        // 2b. Retry with SAME generation but different parent_publication_id fails closed with Conflict!
+        let mut diff_parent = valid_req.clone();
+        diff_parent.parent_publication_id = "pubotherparent000000000000000099".into();
+        assert!(matches!(
+            db.begin_delta_registry_publication(&diff_parent).await,
+            Err(DeltaPublicationDbError::Conflict(_))
+        ));
+
+        // 3. Existing `(registry_id, generation)` with an unsealed (`accepting`)
+        // chunked manifest session MUST fail closed with Conflict!
+        let chunked_obj = RegistryPublicationManifestObject {
+            object_key: "objects/dd/chunked".into(),
+            expected_hash: hash_for("chunked-retry"),
+            expected_size: 32,
+            object_kind: "immutable".into(),
+        };
+        let chunked_digest = compute_digest(&[
+            head.clone(),
+            keep.clone(),
+            removable.clone(),
+            chunked_obj.clone(),
+        ]);
+        let chunked_pub_id = "pubchunkedaccepting0000000000003";
+        db.create_registry_publication(&NewRegistryPublication {
+            publication_id: chunked_pub_id.into(),
+            registry_id,
+            generation: "gen-chunked-accepting".into(),
+            manifest_digest: chunked_digest.clone(),
+            refs_digest: hash_for("refs-chunked"),
+            default_commit: Some(hash_for("commit-chunked")),
+            parent_publication_id: Some(parent_id.into()),
+        })
+        .await
+        .unwrap();
+        db.begin_registry_publication_manifest_session(
+            chunked_pub_id,
+            registry_id,
+            &chunked_digest,
+            4,
+            "chunked-caller",
+            25,
+        )
+        .await
+        .unwrap();
+
+        let delta_against_accepting = NewDeltaRegistryPublication {
+            publication_id: "pubdeltaonaccepting0000000000004".into(),
+            registry_id,
+            generation: "gen-chunked-accepting".into(),
+            refs_digest: hash_for("refs-chunked"),
+            default_commit: Some(hash_for("commit-chunked")),
+            parent_publication_id: parent_id.into(),
+            expected_inventory_digest: chunked_digest,
+            caller_scope_token: "delta-caller".into(),
+            added_or_updated_objects: vec![chunked_obj],
+            removed_paths: vec![],
+            placement_ids: vec![placement_id],
+            now: 26,
+        };
+        assert!(matches!(
+            db.begin_delta_registry_publication(&delta_against_accepting)
+                .await,
+            Err(DeltaPublicationDbError::Conflict(_))
+        ));
     }
 }
