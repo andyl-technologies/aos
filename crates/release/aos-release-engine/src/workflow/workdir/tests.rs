@@ -220,6 +220,199 @@ fn orphaned_tmp_staging_dirs_are_cleaned_without_touching_committed_outputs() ->
     Ok(())
 }
 
+#[cfg(unix)]
+#[test]
+fn cleanup_orphaned_staging_never_traverses_symlinked_directories() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let external = root.path().join("external-target");
+    let external_tmp = external.join(".tmp-must-survive");
+    fs::create_dir_all(&external_tmp)?;
+    fs::write(external_tmp.join("data"), b"keep")?;
+
+    let work = WorkDir::new(&root.path().join("release-2026.10.0"))?;
+    fs::create_dir_all(work.join("images"))?;
+    std::os::unix::fs::symlink(&external, work.join("images/x86_64-linux"))?;
+    std::os::unix::fs::symlink(&external, work.join("containers"))?;
+
+    let removed = work.cleanup_orphaned_staging()?;
+    assert_eq!(removed, 0);
+    assert!(external_tmp.join("data").is_file());
+    Ok(())
+}
+
+#[test]
+fn legacy_journal_fallback_selects_longest_chain_and_fails_on_divergence() -> Result<()> {
+    use aos_release_format::state::{JournalEntry, ReleaseState};
+
+    let root = tempfile::tempdir()?;
+    let work = WorkDir::new(&root.path().join("release-legacy"))?;
+    fs::create_dir_all(work.root())?;
+
+    let plan = crate::workflow::testing::sample_plan("release-2026.10.0-dev.20261001.1")?;
+    let plan_bytes = canonical::to_vec(&plan)?;
+    let plan_digest = Sha256Digest::of_bytes(&plan_bytes);
+    write_new_file(&work.plan(), &plan_bytes)?;
+
+    let mut idx = index("2026-10-01T00:00:00Z");
+    idx.release_id = plan.release_id.clone();
+    idx.version = plan.version.clone();
+    idx.latest_journal = Some("build/release-journal.jsonl".to_owned());
+    work.create_index(&idx)?;
+
+    let planned = JournalEntry {
+        schema_version: aos_release_format::RELEASE_JOURNAL_ENTRY.to_owned(),
+        sequence: 1,
+        previous_entry_digest: None,
+        plan_digest,
+        manifest_digest: None,
+        prior_state: None,
+        new_state: ReleaseState::Planned,
+        destination: None,
+        operation_ids: vec!["release-plan".to_owned()],
+        attachments: Vec::new(),
+        recorded_at: "2026-10-01T00:00:00Z".to_owned(),
+    };
+    let built = JournalEntry {
+        schema_version: aos_release_format::RELEASE_JOURNAL_ENTRY.to_owned(),
+        sequence: 2,
+        previous_entry_digest: Some(planned.digest()?),
+        plan_digest,
+        manifest_digest: None,
+        prior_state: Some(ReleaseState::Planned),
+        new_state: ReleaseState::Built,
+        destination: None,
+        operation_ids: vec!["nix-realise-check".to_owned()],
+        attachments: Vec::new(),
+        recorded_at: "2026-10-01T01:00:00Z".to_owned(),
+    };
+    let finalized = JournalEntry {
+        schema_version: aos_release_format::RELEASE_JOURNAL_ENTRY.to_owned(),
+        sequence: 3,
+        previous_entry_digest: Some(built.digest()?),
+        plan_digest,
+        manifest_digest: Some(Sha256Digest::of_bytes(b"manifest")),
+        prior_state: Some(ReleaseState::Built),
+        new_state: ReleaseState::Finalized,
+        destination: None,
+        operation_ids: vec!["finalize".to_owned()],
+        attachments: Vec::new(),
+        recorded_at: "2026-10-01T02:00:00Z".to_owned(),
+    };
+
+    let encode = |entries: &[JournalEntry]| -> Result<Vec<u8>> {
+        let mut out = Vec::new();
+        for entry in entries {
+            out.extend_from_slice(&canonical::to_vec(entry)?);
+            out.push(b'\n');
+        }
+        Ok(out)
+    };
+
+    // Even though index.latest_journal points to the shorter build journal,
+    // latest_journal picks the longer verified finalized journal.
+    write_new_file(
+        &work.build_journal(),
+        &encode(&[planned.clone(), built.clone()])?,
+    )?;
+    write_new_file(
+        &work.finalized_journal(),
+        &encode(&[planned.clone(), built, finalized])?,
+    )?;
+    let (chosen, journal) = work
+        .latest_journal(&plan)?
+        .expect("legacy journal should be found");
+    assert_eq!(chosen, work.finalized_journal());
+    assert_eq!(journal.entries.len(), 3);
+
+    // A diverging abort journal (built from a different seq-2 timestamp) must fail closed.
+    let diverging_abort = JournalEntry {
+        schema_version: aos_release_format::RELEASE_JOURNAL_ENTRY.to_owned(),
+        sequence: 2,
+        previous_entry_digest: Some(planned.digest()?),
+        plan_digest,
+        manifest_digest: None,
+        prior_state: Some(ReleaseState::Planned),
+        new_state: ReleaseState::Failed,
+        destination: None,
+        operation_ids: vec!["abort".to_owned()],
+        attachments: Vec::new(),
+        recorded_at: "2026-10-01T03:00:00Z".to_owned(),
+    };
+    write_new_file(&work.abort_journal(), &encode(&[planned, diverging_abort])?)?;
+    assert!(work.latest_journal(&plan).is_err());
+    Ok(())
+}
+
+#[test]
+fn ensure_journal_exported_recovers_missing_journal_file_from_state_sqlite() -> Result<()> {
+    use aos_release_format::state::{JournalEntry, ReleaseState};
+
+    let root = tempfile::tempdir()?;
+    let work = WorkDir::new(&root.path().join("release-crash-recovery"))?;
+    fs::create_dir_all(work.root())?;
+
+    let plan = crate::workflow::testing::sample_plan("release-2026.10.0-dev.20261001.1")?;
+    let plan_bytes = canonical::to_vec(&plan)?;
+    let plan_digest = Sha256Digest::of_bytes(&plan_bytes);
+    write_new_file(&work.plan(), &plan_bytes)?;
+
+    let mut idx = index("2026-10-01T00:00:00Z");
+    idx.release_id = plan.release_id.clone();
+    idx.version = plan.version.clone();
+    work.create_index(&idx)?;
+
+    let planned = JournalEntry {
+        schema_version: aos_release_format::RELEASE_JOURNAL_ENTRY.to_owned(),
+        sequence: 1,
+        previous_entry_digest: None,
+        plan_digest,
+        manifest_digest: None,
+        prior_state: None,
+        new_state: ReleaseState::Planned,
+        destination: None,
+        operation_ids: vec!["release-plan".to_owned()],
+        attachments: Vec::new(),
+        recorded_at: "2026-10-01T00:00:00Z".to_owned(),
+    };
+    let built = JournalEntry {
+        schema_version: aos_release_format::RELEASE_JOURNAL_ENTRY.to_owned(),
+        sequence: 2,
+        previous_entry_digest: Some(planned.digest()?),
+        plan_digest,
+        manifest_digest: None,
+        prior_state: Some(ReleaseState::Planned),
+        new_state: ReleaseState::Built,
+        destination: None,
+        operation_ids: vec!["nix-realise-check".to_owned()],
+        attachments: Vec::new(),
+        recorded_at: "2026-10-01T01:00:00Z".to_owned(),
+    };
+
+    let mut db = crate::workflow::state_db::StateDb::open_or_init(
+        &work.state_db(),
+        &plan,
+        plan_digest,
+        "2026-10-01T00:00:00Z",
+    )?;
+    db.ingest_and_export_journal(&plan, &[planned, built], &work.journal())?;
+    drop(db);
+
+    // Simulate crash where state.sqlite committed but journal.jsonl was not yet written.
+    fs::remove_file(work.journal())?;
+    assert!(!work.journal().exists());
+
+    let exported = work
+        .ensure_journal_exported(&plan)?
+        .expect("journal should be recovered from state.sqlite");
+    assert_eq!(exported, work.journal());
+    assert!(work.journal().is_file());
+    assert_eq!(
+        work.read_index()?.latest_journal.as_deref(),
+        Some(JOURNAL_FILE)
+    );
+    Ok(())
+}
+
 #[test]
 fn new_files_and_renames_never_replace() -> Result<()> {
     let root = tempfile::tempdir()?;

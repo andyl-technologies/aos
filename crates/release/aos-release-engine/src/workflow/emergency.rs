@@ -72,7 +72,9 @@ pub(super) fn run(args: &ReleaseEmergencyOverrideArgs, printer: &Printer) -> Res
         "crypto_invariants_preserved": true,
         "recorded_at": recorded.entry.recorded_at,
         "record": session.work.relative(&recorded.record_path),
-        "journal": session.work.relative(&session.work.journal()),
+        "journal": recorded
+            .journal_recorded
+            .then(|| session.work.relative(&session.work.journal())),
     })) {
         return Ok(());
     }
@@ -93,6 +95,10 @@ pub(super) struct RecordedEmergencyOverride {
     pub(super) entry: EmergencyOverrideLedgerEntry,
     /// Immutable canonical record file under `overrides/`.
     pub(super) record_path: PathBuf,
+    /// Whether an audit entry was appended immediately to an existing journal
+    /// (pre-build overrides defer journal export until `Step::Build` writes
+    /// `build/release-journal.jsonl`).
+    pub(super) journal_recorded: bool,
 }
 
 /// Records an audited emergency override for an open release [`Session`].
@@ -176,22 +182,13 @@ pub(super) fn record_for_session(
     let record_path = next_override_path(&session.work, &planned.name)?;
     workdir::write_new_file(&record_path, &record_bytes)?;
 
-    let updated_entries = append_override_journal_entry(
-        plan_digest,
-        &session.index.created_at,
-        existing.as_ref().map(|(_, j)| j.entries.as_slice()),
-        &planned.name,
-        override_digest,
-        &recorded_at,
-    )?;
-
     let entry = EmergencyOverrideLedgerEntry {
         destination: planned.name.clone(),
         reason: reason.to_owned(),
         justification: justification.to_owned(),
         operator_identity: operator,
         override_digest: override_digest.to_string(),
-        recorded_at,
+        recorded_at: recorded_at.clone(),
     };
 
     let mut db = StateDb::open_or_init(
@@ -200,13 +197,32 @@ pub(super) fn record_for_session(
         plan_digest,
         &session.index.created_at,
     )?;
-    db.ingest_and_export_journal(&session.plan, &updated_entries, &session.work.journal())?;
     db.record_emergency_override(&entry)?;
-    session
-        .work
-        .record_latest_journal(&session.work.journal())?;
 
-    Ok(RecordedEmergencyOverride { entry, record_path })
+    // Only append to <work>/journal.jsonl when a real build/release journal
+    // already exists. Pre-build overrides stay in state.sqlite + overrides/
+    // and are flushed onto the real journal as soon as Step::Build completes.
+    let journal_recorded = if let Some((_, existing_journal)) = &existing {
+        let updated_entries = append_override_journal_entry(
+            &existing_journal.entries,
+            &planned.name,
+            override_digest,
+            &recorded_at,
+        )?;
+        db.ingest_and_export_journal(&session.plan, &updated_entries, &session.work.journal())?;
+        session
+            .work
+            .record_latest_journal(&session.work.journal())?;
+        true
+    } else {
+        false
+    };
+
+    Ok(RecordedEmergencyOverride {
+        entry,
+        record_path,
+        journal_recorded,
+    })
 }
 
 fn next_override_path(work: &workdir::WorkDir, destination: &str) -> Result<PathBuf> {
@@ -218,37 +234,21 @@ fn next_override_path(work: &workdir::WorkDir, destination: &str) -> Result<Path
         .context("no free emergency override record filename")
 }
 
-fn append_override_journal_entry(
-    plan_digest: Sha256Digest,
-    created_at: &str,
-    prior_entries: Option<&[JournalEntry]>,
+/// Appends a verified non-transitional `emergency-override` audit entry onto an
+/// existing release journal, preserving the current global or destination state.
+pub(super) fn append_override_journal_entry(
+    prior_entries: &[JournalEntry],
     destination: &str,
     override_digest: Sha256Digest,
     recorded_at: &str,
 ) -> Result<Vec<JournalEntry>> {
-    let base_entries = match prior_entries {
-        Some(entries) if !entries.is_empty() => entries.to_vec(),
-        _ => vec![JournalEntry {
-            schema_version: aos_release_format::RELEASE_JOURNAL_ENTRY.to_owned(),
-            sequence: 1,
-            previous_entry_digest: None,
-            plan_digest,
-            manifest_digest: None,
-            prior_state: None,
-            new_state: ReleaseState::Planned,
-            destination: None,
-            operation_ids: vec!["release-plan".to_owned()],
-            attachments: Vec::new(),
-            recorded_at: created_at.to_owned(),
-        }],
-    };
-    let summary = aos_release_format::verify::verify_journal(&base_entries)?;
+    let summary = aos_release_format::verify::verify_journal(prior_entries)?;
     let (audit_destination, state) = match summary.state_of(destination) {
-        Some(dest_state) => (Some(destination), dest_state),
-        None => (None, summary.global),
+        Some(dest_state) if dest_state != ReleaseState::Complete => (Some(destination), dest_state),
+        _ => (None, summary.global),
     };
     let successor_bytes = journal::append(
-        &base_entries,
+        prior_entries,
         Transition {
             new_state: state,
             destination: audit_destination,
@@ -346,9 +346,89 @@ mod tests {
         assert_eq!(overrides.len(), 1);
         assert_eq!(overrides[0].reason, "INC-2026-1001");
         assert_eq!(overrides[0].justification, "critical CVE patch rollout");
+        // Pre-build override must NOT synthesize a conflicting sequence-1 Planned journal.
+        assert!(!work.journal().exists());
+        drop(db);
 
-        let exported = journal::Journal::read(&work.journal(), "exported journal")?;
-        aos_release_format::verify::verify_journal_for_plan(&plan, &exported.entries)?;
+        // Verify planner::next still schedules Step::Build (work directory is not bricked!)
+        // and that real build journal ingestion flushes the pre-build override cleanly.
+        let key_bytes = ed25519_dalek::SigningKey::from_bytes(&[1_u8; 32])
+            .verifying_key()
+            .to_bytes();
+        for name in ["evidence-1.pub", "evidence-2.pub"] {
+            std::fs::write(fixture.directory.path().join("keys").join(name), key_bytes)?;
+        }
+        let session = Session::from_work(fixture.path, fixture.config, work)?;
+        let obs = crate::workflow::observe::release(&session)?;
+        assert_eq!(obs.release.global, None);
+        let staging = session.destination("staging/edge")?;
+        let facts = crate::workflow::observe::destination(&session, &obs, staging)?;
+        let next = crate::workflow::planner::next(
+            &obs.release,
+            &facts,
+            &crate::workflow::planner::Options {
+                accept_transaction: false,
+                ring_limit: None,
+                allow_uploaded_candidate: false,
+                now: std::time::SystemTime::now(),
+            },
+        )?;
+        assert_eq!(
+            next,
+            crate::workflow::planner::Next::Run(crate::workflow::planner::Step::Build)
+        );
+
+        // Simulate Step::Build writing build/release-journal.jsonl and syncing into state.sqlite.
+        let plan_digest = Sha256Digest::of_bytes(&plan_bytes);
+        let planned = JournalEntry {
+            schema_version: aos_release_format::RELEASE_JOURNAL_ENTRY.to_owned(),
+            sequence: 1,
+            previous_entry_digest: None,
+            plan_digest,
+            manifest_digest: None,
+            prior_state: None,
+            new_state: ReleaseState::Planned,
+            destination: None,
+            operation_ids: vec!["release-plan".to_owned()],
+            attachments: Vec::new(),
+            recorded_at: "2026-10-01T00:00:00Z".to_owned(),
+        };
+        let built = JournalEntry {
+            schema_version: aos_release_format::RELEASE_JOURNAL_ENTRY.to_owned(),
+            sequence: 2,
+            previous_entry_digest: Some(planned.digest()?),
+            plan_digest,
+            manifest_digest: None,
+            prior_state: Some(ReleaseState::Planned),
+            new_state: ReleaseState::Built,
+            destination: None,
+            operation_ids: vec!["nix-realise-check".to_owned()],
+            attachments: Vec::new(),
+            recorded_at: "2026-10-01T01:00:00Z".to_owned(),
+        };
+        let mut build_bytes = Vec::new();
+        for entry in [&planned, &built] {
+            build_bytes.extend_from_slice(&canonical::to_vec(entry)?);
+            build_bytes.push(b'\n');
+        }
+        workdir::write_new_file(&session.work.build_journal(), &build_bytes)?;
+
+        let mut db = StateDb::open_or_init(
+            &session.work.state_db(),
+            &session.plan,
+            plan_digest,
+            &session.index.created_at,
+        )?;
+        crate::workflow::run::sync_step_journal(
+            &session,
+            &mut db,
+            &crate::workflow::planner::Step::Build,
+            "staging/edge",
+        )?;
+
+        let exported = journal::Journal::read(&session.work.journal(), "exported journal")?;
+        aos_release_format::verify::verify_journal_for_plan(&session.plan, &exported.entries)?;
+        assert_eq!(exported.entries.len(), 3);
         assert!(
             exported
                 .entries

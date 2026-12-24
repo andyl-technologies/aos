@@ -299,5 +299,60 @@ fn audited_halt_and_emergency_override_entries_preserve_state_and_reject_forged_
     wrong_prefix.attachments = vec![halt_digest];
     assert!(!wrong_prefix.is_audit_event());
     assert!(verify_journal(&journal.with(wrong_prefix)).is_err());
+
+    // Audit event targeting an unpublished planned destination must fail closed
+    // (cannot bypass `can_publish` or fabricate a publication).
+    let mut unpublished_audit = journal.entry(
+        ReleaseState::Published,
+        Some("production/stable"),
+        Some(ReleaseState::Finalized),
+    );
+    unpublished_audit.operation_ids = vec![format!("rollout-halt:{halt_digest}")];
+    unpublished_audit.attachments = vec![halt_digest];
+    assert!(unpublished_audit.is_audit_event());
+    assert!(verify_journal(&journal.with(unpublished_audit.clone())).is_err());
+    assert!(verify_journal_for_plan(&plan, &journal.with(unpublished_audit)).is_err());
+
+    // Audit event targeting an unplanned destination must fail closed in both
+    // `verify_journal` and `verify_journal_for_plan`.
+    let mut unplanned_audit = journal.entry(
+        ReleaseState::Published,
+        Some("staging/edge"),
+        Some(ReleaseState::Finalized),
+    );
+    unplanned_audit.operation_ids = vec![format!("emergency-override:{override_digest}")];
+    unplanned_audit.attachments = vec![override_digest];
+    assert!(verify_journal(&journal.with(unplanned_audit.clone())).is_err());
+    assert!(verify_journal_for_plan(&plan, &journal.with(unplanned_audit)).is_err());
+
+    // Audit event attempting a state transition (Published -> Rolling or Finalized -> Failed)
+    // must fail closed.
+    let mut transition_dest = journal.entry(
+        ReleaseState::Rolling,
+        Some("staging/stable"),
+        Some(ReleaseState::Published),
+    );
+    transition_dest.operation_ids = vec![format!("rollout-halt:{halt_digest}")];
+    transition_dest.attachments = vec![halt_digest];
+    assert!(verify_journal(&journal.with(transition_dest)).is_err());
+
+    let mut transition_global =
+        journal.entry(ReleaseState::Failed, None, Some(ReleaseState::Finalized));
+    transition_global.operation_ids = vec![format!("rollout-halt:{halt_digest}")];
+    transition_global.attachments = vec![halt_digest];
+    assert!(verify_journal(&journal.with(transition_global)).is_err());
+
+    // Audit event on a Complete destination must fail closed.
+    journal
+        .push(ReleaseState::Rolling, Some("staging/stable"))
+        .push(ReleaseState::Complete, Some("staging/stable"));
+    let mut complete_audit = journal.entry(
+        ReleaseState::Complete,
+        Some("staging/stable"),
+        Some(ReleaseState::Complete),
+    );
+    complete_audit.operation_ids = vec![format!("rollout-halt:{halt_digest}")];
+    complete_audit.attachments = vec![halt_digest];
+    assert!(verify_journal(&journal.with(complete_audit)).is_err());
     Ok(())
 }

@@ -27,7 +27,7 @@ use super::super::tooling::ToolingEnvironment;
 use super::planner::{self, Next, Options, Step};
 use super::state_db::{CheckpointStatus, ItemCheckpoint, ReleaseStage, StageStatus, StateDb};
 use super::steps::{self, Driver};
-use super::{Session, advance, emergency, new, observe, print_waiting, status};
+use super::{Session, advance, emergency, halt, new, observe, print_waiting, revert, status};
 use crate::options::{ReleaseNewArgs, ReleaseRunArgs};
 
 /// Upper bound on steps executed per destination in one `run` invocation.
@@ -46,48 +46,66 @@ const MAX_STEPS_PER_DESTINATION: usize = 512;
 pub(super) async fn run(args: &ReleaseRunArgs, nix: &NixRunner, printer: &Printer) -> Result<()> {
     ToolingEnvironment::require()?;
 
-    // Stage 1: Plan (when starting a new release via --version).
-    if let Some(version) = &args.version {
+    // Stage 1: Plan (when starting a new release via --version or a prepared
+    // `revert --prepare-only` work directory).
+    let mut effective_work = args.work.clone();
+    let bootstrap_plan = if let Some(version) = &args.version {
         let (_, config) = MaintainerConfig::load(args.config.as_deref())?;
         let registry = args
             .registry
             .clone()
             .unwrap_or_else(|| config.registry.clone());
-        let needs_plan = match &args.work {
-            Some(work_dir) => !work_dir.join("plan.json").is_file(),
-            None => {
-                let parsed = aos_release_format::version::ReleaseVersion::parse(version)?;
-                let id = args
-                    .release_id
-                    .clone()
-                    .unwrap_or_else(|| parsed.release_id().to_string());
-                !config.work_root.join(id).join("plan.json").is_file()
-            }
-        };
-        if needs_plan {
-            printer.info("Stage 1/6 [plan]: freezing release plan...");
-            new::run(
-                &ReleaseNewArgs {
-                    registry,
-                    version: version.clone(),
-                    release_id: args.release_id.clone(),
-                    images: args.images.clone(),
-                    branch_prefix: args.branch_prefix.clone(),
-                    override_dir: args.override_dir.clone(),
-                    first_release: args.first_release,
-                    source_registry: args.source_registry.clone(),
-                    request_only: false,
-                    work: args.work.clone(),
-                    config: args.config.clone(),
-                },
-                nix,
-                printer,
-            )
-            .await?;
-        }
+        let parsed = aos_release_format::version::ReleaseVersion::parse(version)?;
+        let id = args
+            .release_id
+            .clone()
+            .unwrap_or_else(|| parsed.release_id().to_string());
+        let resolved_work = effective_work
+            .clone()
+            .unwrap_or_else(|| config.work_root.join(&id));
+        effective_work = Some(resolved_work.clone());
+        Some((registry, version.clone(), Some(id), resolved_work))
+    } else if let Some(work_dir) = &args.work
+        && !work_dir.join("plan.json").is_file()
+        && work_dir.join("revert.json").is_file()
+    {
+        let record = revert::read_revert_record(&work_dir.join("revert.json"))?;
+        let registry = args.registry.clone().unwrap_or(record.registry);
+        Some((
+            registry,
+            record.target_version,
+            Some(record.target_release_id),
+            work_dir.clone(),
+        ))
+    } else {
+        None
+    };
+
+    if let Some((registry, version, release_id, resolved_work)) = bootstrap_plan
+        && !resolved_work.join("plan.json").is_file()
+    {
+        printer.info("Stage 1/6 [plan]: freezing release plan...");
+        new::run(
+            &ReleaseNewArgs {
+                registry,
+                version,
+                release_id,
+                images: args.images.clone(),
+                branch_prefix: args.branch_prefix.clone(),
+                override_dir: args.override_dir.clone(),
+                first_release: args.first_release,
+                source_registry: args.source_registry.clone(),
+                request_only: false,
+                work: Some(resolved_work),
+                config: args.config.clone(),
+            },
+            nix,
+            printer,
+        )
+        .await?;
     }
 
-    let mut session = Session::open(args.config.as_deref(), args.work.as_deref())?;
+    let mut session = Session::open(args.config.as_deref(), effective_work.as_deref())?;
     session.direct_upload = args.direct_upload.options();
     session.read_back_policy = advance::read_back_policy(args.verify_all_objects);
     session.no_delta_reuse = args.no_delta_reuse;
@@ -124,7 +142,7 @@ pub(super) async fn run(args: &ReleaseRunArgs, nix: &NixRunner, printer: &Printe
         && session.plan.profile_overrides.is_empty()
     {
         advance::refreeze_with_override(&session, directory, nix, printer)?;
-        session = Session::open(args.config.as_deref(), args.work.as_deref())?;
+        session = Session::open(args.config.as_deref(), effective_work.as_deref())?;
         session.direct_upload = args.direct_upload.options();
         session.read_back_policy = advance::read_back_policy(args.verify_all_objects);
         session.no_delta_reuse = args.no_delta_reuse;
@@ -157,10 +175,21 @@ pub(super) async fn run(args: &ReleaseRunArgs, nix: &NixRunner, printer: &Printe
             .emergency_justification
             .as_deref()
             .context("--emergency-override requires --emergency-justification")?;
-        let override_target = args
-            .to
-            .as_deref()
-            .unwrap_or_else(|| targets[0].name.as_str());
+        let override_target = match args.to.as_deref() {
+            Some(name) => name,
+            None if targets.len() == 1 => targets[0].name.as_str(),
+            None => {
+                let names = targets
+                    .iter()
+                    .map(|dest| dest.name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                bail!(
+                    "--emergency-override requires --to <destination> when the release plan has \
+                     multiple destinations ({names})"
+                );
+            }
+        };
         // Drop db handle briefly while emergency::record_for_session commits cleanly.
         drop(db);
         emergency::record_for_session(
@@ -542,6 +571,67 @@ pub(super) fn sync_step_journal(
     {
         let journal = super::super::journal::Journal::read(&path, "step release journal")?;
         db.ingest_and_export_journal(&session.plan, &journal.entries, &session.work.journal())?;
+        session
+            .work
+            .record_latest_journal(&session.work.journal())?;
+        flush_pending_audit_entries(session, db)?;
+    }
+    Ok(())
+}
+
+/// Appends any pre-build recorded `emergency_overrides` or `destination_halts`
+/// from `<work>/state.sqlite` onto the canonical release journal once a real
+/// post-build journal exists, keeping `<work>/state.sqlite` and
+/// `<work>/journal.jsonl` strictly hash-chained and verified.
+fn flush_pending_audit_entries(session: &Session, db: &mut StateDb) -> Result<()> {
+    let Some(current) = db.load_journal(&session.plan)? else {
+        return Ok(());
+    };
+    if current.summary.is_failed() {
+        return Ok(());
+    }
+
+    let mut entries = current.entries;
+    let mut changed = false;
+
+    for item in db.all_emergency_overrides()? {
+        let op_id = format!("emergency-override:{}", item.override_digest);
+        let already_recorded = entries
+            .iter()
+            .any(|entry| entry.operation_ids.iter().any(|op| op == &op_id));
+        if already_recorded {
+            continue;
+        }
+        let digest = Sha256Digest::parse(&item.override_digest)?;
+        entries = emergency::append_override_journal_entry(
+            &entries,
+            &item.destination,
+            digest,
+            &item.recorded_at,
+        )?;
+        changed = true;
+    }
+
+    for item in db.all_active_halts()? {
+        let op_id = format!("rollout-halt:{}", item.halt_digest);
+        let already_recorded = entries
+            .iter()
+            .any(|entry| entry.operation_ids.iter().any(|op| op == &op_id));
+        if already_recorded {
+            continue;
+        }
+        let digest = Sha256Digest::parse(&item.halt_digest)?;
+        entries = halt::append_halt_journal_entry(
+            &entries,
+            &item.destination,
+            digest,
+            &item.recorded_at,
+        )?;
+        changed = true;
+    }
+
+    if changed {
+        db.ingest_and_export_journal(&session.plan, &entries, &session.work.journal())?;
         session
             .work
             .record_latest_journal(&session.work.journal())?;

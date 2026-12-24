@@ -228,16 +228,25 @@ impl JournalSummary {
             );
         }
         let current = self.destinations.get(destination).copied();
+        if entry.is_audit_event() {
+            let Some(existing) = current else {
+                bail!(
+                    "audit event cannot target unpublished destination {destination} at sequence {}",
+                    entry.sequence
+                );
+            };
+            if existing != entry.new_state || existing == ReleaseState::Complete {
+                bail!(
+                    "illegal audit event for destination {destination} from {existing} to {} at sequence {}",
+                    entry.new_state,
+                    entry.sequence
+                );
+            }
+            return Ok(());
+        }
         let legal = match (current, entry.new_state) {
             (None, ReleaseState::Published) => {
                 self.require_after_satisfied(destination, entry.sequence)?;
-                true
-            }
-            (Some(existing), next)
-                if existing == next
-                    && existing != ReleaseState::Complete
-                    && entry.is_audit_event() =>
-            {
                 true
             }
             (Some(ReleaseState::Published | ReleaseState::Rolling), ReleaseState::Rolling)
@@ -257,14 +266,20 @@ impl JournalSummary {
     }
 
     fn apply_global(&mut self, entry: &JournalEntry) -> Result<()> {
+        if entry.is_audit_event() {
+            if self.global != entry.new_state || self.global == ReleaseState::Failed {
+                bail!(
+                    "illegal global audit event from {} to {} at sequence {}",
+                    self.global,
+                    entry.new_state,
+                    entry.sequence
+                );
+            }
+            return Ok(());
+        }
         let legal = match (self.global, entry.new_state) {
             (ReleaseState::Planned, ReleaseState::Built)
             | (ReleaseState::Built, ReleaseState::Finalized) => true,
-            (current, next)
-                if current == next && current != ReleaseState::Failed && entry.is_audit_event() =>
-            {
-                true
-            }
             (current, ReleaseState::Failed) => current != ReleaseState::Failed,
             _ => false,
         };

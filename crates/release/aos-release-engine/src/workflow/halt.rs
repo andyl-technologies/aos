@@ -100,22 +100,12 @@ pub(super) fn run(args: &ReleaseHaltArgs, printer: &Printer) -> Result<()> {
     let record_path = next_halt_path(&session.work, &destination.name)?;
     workdir::write_new_file(&record_path, &record_bytes)?;
 
-    let updated_entries = append_halt_journal_entry(
-        plan_digest,
-        &session.index.created_at,
-        existing.as_ref().map(|(_, j)| j.entries.as_slice()),
-        &destination.name,
-        halt_digest,
-        &halted_at,
-    )?;
-
     let mut db = StateDb::open_or_init(
         &session.work.state_db(),
         &session.plan,
         plan_digest,
         &session.index.created_at,
     )?;
-    db.ingest_and_export_journal(&session.plan, &updated_entries, &session.work.journal())?;
     db.record_halt(&HaltLedgerEntry {
         destination: destination.name.clone(),
         reason: reason.to_owned(),
@@ -123,9 +113,25 @@ pub(super) fn run(args: &ReleaseHaltArgs, printer: &Printer) -> Result<()> {
         halt_digest: halt_digest.to_string(),
         recorded_at: halted_at.clone(),
     })?;
-    session
-        .work
-        .record_latest_journal(&session.work.journal())?;
+
+    // Only append a hash-chained audit entry when a real build/release journal
+    // already exists; never synthesize a conflicting sequence-1 Planned journal
+    // before Step::Build writes build/release-journal.jsonl.
+    let journal_recorded = if let Some((_, existing_journal)) = &existing {
+        let updated_entries = append_halt_journal_entry(
+            &existing_journal.entries,
+            &destination.name,
+            halt_digest,
+            &halted_at,
+        )?;
+        db.ingest_and_export_journal(&session.plan, &updated_entries, &session.work.journal())?;
+        session
+            .work
+            .record_latest_journal(&session.work.journal())?;
+        Some(session.work.relative(&session.work.journal()))
+    } else {
+        None
+    };
 
     if printer.json_if_active(&serde_json::json!({
         "schema_version": "aos.release.porcelain-halt/v1",
@@ -138,19 +144,29 @@ pub(super) fn run(args: &ReleaseHaltArgs, printer: &Printer) -> Result<()> {
         "halt_digest": halt_digest,
         "halted_at": halted_at,
         "record": session.work.relative(&record_path),
-        "journal": session.work.relative(&session.work.journal()),
+        "journal": journal_recorded,
     })) {
         return Ok(());
     }
 
-    printer.success(&format!(
-        "Halted rollout expansion for {} on {} (reason: {}); recorded {} and {}",
-        destination.name,
-        session.plan.release_id,
-        reason,
-        session.work.relative(&record_path),
-        session.work.relative(&session.work.journal()),
-    ));
+    if let Some(journal_rel) = journal_recorded {
+        printer.success(&format!(
+            "Halted rollout expansion for {} on {} (reason: {}); recorded {} and {}",
+            destination.name,
+            session.plan.release_id,
+            reason,
+            session.work.relative(&record_path),
+            journal_rel,
+        ));
+    } else {
+        printer.success(&format!(
+            "Halted rollout expansion for {} on {} (reason: {}); recorded {} in state.sqlite",
+            destination.name,
+            session.plan.release_id,
+            reason,
+            session.work.relative(&record_path),
+        ));
+    }
     Ok(())
 }
 
@@ -173,39 +189,21 @@ fn next_halt_path(work: &workdir::WorkDir, destination: &str) -> Result<PathBuf>
         .context("no free rollout halt record filename")
 }
 
-/// Appends a verified non-transitional `rollout-halt` audit entry preserving
-/// the current global or destination state.
-fn append_halt_journal_entry(
-    plan_digest: Sha256Digest,
-    created_at: &str,
-    prior_entries: Option<&[JournalEntry]>,
+/// Appends a verified non-transitional `rollout-halt` audit entry onto an
+/// existing release journal, preserving the current global or destination state.
+pub(super) fn append_halt_journal_entry(
+    prior_entries: &[JournalEntry],
     destination: &str,
     halt_digest: Sha256Digest,
     halted_at: &str,
 ) -> Result<Vec<JournalEntry>> {
-    let base_entries = match prior_entries {
-        Some(entries) if !entries.is_empty() => entries.to_vec(),
-        _ => vec![JournalEntry {
-            schema_version: aos_release_format::RELEASE_JOURNAL_ENTRY.to_owned(),
-            sequence: 1,
-            previous_entry_digest: None,
-            plan_digest,
-            manifest_digest: None,
-            prior_state: None,
-            new_state: ReleaseState::Planned,
-            destination: None,
-            operation_ids: vec!["release-plan".to_owned()],
-            attachments: Vec::new(),
-            recorded_at: created_at.to_owned(),
-        }],
-    };
-    let summary = aos_release_format::verify::verify_journal(&base_entries)?;
+    let summary = aos_release_format::verify::verify_journal(prior_entries)?;
     let (audit_destination, state) = match summary.state_of(destination) {
-        Some(dest_state) => (Some(destination), dest_state),
-        None => (None, summary.global),
+        Some(dest_state) if dest_state != ReleaseState::Complete => (Some(destination), dest_state),
+        _ => (None, summary.global),
     };
     let successor_bytes = journal::append(
-        &base_entries,
+        prior_entries,
         Transition {
             new_state: state,
             destination: audit_destination,
@@ -298,7 +296,8 @@ mod tests {
         )?;
 
         assert!(work.state_db().is_file());
-        assert!(work.journal().is_file());
+        // Pre-build halt must NOT synthesize a conflicting sequence-1 Planned journal.
+        assert!(!work.journal().exists());
         assert!(
             work.channels("production/edge")
                 .join("halt-1.json")
@@ -311,9 +310,9 @@ mod tests {
             .context("active halt missing")?;
         assert_eq!(active.reason, "canary latency spike");
 
-        // Verify observe::destination sees the halt blocker immediately.
+        // Verify observe::destination sees the halt blocker immediately while
+        // keeping global release state unbuilt (None) so Step::Build is not bricked.
         let session = Session::from_work(fixture.path, fixture.config, work)?;
-        // Need dummy key files so observe::release can read configured keys.
         let key_bytes = ed25519_dalek::SigningKey::from_bytes(&[1_u8; 32])
             .verifying_key()
             .to_bytes();
@@ -321,6 +320,7 @@ mod tests {
             std::fs::write(fixture.directory.path().join("keys").join(name), key_bytes)?;
         }
         let obs = observe::release(&session)?;
+        assert_eq!(obs.release.global, None);
         let dest = session.destination("production/edge")?;
         let facts = observe::destination(&session, &obs, dest)?;
         assert!(
@@ -328,6 +328,66 @@ mod tests {
                 .halt_blocker
                 .as_deref()
                 .is_some_and(|text| text.contains("canary latency spike"))
+        );
+
+        // Once a real build journal exists, a subsequent halt appends a verified
+        // hash-chained rollout-halt audit entry onto the real journal.
+        let plan_digest = Sha256Digest::of_bytes(&plan_bytes);
+        let planned = JournalEntry {
+            schema_version: aos_release_format::RELEASE_JOURNAL_ENTRY.to_owned(),
+            sequence: 1,
+            previous_entry_digest: None,
+            plan_digest,
+            manifest_digest: None,
+            prior_state: None,
+            new_state: ReleaseState::Planned,
+            destination: None,
+            operation_ids: vec!["release-plan".to_owned()],
+            attachments: Vec::new(),
+            recorded_at: "2026-10-01T00:00:00Z".to_owned(),
+        };
+        let built = JournalEntry {
+            schema_version: aos_release_format::RELEASE_JOURNAL_ENTRY.to_owned(),
+            sequence: 2,
+            previous_entry_digest: Some(planned.digest()?),
+            plan_digest,
+            manifest_digest: None,
+            prior_state: Some(ReleaseState::Planned),
+            new_state: ReleaseState::Built,
+            destination: None,
+            operation_ids: vec!["nix-realise-check".to_owned()],
+            attachments: Vec::new(),
+            recorded_at: "2026-10-01T01:00:00Z".to_owned(),
+        };
+        let mut build_lines = Vec::new();
+        for entry in [&planned, &built] {
+            build_lines.extend_from_slice(&canonical::to_vec(entry)?);
+            build_lines.push(b'\n');
+        }
+        workdir::write_new_file(&session.work.build_journal(), &build_lines)?;
+        let mut db_mut = StateDb::open_or_init(
+            &session.work.state_db(),
+            &session.plan,
+            plan_digest,
+            &session.index.created_at,
+        )?;
+        crate::workflow::run::sync_step_journal(
+            &session,
+            &mut db_mut,
+            &crate::workflow::planner::Step::Build,
+            "staging/edge",
+        )?;
+        assert!(session.work.journal().is_file());
+        let exported = journal::Journal::read(&session.work.journal(), "exported journal")?;
+        aos_release_format::verify::verify_journal_for_plan(&session.plan, &exported.entries)?;
+        assert!(
+            exported
+                .entries
+                .last()
+                .context("missing flushed halt audit entry")?
+                .operation_ids
+                .iter()
+                .any(|op| op.starts_with("rollout-halt:"))
         );
         Ok(())
     }

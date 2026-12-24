@@ -183,7 +183,7 @@ pub struct ReleaseFinalizeImageArgs {
     /// Maximum duration of each external signer operation in seconds
     #[cfg_attr(feature = "clap", arg(long, default_value_t = 300))]
     pub signer_timeout_seconds: u64,
-    /// Optional verified predecessor release bundle or finalized image directory for unchanged image reuse
+    /// Optional verified predecessor release bundle directory for unchanged image reuse
     #[cfg_attr(feature = "clap", arg(long))]
     pub predecessor_bundle: Option<PathBuf>,
     /// Trusted release-evidence public key as KEY_ID=PATH for verifying --predecessor-bundle

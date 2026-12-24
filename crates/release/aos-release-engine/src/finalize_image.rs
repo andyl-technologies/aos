@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
-use std::io::Read as _;
+use std::io::{Read as _, Write as _};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Mutex;
 use std::time::Duration;
@@ -220,15 +220,22 @@ struct ReusedImageOutput {
     image_set: FinalizedImageSetV1,
 }
 
-/// Checks whether a verified predecessor release bundle or finalized image-set
-/// directory holds an identical finalized image for `assembly` signed by the
-/// exact active image signer keys, and if so installs it atomically at `work`.
+/// Checks whether a cryptographically verified predecessor release bundle
+/// holds an identical finalized image for `assembly` signed by the exact
+/// active image signer keys, and if so installs it atomically at `work`.
 ///
-/// Returns `Ok(None)` when the predecessor lacks this cell, the unsigned
-/// assembly digest/platform/variant differs, or any active image signing key
-/// or provider revision changed (forcing fresh finalization). Fails closed with
-/// an error when the predecessor release bundle fails cryptographic
-/// verification or a matching predecessor artifact's bytes are corrupted.
+/// Unverified bare directories without a valid `release-manifest.json` are
+/// rejected fail-closed. Every provenance JSON file and image artifact is
+/// checked against the verified predecessor manifest's file closure, and each
+/// artifact is streamed and SHA-256-verified directly from a single
+/// `O_NOFOLLOW` file descriptor into the sibling staging directory (eliminating
+/// hash-to-copy TOCTOU).
+///
+/// Returns `Ok(None)` when the verified predecessor bundle lacks this image
+/// cell, the unsigned assembly differs, or any active image signing key or
+/// provider revision changed (forcing fresh finalization). Fails closed with an
+/// error if the predecessor bundle fails verification, omits files from its
+/// manifest, or contains symlinked or tampered artifacts.
 fn try_reuse_predecessor_image(
     plan: &ReleasePlan,
     assembly: &UnsignedImageAssemblyV1,
@@ -237,42 +244,68 @@ fn try_reuse_predecessor_image(
     trusted_key_specs: &[String],
     work: &Path,
 ) -> Result<Option<ReusedImageOutput>> {
-    let is_bundle = predecessor_root.join("release-manifest.json").is_file();
-    let (assembly_path, set_path, artifact_dir, bundle_layout) = if is_bundle {
-        verify_predecessor_bundle(plan, predecessor_root, trusted_key_specs)?;
-        let evidence_dir = predecessor_root
-            .join("evidence/images")
-            .join(&assembly.system_variant)
-            .join(assembly.platform.as_str());
-        (
-            evidence_dir.join("unsigned-image-assembly.json"),
-            evidence_dir.join("finalized-image-set.json"),
-            predecessor_root
-                .join("images")
-                .join(&assembly.system_variant)
-                .join(assembly.platform.as_str()),
-            true,
+    let manifest_path = predecessor_root.join("release-manifest.json");
+    let manifest_meta = fs::symlink_metadata(&manifest_path).with_context(|| {
+        format!(
+            "predecessor bundle {} lacks release-manifest.json; unverified bare directories are rejected",
+            predecessor_root.display()
         )
-    } else {
-        let finalized_dir = if predecessor_root.join("finalized-image-set.json").is_file() {
-            predecessor_root.to_path_buf()
-        } else {
-            predecessor_root.join("finalized")
-        };
-        (
-            finalized_dir.join("unsigned-image-assembly.json"),
-            finalized_dir.join("finalized-image-set.json"),
-            finalized_dir,
-            false,
-        )
-    };
-
-    if !assembly_path.is_file() || !set_path.is_file() {
-        return Ok(None);
+    })?;
+    if !manifest_meta.file_type().is_file() {
+        bail!(
+            "predecessor bundle {} release-manifest.json must be a regular file",
+            predecessor_root.display()
+        );
     }
+
+    let verified_files = verify_predecessor_bundle(plan, predecessor_root, trusted_key_specs)?;
+
+    let assembly_rel = format!(
+        "evidence/images/{}/{}/unsigned-image-assembly.json",
+        assembly.system_variant,
+        assembly.platform.as_str()
+    );
+    let set_rel = format!(
+        "evidence/images/{}/{}/finalized-image-set.json",
+        assembly.system_variant,
+        assembly.platform.as_str()
+    );
+    let assembly_path = predecessor_root.join(&assembly_rel);
+    let set_path = predecessor_root.join(&set_rel);
+
+    let (expected_assembly_id, expected_set_id) = match (
+        verified_files.get(&assembly_rel),
+        verified_files.get(&set_rel),
+    ) {
+        (Some(asm_id), Some(set_id)) => (*asm_id, *set_id),
+        (None, None) => {
+            if fs::symlink_metadata(&assembly_path).is_ok()
+                || fs::symlink_metadata(&set_path).is_ok()
+            {
+                bail!(
+                    "predecessor image provenance for {} {} exists on disk but is omitted from the verified predecessor manifest",
+                    assembly.system_variant,
+                    assembly.platform
+                );
+            }
+            return Ok(None);
+        }
+        _ => {
+            bail!(
+                "verified predecessor manifest has incomplete image provenance for {} {}",
+                assembly.system_variant,
+                assembly.platform
+            );
+        }
+    };
 
     let pred_assembly_bytes =
         capture::control_file(&assembly_path, "predecessor unsigned image assembly")?;
+    if u64::try_from(pred_assembly_bytes.len())? != expected_assembly_id.0
+        || Sha256Digest::of_bytes(&pred_assembly_bytes) != expected_assembly_id.1
+    {
+        bail!("predecessor unsigned image assembly changed after bundle verification");
+    }
     let pred_assembly: UnsignedImageAssemblyV1 =
         canonical::from_slice(&pred_assembly_bytes, "predecessor unsigned image assembly")?;
     if pred_assembly != *assembly {
@@ -280,6 +313,11 @@ fn try_reuse_predecessor_image(
     }
 
     let pred_set_bytes = capture::control_file(&set_path, "predecessor finalized image set")?;
+    if u64::try_from(pred_set_bytes.len())? != expected_set_id.0
+        || Sha256Digest::of_bytes(&pred_set_bytes) != expected_set_id.1
+    {
+        bail!("predecessor finalized image set changed after bundle verification");
+    }
     let pred_set: FinalizedImageSetV1 =
         canonical::from_slice(&pred_set_bytes, "predecessor finalized image set")?;
     let expected_digest = Sha256Digest::of_canonical(&assembly.schema_version, assembly)?;
@@ -297,46 +335,30 @@ fn try_reuse_predecessor_image(
         return Ok(None);
     }
 
-    // Verify every artifact file's exact size and SHA-256 before staging.
-    let mut verified_sources = Vec::with_capacity(pred_set.artifacts.len());
+    // Bind every artifact to the verified predecessor manifest closure before staging.
+    let mut manifest_bound_sources = Vec::with_capacity(pred_set.artifacts.len());
     for artifact in &pred_set.artifacts {
-        let source = if bundle_layout {
-            artifact_dir.join(&artifact.id)
-        } else {
-            artifact_dir.join(artifact.path.as_str())
+        let artifact_rel = format!(
+            "images/{}/{}/{}",
+            assembly.system_variant,
+            assembly.platform.as_str(),
+            artifact.id
+        );
+        let Some(&(manifest_size, manifest_sha)) = verified_files.get(&artifact_rel) else {
+            bail!(
+                "predecessor finalized image artifact {artifact_rel} is not covered by the verified predecessor manifest"
+            );
         };
-        let meta = fs::symlink_metadata(&source).with_context(|| {
-            format!(
-                "predecessor finalized image artifact missing: {}",
-                source.display()
-            )
-        })?;
-        if !meta.file_type().is_file() {
+        if manifest_size != artifact.size_bytes || manifest_sha != artifact.sha256 {
             bail!(
-                "predecessor finalized image artifact is not a regular file: {}",
-                source.display()
+                "predecessor finalized image artifact {artifact_rel} disagrees with verified manifest digest"
             );
         }
-        let (size_bytes, sha256) = digest_predecessor_regular_file(&source).with_context(|| {
-            format!(
-                "verifying predecessor finalized image artifact {}",
-                source.display()
-            )
-        })?;
-        if size_bytes != artifact.size_bytes || sha256 != artifact.sha256 {
-            bail!(
-                "corrupted predecessor finalized image artifact {}: expected {} ({} bytes), got {} ({} bytes)",
-                artifact.id,
-                artifact.sha256,
-                artifact.size_bytes,
-                sha256,
-                size_bytes
-            );
-        }
-        verified_sources.push((source, artifact.path.as_str()));
+        manifest_bound_sources.push((predecessor_root.join(&artifact_rel), artifact));
     }
 
-    // Atomically stage and install at `work` via sibling tempdir + NOREPLACE.
+    // Atomically stage by streaming and hashing directly from one O_NOFOLLOW fd
+    // per artifact (no hash-to-copy TOCTOU), then install via RENAME_NOREPLACE.
     let (parent_canonical, output_name) = prepare_output_parent(work)?;
     let staging = tempfile::Builder::new()
         .prefix(".tmp-image-reuse-")
@@ -347,21 +369,23 @@ fn try_reuse_predecessor_image(
     let staged_artifacts = staged_finalized.join("artifacts");
     fs::create_dir_all(&staged_artifacts)?;
 
-    for (source, relative) in verified_sources {
-        let destination = staged_finalized.join(relative);
+    for (source, artifact) in manifest_bound_sources {
+        let destination = staged_finalized.join(artifact.path.as_str());
         if let Some(parent) = destination.parent() {
             fs::create_dir_all(parent)?;
         }
-        if fs::hard_link(&source, &destination).is_err() {
-            fs::copy(&source, &destination).with_context(|| {
-                format!(
-                    "copying verified predecessor artifact {} to {}",
-                    source.display(),
-                    destination.display()
-                )
-            })?;
-        }
-        File::open(&destination)?.sync_all()?;
+        copy_and_verify_predecessor_artifact(
+            &source,
+            &destination,
+            artifact.size_bytes,
+            artifact.sha256,
+        )
+        .with_context(|| {
+            format!(
+                "staging verified predecessor finalized image artifact {}",
+                artifact.id
+            )
+        })?;
     }
 
     let assembly_canonical = canonical::to_vec(assembly)?;
@@ -386,49 +410,76 @@ fn try_reuse_predecessor_image(
     }))
 }
 
-/// Streams a regular predecessor artifact opened with `O_NOFOLLOW` and returns
-/// its exact `(size_bytes, sha256)`.
-///
-/// Unlike single-link assembly inputs, finalized predecessor bundle artifacts
-/// may legitimately carry `nlink > 1` when hardlinked across bundles, so this
-/// verifier enforces regular-file + `O_NOFOLLOW` without rejecting multi-link
-/// read-only bundle members.
-fn digest_predecessor_regular_file(path: &Path) -> Result<(u64, Sha256Digest)> {
+/// Opens `source` once with `O_NOFOLLOW`, requires it to be a regular file,
+/// streams its bytes directly into a newly created `destination` file while
+/// computing SHA-256 and byte length in a single pass, syncs `destination`,
+/// and enforces exact `(expected_size, expected_sha256)`.
+fn copy_and_verify_predecessor_artifact(
+    source: &Path,
+    destination: &Path,
+    expected_size: u64,
+    expected_sha256: Sha256Digest,
+) -> Result<()> {
     let fd = rustix::fs::open(
-        path,
+        source,
         rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::NOFOLLOW,
         rustix::fs::Mode::empty(),
     )
-    .with_context(|| format!("opening {}", path.display()))?;
-    let mut file = File::from(fd);
-    let meta = file.metadata()?;
+    .with_context(|| format!("opening predecessor artifact {}", source.display()))?;
+    let mut reader = File::from(fd);
+    let meta = reader.metadata()?;
     if !meta.file_type().is_file() {
-        bail!("{} is not a regular file", path.display());
+        bail!(
+            "predecessor finalized image artifact is not a regular file: {}",
+            source.display()
+        );
     }
+
+    let mut writer = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(destination)
+        .with_context(|| format!("creating staged artifact {}", destination.display()))?;
+
     let mut hasher = Sha256::new();
     let mut buffer = [0_u8; 64 * 1024];
     let mut total: u64 = 0;
     loop {
-        let read = file.read(&mut buffer)?;
+        let read = reader.read(&mut buffer)?;
         if read == 0 {
             break;
         }
-        hasher.update(&buffer[..read]);
+        let chunk = &buffer[..read];
+        writer.write_all(chunk)?;
+        hasher.update(chunk);
         total = total
             .checked_add(u64::try_from(read)?)
             .context("predecessor artifact byte count overflow")?;
     }
-    let digest = Sha256Digest::parse(&format!("sha256:{}", hex::encode(hasher.finalize())))?;
-    Ok((total, digest))
+    writer.sync_all()?;
+
+    let actual_sha256 = Sha256Digest::parse(&format!("sha256:{}", hex::encode(hasher.finalize())))?;
+    if total != expected_size || actual_sha256 != expected_sha256 {
+        bail!(
+            "corrupted predecessor finalized image artifact {}: expected {} ({} bytes), got {} ({} bytes)",
+            source.display(),
+            expected_sha256,
+            expected_size,
+            actual_sha256,
+            total
+        );
+    }
+    Ok(())
 }
 
-/// Verifies a predecessor release bundle offline and confirms its identity
-/// matches `plan.registry` and `plan.qualification_predecessor` (when present).
+/// Verifies a predecessor release bundle offline, confirms its identity matches
+/// `plan.registry` and `plan.qualification_predecessor` (when present), and
+/// returns the verified manifest file closure (`relative_path -> (size, sha256)`).
 fn verify_predecessor_bundle(
     plan: &ReleasePlan,
     bundle: &Path,
     trusted_key_specs: &[String],
-) -> Result<()> {
+) -> Result<BTreeMap<String, (u64, Sha256Digest)>> {
     if trusted_key_specs.is_empty() {
         bail!(
             "verifying predecessor bundle {} requires --predecessor-trusted-key",
@@ -465,7 +516,17 @@ fn verify_predecessor_bundle(
             expected.release_id
         );
     }
-    Ok(())
+    let verified_files = captured
+        .files
+        .into_iter()
+        .map(|file| {
+            (
+                file.path.as_str().to_owned(),
+                (file.size_bytes, file.sha256),
+            )
+        })
+        .collect();
+    Ok(verified_files)
 }
 
 /// Schema identifier for canonical release signature responses.
@@ -924,24 +985,88 @@ mod tests {
         }
     }
 
-    fn write_predecessor_image_dir(
-        dir: &Path,
+    struct SignedPredecessorBundle {
+        dir: PathBuf,
+        trusted_key_spec: String,
+        manifest_digest: Sha256Digest,
+    }
+
+    fn write_signed_predecessor_bundle(
+        root: &Path,
+        pred_plan: &ReleasePlan,
         assembly: &UnsignedImageAssemblyV1,
-        keys: &BTreeMap<SignerRole, String>,
-    ) -> Result<()> {
+        image_keys: &BTreeMap<SignerRole, String>,
+    ) -> Result<SignedPredecessorBundle> {
         use aos_image_finalizer::result::{
             FINALIZED_IMAGE_SET_V1, FinalizedImageArtifactV1, FinalizedImageKind,
         };
-        use aos_release_format::artifact::BundlePath;
-        use aos_release_format::signing::{SignatureAlgorithm, SignatureResponse};
+        use aos_release_format::artifact::{
+            ArtifactKind, ArtifactRecord, ArtifactRelation, ArtifactRelationship, BundlePath,
+            Compression, ImageArtifactIdentity,
+        };
+        use aos_release_format::manifest::{
+            FinalArtifactSet, ImageResult, MANIFEST_DOMAIN, MANIFEST_ENVELOPE_V1,
+            ManifestEnvelopeV1, ManifestSignature, PackageResult, ReleaseManifestV1,
+        };
+        use aos_release_format::plan::PlatformCell;
+        use aos_release_format::signing::{
+            SignatureAlgorithm, SignatureResponse, SigningContext, SigningOperation,
+        };
+        use base64::Engine as _;
+        use ed25519_dalek::{Signer as _, SigningKey};
 
-        let artifacts_dir = dir.join("artifacts");
-        fs::create_dir_all(&artifacts_dir)?;
+        let bundle_dir = root.join("predecessor-bundle");
+        fs::create_dir_all(&bundle_dir)?;
+
+        let plan_bytes = canonical::to_vec(pred_plan)?;
+        fs::write(bundle_dir.join("release-plan.json"), &plan_bytes)?;
 
         let logical_bytes = b"logical-disk-content";
         let logical_sha = Sha256Digest::of_bytes(logical_bytes);
 
-        let mut artifacts = Vec::new();
+        let mut set_artifacts = Vec::new();
+        let mut bundle_records = Vec::new();
+
+        bundle_records.push(ArtifactRecord {
+            id: "control/release-plan".to_owned(),
+            kind: ArtifactKind::ReleasePlan,
+            platform: None,
+            system_variant: None,
+            image: None,
+            path: BundlePath::parse("release-plan.json")?,
+            size_bytes: u64::try_from(plan_bytes.len())?,
+            sha256: Sha256Digest::of_bytes(&plan_bytes),
+            media_type: "application/json".to_owned(),
+            compression: Compression::None,
+            derivation: None,
+            output: None,
+            store_path: None,
+            nar_hash: None,
+            relationships: Vec::new(),
+        });
+
+        let write_bundle_file =
+            |rel: &str, bytes: &[u8]| -> Result<(BundlePath, u64, Sha256Digest)> {
+                let path = BundlePath::parse(rel)?;
+                let full = bundle_dir.join(path.as_str());
+                if let Some(parent) = full.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                fs::write(&full, bytes)?;
+                Ok((
+                    path,
+                    u64::try_from(bytes.len())?,
+                    Sha256Digest::of_bytes(bytes),
+                ))
+            };
+
+        // Write unsigned-image-assembly.json and finalized-image-set.json for x86_64-linux.
+        let variant = &assembly.system_variant;
+        let platform = assembly.platform;
+        let images_prefix = format!("images/{variant}/{}", platform.as_str());
+        let evidence_prefix = format!("evidence/images/{variant}/{}", platform.as_str());
+
+        let mut artifact_bytes_by_id = BTreeMap::new();
         for kind in FinalizedImageKind::ALL {
             let id = kind.artifact_id();
             let rel = BundlePath::parse(format!("artifacts/{id}.bin"))?;
@@ -950,7 +1075,6 @@ mod tests {
             } else {
                 format!("artifact-{id}").into_bytes()
             };
-            fs::write(dir.join(rel.as_str()), &bytes)?;
             let reconstruction = matches!(
                 kind,
                 FinalizedImageKind::Raw
@@ -959,7 +1083,7 @@ mod tests {
                     | FinalizedImageKind::Vhd
             )
             .then_some(logical_sha);
-            artifacts.push(FinalizedImageArtifactV1 {
+            set_artifacts.push(FinalizedImageArtifactV1 {
                 id: id.to_owned(),
                 kind,
                 publication: kind.publication(),
@@ -968,8 +1092,9 @@ mod tests {
                 sha256: Sha256Digest::of_bytes(&bytes),
                 reconstructed_logical_disk: reconstruction,
             });
+            artifact_bytes_by_id.insert(id.to_owned(), bytes);
         }
-        artifacts.sort_by(|a, b| a.id.cmp(&b.id));
+        set_artifacts.sort_by(|a, b| a.id.cmp(&b.id));
 
         let signing_operations = [
             (SignerRole::SecureBootDb, SignatureAlgorithm::Authenticode),
@@ -981,7 +1106,7 @@ mod tests {
             schema_version: SIGNATURE_RESPONSE_SCHEMA.to_owned(),
             request_digest: Sha256Digest::of_bytes(format!("req-{role:?}").as_bytes()),
             role,
-            key_id: keys[&role].clone(),
+            key_id: image_keys[&role].clone(),
             provider_revision: "provider-v1".to_owned(),
             algorithm,
             provider_operation_id: format!("op-{role:?}"),
@@ -995,37 +1120,371 @@ mod tests {
         let set = FinalizedImageSetV1 {
             schema_version: FINALIZED_IMAGE_SET_V1.to_owned(),
             assembly_digest: Sha256Digest::of_canonical(&assembly.schema_version, assembly)?,
-            platform: assembly.platform,
-            system_variant: assembly.system_variant.clone(),
-            artifacts,
+            platform,
+            system_variant: variant.clone(),
+            artifacts: set_artifacts,
             signing_operations,
         };
         set.validate(assembly)?;
-        fs::write(
-            dir.join("unsigned-image-assembly.json"),
-            canonical::to_vec(assembly)?,
+
+        let asm_bytes = canonical::to_vec(assembly)?;
+        let (asm_path, asm_size, asm_sha) = write_bundle_file(
+            &format!("{evidence_prefix}/unsigned-image-assembly.json"),
+            &asm_bytes,
         )?;
-        fs::write(
-            dir.join("finalized-image-set.json"),
-            canonical::to_vec(&set)?,
+        bundle_records.push(ArtifactRecord {
+            id: format!("evidence:images:{variant}:{platform}:unsigned-assembly"),
+            kind: ArtifactKind::Provenance,
+            platform: Some(platform),
+            system_variant: None,
+            image: None,
+            path: asm_path,
+            size_bytes: asm_size,
+            sha256: asm_sha,
+            media_type: "application/json".to_owned(),
+            compression: Compression::None,
+            derivation: None,
+            output: None,
+            store_path: None,
+            nar_hash: None,
+            relationships: Vec::new(),
+        });
+
+        let set_bytes = canonical::to_vec(&set)?;
+        let set_contract_id = format!("evidence:images:{variant}:{platform}:finalized-set");
+        let (set_path, set_size, set_sha) = write_bundle_file(
+            &format!("{evidence_prefix}/finalized-image-set.json"),
+            &set_bytes,
         )?;
-        Ok(())
+        bundle_records.push(ArtifactRecord {
+            id: set_contract_id.clone(),
+            kind: ArtifactKind::Provenance,
+            platform: Some(platform),
+            system_variant: None,
+            image: None,
+            path: set_path,
+            size_bytes: set_size,
+            sha256: set_sha,
+            media_type: "application/json".to_owned(),
+            compression: Compression::None,
+            derivation: None,
+            output: None,
+            store_path: None,
+            nar_hash: None,
+            relationships: Vec::new(),
+        });
+
+        // Populate planned image matrix cells and all 11 finalized x86_64-linux artifacts.
+        let mut image_results = Vec::new();
+        for planned_image in &pred_plan.images {
+            let mut result_cells = Vec::new();
+            for cell in &planned_image.platforms {
+                match &cell.decision {
+                    MatrixCell::Artifact {
+                        artifact: planned_set,
+                    } => {
+                        let planned_art = &planned_set.artifacts[0];
+                        let (contract_id, file_path, file_size, file_sha) = if cell.platform
+                            == platform
+                            && planned_image.system_variant == *variant
+                        {
+                            let (p, s, h) = write_bundle_file(
+                                &format!("{images_prefix}/logical-disk"),
+                                &artifact_bytes_by_id["logical-disk"],
+                            )?;
+                            (set_contract_id.clone(), p, s, h)
+                        } else {
+                            let other_contract_id = format!(
+                                "evidence:images:{}:{}:finalized-set",
+                                planned_image.system_variant, cell.platform
+                            );
+                            let (cp, cs, ch) = write_bundle_file(
+                                &format!(
+                                    "evidence/images/{}/{}/finalized-image-set.json",
+                                    planned_image.system_variant, cell.platform
+                                ),
+                                b"{}\n",
+                            )?;
+                            bundle_records.push(ArtifactRecord {
+                                id: other_contract_id.clone(),
+                                kind: ArtifactKind::Provenance,
+                                platform: Some(cell.platform),
+                                system_variant: None,
+                                image: None,
+                                path: cp,
+                                size_bytes: cs,
+                                sha256: ch,
+                                media_type: "application/json".to_owned(),
+                                compression: Compression::None,
+                                derivation: None,
+                                output: None,
+                                store_path: None,
+                                nar_hash: None,
+                                relationships: Vec::new(),
+                            });
+                            let (p, s, h) = write_bundle_file(
+                                &format!(
+                                    "images/{}/{}/logical-disk",
+                                    planned_image.system_variant, cell.platform
+                                ),
+                                b"other-platform-logical-disk",
+                            )?;
+                            (other_contract_id, p, s, h)
+                        };
+                        bundle_records.push(ArtifactRecord {
+                            id: planned_art.id.clone(),
+                            kind: ArtifactKind::Image,
+                            platform: Some(cell.platform),
+                            system_variant: Some(planned_image.system_variant.clone()),
+                            image: Some(ImageArtifactIdentity {
+                                contract_schema: FINALIZED_IMAGE_SET_V1.to_owned(),
+                                contract_artifact: contract_id.clone(),
+                                role: FinalizedImageKind::LogicalDisk.publication().role,
+                            }),
+                            path: file_path,
+                            size_bytes: file_size,
+                            sha256: file_sha,
+                            media_type: "application/octet-stream".to_owned(),
+                            compression: Compression::None,
+                            derivation: planned_art.derivation.clone(),
+                            output: planned_art.output.clone(),
+                            store_path: planned_art.store_path.clone(),
+                            nar_hash: Some(Sha256Digest::of_bytes(planned_art.id.as_bytes())),
+                            relationships: vec![ArtifactRelationship {
+                                relation: ArtifactRelation::Documents,
+                                target: contract_id,
+                            }],
+                        });
+                        result_cells.push(PlatformCell {
+                            platform: cell.platform,
+                            decision: MatrixCell::Artifact {
+                                artifact: FinalArtifactSet {
+                                    artifact_ids: vec![planned_art.id.clone()],
+                                },
+                            },
+                        });
+                    }
+                    MatrixCell::NotApplicable { rule, reason } => {
+                        result_cells.push(PlatformCell {
+                            platform: cell.platform,
+                            decision: MatrixCell::NotApplicable {
+                                rule: rule.clone(),
+                                reason: reason.clone(),
+                            },
+                        });
+                    }
+                    MatrixCell::Blocked {
+                        required_work,
+                        failure_evidence,
+                    } => {
+                        result_cells.push(PlatformCell {
+                            platform: cell.platform,
+                            decision: MatrixCell::Blocked {
+                                required_work: required_work.clone(),
+                                failure_evidence: failure_evidence.clone(),
+                            },
+                        });
+                    }
+                }
+            }
+            image_results.push(ImageResult {
+                system_variant: planned_image.system_variant.clone(),
+                platforms: result_cells,
+            });
+        }
+
+        // Write the remaining 10 finalized image artifacts under images/<variant>/<platform>/<id>.
+        for (art_id, bytes) in &artifact_bytes_by_id {
+            if art_id == "logical-disk" {
+                continue;
+            }
+            let (path, size_bytes, sha256) =
+                write_bundle_file(&format!("{images_prefix}/{art_id}"), bytes)?;
+            bundle_records.push(ArtifactRecord {
+                id: format!("image:{variant}:{platform}:{art_id}"),
+                kind: ArtifactKind::Evidence,
+                platform: Some(platform),
+                system_variant: None,
+                image: None,
+                path,
+                size_bytes,
+                sha256,
+                media_type: "application/octet-stream".to_owned(),
+                compression: Compression::None,
+                derivation: None,
+                output: None,
+                store_path: None,
+                nar_hash: None,
+                relationships: Vec::new(),
+            });
+        }
+
+        // Write OCI index + per-Linux-platform OCI manifests required by the qualification contract.
+        for linux_platform in aos_release_format::platform::Platform::LINUX {
+            let (oci_path, oci_size, oci_sha) = write_bundle_file(
+                &format!("oci/{linux_platform}.json"),
+                b"{\"schemaVersion\":2}\n",
+            )?;
+            bundle_records.push(ArtifactRecord {
+                id: format!("oci/{linux_platform}"),
+                kind: ArtifactKind::OciManifest,
+                platform: Some(linux_platform),
+                system_variant: None,
+                image: None,
+                path: oci_path,
+                size_bytes: oci_size,
+                sha256: oci_sha,
+                media_type: "application/vnd.oci.image.manifest.v1+json".to_owned(),
+                compression: Compression::None,
+                derivation: None,
+                output: None,
+                store_path: None,
+                nar_hash: None,
+                relationships: Vec::new(),
+            });
+        }
+        let (idx_path, idx_size, idx_sha) = write_bundle_file(
+            "oci/index.json",
+            b"{\"schemaVersion\":2,\"manifests\":[]}\n",
+        )?;
+        bundle_records.push(ArtifactRecord {
+            id: "oci/index".to_owned(),
+            kind: ArtifactKind::OciIndex,
+            platform: None,
+            system_variant: None,
+            image: None,
+            path: idx_path,
+            size_bytes: idx_size,
+            sha256: idx_sha,
+            media_type: "application/vnd.oci.image.index.v1+json".to_owned(),
+            compression: Compression::None,
+            derivation: None,
+            output: None,
+            store_path: None,
+            nar_hash: None,
+            relationships: Vec::new(),
+        });
+
+        let packages = pred_plan
+            .packages
+            .iter()
+            .map(|pkg| PackageResult {
+                name: pkg.name.clone(),
+                platforms: pkg
+                    .platforms
+                    .iter()
+                    .map(|cell| match &cell.decision {
+                        MatrixCell::NotApplicable { rule, reason } => PlatformCell {
+                            platform: cell.platform,
+                            decision: MatrixCell::NotApplicable {
+                                rule: rule.clone(),
+                                reason: reason.clone(),
+                            },
+                        },
+                        _ => unreachable!("sample_plan packages are NotApplicable"),
+                    })
+                    .collect(),
+            })
+            .collect();
+
+        let manifest = ReleaseManifestV1 {
+            schema_version: aos_release_format::RELEASE_MANIFEST_V2.to_owned(),
+            release_id: pred_plan.release_id.clone(),
+            version: pred_plan.version.clone(),
+            release_class: pred_plan.release_class,
+            registry: pred_plan.registry.clone(),
+            plan_digest: Sha256Digest::of_bytes(&plan_bytes),
+            source_commit: pred_plan.source.commit.clone(),
+            packages,
+            images: image_results,
+            artifacts: bundle_records,
+        };
+        let manifest_digest = Sha256Digest::of_canonical(MANIFEST_DOMAIN, &manifest)?;
+
+        let evidence_req = pred_plan
+            .signers
+            .iter()
+            .find(|req| req.role == SignerRole::ReleaseEvidence)
+            .context("predecessor plan lacks ReleaseEvidence signer")?;
+        let signing_key = SigningKey::from_bytes(&[9_u8; 32]);
+        let pubkey_path = root.join("pred-evidence.pub");
+        fs::write(&pubkey_path, signing_key.verifying_key().to_bytes())?;
+        let trusted_key_spec = format!("{}={}", evidence_req.key_ids[0], pubkey_path.display());
+
+        let request = SigningRequest {
+            schema_version: SIGNING_REQUEST_DOMAIN.to_owned(),
+            request_id: "pred-manifest-sig-1".to_owned(),
+            nonce: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_owned(),
+            registry: pred_plan.registry.clone(),
+            release_id: pred_plan.release_id.clone(),
+            plan_digest: manifest.plan_digest,
+            manifest_digest: Some(manifest_digest),
+            role: SignerRole::ReleaseEvidence,
+            key_id: evidence_req.key_ids[0].clone(),
+            provider_revision: evidence_req.provider_revision.clone(),
+            algorithm: SignatureAlgorithm::Ed25519,
+            operation: SigningOperation::SignPayload,
+            context: SigningContext::Payload {
+                artifact_kind: "release-manifest".to_owned(),
+            },
+            payload_digest: manifest_digest,
+            approval_policy_digest: pred_plan.restricted_operator_policy_digest,
+        };
+        let request_digest = request.digest()?;
+        let signature = signing_key.sign(request_digest.as_bytes());
+        let response = SignatureResponse {
+            schema_version: SIGNATURE_RESPONSE_SCHEMA.to_owned(),
+            request_digest,
+            role: request.role,
+            key_id: request.key_id.clone(),
+            provider_revision: request.provider_revision.clone(),
+            algorithm: request.algorithm,
+            provider_operation_id: "pred-op-1".to_owned(),
+            verification_identity: "pred-key-1".to_owned(),
+            verification_material_digest: Sha256Digest::of_bytes(
+                signing_key.verifying_key().as_bytes(),
+            ),
+            output_digest: None,
+            signature_base64: base64::engine::general_purpose::STANDARD
+                .encode(signature.to_bytes()),
+        };
+        let envelope = ManifestEnvelopeV1 {
+            schema_version: MANIFEST_ENVELOPE_V1.to_owned(),
+            payload: manifest,
+            payload_digest: manifest_digest,
+            signatures: vec![ManifestSignature { request, response }],
+        };
+        fs::write(
+            bundle_dir.join("release-manifest.json"),
+            canonical::to_vec(&envelope)?,
+        )?;
+
+        Ok(SignedPredecessorBundle {
+            dir: bundle_dir,
+            trusted_key_spec,
+            manifest_digest,
+        })
     }
 
     #[test]
-    fn predecessor_image_reuse_verifies_assembly_keys_and_artifact_bytes() -> Result<()> {
+    fn predecessor_image_reuse_verifies_signed_bundle_manifest_closure_and_fail_closed_invariants()
+    -> Result<()> {
+        let mut pred_plan =
+            crate::workflow::testing::sample_plan("release-2026.9.0-dev.20260929.1")?;
         let mut plan = crate::workflow::testing::sample_plan("release-2026.10.0-dev.20261001.1")?;
-        for (role, key_id) in [
-            (SignerRole::SecureBootDb, "db-1"),
-            (SignerRole::KernelModule, "mod-1"),
-            (SignerRole::PcrPolicy, "pcr-1"),
-        ] {
-            plan.signers.push(SignerRequirement {
-                role,
-                key_ids: vec![key_id.to_owned()],
-                threshold: 1,
-                provider_revision: "provider-v1".to_owned(),
-            });
+        for target_plan in [&mut pred_plan, &mut plan] {
+            for (role, key_id) in [
+                (SignerRole::SecureBootDb, "db-1"),
+                (SignerRole::KernelModule, "mod-1"),
+                (SignerRole::PcrPolicy, "pcr-1"),
+            ] {
+                target_plan.signers.push(SignerRequirement {
+                    role,
+                    key_ids: vec![key_id.to_owned()],
+                    threshold: 1,
+                    provider_revision: "provider-v1".to_owned(),
+                });
+            }
         }
         let selected_keys = parse_role_keys(&[
             "secure-boot-db=db-1".to_owned(),
@@ -1035,18 +1494,61 @@ mod tests {
         let assembly = fixture_assembly(&plan.release_id, &plan.version);
 
         let root = tempfile::tempdir()?;
-        let pred_dir = root.path().join("predecessor");
-        write_predecessor_image_dir(&pred_dir, &assembly, &selected_keys)?;
+        let signed_bundle =
+            write_signed_predecessor_bundle(root.path(), &pred_plan, &assembly, &selected_keys)?;
+        // Bind plan.qualification_predecessor to the signed predecessor bundle's exact identity.
+        if let Some(pred) = plan.qualification_predecessor.as_mut() {
+            pred.release_id = pred_plan.release_id.clone();
+            pred.manifest_digest = signed_bundle.manifest_digest;
+        }
+        let trusted_keys = vec![signed_bundle.trusted_key_spec.clone()];
 
-        // 1. Exact match reuses and installs atomically without calling external signer.
+        // 1. Cryptographically verified predecessor bundle reuses & installs atomically.
         let out_ok = root.path().join("reused-work");
-        let reused =
-            try_reuse_predecessor_image(&plan, &assembly, &selected_keys, &pred_dir, &[], &out_ok)?;
-        let reused = reused.context("identical predecessor image should be reused")?;
+        let reused = try_reuse_predecessor_image(
+            &plan,
+            &assembly,
+            &selected_keys,
+            &signed_bundle.dir,
+            &trusted_keys,
+            &out_ok,
+        )?;
+        let reused = reused.context("verified predecessor image should be reused")?;
         assert!(reused.manifest.is_file());
         assert_eq!(reused.image_set.artifacts.len(), 11);
 
-        // 2. Single-byte unsigned assembly change forces fresh finalization.
+        // 2. Bare unverified directory without release-manifest.json fails closed.
+        let bare_dir = root.path().join("bare-unverified");
+        fs::create_dir_all(&bare_dir)?;
+        let out_bare = root.path().join("bare-work");
+        let err = try_reuse_predecessor_image(
+            &plan,
+            &assembly,
+            &selected_keys,
+            &bare_dir,
+            &trusted_keys,
+            &out_bare,
+        )
+        .err()
+        .context("bare unverified directory must fail closed")?;
+        assert!(err.to_string().contains("release-manifest.json"), "{err:#}");
+        assert!(!out_bare.exists());
+
+        // 3. Missing trusted keys fails closed.
+        let out_untrusted = root.path().join("untrusted-work");
+        assert!(
+            try_reuse_predecessor_image(
+                &plan,
+                &assembly,
+                &selected_keys,
+                &signed_bundle.dir,
+                &[],
+                &out_untrusted,
+            )
+            .is_err()
+        );
+
+        // 4. Single-byte unsigned assembly change returns Ok(None) (forces fresh finalization).
         let mut changed_assembly = assembly.clone();
         changed_assembly.sbat_generation += 1;
         let out_changed = root.path().join("changed-work");
@@ -1055,15 +1557,15 @@ mod tests {
                 &plan,
                 &changed_assembly,
                 &selected_keys,
-                &pred_dir,
-                &[],
+                &signed_bundle.dir,
+                &trusted_keys,
                 &out_changed,
             )?
             .is_none()
         );
         assert!(!out_changed.exists());
 
-        // 3. Active signing key rotation forces fresh finalization.
+        // 5. Active signing key rotation returns Ok(None) (forces fresh finalization).
         let rotated_keys = parse_role_keys(&[
             "secure-boot-db=db-2".to_owned(),
             "kernel-module=mod-1".to_owned(),
@@ -1075,28 +1577,71 @@ mod tests {
                 &plan,
                 &assembly,
                 &rotated_keys,
-                &pred_dir,
-                &[],
+                &signed_bundle.dir,
+                &trusted_keys,
                 &out_rotated,
             )?
             .is_none()
         );
 
-        // 4. Corrupted predecessor artifact bytes fail closed!
-        fs::write(pred_dir.join("artifacts/uki-a.bin"), b"tampered-uki")?;
+        // 6. Corrupted predecessor artifact bytes fail closed!
+        let uki_path = signed_bundle.dir.join("images/server/x86_64-linux/uki-a");
+        let original_uki = fs::read(&uki_path)?;
+        fs::write(&uki_path, b"tampered-uki")?;
         let out_corrupt = root.path().join("corrupt-work");
-        let err = try_reuse_predecessor_image(
-            &plan,
-            &assembly,
-            &selected_keys,
-            &pred_dir,
-            &[],
-            &out_corrupt,
-        )
-        .err()
-        .context("corrupted predecessor artifact must fail closed")?;
-        assert!(err.to_string().contains("corrupted predecessor"), "{err:#}");
+        assert!(
+            try_reuse_predecessor_image(
+                &plan,
+                &assembly,
+                &selected_keys,
+                &signed_bundle.dir,
+                &trusted_keys,
+                &out_corrupt,
+            )
+            .is_err()
+        );
         assert!(!out_corrupt.exists());
+        fs::write(&uki_path, &original_uki)?;
+
+        // 7. Extra unmanifested file in the bundle fails closed!
+        let extra_path = signed_bundle.dir.join("evidence/unlisted.json");
+        fs::write(&extra_path, b"{}\n")?;
+        let out_extra = root.path().join("extra-work");
+        assert!(
+            try_reuse_predecessor_image(
+                &plan,
+                &assembly,
+                &selected_keys,
+                &signed_bundle.dir,
+                &trusted_keys,
+                &out_extra,
+            )
+            .is_err()
+        );
+        assert!(!out_extra.exists());
+        fs::remove_file(&extra_path)?;
+
+        // 8. Symlinked artifact fails closed!
+        #[cfg(unix)]
+        {
+            let external = root.path().join("external-uki");
+            fs::write(&external, &original_uki)?;
+            fs::remove_file(&uki_path)?;
+            std::os::unix::fs::symlink(&external, &uki_path)?;
+            let out_symlink = root.path().join("symlink-work");
+            assert!(
+                try_reuse_predecessor_image(
+                    &plan,
+                    &assembly,
+                    &selected_keys,
+                    &signed_bundle.dir,
+                    &trusted_keys,
+                    &out_symlink,
+                )
+                .is_err()
+            );
+            assert!(!out_symlink.exists());
+        }
         Ok(())
     }
 }

@@ -11,11 +11,12 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use anyhow::{Context as _, Result, bail};
-use aos_cli_ui::output::Printer;
+use aos_cli_ui::output::{OutputMode, Printer};
 use aos_nix::NixRunner;
 use aos_release_format::version::{ReleaseId, ReleaseVersion};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
+use super::super::capture;
 use super::super::config::MaintainerConfig;
 use super::workdir::{self, WorkDir};
 use super::{new, steps};
@@ -24,16 +25,35 @@ use crate::options::{ReleaseNewArgs, ReleaseRevertArgs};
 /// Exact schema identifier of `<work>/revert.json`.
 const REVERT_RECORD_SCHEMA: &str = "aos.release.revert/v1";
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
-struct RevertRecord {
-    schema_version: &'static str,
-    registry: String,
-    bad_release_id: String,
-    target_release_id: String,
-    target_version: String,
-    known_good_commit: String,
-    predecessor_bundle: Option<PathBuf>,
-    prepared_at: String,
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct RevertRecord {
+    pub(super) schema_version: String,
+    pub(super) registry: String,
+    pub(super) bad_release_id: String,
+    pub(super) target_release_id: String,
+    pub(super) target_version: String,
+    pub(super) known_good_commit: String,
+    pub(super) predecessor_bundle: Option<PathBuf>,
+    pub(super) prepared_at: String,
+}
+
+/// Reads and validates `<work>/revert.json` for bootstrapping `run --work`.
+///
+/// # Errors
+///
+/// Returns an error when the file cannot be read, is not canonical JSON, or
+/// carries an unexpected schema version.
+pub(super) fn read_revert_record(path: &Path) -> Result<RevertRecord> {
+    let bytes = capture::control_file(path, "revert record")?;
+    let record: RevertRecord = aos_release_format::canonical::from_slice(&bytes, "revert record")?;
+    if record.schema_version != REVERT_RECORD_SCHEMA {
+        bail!(
+            "unsupported revert record schema: {}",
+            record.schema_version
+        );
+    }
+    Ok(record)
 }
 
 /// Returns whether a `revert` invocation needs a Nix environment.
@@ -82,7 +102,7 @@ pub(super) async fn run(
 
     let prepared_at = steps::now();
     let record = RevertRecord {
-        schema_version: REVERT_RECORD_SCHEMA,
+        schema_version: REVERT_RECORD_SCHEMA.to_owned(),
         registry: config.registry.clone(),
         bad_release_id: bad_id.to_string(),
         target_release_id: target_id.to_string(),
@@ -95,6 +115,13 @@ pub(super) async fn run(
 
     if !args.prepare_only {
         let nix_runner = nix.context("revert without --prepare-only requires a Nix environment")?;
+        let quiet_printer;
+        let new_printer = if printer.mode() == OutputMode::Json {
+            quiet_printer = Printer::new(0, true, false);
+            &quiet_printer
+        } else {
+            printer
+        };
         new::run(
             &ReleaseNewArgs {
                 registry: config.registry.clone(),
@@ -110,7 +137,7 @@ pub(super) async fn run(
                 config: args.config.clone(),
             },
             nix_runner,
-            printer,
+            new_printer,
         )
         .await?;
     }
@@ -133,12 +160,13 @@ pub(super) async fn run(
     if args.prepare_only {
         printer.success(&format!(
             "Prepared fix-forward revert {} (superseding {}) from commit {} in {}; \
-             check out {} and run `aos maintain release run --work {}`",
+             check out {} and run `aos maintain release run --version {} --work {}`",
             target_id,
             bad_id,
             known_good_commit,
             work.root().display(),
             known_good_commit,
+            target_version,
             work.root().display(),
         ));
     } else {

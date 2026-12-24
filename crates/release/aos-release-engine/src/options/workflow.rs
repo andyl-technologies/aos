@@ -176,10 +176,6 @@ pub struct ReleaseDestinationArgs {
     #[cfg_attr(feature = "clap", arg(long, alias = "full-readback"))]
     pub verify_all_objects: bool,
 
-    /// Force full Nix --check, narinfo signing, and image finalization without predecessor reuse
-    #[cfg_attr(feature = "clap", arg(long))]
-    pub no_delta_reuse: bool,
-
     /// Work directory [default: sole active release under work_root]
     #[cfg_attr(feature = "clap", arg(long))]
     pub work: Option<PathBuf>,

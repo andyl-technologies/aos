@@ -312,14 +312,15 @@ pub(super) struct StateDb {
 }
 
 impl StateDb {
-    /// Opens or initializes `<work>/state.sqlite` for writing and verifies
-    /// that its `release_meta` matches `plan` and `plan_digest`.
+    /// Opens or initializes `<work>/state.sqlite` for writing with strict
+    /// `0o600` permissions (never following symlinks) and verifies that its
+    /// `release_meta` matches `plan` and `plan_digest`.
     ///
     /// # Errors
     ///
-    /// Returns an error when the database cannot be opened or hardened, schema
-    /// initialization fails, or an existing database belongs to another
-    /// release or plan digest.
+    /// Returns an error when `db_path` is a symlink or non-regular file, the
+    /// database cannot be opened or hardened, schema initialization fails, or
+    /// an existing database belongs to another release or plan digest.
     pub(super) fn open_or_init(
         db_path: &Path,
         plan: &ReleasePlan,
@@ -332,6 +333,7 @@ impl StateDb {
             std::fs::create_dir_all(parent)
                 .with_context(|| format!("creating state ledger parent {}", parent.display()))?;
         }
+        ensure_private_ledger_file(db_path)?;
         let mut conn = open_sqlite(db_path, SqliteProfile::strict_delete_journal())
             .with_context(|| format!("opening release state ledger {}", db_path.display()))?;
         init_schema(&mut conn, plan, plan_digest, created_at)?;
@@ -341,15 +343,28 @@ impl StateDb {
     /// Opens an existing `<work>/state.sqlite` in read-only mode without
     /// mutating the filesystem.
     ///
-    /// Returns `Ok(None)` when `db_path` does not exist yet.
+    /// Returns `Ok(None)` only when `db_path` does not exist; any symlink
+    /// (including a dangling symlink) or non-regular file fails closed.
     ///
     /// # Errors
     ///
-    /// Returns an error when `db_path` exists but cannot be opened read-only or
-    /// fails SQLite hardening.
+    /// Returns an error when `db_path` is a symlink or non-regular file, or
+    /// exists and cannot be opened read-only or fails SQLite hardening.
     pub(super) fn open_read_only(db_path: &Path) -> Result<Option<Self>> {
-        if !db_path.is_file() {
-            return Ok(None);
+        let meta = match std::fs::symlink_metadata(db_path) {
+            Ok(meta) => meta,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => {
+                return Err(error).with_context(|| {
+                    format!("inspecting release state ledger {}", db_path.display())
+                });
+            }
+        };
+        if !meta.file_type().is_file() {
+            bail!(
+                "release state ledger {} must be a regular file",
+                db_path.display()
+            );
         }
         let conn = open_sqlite(
             db_path,
@@ -660,6 +675,37 @@ impl StateDb {
             .context("querying active destination halt")
     }
 
+    /// Returns all active rollout halts across all destinations, ordered oldest
+    /// first.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when querying `destination_halts` fails.
+    pub(super) fn all_active_halts(&self) -> Result<Vec<HaltLedgerEntry>> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT destination, reason, operator_identity, halt_digest, recorded_at
+                 FROM destination_halts
+                 WHERE active = 1
+                 ORDER BY id ASC",
+            )
+            .context("preparing all active halts query")?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok(HaltLedgerEntry {
+                    destination: row.get(0)?,
+                    reason: row.get(1)?,
+                    operator_identity: row.get(2)?,
+                    halt_digest: row.get(3)?,
+                    recorded_at: row.get(4)?,
+                })
+            })
+            .context("querying all active halts")?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+            .context("collecting all active halts")
+    }
+
     /// Atomically records an audited emergency override for `destination`.
     ///
     /// # Errors
@@ -744,6 +790,37 @@ impl StateDb {
             .context("collecting emergency_overrides")
     }
 
+    /// Returns all recorded emergency overrides across all destinations,
+    /// ordered oldest first.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when querying `emergency_overrides` fails.
+    pub(super) fn all_emergency_overrides(&self) -> Result<Vec<EmergencyOverrideLedgerEntry>> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT destination, reason, justification, operator_identity, override_digest, recorded_at
+                 FROM emergency_overrides
+                 ORDER BY id ASC",
+            )
+            .context("preparing all emergency_overrides query")?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok(EmergencyOverrideLedgerEntry {
+                    destination: row.get(0)?,
+                    reason: row.get(1)?,
+                    justification: row.get(2)?,
+                    operator_identity: row.get(3)?,
+                    override_digest: row.get(4)?,
+                    recorded_at: row.get(5)?,
+                })
+            })
+            .context("querying all emergency_overrides")?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+            .context("collecting all emergency_overrides")
+    }
+
     /// Returns the newest recorded status for each canonical stage present in
     /// the ledger.
     ///
@@ -791,6 +868,64 @@ impl StateDb {
         }
         Ok(summaries)
     }
+}
+
+/// Creates `db_path` atomically with `0o600` permissions if absent (never
+/// following symlinks), or validates that an existing `db_path` is a regular
+/// file and enforces `0o600` permissions via `fchmod` on an `O_NOFOLLOW` fd.
+fn ensure_private_ledger_file(db_path: &Path) -> Result<()> {
+    match std::fs::symlink_metadata(db_path) {
+        Ok(meta) => {
+            if !meta.file_type().is_file() {
+                bail!(
+                    "release state ledger {} must be a regular file",
+                    db_path.display()
+                );
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            let _ = rustix::fs::open(
+                db_path,
+                rustix::fs::OFlags::CREATE
+                    | rustix::fs::OFlags::EXCL
+                    | rustix::fs::OFlags::NOFOLLOW
+                    | rustix::fs::OFlags::RDWR,
+                rustix::fs::Mode::from_raw_mode(0o600),
+            )
+            .with_context(|| format!("creating private state ledger {}", db_path.display()))?;
+        }
+        Err(error) => {
+            return Err(error)
+                .with_context(|| format!("inspecting release state ledger {}", db_path.display()));
+        }
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let fd = rustix::fs::open(
+            db_path,
+            rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::NOFOLLOW,
+            rustix::fs::Mode::empty(),
+        )
+        .with_context(|| format!("opening state ledger {} for chmod", db_path.display()))?;
+        let file = std::fs::File::from(fd);
+        if !file.metadata()?.file_type().is_file() {
+            bail!(
+                "release state ledger {} must be a regular file",
+                db_path.display()
+            );
+        }
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))
+            .with_context(|| {
+                format!(
+                    "enforcing 0600 permissions on release state ledger {}",
+                    db_path.display()
+                )
+            })?;
+    }
+    Ok(())
 }
 
 fn init_schema(
@@ -1055,6 +1190,45 @@ mod tests {
                 .context("journal should persist")?
                 .entries,
             entries
+        );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn state_db_enforces_0600_permissions_and_rejects_live_and_dangling_symlinks() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir()?;
+        let db_path = dir.path().join("state.sqlite");
+        let plan = crate::workflow::testing::sample_plan("release-2026.10.0-dev.20261001.1")?;
+        let plan_digest = Sha256Digest::of_bytes(canonical::to_vec(&plan)?);
+
+        let _db = StateDb::open_or_init(&db_path, &plan, plan_digest, "2026-10-01T00:00:00Z")?;
+        let mode = std::fs::symlink_metadata(&db_path)?.permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "state.sqlite must be created with 0o600");
+
+        // Reopening tightens looser permissions back to 0o600.
+        std::fs::set_permissions(&db_path, std::fs::Permissions::from_mode(0o644))?;
+        let _db = StateDb::open_or_init(&db_path, &plan, plan_digest, "2026-10-01T00:00:00Z")?;
+        let tightened = std::fs::symlink_metadata(&db_path)?.permissions().mode() & 0o777;
+        assert_eq!(tightened, 0o600);
+
+        // Live symlink fails closed in both open_read_only and open_or_init.
+        let live_link = dir.path().join("live.sqlite");
+        std::os::unix::fs::symlink(&db_path, &live_link)?;
+        assert!(StateDb::open_read_only(&live_link).is_err());
+        assert!(
+            StateDb::open_or_init(&live_link, &plan, plan_digest, "2026-10-01T00:00:00Z").is_err()
+        );
+
+        // Dangling symlink fails closed in both open_read_only and open_or_init (never Ok(None)).
+        let dangling_link = dir.path().join("dangling.sqlite");
+        std::os::unix::fs::symlink(dir.path().join("nonexistent.sqlite"), &dangling_link)?;
+        assert!(StateDb::open_read_only(&dangling_link).is_err());
+        assert!(
+            StateDb::open_or_init(&dangling_link, &plan, plan_digest, "2026-10-01T00:00:00Z")
+                .is_err()
         );
         Ok(())
     }

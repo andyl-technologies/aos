@@ -465,11 +465,9 @@ impl Driver<'_> {
     pub(in super::super) async fn prepare_finalize_signing(&self) -> Result<()> {
         let config = &self.session.config;
         let work = &self.session.work;
-        let journal = if work.journal().is_file() {
-            work.journal()
-        } else {
-            work.build_journal()
-        };
+        let journal = work
+            .ensure_journal_exported(&self.session.plan)?
+            .unwrap_or_else(|| work.build_journal());
         finalize::run(
             &ReleaseFinalizeArgs {
                 plan: work.plan(),
@@ -518,11 +516,9 @@ impl Driver<'_> {
             )
         };
 
-        let journal = if work.journal().is_file() {
-            work.journal()
-        } else {
-            work.build_journal()
-        };
+        let journal = work
+            .ensure_journal_exported(&self.session.plan)?
+            .unwrap_or_else(|| work.build_journal());
         finalize::run(
             &ReleaseFinalizeArgs {
                 plan: work.plan(),
@@ -550,11 +546,9 @@ impl Driver<'_> {
     /// Verifies the finalized bundle offline and records the verification.
     pub(super) fn verify(&self) -> Result<()> {
         let work = &self.session.work;
-        let journal = if work.journal().is_file() {
-            work.journal()
-        } else {
-            work.finalized_journal()
-        };
+        let journal = work
+            .ensure_journal_exported(&self.session.plan)?
+            .unwrap_or_else(|| work.finalized_journal());
         let finalized_journal_digest = verify::run_with_journal_digest(
             &ReleaseVerifyArgs {
                 bundle: work.bundle(),
