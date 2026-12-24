@@ -62,8 +62,15 @@ every integrity and tenancy check:
    size, and digest.
 2. **Data transfer:** The client streams parts directly to the Worker / R2
    staging address (`direct` mode by default, or `worker_proxy` when presigning
-   is unavailable). The Worker verifies part sizes and hashes incrementally in
-   Rust without double-buffering payloads in JavaScript.
+   is unavailable). Each presigned `UploadPart` binds `content-length`, `host`,
+   and the SigV4 `x-amz-content-sha256` header (64-character lowercase
+   hexadecimal SHA-256) rather than S3 flexible checksum headers
+   (`x-amz-checksum-sha256` / `x-amz-checksum-algorithm` / `<ChecksumSHA256>`)
+   or `Content-MD5`, because Cloudflare R2 rejects `x-amz-checksum-sha256` on
+   `UploadPart` with `501 Not Implemented` while natively enforcing
+   `x-amz-content-sha256` on every part upload. The Worker independently
+   streams and verifies part sizes and SHA-256 digests without double-buffering
+   payloads in JavaScript.
 3. **Finalization:** After staging completes, Native checks the signed evidence
    from the Worker/guard, re-verifies the live credential, IAM grant, binding,
    and placement in PostgreSQL, and atomically commits the catalog row and

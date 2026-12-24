@@ -997,8 +997,8 @@ mod tests {
             byte_size: admission.intent.byte_size,
             sha256: admission.intent.expected_sha256.clone(),
             checksum: DirectPartChecksum {
-                algorithm: DirectChecksumAlgorithm::Md5,
-                value: "ndTkYSaMgDT1yFZOFVxnpg==".into(),
+                algorithm: DirectChecksumAlgorithm::Sha256,
+                value: admission.intent.expected_sha256.clone(),
             },
         };
         let grant = |expires_at| {
@@ -1571,8 +1571,8 @@ mod tests {
             byte_size: admission.intent.byte_size,
             sha256: admission.intent.expected_sha256.clone(),
             checksum: DirectPartChecksum {
-                algorithm: DirectChecksumAlgorithm::Md5,
-                value: "ndTkYSaMgDT1yFZOFVxnpg==".into(),
+                algorithm: DirectChecksumAlgorithm::Sha256,
+                value: admission.intent.expected_sha256.clone(),
             },
         };
         let observed = DirectManifestPart {
@@ -1633,8 +1633,8 @@ mod tests {
             byte_size: admission.intent.byte_size,
             sha256: admission.intent.expected_sha256.clone(),
             checksum: DirectPartChecksum {
-                algorithm: DirectChecksumAlgorithm::Md5,
-                value: "ndTkYSaMgDT1yFZOFVxnpg==".into(),
+                algorithm: DirectChecksumAlgorithm::Sha256,
+                value: admission.intent.expected_sha256.clone(),
             },
         };
         let original = PartRecord {

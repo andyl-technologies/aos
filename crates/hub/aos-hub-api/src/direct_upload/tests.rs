@@ -47,7 +47,7 @@ fn member(intent: &DirectUploadIntent, number: u32) -> DirectManifestPart {
             sha256: "00".repeat(32),
             checksum: DirectPartChecksum {
                 algorithm: DirectChecksumAlgorithm::Sha256,
-                value: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".into(),
+                value: "00".repeat(32),
             },
         },
         etag: format!("\"part-{number}\""),
@@ -170,8 +170,11 @@ fn closed_owners_and_checksums_reject_unknown_or_changed_payloads() {
     let mut part = member(&intent(1), 1).part;
     part.checksum.value.pop();
     assert!(part.validate(&intent(1)).is_err());
-    part.checksum.value = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".into();
+    part.checksum.value = "00".repeat(32);
     part.sha256 = "01".repeat(32);
+    assert!(part.validate(&intent(1)).is_err());
+    part.checksum.value = "AA".repeat(32);
+    part.sha256 = "aa".repeat(32);
     assert!(part.validate(&intent(1)).is_err());
 }
 
@@ -187,7 +190,7 @@ fn grant_debug_never_exposes_bearer_url_or_required_header_values() {
         method: "PUT".into(),
         url: "https://provider.test/private?X-Amz-Signature=secret-url-canary".into(),
         required_headers: vec![DirectRequiredHeader {
-            name: "content-md5".into(),
+            name: "x-amz-content-sha256".into(),
             value: "header-canary".into(),
         }],
         expires_at: WireInteger::new(123),
@@ -216,7 +219,7 @@ fn canonical_binary_vectors_match_independent_node_implementation() {
     let parts = [member(&source, 1), member(&source, 2)];
     assert_eq!(
         canonical_manifest_digest(&source, &placement(), &parts).unwrap(),
-        "f10226c14015cd379686f5a049168c22fc02f80096051df7e21f866e51a64e9b"
+        "18d49c8e03bc0f254e179964e00e3d9f3003a48e6e6ffbb6c1efd8b3f34ea81d"
     );
     assert_eq!(
         deterministic_business_operation_id("deployment", "principal", &source.client_operation_id)
@@ -248,7 +251,7 @@ fn valid_grant() -> DirectPartGrant {
         part: part.clone(),
         method: "PUT".into(),
         url: format!(
-            "https://provider.test/bucket/key?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=access%2F19700101%2Fauto%2Fs3%2Faws4_request&X-Amz-Date=19700101T000000Z&X-Amz-Expires=100&X-Amz-Signature={}&X-Amz-SignedHeaders=content-length%3Bhost%3Bx-amz-checksum-sha256&partNumber=1&uploadId=retained-upload",
+            "https://provider.test/bucket/key?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=access%2F19700101%2Fauto%2Fs3%2Faws4_request&X-Amz-Date=19700101T000000Z&X-Amz-Expires=100&X-Amz-Signature={}&X-Amz-SignedHeaders=content-length%3Bhost%3Bx-amz-content-sha256&partNumber=1&uploadId=retained-upload",
             "00".repeat(32)
         ),
         required_headers: vec![

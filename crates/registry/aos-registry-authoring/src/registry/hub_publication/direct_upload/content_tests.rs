@@ -10,7 +10,6 @@ use aos_hub_client::{DirectUploadCoordinator, checkpoint_namespace};
 use aos_transfer::direct_upload::{
     DirectCheckpointStore as _, ProviderOptions, SqliteDirectCheckpoints,
 };
-use base64::Engine as _;
 use sha2::{Digest as _, Sha256};
 
 use super::*;
@@ -91,7 +90,7 @@ async fn retain_completion(
             sha256: intent.expected_sha256.clone(),
             checksum: DirectPartChecksum {
                 algorithm: DirectChecksumAlgorithm::Sha256,
-                value: base64::engine::general_purpose::STANDARD.encode(Sha256::digest(source)),
+                value: intent.expected_sha256.clone(),
             },
         },
         etag: "\"original-etag\"".into(),

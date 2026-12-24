@@ -100,7 +100,7 @@ impl NativeS3Upload {
     ) -> Result<String> {
         let request = self.surface.direct_create_multipart_request_with_attempt(
             path,
-            DirectChecksumAlgorithm::Md5,
+            DirectChecksumAlgorithm::Sha256,
             attempt,
             now,
             30,
@@ -220,39 +220,9 @@ impl NativeS3Upload {
         attempt: Option<u64>,
         now: i64,
     ) -> Result<NativeObject> {
-        let request = if let Some(attempt) = attempt {
-            self.surface.native_empty_put_request_with_attempt(
-                path,
-                prior_etag,
-                Some(attempt),
-                now,
-            )?
-        } else {
-            // Preserve the legacy unsigned-header shape when no attempt stamp is requested.
-            let condition = match prior_etag {
-                Some(etag) => (
-                    "if-match",
-                    aos_hub_model::delivery_http::strong_if_match_etag(etag)?,
-                ),
-                None => ("if-none-match", "*".to_owned()),
-            };
-            DirectSignedProviderRequest {
-                url: self.surface.object_url(s3surface::Method::Put, path, now)?,
-                required_headers: [
-                    ("content-length", "0".to_owned()),
-                    ("content-md5", "1B2M2Y8AsgTpgAmY7PhCfg==".to_owned()),
-                    condition,
-                ]
-                .into_iter()
-                .map(
-                    |(name, value)| aos_hub_db::direct_upload::DirectRequiredHeader {
-                        name: name.to_owned(),
-                        value,
-                    },
-                )
-                .collect(),
-            }
-        };
+        let request = self
+            .surface
+            .native_empty_put_request_with_attempt(path, prior_etag, attempt, now)?;
         let response = self
             .send(reqwest::Method::PUT, request, Some(Vec::new()))
             .await?;

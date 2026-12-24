@@ -336,7 +336,7 @@ pub struct HybridDirectUploadDeployConfig {
     pub credential_generation: u64,
     /// External secret-version reference.
     pub secret_version_ref: String,
-    /// Checksum algorithm (`"sha256"` or `"md5"`).
+    /// Checksum algorithm (`"sha256"`).
     pub checksum_algorithm: String,
     /// Private stage policy identifier.
     pub private_policy_id: String,
@@ -443,14 +443,13 @@ impl HybridDirectUploadDeployConfig {
     ///
     /// # Errors
     ///
-    /// Returns an error if `checksum_algorithm` is neither `"sha256"` nor `"md5"`.
+    /// Returns an error if `checksum_algorithm` is not `"sha256"`.
     pub fn checksum_algorithm_kind(
         &self,
     ) -> Result<aos_hub_db::direct_upload::DirectChecksumAlgorithm> {
         match self.checksum_algorithm.as_str() {
             "sha256" => Ok(aos_hub_db::direct_upload::DirectChecksumAlgorithm::Sha256),
-            "md5" => Ok(aos_hub_db::direct_upload::DirectChecksumAlgorithm::Md5),
-            _ => bail!("direct upload checksum_algorithm must be sha256 or md5"),
+            _ => bail!("direct upload checksum_algorithm must be sha256"),
         }
     }
 

@@ -97,7 +97,7 @@ async fn completion_contract(
             namespace: "bucket".into(),
         },
         protected_profile_digest: "c".repeat(64),
-        checksum_algorithm: DirectChecksumAlgorithm::Md5,
+        checksum_algorithm: DirectChecksumAlgorithm::Sha256,
         physical: DirectPhysicalContext::DeploymentR2 {
             deployment_id: input.deployment_id.clone(),
             bucket_namespace: "bucket".into(),

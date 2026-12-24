@@ -171,7 +171,6 @@ impl DirectManagedR2Profile {
         digest.update(self.credential_generation.get().to_be_bytes());
         digest.update(self.clock_uncertainty_seconds.get().to_be_bytes());
         digest.update([match self.checksum_algorithm {
-            DirectChecksumAlgorithm::Md5 => 1,
             DirectChecksumAlgorithm::Sha256 => 2,
         }]);
         Ok(hex::encode(digest.finalize()))

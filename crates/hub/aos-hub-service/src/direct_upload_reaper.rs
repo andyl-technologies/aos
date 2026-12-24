@@ -1152,7 +1152,7 @@ mod tests {
                     namespace: "bucket".into(),
                 },
                 protected_profile_digest: "e".repeat(64),
-                checksum_algorithm: DirectChecksumAlgorithm::Md5,
+                checksum_algorithm: DirectChecksumAlgorithm::Sha256,
                 physical: DirectPhysicalContext::DeploymentR2 {
                     deployment_id: "deployment".into(),
                     bucket_namespace: "bucket".into(),
@@ -1436,7 +1436,7 @@ mod tests {
                     namespace: "bucket".into(),
                 },
                 protected_profile_digest: "e".repeat(64),
-                checksum_algorithm: DirectChecksumAlgorithm::Md5,
+                checksum_algorithm: DirectChecksumAlgorithm::Sha256,
                 physical: DirectPhysicalContext::DeploymentR2 {
                     deployment_id: "deployment".into(),
                     bucket_namespace: "bucket".into(),
@@ -2306,7 +2306,7 @@ mod tests {
                     namespace: "bucket".into(),
                 },
                 protected_profile_digest: "e".repeat(64),
-                checksum_algorithm: DirectChecksumAlgorithm::Md5,
+                checksum_algorithm: DirectChecksumAlgorithm::Sha256,
                 physical: DirectPhysicalContext::DeploymentR2 {
                     deployment_id: "deployment".into(),
                     bucket_namespace: "bucket".into(),
@@ -2546,7 +2546,7 @@ mod tests {
                     namespace: "bucket".into(),
                 },
                 protected_profile_digest: "e".repeat(64),
-                checksum_algorithm: DirectChecksumAlgorithm::Md5,
+                checksum_algorithm: DirectChecksumAlgorithm::Sha256,
                 physical: DirectPhysicalContext::DeploymentR2 {
                     deployment_id: "deployment".into(),
                     bucket_namespace: "bucket".into(),

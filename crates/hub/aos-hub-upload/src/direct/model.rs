@@ -9,9 +9,7 @@
 //! <scope>:<run>:<placement>:<part-number> => PartCheckpoint
 //! ```
 
-use aos_core::encoding::{decode_base64_canonical_exact, encode_base64};
 use aos_hub_api::direct_upload::*;
-use md5::{Digest as _, Md5};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
@@ -55,8 +53,6 @@ pub(crate) struct SourcePart {
     pub size: u64,
     /// Lowercase SHA-256 of the original source range.
     pub sha256: String,
-    /// Canonical base64 MD5 used when that provider algorithm is qualified.
-    pub md5: String,
 }
 
 impl SourcePart {
@@ -68,19 +64,11 @@ impl SourcePart {
         &self,
         algorithm: DirectChecksumAlgorithm,
     ) -> Result<DirectPart, String> {
-        if !valid_direct_digest(&self.sha256) || self.md5.len() != 24 {
+        if !valid_direct_digest(&self.sha256) {
             return Err("The retained source checksum is invalid".into());
         }
-        decode_base64_canonical_exact::<16>(&self.md5)
-            .map_err(|_| "The retained source checksum is invalid".to_string())?;
         let value = match algorithm {
-            DirectChecksumAlgorithm::Md5 => self.md5.clone(),
-            DirectChecksumAlgorithm::Sha256 => {
-                // Source commitments are locally constructed from exact digest bytes.
-                let bytes = hex::decode(&self.sha256)
-                    .map_err(|_| "The retained source checksum is invalid".to_string())?;
-                encode_base64(&bytes)
-            }
+            DirectChecksumAlgorithm::Sha256 => self.sha256.clone(),
         };
         Ok(DirectPart {
             part_number: self.number,
@@ -98,7 +86,6 @@ pub(crate) struct SourceAccumulator {
     total: u64,
     full: Sha256,
     part_sha: Sha256,
-    part_md5: Md5,
     part_size: u64,
     parts: Vec<SourcePart>,
 }
@@ -117,7 +104,6 @@ impl SourceAccumulator {
             total: 0,
             full: Sha256::new(),
             part_sha: Sha256::new(),
-            part_md5: Md5::new(),
             part_size: 0,
             parts: Vec::new(),
         })
@@ -144,7 +130,6 @@ impl SourceAccumulator {
                 .min((BROWSER_PART_BYTES - self.part_size) as usize);
             let (chunk, tail) = remaining.split_at(count);
             self.part_sha.update(chunk);
-            self.part_md5.update(chunk);
             self.total += count as u64;
             self.part_size += count as u64;
             remaining = tail;
@@ -160,13 +145,11 @@ impl SourceAccumulator {
             return Err("The selected file requires too many parts".into());
         }
         let sha = std::mem::replace(&mut self.part_sha, Sha256::new()).finalize();
-        let md5 = std::mem::replace(&mut self.part_md5, Md5::new()).finalize();
         self.parts.push(SourcePart {
             number: self.parts.len() as u32 + 1,
             offset: self.total - self.part_size,
             size: self.part_size,
             sha256: hex::encode(sha),
-            md5: encode_base64(&md5),
         });
         self.part_size = 0;
         Ok(())
@@ -961,14 +944,11 @@ mod tests {
             sha,
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
-        assert_eq!(parts[0].md5, "kAFQmDzST7DWlj99KOF/cg==");
-        assert_eq!(
-            parts[0]
-                .descriptor(DirectChecksumAlgorithm::Sha256)
-                .unwrap()
-                .sha256,
-            sha
-        );
+        let descriptor = parts[0]
+            .descriptor(DirectChecksumAlgorithm::Sha256)
+            .unwrap();
+        assert_eq!(descriptor.sha256, sha);
+        assert_eq!(descriptor.checksum.value, sha);
         assert!(SourceAccumulator::new(4).unwrap().finish().is_err());
         assert!(SourceAccumulator::new(2).unwrap().push(b"abc").is_err());
         assert!(SourceAccumulator::new(MAX_DIRECT_OBJECT_BYTES + 1).is_err());
@@ -1271,7 +1251,7 @@ mod tests {
                 binding_write_revision: WireInteger::new(6),
                 profile_fingerprint: "22".repeat(32),
                 private_policy_digest: "33".repeat(32),
-                checksum_algorithm: DirectChecksumAlgorithm::Md5,
+                checksum_algorithm: DirectChecksumAlgorithm::Sha256,
             },
             original: parts[0].clone(),
             attempt: 1,
@@ -1318,7 +1298,7 @@ mod tests {
         let observed = DirectManifestPart {
             part: acknowledged
                 .original
-                .descriptor(DirectChecksumAlgorithm::Md5)
+                .descriptor(DirectChecksumAlgorithm::Sha256)
                 .unwrap(),
             etag: "\"original\"".into(),
         };
@@ -1342,9 +1322,8 @@ mod tests {
         let mut part = checkpoint().original;
         part.sha256 = "ff".repeat(33);
         assert!(part.descriptor(DirectChecksumAlgorithm::Sha256).is_err());
-        let mut part = checkpoint().original;
-        part.md5 = "A".repeat(24);
-        assert!(part.descriptor(DirectChecksumAlgorithm::Md5).is_err());
+        part.sha256 = "FF".repeat(32);
+        assert!(part.descriptor(DirectChecksumAlgorithm::Sha256).is_err());
     }
 
     #[test]
@@ -1413,7 +1392,7 @@ mod tests {
             intent: head().intent,
             part: record
                 .original
-                .descriptor(DirectChecksumAlgorithm::Md5)
+                .descriptor(DirectChecksumAlgorithm::Sha256)
                 .unwrap(),
         };
         let grant = DirectPartGrant {
@@ -1425,7 +1404,7 @@ mod tests {
             part: retained.part.clone(),
             method: "PUT".into(),
             url: format!(
-                "https://provider.test/bucket/private?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=access%2F20260929%2Fauto%2Fs3%2Faws4_request&X-Amz-Date=20260929T120000Z&X-Amz-Expires=120&X-Amz-Signature={}&X-Amz-SignedHeaders=content-length%3Bcontent-md5%3Bhost&partNumber=1&uploadId=retained-provider-session",
+                "https://provider.test/bucket/private?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=access%2F20260929%2Fauto%2Fs3%2Faws4_request&X-Amz-Date=20260929T120000Z&X-Amz-Expires=120&X-Amz-Signature={}&X-Amz-SignedHeaders=content-length%3Bhost%3Bx-amz-content-sha256&partNumber=1&uploadId=retained-provider-session",
                 "99".repeat(32)
             ),
             required_headers: vec![
@@ -1434,7 +1413,7 @@ mod tests {
                     value: "3".into(),
                 },
                 DirectRequiredHeader {
-                    name: "content-md5".into(),
+                    name: "x-amz-content-sha256".into(),
                     value: retained.part.checksum.value.clone(),
                 },
             ],

@@ -16,11 +16,11 @@ fn attempt() -> Attempt {
         "placementId":"1", "placementFingerprint":"33".repeat(32),
         "placementResourceVersion":"1", "writeSpecVersion":"1", "bindingId":"1",
         "bindingResourceVersion":"1", "bindingWriteRevision":"1",
-        "profileFingerprint":"44".repeat(32), "privatePolicyDigest":"55".repeat(32), "checksumAlgorithm":"md5"
+        "profileFingerprint":"44".repeat(32), "privatePolicyDigest":"55".repeat(32), "checksumAlgorithm":"sha256"
     })).unwrap();
     let part: DirectPart = serde_json::from_value(serde_json::json!({
         "partNumber":1,"offset":"0","byteSize":"3","sha256":"22".repeat(32),
-        "checksum":{"algorithm":"md5","value":"kAFQmDzST7DWlj99KOF/cg=="}
+        "checksum":{"algorithm":"sha256","value":"22".repeat(32)}
     }))
     .unwrap();
     Attempt::new(

@@ -167,7 +167,7 @@ async fn external_original(db: &Database) -> DirectUploadSessionRecord {
                 namespace: "bucket".into(),
             },
             protected_profile_digest: "e".repeat(64),
-            checksum_algorithm: DirectChecksumAlgorithm::Md5,
+            checksum_algorithm: DirectChecksumAlgorithm::Sha256,
             physical: DirectPhysicalContext::External {
                 write_cohort: Box::new(cohort(LeasePurpose::Write, "write")),
                 read_cohort: Box::new(cohort(LeasePurpose::Read, "read")),

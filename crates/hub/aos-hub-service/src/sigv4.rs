@@ -787,7 +787,7 @@ mod tests {
 
         let mp = presign_direct_create_multipart_with_attempt(
             &p,
-            aos_hub_db::direct_upload::DirectChecksumAlgorithm::Md5,
+            aos_hub_db::direct_upload::DirectChecksumAlgorithm::Sha256,
             Some(9),
             3600,
         )

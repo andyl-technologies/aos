@@ -165,7 +165,7 @@ fn completion_xml_uses_exact_shared_manifest_and_explicit_empty_put_branch() {
         dependency_phase: DirectDependencyPhase::Content,
         transfer_mode: DirectTransferMode::DirectRequired,
     };
-    let mut placement = DirectPlacementRef {
+    let placement = DirectPlacementRef {
         placement_id: WireInteger::new(1),
         placement_resource_version: WireInteger::new(2),
         write_spec_version: WireInteger::new(3),
@@ -185,31 +185,19 @@ fn completion_xml_uses_exact_shared_manifest_and_explicit_empty_put_branch() {
             sha256: "00".repeat(32),
             checksum: DirectPartChecksum {
                 algorithm: DirectChecksumAlgorithm::Sha256,
-                value: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".into(),
+                value: "00".repeat(32),
             },
         },
         etag: "\"real-etag\"".into(),
     };
     let sha_xml = direct_complete_multipart_xml(&intent, &placement, &[part.clone()]).unwrap();
+    assert!(!sha_xml.contains("Checksum"));
     assert!(
-        sha_xml.contains(
-            "<ChecksumSHA256>AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=</ChecksumSHA256>"
-        )
+        sha_xml
+            .contains("<Part><PartNumber>1</PartNumber><ETag>&quot;real-etag&quot;</ETag></Part>")
     );
-    assert!(sha_xml.contains("<ETag>&quot;real-etag&quot;</ETag>"));
     part.part.byte_size = WireInteger::new(2);
-    assert!(direct_complete_multipart_xml(&intent, &placement, &[part.clone()]).is_err());
-    part.part.byte_size = WireInteger::new(1);
-    placement.checksum_algorithm = DirectChecksumAlgorithm::Md5;
-    part.part.checksum = DirectPartChecksum {
-        algorithm: DirectChecksumAlgorithm::Md5,
-        value: "AAAAAAAAAAAAAAAAAAAAAA==".into(),
-    };
-    assert!(
-        !direct_complete_multipart_xml(&intent, &placement, &[part])
-            .unwrap()
-            .contains("Checksum")
-    );
+    assert!(direct_complete_multipart_xml(&intent, &placement, &[part]).is_err());
     intent.byte_size = WireInteger::new(0);
     intent.expected_sha256 =
         "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855".into();

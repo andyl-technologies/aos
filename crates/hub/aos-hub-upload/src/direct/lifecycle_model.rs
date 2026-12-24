@@ -218,7 +218,7 @@ mod tests {
             binding_write_revision: WireInteger::new(1),
             profile_fingerprint: "bb".repeat(32),
             private_policy_digest: "cc".repeat(32),
-            checksum_algorithm: DirectChecksumAlgorithm::Md5,
+            checksum_algorithm: DirectChecksumAlgorithm::Sha256,
         };
         let status = DirectSessionStatus {
             session: DirectSessionRef {

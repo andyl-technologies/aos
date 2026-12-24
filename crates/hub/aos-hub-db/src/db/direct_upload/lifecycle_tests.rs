@@ -421,7 +421,7 @@ async fn placement_and_binding_deletion_blocked_while_active_then_succeed_after_
                 namespace: "bucket-del".into(),
             },
             protected_profile_digest: "0".repeat(64),
-            checksum_algorithm: DirectChecksumAlgorithm::Md5,
+            checksum_algorithm: DirectChecksumAlgorithm::Sha256,
             physical: DirectPhysicalContext::DeploymentR2 {
                 deployment_id: "deployment".into(),
                 bucket_namespace: "bucket-del".into(),
@@ -683,7 +683,7 @@ async fn registry_and_org_deletion_blocked_while_direct_upload_active_then_succe
                 namespace: "bucket".into(),
             },
             protected_profile_digest: "e".repeat(64),
-            checksum_algorithm: DirectChecksumAlgorithm::Md5,
+            checksum_algorithm: DirectChecksumAlgorithm::Sha256,
             physical: DirectPhysicalContext::DeploymentR2 {
                 deployment_id: "deployment".into(),
                 bucket_namespace: "bucket".into(),

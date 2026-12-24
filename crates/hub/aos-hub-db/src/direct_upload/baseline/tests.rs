@@ -33,7 +33,7 @@ fn fixture() -> (
             namespace: "private".into(),
         },
         protected_profile_digest: "12".repeat(32),
-        checksum_algorithm: DirectChecksumAlgorithm::Md5,
+        checksum_algorithm: DirectChecksumAlgorithm::Sha256,
         physical: DirectPhysicalContext::DeploymentR2 {
             deployment_id: "deployment".into(),
             bucket_namespace: "permanent-bucket".into(),

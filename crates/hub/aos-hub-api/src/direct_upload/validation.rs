@@ -2,7 +2,6 @@
 
 use std::fmt;
 
-use base64::Engine as _;
 use sha2::{Digest as _, Sha256};
 
 use super::*;
@@ -218,30 +217,25 @@ impl DirectPartChecksum {
     #[must_use]
     pub const fn header_name(&self) -> &'static str {
         match self.algorithm {
-            DirectChecksumAlgorithm::Md5 => "content-md5",
-            DirectChecksumAlgorithm::Sha256 => "x-amz-checksum-sha256",
+            DirectChecksumAlgorithm::Sha256 => "x-amz-content-sha256",
         }
     }
 
     /// Validates and decodes a canonical checksum of the declared algorithm.
     ///
     /// # Errors
-    /// Returns an error for invalid padding, bytes, length or alternate spelling.
+    /// Returns an error for invalid encoding, bytes, length or alternate spelling.
     pub fn decoded(&self) -> DirectUploadResult<Vec<u8>> {
-        let length = match self.algorithm {
-            DirectChecksumAlgorithm::Md5 => 16,
-            DirectChecksumAlgorithm::Sha256 => 32,
-        };
-        require(self.value.len() <= 44, "invalid direct-upload checksum")?;
-        let bytes = base64::engine::general_purpose::STANDARD
-            .decode(&self.value)
-            .map_err(|_| DirectUploadError("invalid direct-upload checksum"))?;
-        require(
-            bytes.len() == length
-                && base64::engine::general_purpose::STANDARD.encode(&bytes) == self.value,
-            "invalid direct-upload checksum",
-        )?;
-        Ok(bytes)
+        match self.algorithm {
+            DirectChecksumAlgorithm::Sha256 => {
+                require(
+                    valid_direct_digest(&self.value),
+                    "invalid direct-upload checksum",
+                )?;
+                hex::decode(&self.value)
+                    .map_err(|_| DirectUploadError("invalid direct-upload checksum"))
+            }
+        }
     }
 }
 
@@ -261,12 +255,10 @@ impl DirectPart {
             "invalid direct-upload part digest",
         )?;
         let checksum = self.checksum.decoded()?;
-        if self.checksum.algorithm == DirectChecksumAlgorithm::Sha256 {
-            require(
-                hex::encode(checksum) == self.sha256,
-                "direct-upload part checksum mismatch",
-            )?;
-        }
+        require(
+            hex::encode(checksum) == self.sha256,
+            "direct-upload part checksum mismatch",
+        )?;
         Ok(())
     }
 }
@@ -363,7 +355,6 @@ impl DirectManifestHasher {
         self.hash.update(member.part.byte_size.get().to_be_bytes());
         hash_text(&mut self.hash, &member.part.sha256)?;
         self.hash.update([match member.part.checksum.algorithm {
-            DirectChecksumAlgorithm::Md5 => 1,
             DirectChecksumAlgorithm::Sha256 => 2,
         }]);
         hash_text(&mut self.hash, &member.part.checksum.value)?;
@@ -491,7 +482,6 @@ fn hash_placement(hash: &mut Sha256, placement: &DirectPlacementRef) -> DirectUp
         hash_text(hash, digest)?;
     }
     hash.update([match placement.checksum_algorithm {
-        DirectChecksumAlgorithm::Md5 => 1,
         DirectChecksumAlgorithm::Sha256 => 2,
     }]);
     Ok(())

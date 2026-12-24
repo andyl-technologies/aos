@@ -460,7 +460,7 @@ impl NativeDirectUpload {
             placement_fingerprint: digest(&(pin, path))?,
             profile_fingerprint: profile,
             private_policy_digest: policy,
-            checksum_algorithm: DirectChecksumAlgorithm::Md5,
+            checksum_algorithm: DirectChecksumAlgorithm::Sha256,
         })
     }
 
@@ -967,7 +967,7 @@ impl NativeDirectUpload {
             .position(|destination| destination.placement == item.placement)
             .context("foreign Native destination")?;
         ensure!(
-            item.part.checksum.algorithm == DirectChecksumAlgorithm::Md5,
+            item.part.checksum.algorithm == DirectChecksumAlgorithm::Sha256,
             "Native checksum differs"
         );
         let now = aos_hub_model::clock::now_unix_secs();

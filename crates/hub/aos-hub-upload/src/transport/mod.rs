@@ -657,7 +657,7 @@ impl ApiClient {
         for header in &grant.required_headers {
             match header.name.as_str() {
                 "content-length" if header.value == grant.part.byte_size.get().to_string() => {}
-                "content-md5" | "x-amz-checksum-sha256" => request
+                "x-amz-content-sha256" => request
                     .headers()
                     .set(&header.name, &header.value)
                     .map_err(|_| {

@@ -49,8 +49,8 @@ async fn part_refusals_use_the_part_limit_and_never_replay_unknown_controls() {
                     byte_size: WireInteger::new(8 * 1024 * 1024),
                     sha256: "34".repeat(32),
                     checksum: DirectPartChecksum {
-                        algorithm: DirectChecksumAlgorithm::Md5,
-                        value: "AAAAAAAAAAAAAAAAAAAAAA==".into(),
+                        algorithm: DirectChecksumAlgorithm::Sha256,
+                        value: "34".repeat(32),
                     },
                 },
             })

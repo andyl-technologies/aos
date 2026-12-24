@@ -751,7 +751,7 @@ mod pending_restart_tests {
                 sha256: intent.expected_sha256.clone(),
                 checksum: DirectPartChecksum {
                     algorithm: DirectChecksumAlgorithm::Sha256,
-                    value: "ungWv48Bz+pBQUDeXa4iI7ADYaOWF3qctBD/YfIAFa0=".into(),
+                    value: intent.expected_sha256.clone(),
                 },
             },
             etag: "\"original-etag\"".into(),

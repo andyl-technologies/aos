@@ -82,7 +82,7 @@ fn parts(count: u32) -> Vec<DirectManifestPart> {
                 sha256: "00".repeat(32),
                 checksum: DirectPartChecksum {
                     algorithm: DirectChecksumAlgorithm::Sha256,
-                    value: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".into(),
+                    value: "00".repeat(32),
                 },
             },
             etag: format!("\"source-{number}\""),

@@ -896,7 +896,7 @@ fn declarative_managed_r2_rejects_invalid_configs_and_tampered_worker_capabiliti
     );
 
     // Every individual coordinate, policy, and runtime tamper must fail closed.
-    for mutation in 0..17 {
+    for mutation in 0..16 {
         let mut tampered = baseline.clone();
         let DirectProtectedProfile::Managed {
             ref mut profile,
@@ -914,14 +914,13 @@ fn declarative_managed_r2_rejects_invalid_configs_and_tampered_worker_capabiliti
             4 => profile.credential_id = "other-cred".into(),
             5 => profile.credential_generation = WireInteger::new(2),
             6 => profile.secret_version_ref = "r2-direct-v2".into(),
-            7 => profile.checksum_algorithm = DirectChecksumAlgorithm::Md5,
-            8 => profile.clock_uncertainty_seconds = WireInteger::new(3),
-            9 => profile.clock_qualification = "0".repeat(64),
-            10 => profile.credential_fingerprint = "not-a-digest".into(),
-            11 => private_stage_policy.policy_id = "other-policy".into(),
-            12 => private_stage_policy.policy_digest = "0".repeat(64),
-            13 => runtime_qualification.qualification_digest = "0".repeat(64),
-            14 => {
+            7 => profile.clock_uncertainty_seconds = WireInteger::new(3),
+            8 => profile.clock_qualification = "0".repeat(64),
+            9 => profile.credential_fingerprint = "not-a-digest".into(),
+            10 => private_stage_policy.policy_id = "other-policy".into(),
+            11 => private_stage_policy.policy_digest = "0".repeat(64),
+            12 => runtime_qualification.qualification_digest = "0".repeat(64),
+            13 => {
                 runtime_qualification.maximum_parallel_objects = WireInteger::new(1);
                 runtime_qualification.qualification_digest = direct_runtime_qualification_digest(
                     runtime_qualification.maximum_object_bytes.get(),
@@ -933,7 +932,7 @@ fn declarative_managed_r2_rejects_invalid_configs_and_tampered_worker_capabiliti
                         .get(),
                 );
             }
-            15 => {
+            14 => {
                 runtime_qualification.maximum_parallel_provider_requests = WireInteger::new(1);
                 runtime_qualification.qualification_digest = direct_runtime_qualification_digest(
                     runtime_qualification.maximum_object_bytes.get(),
@@ -943,7 +942,7 @@ fn declarative_managed_r2_rejects_invalid_configs_and_tampered_worker_capabiliti
                     1,
                 );
             }
-            16 => {
+            15 => {
                 // Exceeds declarative profile's configured maximum_object_bytes (1 MiB).
                 let too_large = 2 * 1024 * 1024;
                 runtime_qualification.maximum_object_bytes = WireInteger::new(too_large);

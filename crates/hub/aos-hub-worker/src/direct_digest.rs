@@ -10,10 +10,8 @@
 //! The extension is explicitly feature-checked; absence has no buffered fallback.
 
 use anyhow::{ensure, Context as _, Result};
-use aos_hub_db::direct_upload::DirectChecksumAlgorithm;
 use aos_hub_db::direct_upload::DirectManifestPart;
 use aos_hub_db::direct_upload::DirectUploadIntent;
-use base64::Engine as _;
 use js_sys::{Array, ArrayBuffer, Function, Promise, Reflect, Uint8Array};
 use wasm_bindgen::{JsCast as _, JsValue};
 use wasm_bindgen_futures::JsFuture;
@@ -308,7 +306,6 @@ pub(crate) async fn verify_reader_observed(
 
 struct PartHash {
     sha: Digest,
-    md5: Option<Digest>,
 }
 
 impl PartHash {
@@ -316,22 +313,14 @@ impl PartHash {
         Self::new_part(&part.part)
     }
 
-    fn new_part(part: &aos_hub_db::direct_upload::DirectPart) -> Result<Self> {
+    fn new_part(_part: &aos_hub_db::direct_upload::DirectPart) -> Result<Self> {
         Ok(Self {
             sha: Digest::new("SHA-256")?,
-            md5: if part.checksum.algorithm == DirectChecksumAlgorithm::Md5 {
-                Some(Digest::new("MD5")?)
-            } else {
-                None
-            },
         })
     }
 
     async fn write(&self, bytes: &Uint8Array) -> Result<()> {
         self.sha.write(bytes).await?;
-        if let Some(md5) = &self.md5 {
-            md5.write(bytes).await?;
-        }
         Ok(())
     }
 
@@ -340,14 +329,10 @@ impl PartHash {
     }
 
     async fn finish_part(self, member: &aos_hub_db::direct_upload::DirectPart) -> Result<()> {
-        let sha = self.sha.finish().await?;
-        ensure!(hex::encode(&sha) == member.sha256, "stage part SHA differs");
-        let checksum = match self.md5 {
-            Some(md5) => md5.finish().await?,
-            None => sha,
-        };
+        let sha = hex::encode(self.sha.finish().await?);
+        ensure!(sha == member.sha256, "stage part SHA differs");
         ensure!(
-            base64::engine::general_purpose::STANDARD.encode(checksum) == member.checksum.value,
+            sha == member.checksum.value,
             "stage provider checksum differs"
         );
         Ok(())
@@ -389,7 +374,7 @@ impl Digest {
         Ok(Self {
             writer,
             promise,
-            algorithm_bytes: if algorithm == "MD5" { 16 } else { 32 },
+            algorithm_bytes: 32,
             closed: std::cell::Cell::new(false),
         })
     }

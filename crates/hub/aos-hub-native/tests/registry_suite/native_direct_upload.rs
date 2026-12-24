@@ -39,8 +39,6 @@ use axum::{
     response::{IntoResponse as _, Response},
     routing::any,
 };
-use base64::Engine as _;
-use md5::Digest as _;
 use sha2::{Digest as _, Sha256};
 
 use tokio::sync::Mutex;
@@ -119,10 +117,17 @@ async fn storage(State(store): State<Arc<Store>>, request: Request<Body>) -> Res
         assert!(
             query["X-Amz-SignedHeaders"]
                 .split(';')
-                .any(|name| name == "content-md5")
+                .any(|name| name == "x-amz-content-sha256")
         );
-        let md5 = base64::engine::general_purpose::STANDARD.encode(md5::Md5::digest(&body));
-        assert_eq!(headers.get("content-md5").unwrap().to_str().unwrap(), md5);
+        let sha256 = hex::encode(Sha256::digest(&body));
+        assert_eq!(
+            headers
+                .get("x-amz-content-sha256")
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            sha256
+        );
         store.uploaded_bytes.fetch_add(body.len(), Ordering::SeqCst);
     }
     if method == Method::GET {
@@ -542,15 +547,18 @@ async fn upload(
     let parts: Vec<_> = bytes
         .chunks(MIN_DIRECT_PART_BYTES as usize)
         .enumerate()
-        .map(|(index, data)| DirectPart {
-            part_number: index as u32 + 1,
-            offset: WireInteger::new(index as u64 * MIN_DIRECT_PART_BYTES),
-            byte_size: WireInteger::new(data.len() as u64),
-            sha256: hex::encode(Sha256::digest(data)),
-            checksum: DirectPartChecksum {
-                algorithm: DirectChecksumAlgorithm::Md5,
-                value: base64::engine::general_purpose::STANDARD.encode(md5::Md5::digest(data)),
-            },
+        .map(|(index, data)| {
+            let sha256 = hex::encode(Sha256::digest(data));
+            DirectPart {
+                part_number: index as u32 + 1,
+                offset: WireInteger::new(index as u64 * MIN_DIRECT_PART_BYTES),
+                byte_size: WireInteger::new(data.len() as u64),
+                sha256: sha256.clone(),
+                checksum: DirectPartChecksum {
+                    algorithm: DirectChecksumAlgorithm::Sha256,
+                    value: sha256,
+                },
+            }
         })
         .collect();
     let grants = call(

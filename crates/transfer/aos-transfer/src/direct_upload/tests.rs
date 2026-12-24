@@ -62,7 +62,7 @@ async fn source_stream_uses_bounded_chunks_and_replays_exact_range() {
             3,
             2 * part_size,
             bytes.len() as u64 - 2 * part_size,
-            PartChecksumAlgorithm::Md5,
+            PartChecksumAlgorithm::Sha256,
         )
         .await
         .unwrap();
@@ -93,7 +93,7 @@ async fn source_parallel_parts_and_retries_do_not_share_offsets() {
                     index + 1,
                     u64::from(index) * SOURCE_CHUNK_BYTES as u64,
                     SOURCE_CHUNK_BYTES as u64,
-                    PartChecksumAlgorithm::Md5,
+                    PartChecksumAlgorithm::Sha256,
                 )
                 .await
                 .unwrap(),
@@ -127,21 +127,16 @@ async fn source_provider_checksums_match_independent_known_vectors() {
     let source = AdmittedSource::admit(source_file(b"abc"), 3, &sha256(b"abc"), 8)
         .await
         .unwrap();
-    let md5 = source
-        .prepare_part(1, 0, 3, PartChecksumAlgorithm::Md5)
-        .await
-        .unwrap();
     let sha = source
         .prepare_part(1, 0, 3, PartChecksumAlgorithm::Sha256)
         .await
         .unwrap();
 
-    assert_eq!(md5.identity().checksum.value, "kAFQmDzST7DWlj99KOF/cg==");
     assert_eq!(
         sha.identity().checksum.value,
-        "ungWv48Bz+pBQUDeXa4iI7ADYaOWF3qctBD/YfIAFa0="
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
     );
-    assert_eq!(collect_part(&md5).await, b"abc");
+    assert_eq!(sha.identity().checksum.value, sha.identity().sha256);
     assert_eq!(collect_part(&sha).await, b"abc");
 }
 
@@ -155,14 +150,14 @@ async fn source_change_after_grant_identity_refuses_final_chunk_without_value_le
         .await
         .unwrap();
     let part = source
-        .prepare_part(1, 0, original.len() as u64, PartChecksumAlgorithm::Md5)
+        .prepare_part(1, 0, original.len() as u64, PartChecksumAlgorithm::Sha256)
         .await
         .unwrap();
 
     writer.seek(SeekFrom::Start(0)).unwrap();
     writer.write_all(SECRET).unwrap();
     let error = source
-        .prepare_part(1, 0, original.len() as u64, PartChecksumAlgorithm::Md5)
+        .prepare_part(1, 0, original.len() as u64, PartChecksumAlgorithm::Sha256)
         .await
         .unwrap_err();
     assert!(matches!(
@@ -236,7 +231,7 @@ async fn source_admission_and_geometry_reject_before_transfer() {
     ] {
         assert_eq!(
             source
-                .prepare_part(number, offset, length, PartChecksumAlgorithm::Md5)
+                .prepare_part(number, offset, length, PartChecksumAlgorithm::Sha256)
                 .await
                 .unwrap_err(),
             SourceError::InvalidRange
@@ -251,7 +246,7 @@ fn source_wave_counts_catalogues_and_descriptors_without_serializing_large_files
     for _ in 0..64 {
         assert!(wave.reserve(maximum_size, 8 * 1024 * 1024).unwrap());
     }
-    assert_eq!(wave.catalogue_bytes(), 64 * 2048 * 48);
+    assert_eq!(wave.catalogue_bytes(), 64 * 2048 * 32);
     assert!(wave.catalogue_bytes() < 32 * 1024 * 1024);
     assert!(!wave.reserve(1, 8 * 1024 * 1024).unwrap());
     let unchanged = wave.catalogue_bytes();
@@ -262,7 +257,7 @@ fn source_wave_counts_catalogues_and_descriptors_without_serializing_large_files
     for _ in 0..64 {
         assert!(maximum_parts.reserve(10_000 * 1024, 1024).unwrap());
     }
-    assert_eq!(maximum_parts.catalogue_bytes(), 64 * 10_000 * 48);
+    assert_eq!(maximum_parts.catalogue_bytes(), 64 * 10_000 * 32);
     assert!(maximum_parts.catalogue_bytes() < 32 * 1024 * 1024);
 }
 
@@ -293,7 +288,7 @@ async fn eight_large_descriptor_sources_stream_concurrently_with_bounded_chunks(
             sha,
         ));
     }
-    assert_eq!(wave.catalogue_bytes(), 8 * 48);
+    assert_eq!(wave.catalogue_bytes(), 8 * 32);
     // All eight descriptors exceed the old128 MiB total-source wave limit.
     assert!(8 * BYTES > 128 * 1024 * 1024);
     let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(8));
@@ -343,7 +338,7 @@ async fn descriptor_inode_replacement_and_midstream_mutation_never_adopt_new_byt
     .await
     .unwrap();
     let part = source
-        .prepare_part(1, 0, buffer.len() as u64, PartChecksumAlgorithm::Md5)
+        .prepare_part(1, 0, buffer.len() as u64, PartChecksumAlgorithm::Sha256)
         .await
         .unwrap();
     let mut stream = part.stream();
@@ -359,7 +354,7 @@ async fn descriptor_inode_replacement_and_midstream_mutation_never_adopt_new_byt
     assert!(stream.next().await.unwrap().is_err());
     assert_eq!(
         source
-            .prepare_part(1, 0, buffer.len() as u64, PartChecksumAlgorithm::Md5)
+            .prepare_part(1, 0, buffer.len() as u64, PartChecksumAlgorithm::Sha256)
             .await
             .unwrap_err(),
         SourceError::IdentityConflict
@@ -369,7 +364,7 @@ async fn descriptor_inode_replacement_and_midstream_mutation_never_adopt_new_byt
     std::fs::write(&path, vec![b'c'; buffer.len()]).unwrap();
     assert_eq!(
         source
-            .prepare_part(1, 0, buffer.len() as u64, PartChecksumAlgorithm::Md5)
+            .prepare_part(1, 0, buffer.len() as u64, PartChecksumAlgorithm::Sha256)
             .await
             .unwrap_err(),
         SourceError::IdentityConflict

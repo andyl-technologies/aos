@@ -11,7 +11,7 @@ fn profile(id: u64, origin: &str) -> DirectProviderProfile {
         binding_id: WireInteger::new(id),
         binding_resource_version: WireInteger::new(1),
         binding_write_revision: WireInteger::new(1),
-        checksum_algorithm: DirectChecksumAlgorithm::Md5,
+        checksum_algorithm: DirectChecksumAlgorithm::Sha256,
         provider_origin: origin.into(),
         profile_fingerprint: "a2".repeat(32),
         private_policy_digest: "a3".repeat(32),
@@ -242,7 +242,6 @@ fn private_cidrs_are_canonical_wholly_private_and_cannot_authorize_metadata() {
 
 #[test]
 fn real_current_date_grant_checks_use_current_clock_and_refuse_expired_retained_capability() {
-    use base64::Engine as _;
     use sha2::{Digest as _, Sha256};
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -274,9 +273,8 @@ fn real_current_date_grant_checks_use_current_clock_and_refuse_expired_retained_
         byte_size: WireInteger::new(3),
         sha256: hex::encode(digest),
         checksum: DirectPartChecksum {
-            algorithm: DirectChecksumAlgorithm::Md5,
-            value: base64::engine::general_purpose::STANDARD
-                .encode(<md5::Md5 as md5::Digest>::digest(b"abc")),
+            algorithm: DirectChecksumAlgorithm::Sha256,
+            value: hex::encode(digest),
         },
     };
     let placement = DirectPlacementRef {
@@ -289,7 +287,7 @@ fn real_current_date_grant_checks_use_current_clock_and_refuse_expired_retained_
         binding_write_revision: WireInteger::new(1),
         profile_fingerprint: "a2".repeat(32),
         private_policy_digest: "a3".repeat(32),
-        checksum_algorithm: DirectChecksumAlgorithm::Md5,
+        checksum_algorithm: DirectChecksumAlgorithm::Sha256,
     };
     let context = ProviderContext {
         session: DirectSessionRef {
@@ -308,7 +306,7 @@ fn real_current_date_grant_checks_use_current_clock_and_refuse_expired_retained_
         part: part.clone(),
         method: "PUT".into(),
         url: format!(
-            "https://provider.test/bucket/stage?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=access%2F{}%2Fauto%2Fs3%2Faws4_request&X-Amz-Date={date}&X-Amz-Expires=300&X-Amz-Signature={}&X-Amz-SignedHeaders=content-length%3Bcontent-md5%3Bhost&partNumber=1&uploadId=private-upload-canary",
+            "https://provider.test/bucket/stage?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=access%2F{}%2Fauto%2Fs3%2Faws4_request&X-Amz-Date={date}&X-Amz-Expires=300&X-Amz-Signature={}&X-Amz-SignedHeaders=content-length%3Bhost%3Bx-amz-content-sha256&partNumber=1&uploadId=private-upload-canary",
             &date[..8],
             "00".repeat(32)
         ),
@@ -318,7 +316,7 @@ fn real_current_date_grant_checks_use_current_clock_and_refuse_expired_retained_
                 value: "3".into(),
             },
             DirectRequiredHeader {
-                name: "content-md5".into(),
+                name: "x-amz-content-sha256".into(),
                 value: part.checksum.value.clone(),
             },
         ],

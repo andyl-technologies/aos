@@ -70,7 +70,7 @@ pub fn direct_worker_qualification_fixture() -> (DirectWorkerQualificationArtifa
         credential_generation: WireInteger::new(1),
         secret_version_ref: "persistent-direct/v1".into(),
         credential_fingerprint: String::new(),
-        checksum_algorithm: DirectChecksumAlgorithm::Md5,
+        checksum_algorithm: DirectChecksumAlgorithm::Sha256,
         clock_qualification: clock_policy.commitment().unwrap(),
         clock_uncertainty_seconds: clock.uncertainty_seconds,
     };
@@ -110,7 +110,7 @@ pub fn direct_worker_qualification_fixture() -> (DirectWorkerQualificationArtifa
         },
         expected_sha256: "77".repeat(32),
         expected_byte_size: WireInteger::new(32768),
-        upload_part_checksum_algorithm: DirectChecksumAlgorithm::Md5,
+        upload_part_checksum_algorithm: DirectChecksumAlgorithm::Sha256,
         source: DirectHostedSdkObjectReceipt {
             version: "object-1".into(),
             etag: "opaque-etag-1".into(),

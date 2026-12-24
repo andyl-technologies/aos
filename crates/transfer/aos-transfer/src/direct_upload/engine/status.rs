@@ -18,7 +18,6 @@ pub(super) async fn source_part(
         .part_range(number)
         .map_err(|_| DirectClientError::Invalid)?;
     let algorithm = match placement.checksum_algorithm {
-        DirectChecksumAlgorithm::Md5 => PartChecksumAlgorithm::Md5,
         DirectChecksumAlgorithm::Sha256 => PartChecksumAlgorithm::Sha256,
     };
     object
@@ -37,7 +36,6 @@ pub(super) async fn check_observed(
         .part_range(observed.part.part_number)
         .map_err(|_| DirectClientError::Invalid)?;
     let algorithm = match placement.checksum_algorithm {
-        DirectChecksumAlgorithm::Md5 => PartChecksumAlgorithm::Md5,
         DirectChecksumAlgorithm::Sha256 => PartChecksumAlgorithm::Sha256,
     };
     let identity = object
@@ -51,7 +49,6 @@ pub(super) async fn check_observed(
         sha256: identity.sha256,
         checksum: DirectPartChecksum {
             algorithm: match identity.checksum.algorithm {
-                PartChecksumAlgorithm::Md5 => DirectChecksumAlgorithm::Md5,
                 PartChecksumAlgorithm::Sha256 => DirectChecksumAlgorithm::Sha256,
             },
             value: identity.checksum.value,
@@ -372,7 +369,7 @@ fn maximum_page_bytes(status: &DirectSessionStatus) -> Result<(usize, usize), Di
                 sha256: "00".repeat(32),
                 checksum: DirectPartChecksum {
                     algorithm: DirectChecksumAlgorithm::Sha256,
-                    value: "A".repeat(44),
+                    value: "00".repeat(32),
                 },
             },
         }),

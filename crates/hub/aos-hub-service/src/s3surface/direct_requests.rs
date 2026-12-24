@@ -231,10 +231,13 @@ impl S3Surface {
         })
     }
 
-    /// Signs private-stage creation with exact multipart checksum negotiation.
+    /// Signs private-stage multipart upload creation (`POST ?uploads`).
+    ///
+    /// Per-part SHA-256 verification uses SigV4 `x-amz-content-sha256` on each
+    /// `UploadPart` rather than S3 composite checksum negotiation headers.
     ///
     /// # Errors
-    /// Returns an error for invalid surface, checksum negotiation, clock/TTL or signing.
+    /// Returns an error for invalid surface, clock/TTL, or signing failure.
     pub fn direct_create_multipart_request(
         &self,
         path: &str,
@@ -245,12 +248,12 @@ impl S3Surface {
         self.direct_create_multipart_request_with_attempt(path, checksum, None, now, maximum_ttl)
     }
 
-    /// Signs multipart creation with exact checksum negotiation and an optional
+    /// Signs multipart upload creation (`POST ?uploads`) with an optional
     /// monotonic guard attempt stamp (`EFF-3`).
     ///
     /// # Errors
-    /// Returns an error for zero attempt, invalid surface, checksum
-    /// negotiation, clock/TTL, or signing failure.
+    /// Returns an error for zero attempt, invalid surface, clock/TTL, or
+    /// signing failure.
     pub fn direct_create_multipart_request_with_attempt(
         &self,
         path: &str,

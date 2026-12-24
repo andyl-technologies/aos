@@ -12,10 +12,8 @@ use std::io;
 use std::pin::Pin;
 use std::sync::Arc;
 
-use base64::Engine as _;
 use bytes::Bytes;
 use futures_util::{Stream, stream};
-use md5::Digest as _;
 use sha2::Digest as _;
 
 /// Maximum application-owned payload buffer for one source stream (256 KiB).
@@ -293,15 +291,11 @@ impl AdmittedSource {
             .get((part_number - 1) as usize)
             .ok_or(SourceError::InvalidRange)?;
 
+        let sha256 = hex::encode(part.sha256);
         let checksum = PartChecksum {
             algorithm,
             value: match algorithm {
-                PartChecksumAlgorithm::Md5 => {
-                    base64::engine::general_purpose::STANDARD.encode(part.md5)
-                }
-                PartChecksumAlgorithm::Sha256 => {
-                    base64::engine::general_purpose::STANDARD.encode(part.sha256)
-                }
+                PartChecksumAlgorithm::Sha256 => sha256.clone(),
             },
         };
 
@@ -311,7 +305,7 @@ impl AdmittedSource {
                 part_number,
                 offset,
                 byte_size,
-                sha256: hex::encode(part.sha256),
+                sha256,
                 checksum,
             },
         ))
@@ -321,9 +315,7 @@ impl AdmittedSource {
 /// Provider checksum algorithm selected by the admitted broker capability.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PartChecksumAlgorithm {
-    /// Padded base64 MD5 for the exact Content-MD5 header.
-    Md5,
-    /// Padded base64 SHA-256 for the exact x-amz-checksum-sha256 header.
+    /// Canonical lowercase hexadecimal SHA-256 for the exact `x-amz-content-sha256` header.
     Sha256,
 }
 
@@ -332,7 +324,7 @@ pub enum PartChecksumAlgorithm {
 pub struct PartChecksum {
     /// Provider checksum algorithm.
     pub algorithm: PartChecksumAlgorithm,
-    /// Canonical padded standard base64 digest.
+    /// Canonical 64-character lowercase hexadecimal SHA-256 digest.
     pub value: String,
 }
 
@@ -389,7 +381,7 @@ impl PartSource {
         let state = StreamState {
             source: self.clone(),
             consumed: 0,
-            digests: StreamDigests::new(algorithm),
+            digests: Digests::new(),
         };
         Box::pin(stream::try_unfold(state, move |mut state| async move {
             let remaining = state.source.identity.byte_size - state.consumed;
@@ -421,7 +413,7 @@ impl PartSource {
                     .stamp
                     .check(&state.source.source.file, state.source.source.byte_size)
                     .map_err(io::Error::other)?;
-                let actual = state.digests.finish();
+                let actual = state.digests.finish(algorithm);
                 if actual.sha256 != state.source.identity.sha256
                     || actual.checksum != state.source.identity.checksum
                 {
@@ -429,7 +421,7 @@ impl PartSource {
                 }
                 // The completed state is never read again, but keeps a valid
                 // accumulator so the stream remains a regular state machine.
-                state.digests = StreamDigests::new(algorithm);
+                state.digests = Digests::new();
             }
             Ok(Some((Bytes::from(bytes), state)))
         }))
@@ -439,60 +431,7 @@ impl PartSource {
 struct StreamState {
     source: PartSource,
     consumed: u64,
-    digests: StreamDigests,
-}
-
-enum StreamDigests {
-    Sha256Only(sha2::Sha256),
-    Sha256AndMd5 { sha256: sha2::Sha256, md5: md5::Md5 },
-}
-
-impl StreamDigests {
-    fn new(algorithm: PartChecksumAlgorithm) -> Self {
-        match algorithm {
-            PartChecksumAlgorithm::Sha256 => Self::Sha256Only(sha2::Sha256::new()),
-            PartChecksumAlgorithm::Md5 => Self::Sha256AndMd5 {
-                sha256: sha2::Sha256::new(),
-                md5: md5::Md5::new(),
-            },
-        }
-    }
-
-    fn update(&mut self, bytes: &[u8]) {
-        match self {
-            Self::Sha256Only(sha256) => sha256.update(bytes),
-            Self::Sha256AndMd5 { sha256, md5 } => {
-                sha256.update(bytes);
-                md5.update(bytes);
-            }
-        }
-    }
-
-    fn finish(self) -> RangeDigest {
-        match self {
-            Self::Sha256Only(sha256) => {
-                let sha_bytes: [u8; 32] = sha256.finalize().into();
-                RangeDigest {
-                    sha256: hex::encode(sha_bytes),
-                    checksum: PartChecksum {
-                        algorithm: PartChecksumAlgorithm::Sha256,
-                        value: base64::engine::general_purpose::STANDARD.encode(sha_bytes),
-                    },
-                }
-            }
-            Self::Sha256AndMd5 { sha256, md5 } => {
-                let sha_bytes: [u8; 32] = sha256.finalize().into();
-                let md5_bytes: [u8; 16] = md5.finalize().into();
-                RangeDigest {
-                    sha256: hex::encode(sha_bytes),
-                    checksum: PartChecksum {
-                        algorithm: PartChecksumAlgorithm::Md5,
-                        value: base64::engine::general_purpose::STANDARD.encode(md5_bytes),
-                    },
-                }
-            }
-        }
-    }
+    digests: Digests,
 }
 
 struct RangeDigest {
@@ -507,31 +446,38 @@ struct HashCatalog {
 
 struct HashedPart {
     sha256: [u8; 32],
-    md5: [u8; 16],
 }
 
 struct Digests {
     sha256: sha2::Sha256,
-    md5: md5::Md5,
 }
 
 impl Digests {
     fn new() -> Self {
         Self {
             sha256: sha2::Sha256::new(),
-            md5: md5::Md5::new(),
         }
     }
 
     fn update(&mut self, bytes: &[u8]) {
         self.sha256.update(bytes);
-        self.md5.update(bytes);
+    }
+
+    fn finish(self, algorithm: PartChecksumAlgorithm) -> RangeDigest {
+        let part = self.finish_all();
+        let sha256 = hex::encode(part.sha256);
+        let value = match algorithm {
+            PartChecksumAlgorithm::Sha256 => sha256.clone(),
+        };
+        RangeDigest {
+            sha256,
+            checksum: PartChecksum { algorithm, value },
+        }
     }
 
     fn finish_all(self) -> HashedPart {
         HashedPart {
             sha256: self.sha256.finalize().into(),
-            md5: self.md5.finalize().into(),
         }
     }
 }
@@ -650,10 +596,9 @@ impl SourceStamp {
 
 /// A descriptor wave bounded by checksum catalogue allocations, not file size.
 ///
-/// This budget admits at most64 files and32 MiB of fixed-width part catalogues.
-/// Each part stores exactly32 SHA bytes and16 MD5 bytes, with an exactly-sized
-/// vector. Descriptors and SHA strings add a small bounded allocation per file.
-/// Whole file bodies stay on disk;32 provider streams each hold at most64 KiB
+/// This budget admits at most 64 files and 32 MiB of fixed-width part catalogues.
+/// Each part stores exactly 32 SHA-256 bytes, with an exactly-sized vector. Descriptors and SHA strings add a small bounded allocation per file.
+/// Whole file bodies stay on disk; 32 provider streams each hold at most 256 KiB
 /// of application payload. TLS, HTTP and allocator overhead remain separate.
 #[derive(Debug, Default)]
 pub struct SourceWaveBudget {
