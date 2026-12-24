@@ -68,6 +68,14 @@ pub(super) async fn upload_registry_part(mut request: Request, env: &Env) -> Res
     {
         return Response::error("publication multipart part shape is invalid", 502);
     }
+    let cumulative_bytes = preflight
+        .prior_hashed_size
+        .saturating_add(preflight.expected_part_size);
+    if let Err(message) =
+        crate::hybrid_control_stream::validate_worker_proxy_upload_size(upload_id, cumulative_bytes)
+    {
+        return Response::error(message, 413);
+    }
     let Some(permit) = acquire_upload_permit(preflight.expected_part_size as usize).await else {
         return upload_capacity_exhausted_response();
     };

@@ -135,6 +135,10 @@ pub(super) async fn upload_registry_publication_with_commit(
             None => false,
         };
         if !staged_direct {
+            objects::validate_worker_proxy_unverified_objects(immutable_objects)?;
+            if !immutable_only {
+                objects::validate_worker_proxy_unverified_objects(pointer_objects)?;
+            }
             upload_publication_object_class(
                 access,
                 &publication_id,

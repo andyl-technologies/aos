@@ -246,7 +246,7 @@ impl ApiClient {
             return Err(TransportError::InvalidPath);
         }
         let limit = if large_reply {
-            64 * 1024 * 1024
+            aos_hub_api::limits::MAX_CONNECT_RPC_FRAME_BYTES
         } else {
             aos_hub_api::direct_upload::MAX_DIRECT_CONTROL_BYTES
         };

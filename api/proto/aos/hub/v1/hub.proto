@@ -13,6 +13,7 @@ package aos.hub.v1;
 service RegistryService {
   rpc ListRegistries(ListRegistriesRequest) returns (ListRegistriesResponse);
   rpc GetRegistry(GetRegistryRequest) returns (GetRegistryResponse);
+  rpc GetRegistryIndexStatus(GetRegistryIndexStatusRequest) returns (GetRegistryIndexStatusResponse);
   rpc ListReleases(ListReleasesRequest) returns (ListReleasesResponse);
   rpc PlanCreateRegistry(PlanCreateRegistryRequest) returns (TopologyPlanResponse);
   rpc CreateRegistry(ApplyRegistryMutationRequest) returns (RegistryResponse);
@@ -655,6 +656,36 @@ message GetRegistryRequest {
 
 message GetRegistryResponse {
   Registry registry = 1;
+}
+
+message GetRegistryIndexStatusRequest {
+  string registry = 1;
+  // Optional publication identifier to query the latest index job for that publication.
+  string publication_id = 2;
+}
+
+message RegistryIndexJob {
+  string id = 1;
+  string target_publication_id = 2;
+  string target_commit_oid = 3;
+  // Lifecycle state: pending | running | succeeded | failed.
+  string state = 4;
+  string error_message = 5;
+  int64 created_at = 6;
+  int64 updated_at = 7;
+  int64 completed_at = 8;
+}
+
+message GetRegistryIndexStatusResponse {
+  string registry = 1;
+  // Current registry_index state: empty | pending | fresh | stale | failed.
+  string index_state = 2;
+  string last_indexed_commit = 3;
+  string index_error = 4;
+  int64 indexed_at = 5;
+  int64 generation = 6;
+  // Latest durable index job for the registry (filtered by publication_id when provided).
+  RegistryIndexJob latest_job = 7;
 }
 
 message ListReleasesRequest {

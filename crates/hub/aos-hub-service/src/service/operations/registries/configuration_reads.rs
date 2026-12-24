@@ -28,6 +28,71 @@ impl RpcService {
         })
     }
 
+    /// `RegistryService.GetRegistryIndexStatus` — read-only index convergence
+    /// and durable index-job status for one registry.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RpcError::InvalidArgument`] when `registry` is empty,
+    /// [`RpcError::NotFound`] for an unknown registry slug,
+    /// [`RpcError::Unauthenticated`]/[`RpcError::PermissionDenied`] when a
+    /// non-public registry is read without authority, and
+    /// [`RpcError::Internal`] on database failure.
+    pub async fn get_registry_index_status(
+        &self,
+        auth: Option<&str>,
+        req: pb::GetRegistryIndexStatusRequest,
+    ) -> Result<pb::GetRegistryIndexStatusResponse, RpcError> {
+        if req.registry.is_empty() {
+            return Err(RpcError::invalid("registry is required"));
+        }
+        let record = self.registry_or_not_found(&req.registry).await?;
+        self.require_read(auth, &record).await?;
+        let status = self
+            .db
+            .index_status(record.id)
+            .await
+            .map_err(RpcError::internal)?;
+        let publication_filter =
+            (!req.publication_id.is_empty()).then_some(req.publication_id.as_str());
+        let latest_job = self
+            .db
+            .latest_registry_index_job(record.id, publication_filter)
+            .await
+            .map_err(RpcError::internal)?
+            .map(|job| pb::RegistryIndexJob {
+                id: job.id,
+                target_publication_id: job.target_publication_id.unwrap_or_default(),
+                target_commit_oid: job.target_commit_oid.unwrap_or_default(),
+                state: job.state,
+                error_message: job.error_message.unwrap_or_default(),
+                created_at: job.created_at,
+                updated_at: job.updated_at,
+                completed_at: job.completed_at.unwrap_or_default(),
+            });
+        Ok(pb::GetRegistryIndexStatusResponse {
+            registry: record.slug,
+            index_state: status
+                .as_ref()
+                .map(|s| s.state.clone())
+                .unwrap_or_else(|| "empty".to_owned()),
+            last_indexed_commit: status
+                .as_ref()
+                .and_then(|s| s.last_indexed_commit.clone())
+                .unwrap_or_default(),
+            index_error: status
+                .as_ref()
+                .and_then(|s| s.error.clone())
+                .unwrap_or_default(),
+            indexed_at: status
+                .as_ref()
+                .and_then(|s| s.indexed_at)
+                .unwrap_or_default(),
+            generation: status.as_ref().map(|s| s.generation).unwrap_or_default(),
+            latest_job,
+        })
+    }
+
     /// Returns registry-owned upstream synchronization configuration and status.
     ///
     /// # Errors

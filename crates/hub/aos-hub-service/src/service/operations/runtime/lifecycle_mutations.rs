@@ -83,6 +83,9 @@ impl RpcService {
             surface_write,
             lease,
             reindexer,
+            inline_index_budget: std::time::Duration::from_secs(
+                aos_hub_api::limits::INLINE_INDEX_BUDGET_SECS,
+            ),
             topology_probes,
             sealer,
             secret_versions: None,
@@ -106,6 +109,14 @@ impl RpcService {
     #[must_use]
     pub fn with_default_public_delivery_url(mut self, url: String) -> Self {
         self.default_public_delivery_url = Some(url);
+        self
+    }
+
+    /// Overrides the inline post-publish indexing wait budget used by
+    /// `CommitRegistryPublication` for small/delta publications.
+    #[must_use]
+    pub fn with_inline_index_budget(mut self, budget: std::time::Duration) -> Self {
+        self.inline_index_budget = budget;
         self
     }
 

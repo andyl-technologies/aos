@@ -23,7 +23,7 @@ pub struct PinnedPublication {
 // bounded at a capacity that leaves useful headroom for catalog and history
 // growth between releases.
 /// Bounds the number of objects admitted into one publication.
-pub const MAX_PUBLICATION_OBJECTS: usize = 250_000;
+pub const MAX_PUBLICATION_OBJECTS: usize = aos_hub_api::limits::MAX_PUBLICATION_OBJECTS;
 
 // Entries include directories. A valid 250,000-object surface needs additional
 // room for its directory structure without relaxing the object limit.
@@ -1145,7 +1145,7 @@ mod tests {
 
     #[test]
     fn publication_scale_bounds_accommodate_multi_platform_releases() {
-        assert_eq!(MAX_PUBLICATION_OBJECTS, 250_000);
+        assert_eq!(MAX_PUBLICATION_OBJECTS, 300_000);
         assert_eq!(MAX_PUBLICATION_ENTRIES, 300_000);
         assert_eq!(MAX_PUBLICATION_MANIFEST_BYTES, 128 * 1024 * 1024);
     }

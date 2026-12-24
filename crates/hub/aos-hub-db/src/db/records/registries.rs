@@ -424,3 +424,26 @@ pub struct IndexSnapshot {
     /// built from; powers the incremental channel-refresh fast path.
     pub refs_digest: Option<String>,
 }
+
+/// Durable post-publish registry index job tracking record.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RegistryIndexJobRecord {
+    /// Unique job identifier (UUID hex).
+    pub id: String,
+    /// Registry whose derived index this job reconciles.
+    pub registry_id: i64,
+    /// Publication that triggered this job, when triggered by a publication commit.
+    pub target_publication_id: Option<String>,
+    /// Target commit OID advertised by the publication or indexed on completion.
+    pub target_commit_oid: Option<String>,
+    /// Lifecycle state: `pending`, `running`, `succeeded`, or `failed`.
+    pub state: String,
+    /// Exact error detail recorded when `state == "failed"`.
+    pub error_message: Option<String>,
+    /// Unix timestamp when the job was enqueued.
+    pub created_at: i64,
+    /// Unix timestamp of the most recent state transition.
+    pub updated_at: i64,
+    /// Unix timestamp when the job reached a terminal state (`succeeded` or `failed`).
+    pub completed_at: Option<i64>,
+}

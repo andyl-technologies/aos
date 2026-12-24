@@ -794,6 +794,16 @@ impl RpcService {
                     "publication objects require a lowercase SHA-256 and non-negative size",
                 ));
             }
+            if self.hybrid_delivery
+                && self.hybrid_upload_mode
+                    == aos_hub_db::hybrid_upload::HybridUploadMode::WorkerProxy
+            {
+                aos_hub_api::limits::validate_worker_proxy_object_bytes(
+                    &object.path,
+                    object.byte_size as u64,
+                )
+                .map_err(RpcError::FailedPrecondition)?;
+            }
             if keymap::is_loose_git_object_path(&object.path)
                 && object.byte_size as u64
                     > complete_upload_limit

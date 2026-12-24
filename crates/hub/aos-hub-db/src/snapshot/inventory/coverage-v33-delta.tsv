@@ -1,0 +1,10 @@
+# Generation-thirty-three durable post-publish registry index job tracking.
+registry_index_jobs	id	application_dependency	value
+registry_index_jobs	registry_id	application_dependency	value
+registry_index_jobs	target_publication_id	application_dependency	value
+registry_index_jobs	target_commit_oid	application_dependency	value
+registry_index_jobs	state	application_dependency	value
+registry_index_jobs	error_message	application_dependency	dependency_digest
+registry_index_jobs	created_at	application_dependency	value
+registry_index_jobs	updated_at	application_dependency	value
+registry_index_jobs	completed_at	application_dependency	value

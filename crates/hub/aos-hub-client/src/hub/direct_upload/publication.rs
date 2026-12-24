@@ -14,8 +14,8 @@ use super::{
     DirectHubControl, DirectUploadCoordinator, DirectUploadOptions,
 };
 
-const MAX_OBJECTS: usize = 250_000;
-const MAX_INVENTORY_REPLY: usize = 64 * 1024 * 1024;
+const MAX_OBJECTS: usize = aos_hub_api::limits::MAX_PUBLICATION_OBJECTS;
+const MAX_INVENTORY_REPLY: usize = aos_hub_api::limits::MAX_CONNECT_RPC_FRAME_BYTES;
 
 /// Hashes the existing canonical sorted publication tuple manifest.
 ///

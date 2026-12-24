@@ -7,7 +7,9 @@ use std::collections::BTreeMap;
 
 use anyhow::{Context, Result, ensure};
 use aos_module_docs::runtime::RuntimeDocument;
-use aos_registry_format::manifest::{NativeArtifactMeta, PackageToml};
+use aos_registry_format::manifest::NativeArtifactMeta;
+#[cfg(feature = "full-service")]
+use aos_registry_format::manifest::PackageToml;
 use sha2::{Digest, Sha256};
 
 /// Maximum size accepted for a documentation or image narinfo file.
@@ -223,15 +225,28 @@ pub async fn fetch_native_documentation(
 }
 
 #[cfg(feature = "full-service")]
-pub(super) async fn verify_native_documentation(
+pub(super) async fn verify_native_documentation_incremental(
     fetch: &dyn SurfaceFetch,
     packages: &[PackageToml],
+    reusable: &BTreeMap<(String, String, String), aos_hub_db::db::NativeDocumentationIndex>,
 ) -> Result<Vec<aos_hub_db::db::NativeDocumentationIndex>> {
     let mut documents = Vec::new();
     for package in packages {
         for version in &package.versions {
             for (platform, entry) in &version.platforms {
                 if let Some(artifact) = &entry.module_documentation {
+                    let key = (
+                        package.package.name.clone(),
+                        version.version.clone(),
+                        platform.clone(),
+                    );
+                    if let Some(prior) = reusable.get(&key)
+                        && prior.document_sha256 == artifact.document_sha256
+                        && prior.store_path == artifact.store_path
+                    {
+                        documents.push(prior.clone());
+                        continue;
+                    }
                     let search = if fetch.storage_local_documentation_inspection() {
                         artifact.validate()?;
                         let projection = fetch

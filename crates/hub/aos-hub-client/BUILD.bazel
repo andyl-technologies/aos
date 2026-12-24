@@ -44,4 +44,7 @@ rust_library(
 rust_test(
     name = "aos_hub_client_test",
     crate = ":aos_hub_client",
+    deps = [
+        "@aos_crates//:tempfile",
+    ],
 )

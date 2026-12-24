@@ -61,7 +61,7 @@ pub const MAX_STORE_ENTRIES: usize = 1_000_000;
 /// most of their shard trees. Reading every tree and blob serially exceeds the
 /// Worker execution window even for a few hundred packages, while this bounded
 /// fanout keeps both native and Worker transports below their request limits.
-const OBJECT_FETCH_CONCURRENCY: usize = 32;
+pub(super) const OBJECT_FETCH_CONCURRENCY: usize = 32;
 
 /// Maximum bundle shards hydrated concurrently before an index walk.
 const BUNDLE_FETCH_CONCURRENCY: usize = 32;
@@ -82,6 +82,7 @@ pub struct ObjectReader<'a> {
     // verified head parse can safely serve historical walks in this index pass.
     package_cache: Mutex<BTreeMap<Oid, PackageToml>>,
     store_entry_cache: Mutex<BTreeMap<Oid, StoreEntry>>,
+    container_release_cache: Mutex<BTreeMap<Oid, LoadedContainerRelease>>,
     // A verified immutable tree and exact predicate can be reused within this
     // index pass without retaining the source tree or widening the selection.
     tree_projection_cache: Mutex<BTreeMap<(Oid, Vec<String>), SelectedTreeEntries>>,
@@ -105,6 +106,7 @@ impl<'a> ObjectReader<'a> {
             cache: Mutex::new(BTreeMap::new()),
             package_cache: Mutex::new(BTreeMap::new()),
             store_entry_cache: Mutex::new(BTreeMap::new()),
+            container_release_cache: Mutex::new(BTreeMap::new()),
             tree_projection_cache: Mutex::new(BTreeMap::new()),
             bundled_loose: Mutex::new(BTreeMap::new()),
             attempted_bundles: Mutex::new(BTreeSet::new()),
@@ -246,7 +248,7 @@ impl<'a> ObjectReader<'a> {
             .cloned())
     }
 
-    async fn read_package(&self, oid: Oid, name: &str) -> Result<PackageToml> {
+    pub(super) async fn read_package(&self, oid: Oid, name: &str) -> Result<PackageToml> {
         if let Some(package) = self
             .package_cache
             .lock()
@@ -474,7 +476,11 @@ impl<'a> ObjectReader<'a> {
     ///
     /// Hybrid never transfers the source tree through this path. Local modes
     /// retain bundle/object memoization and apply the same bounded projector.
-    async fn read_selected_tree(&self, oid: Oid, names: &[String]) -> Result<SelectedTreeEntries> {
+    pub(super) async fn read_selected_tree(
+        &self,
+        oid: Oid,
+        names: &[String],
+    ) -> Result<SelectedTreeEntries> {
         use aos_hub_db::tree_projection;
         use aos_hub_db::tree_projection::MAX_TREE_SELECTION_NAMES;
 
@@ -543,7 +549,7 @@ impl<'a> ObjectReader<'a> {
 }
 
 /// The committed registry files loaded from one verified commit.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct LoadedTree {
     /// Parsed `registry.toml`.
     pub root: RegistryRootConfig,
@@ -558,7 +564,7 @@ pub struct LoadedTree {
 }
 
 /// One exact `containers/v1/index.json` document loaded from a release tree.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct LoadedContainerRelease {
     /// Strict bounded projection used for release admission.
     pub document: ContainerRelease,
@@ -736,7 +742,7 @@ async fn load_registry_tree_inner(
     })
 }
 
-async fn load_container_release(
+pub(super) async fn load_container_release(
     reader: &ObjectReader<'_>,
     root_tree: &BTreeMap<String, object::TreeEntry>,
 ) -> Result<Option<LoadedContainerRelease>> {
@@ -768,11 +774,29 @@ async fn load_container_release(
         "committed {CONTAINER_RELEASE_SIDECAR_PATH} entry is not a blob"
     );
 
+    if let Some(cached) = reader
+        .container_release_cache
+        .lock()
+        .map_err(|_| anyhow::anyhow!("registry container-release cache lock is poisoned"))?
+        .get(&index_entry.oid)
+        .cloned()
+    {
+        return Ok(Some(cached));
+    }
+
     let bytes = reader
         .read_kind(index_entry.oid, ObjectKind::Blob)
         .await
         .with_context(|| format!("loading committed {CONTAINER_RELEASE_SIDECAR_PATH}"))?;
-    parse_optional_container_release(Some(&bytes))
+    let parsed = parse_optional_container_release(Some(&bytes))?;
+    if let Some(ref loaded) = parsed {
+        reader
+            .container_release_cache
+            .lock()
+            .map_err(|_| anyhow::anyhow!("registry container-release cache lock is poisoned"))?
+            .insert(index_entry.oid, loaded.clone());
+    }
+    Ok(parsed)
 }
 
 fn parse_optional_container_release(
@@ -1009,7 +1033,7 @@ mod container_release_tests {
     }
 }
 
-async fn load_package_store_records(
+pub(super) async fn load_package_store_records(
     reader: &ObjectReader<'_>,
     root_tree: &BTreeMap<String, object::TreeEntry>,
     packages: &[PackageToml],
@@ -1143,7 +1167,7 @@ pub(super) fn required_package_store_hashes(packages: &[PackageToml]) -> BTreeSe
     required
 }
 
-fn enrich_packages_from_store(
+pub(super) fn enrich_packages_from_store(
     packages: &mut [PackageToml],
     store: &BTreeMap<String, StoreEntry>,
 ) -> Result<()> {
@@ -1231,7 +1255,11 @@ fn parse_committed_package(name: &str, content: &str) -> Result<PackageToml> {
 /// # Errors
 ///
 /// Returns an error on read failure, kind mismatch, or non-UTF-8 content.
-async fn read_utf8_blob(reader: &ObjectReader<'_>, oid: Oid, name: &str) -> Result<String> {
+pub(super) async fn read_utf8_blob(
+    reader: &ObjectReader<'_>,
+    oid: Oid,
+    name: &str,
+) -> Result<String> {
     let content = reader.read_kind(oid, ObjectKind::Blob).await?;
     String::from_utf8(content).with_context(|| format!("committed file {name} is not UTF-8"))
 }

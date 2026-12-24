@@ -50,6 +50,24 @@ struct ObjectClassUploadContext<'a> {
     transfer_manager: Arc<TransferEngine>,
 }
 
+/// Fails closed before streaming any unverified publication object strictly
+/// larger than [`aos_hub_api::limits::MAX_WORKER_PROXY_OBJECT_BYTES`] (64 MiB)
+/// in legacy/proxy upload mode.
+pub(super) fn validate_worker_proxy_unverified_objects(
+    objects: &[&hub_types::RegistryPublicationObject],
+) -> Result<()> {
+    for object in objects {
+        if object.verified {
+            continue;
+        }
+        let byte_size = u64::try_from(object.byte_size)
+            .context("Hub publication response returned a negative object size")?;
+        aos_hub_api::limits::validate_worker_proxy_object_bytes(&object.path, byte_size)
+            .map_err(anyhow::Error::msg)?;
+    }
+    Ok(())
+}
+
 /// Uploads one publication class with bounded request concurrency.
 pub(super) async fn upload_publication_object_class(
     access: &PublicationAccess,
@@ -60,6 +78,7 @@ pub(super) async fn upload_publication_object_class(
     printer: &Printer,
     label: &str,
 ) -> Result<()> {
+    validate_worker_proxy_unverified_objects(objects)?;
     let total_bytes = unverified_byte_total(objects)?;
     let progress = printer.transfer(label, total_bytes);
     let (request_concurrency, leading) = select_object_class_schedule(objects);
@@ -571,5 +590,42 @@ mod tests {
 
         let requests = captured.await.unwrap();
         assert_eq!(requests.len(), 6);
+    }
+
+    #[test]
+    fn worker_proxy_pre_stream_check_allows_64_mib_and_fails_closed_at_64_mib_plus_one() {
+        let limit = i64::try_from(aos_hub_api::limits::MAX_WORKER_PROXY_OBJECT_BYTES).unwrap();
+        let exact = hub_types::RegistryPublicationObject {
+            object_id: 1,
+            path: "nar/exact.nar.zst".into(),
+            sha256: "a".repeat(64),
+            byte_size: limit,
+            kind: "immutable".into(),
+            media_type: "application/octet-stream".into(),
+            upload_url: String::new(),
+            verified: false,
+            ..Default::default()
+        };
+        validate_worker_proxy_unverified_objects(&[&exact]).unwrap();
+
+        let oversized = hub_types::RegistryPublicationObject {
+            byte_size: limit + 1,
+            path: "images/oversized.raw.zst".into(),
+            ..exact.clone()
+        };
+        let err = validate_worker_proxy_unverified_objects(&[&oversized]).unwrap_err();
+        let rendered = format!("{err:#}");
+        assert!(rendered.contains("images/oversized.raw.zst"), "{rendered}");
+        assert!(
+            rendered.contains("HUB_HYBRID_UPLOAD_MODE=direct"),
+            "{rendered}"
+        );
+
+        // Already-verified objects are not re-streamed in proxy mode.
+        let already_verified = hub_types::RegistryPublicationObject {
+            verified: true,
+            ..oversized
+        };
+        validate_worker_proxy_unverified_objects(&[&already_verified]).unwrap();
     }
 }

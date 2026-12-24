@@ -274,7 +274,7 @@ impl DirectHubControl {
         body: Vec<u8>,
         maximum_reply: usize,
     ) -> Result<Vec<u8>, DirectClientError> {
-        if maximum_reply == 0 || maximum_reply > 64 * 1024 * 1024 {
+        if maximum_reply == 0 || maximum_reply > aos_hub_api::limits::MAX_CONNECT_RPC_FRAME_BYTES {
             return Err(DirectClientError::Invalid);
         }
         let mut request = self

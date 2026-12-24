@@ -163,7 +163,7 @@ impl ValidatedInventory {
     }
 }
 
-const MAX_PUBLICATION_OBJECTS: usize = 250_000;
+const MAX_PUBLICATION_OBJECTS: usize = aos_hub_api::limits::MAX_PUBLICATION_OBJECTS;
 
 /// Computes the existing canonical sorted publication tuple digest.
 ///

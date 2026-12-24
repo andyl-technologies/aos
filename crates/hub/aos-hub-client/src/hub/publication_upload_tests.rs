@@ -100,3 +100,158 @@ async fn stalled_object_response_times_out_and_allows_exact_replay() {
         .unwrap();
     server.await.unwrap();
 }
+
+#[tokio::test]
+async fn upload_publication_object_fails_closed_above_64_mib_before_streaming() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let upload_url = format!("{origin}/aos.hub.v1.PublishService/UploadObject/publication/object");
+    let client = HubClient::connect_anonymous(&origin).unwrap();
+
+    // Create a sparse temporary file of 64 MiB + 1 bytes without consuming disk blocks.
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("oversized.raw.zst");
+    let file = File::create(&path).unwrap();
+    file.set_len(aos_hub_api::limits::MAX_WORKER_PROXY_OBJECT_BYTES + 1)
+        .unwrap();
+    drop(file);
+
+    let err = client
+        .upload_publication_object(
+            &upload_url,
+            File::open(&path).unwrap(),
+            "images/oversized.raw.zst",
+        )
+        .await
+        .expect_err("proxy upload strictly above 64 MiB must fail closed before streaming");
+    let rendered = format!("{err:#}");
+    assert!(
+        rendered.contains("HUB_HYBRID_UPLOAD_MODE=direct"),
+        "expected actionable direct-mode guidance: {rendered}"
+    );
+
+    // Confirm zero HTTP requests ever reached the server.
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), listener.accept())
+            .await
+            .is_err(),
+        "no HTTP request may be sent after pre-stream ceiling rejection"
+    );
+}
+
+async fn serve_json_sequence(
+    listener: TcpListener,
+    bodies: Vec<String>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        for body in bodies {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut reader = tokio::io::BufReader::new(&mut socket);
+            let mut first = String::new();
+            reader.read_line(&mut first).await.unwrap();
+            assert!(
+                first.starts_with("POST /aos.hub.v1.RegistryService/GetRegistryIndexStatus "),
+                "unexpected request line: {first}"
+            );
+            let mut content_len = 0usize;
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).await.unwrap();
+                if line == "\r\n" {
+                    break;
+                }
+                if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    content_len = value.trim().parse().unwrap();
+                }
+            }
+            let mut req_body = vec![0u8; content_len];
+            reader.read_exact(&mut req_body).await.unwrap();
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            socket.write_all(response.as_bytes()).await.unwrap();
+        }
+    })
+}
+
+#[tokio::test]
+async fn wait_registry_index_polls_until_succeeded() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let server = serve_json_sequence(
+        listener,
+        vec![
+            serde_json::json!({
+                "registry": "acme/main",
+                "indexState": "pending",
+                "latestJob": { "id": "job-1", "targetPublicationId": "pub-1", "state": "pending" }
+            })
+            .to_string(),
+            serde_json::json!({
+                "registry": "acme/main",
+                "indexState": "pending",
+                "latestJob": { "id": "job-1", "targetPublicationId": "pub-1", "state": "running" }
+            })
+            .to_string(),
+            serde_json::json!({
+                "registry": "acme/main",
+                "indexState": "fresh",
+                "lastIndexedCommit": "a".repeat(64),
+                "latestJob": {
+                    "id": "job-1",
+                    "targetPublicationId": "pub-1",
+                    "targetCommitOid": "a".repeat(64),
+                    "state": "succeeded"
+                }
+            })
+            .to_string(),
+        ],
+    )
+    .await;
+
+    let client = HubClient::connect_anonymous(&origin).unwrap();
+    let converged = client
+        .wait_registry_index("acme/main", Some("pub-1"), Duration::from_secs(5))
+        .await
+        .unwrap();
+    assert_eq!(converged.index_state, "fresh");
+    assert_eq!(converged.latest_job.unwrap().state, "succeeded");
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn wait_registry_index_fails_closed_immediately_with_indexer_error() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let server = serve_json_sequence(
+        listener,
+        vec![
+            serde_json::json!({
+                "registry": "acme/main",
+                "indexState": "failed",
+                "latestJob": {
+                    "id": "job-fail",
+                    "targetPublicationId": "pub-bad",
+                    "state": "failed",
+                    "errorMessage": "commit signature rejected: untrusted key"
+                }
+            })
+            .to_string(),
+        ],
+    )
+    .await;
+
+    let client = HubClient::connect_anonymous(&origin).unwrap();
+    let err = client
+        .wait_registry_index("acme/main", Some("pub-bad"), Duration::from_secs(5))
+        .await
+        .expect_err("failed index job must fail closed");
+    let rendered = format!("{err:#}");
+    assert!(
+        rendered.contains("commit signature rejected: untrusted key"),
+        "expected exact indexer error message: {rendered}"
+    );
+    server.await.unwrap();
+}

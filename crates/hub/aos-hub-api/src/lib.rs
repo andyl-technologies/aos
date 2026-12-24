@@ -15,6 +15,9 @@
 /// Portable direct-upload models, bounds and canonical commitments.
 pub mod direct_upload;
 
+/// Shared transfer, publication, framing, and inline-indexing limits.
+pub mod limits;
+
 #[allow(clippy::all)]
 mod connect_paths {
     include!(concat!(env!("OUT_DIR"), "/connect_paths.rs"));
@@ -775,10 +778,10 @@ impl_open_proto_enum!(
 #[cfg(test)]
 mod tests {
     use super::{
-        endpoint_host, surface_ref, BrowserSessionGrant, BrowserSessionPrincipal,
-        BrowserSessionTokenResponse, EndpointHost, EndpointIngressKind, EndpointRevisionSpec,
-        GetRegistryResponse, PlanRunPlacementEvictionRequest, PlanSetInstanceSettingsRequest,
-        Platform, PolicyFailureContract, PolicyRetryCondition, SurfaceRef,
+        BrowserSessionGrant, BrowserSessionPrincipal, BrowserSessionTokenResponse, EndpointHost,
+        EndpointIngressKind, EndpointRevisionSpec, GetRegistryResponse,
+        PlanRunPlacementEvictionRequest, PlanSetInstanceSettingsRequest, Platform,
+        PolicyFailureContract, PolicyRetryCondition, SurfaceRef, endpoint_host, surface_ref,
     };
 
     #[test]
@@ -925,11 +928,13 @@ mod tests {
         assert_eq!(json, serde_json::json!({ "registrySlug": "acme/main" }));
         assert_eq!(serde_json::from_value::<SurfaceRef>(json).unwrap(), surface);
 
-        assert!(serde_json::from_value::<SurfaceRef>(serde_json::json!({
-            "registrySlug": "acme/main",
-            "cacheSlug": "acme/shared"
-        }))
-        .is_err());
+        assert!(
+            serde_json::from_value::<SurfaceRef>(serde_json::json!({
+                "registrySlug": "acme/main",
+                "cacheSlug": "acme/shared"
+            }))
+            .is_err()
+        );
     }
 
     #[test]

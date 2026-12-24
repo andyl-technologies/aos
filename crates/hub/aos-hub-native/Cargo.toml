@@ -13,6 +13,7 @@ aos-fs = { workspace = true, features = ["sqlite"] }
 aos-http = { workspace = true }
 aos-proc = { workspace = true, features = ["tokio"] }
 aos-nar.workspace = true
+aos-hub-api = { workspace = true }
 aos-hub-model = { workspace = true }
 aos-assessment = { workspace = true }
 aos-hub-db = { workspace = true, features = ["database"] }
@@ -82,7 +83,6 @@ lzma-rs = { workspace = true }
 aos-hub-service = { workspace = true, features = ["test-fixtures"] }
 aos-oci = { workspace = true }
 aos-oci-types = { workspace = true }
-aos-hub-api = { workspace = true }
 aos-hub-client = { workspace = true }
 # The OIDC SSO verifier moved to aos-hub-service, so the hub no longer needs
 # jsonwebtoken at build time. The OIDC e2e test (`tests/oidc.rs`) still uses it

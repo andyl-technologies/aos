@@ -327,8 +327,17 @@ impl RpcService {
             )));
         }
         let complete_upload_limit = self.effective_complete_upload_bytes().await as u64;
+        let worker_proxy = self.hybrid_delivery
+            && self.hybrid_upload_mode == aos_hub_db::hybrid_upload::HybridUploadMode::WorkerProxy;
         for object in &req.objects {
             validate_registry_publication_manifest_object(object, complete_upload_limit)?;
+            if worker_proxy {
+                aos_hub_api::limits::validate_worker_proxy_object_bytes(
+                    &object.path,
+                    object.byte_size as u64,
+                )
+                .map_err(RpcError::FailedPrecondition)?;
+            }
         }
         let chunk_digest = registry_publication_manifest_chunk_digest(&req.objects)?;
         if req.chunk_digest != chunk_digest {

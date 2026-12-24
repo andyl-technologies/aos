@@ -9,6 +9,7 @@ mod configuration_mutations_registry_publication_class_is_complete;
 mod configuration_reads;
 mod git_mutations;
 mod index_helpers;
+mod index_jobs;
 mod index_mutations;
 mod packages_helpers;
 mod packages_mutations;

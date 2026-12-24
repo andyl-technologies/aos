@@ -21,6 +21,7 @@ LIB_SRCS = glob(["src/**/*.rs"])
 WORKER_COMMON_DEPS = [
     "//crates/artifacts/aos-oci-types:aos_oci_types",
     "//crates/core/aos-core:aos_core",
+    "//crates/hub/aos-hub-api:aos_hub_api",
     "//crates/hub/aos-hub-model:aos_hub_model",
     "//crates/registry/aos-registry-format:aos_registry_format",
 ] + aos_crates_deps([
@@ -206,7 +207,6 @@ rust_test(
     crate = ":aos_hub_worker",
     crate_features = ["worker-only"],
     deps = [
-        "//crates/hub/aos-hub-api:aos_hub_api",
         "//crates/hub/aos-hub-native:aos_hub_native_test_support",
         "@aos_crates//:tokio",
         "@aos_crates//:toml",
