@@ -25,6 +25,8 @@
   releaseQualificationScenarios,
   releaseQualificationCaseScenarios,
   releaseTooling,
+  hostedAarch64 ? null,
+  ordinaryBuildPackages ? null,
 }: let
   testingHelpers = import ../lib/testing/helpers.nix;
 
@@ -251,7 +253,7 @@ in rec {
     }
     // lib.optionalAttrs (!isCrossBuild) {
       release-eval = import ./build/release-eval.nix {
-        inherit pkgs lib system discoverSystems releaseQualification releaseTooling;
+        inherit pkgs lib system discoverSystems releaseQualification releaseTooling hostedAarch64 ordinaryBuildPackages;
       };
     };
 

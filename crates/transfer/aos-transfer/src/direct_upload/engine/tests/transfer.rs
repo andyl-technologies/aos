@@ -344,3 +344,207 @@ async fn authenticated_delivery_discovery_keeps_exact_locator_echo_and_canonical
     );
     assert_eq!(provider.bytes.load(Ordering::SeqCst), b"cache-body".len());
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn single_large_file_fills_concurrent_provider_slots_beyond_four_parts() {
+    use sha2::{Digest as _, Sha256};
+    use std::io::Write as _;
+    use std::sync::Arc;
+
+    struct BarrierProvider {
+        inner: Provider,
+        barrier: Arc<tokio::sync::Barrier>,
+    }
+
+    #[async_trait]
+    impl DirectPartTransport for BarrierProvider {
+        async fn send_part(
+            &self,
+            context: &ProviderContext,
+            source: &PartSource,
+            grant: &DirectPartGrant,
+        ) -> Result<DirectManifestPart, ProviderError> {
+            tokio::time::timeout(std::time::Duration::from_secs(5), self.barrier.wait())
+                .await
+                .map_err(|_| ProviderError::Unavailable)?;
+            self.inner.send_part(context, source, grant).await
+        }
+    }
+
+    let destinations = placements(1);
+    let part_size = MIN_DIRECT_PART_BYTES;
+    let payload = vec![0x5a_u8; (part_size as usize) * 7 + 1024];
+    let mut file = tempfile::tempfile().unwrap();
+    file.write_all(&payload).unwrap();
+    let admitted = AdmittedSource::admit(
+        file,
+        payload.len() as u64,
+        &hex::encode(Sha256::digest(&payload)),
+        part_size,
+    )
+    .await
+    .unwrap();
+    let source = vec![DirectUploadObject {
+        source: admitted.clone(),
+        placements: destinations.clone(),
+        discovery: discovery(&destinations),
+        intent: DirectUploadIntent {
+            version: 1,
+            client_operation_id: format!("{:064x}", 1),
+            target: DirectUploadTarget::PublicationObject {
+                publication_id: "publication".into(),
+                surface_object_id: WireInteger::new(1),
+                path: "large-layer.tar.zst".into(),
+            },
+            expected_sha256: admitted.sha256().into(),
+            byte_size: WireInteger::new(payload.len() as u64),
+            part_size: WireInteger::new(admitted.part_size()),
+            dependency_phase: DirectDependencyPhase::Content,
+            transfer_mode: DirectTransferMode::DirectRequired,
+        },
+    }];
+
+    let control = Control::new(destinations);
+    let store = Store::default();
+    let provider = BarrierProvider {
+        inner: Provider::default(),
+        barrier: Arc::new(tokio::sync::Barrier::new(8)),
+    };
+
+    let result = upload_direct_batch(&control, &store, &provider, source)
+        .await
+        .unwrap();
+
+    assert_eq!(result.len(), 1);
+    assert_eq!(result[0].state, DirectSessionState::StagedVerified);
+    assert_eq!(provider.inner.bytes.load(Ordering::SeqCst), payload.len());
+    assert_eq!(provider.inner.attempts.load(Ordering::SeqCst), 8);
+    assert_eq!(
+        control
+            .state
+            .lock()
+            .unwrap()
+            .controls
+            .iter()
+            .filter(|request| matches!(request, DirectUploadRequest::GrantPartsBatch(_)))
+            .count(),
+        1
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn multi_wave_transfer_pipelines_next_wave_grants_while_holding_next_wave_bytes() {
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
+
+    struct PipelineState {
+        grant_batches: AtomicUsize,
+        report_batches: AtomicUsize,
+        dispatched: AtomicUsize,
+        wave2_grant_overlapped: AtomicBool,
+        wave2_sent_before_wave1_report: AtomicBool,
+        overlap_barrier: tokio::sync::Barrier,
+    }
+
+    struct PipelinedControl {
+        inner: Control,
+        state: Arc<PipelineState>,
+    }
+
+    #[async_trait]
+    impl DirectUploadControl for PipelinedControl {
+        async fn execute(
+            &self,
+            request: &DirectUploadRequest,
+        ) -> Result<DirectUploadResponse, DirectClientError> {
+            match request {
+                DirectUploadRequest::GrantPartsBatch(_) => {
+                    let count = self.state.grant_batches.fetch_add(1, Ordering::SeqCst) + 1;
+                    if count == 2
+                        && tokio::time::timeout(
+                            std::time::Duration::from_secs(2),
+                            self.state.overlap_barrier.wait(),
+                        )
+                        .await
+                        .is_ok()
+                    {
+                        self.state
+                            .wave2_grant_overlapped
+                            .store(true, Ordering::SeqCst);
+                    }
+                }
+                DirectUploadRequest::ReportPartsBatch(_) => {
+                    self.state.report_batches.fetch_add(1, Ordering::SeqCst);
+                }
+                _ => {}
+            }
+            self.inner.execute(request).await
+        }
+    }
+
+    struct PipelinedProvider {
+        inner: Provider,
+        state: Arc<PipelineState>,
+    }
+
+    #[async_trait]
+    impl DirectPartTransport for PipelinedProvider {
+        async fn send_part(
+            &self,
+            context: &ProviderContext,
+            source: &PartSource,
+            grant: &DirectPartGrant,
+        ) -> Result<DirectManifestPart, ProviderError> {
+            let dispatch_index = self.state.dispatched.fetch_add(1, Ordering::SeqCst);
+            if dispatch_index >= 32 && self.state.report_batches.load(Ordering::SeqCst) == 0 {
+                self.state
+                    .wave2_sent_before_wave1_report
+                    .store(true, Ordering::SeqCst);
+            }
+            if dispatch_index == 0 {
+                let _ = tokio::time::timeout(
+                    std::time::Duration::from_secs(2),
+                    self.state.overlap_barrier.wait(),
+                )
+                .await;
+            }
+            self.inner.send_part(context, source, grant).await
+        }
+    }
+
+    let destinations = placements(1);
+    let source = objects(40, b"pipelined-wave-body", &destinations, 0).await;
+    let state = Arc::new(PipelineState {
+        grant_batches: AtomicUsize::new(0),
+        report_batches: AtomicUsize::new(0),
+        dispatched: AtomicUsize::new(0),
+        wave2_grant_overlapped: AtomicBool::new(false),
+        wave2_sent_before_wave1_report: AtomicBool::new(false),
+        overlap_barrier: tokio::sync::Barrier::new(2),
+    });
+    let control = PipelinedControl {
+        inner: Control::new(destinations),
+        state: Arc::clone(&state),
+    };
+    let store = Store::default();
+    let provider = PipelinedProvider {
+        inner: Provider::default(),
+        state: Arc::clone(&state),
+    };
+
+    let result = upload_direct_batch(&control, &store, &provider, source)
+        .await
+        .unwrap();
+
+    assert_eq!(result.len(), 40);
+    assert!(
+        state.wave2_grant_overlapped.load(Ordering::SeqCst),
+        "wave 2 GrantPartsBatch should execute concurrently with wave 1 provider uploads"
+    );
+    assert!(
+        !state.wave2_sent_before_wave1_report.load(Ordering::SeqCst),
+        "wave 2 provider bytes must wait until wave 1 ReportPartsBatch succeeds"
+    );
+    assert_eq!(state.grant_batches.load(Ordering::SeqCst), 2);
+    assert_eq!(state.report_batches.load(Ordering::SeqCst), 2);
+}

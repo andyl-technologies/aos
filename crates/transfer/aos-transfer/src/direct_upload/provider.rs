@@ -11,12 +11,12 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use aos_hub_api::direct_upload::{
-    valid_direct_digest, valid_direct_etag, DirectChecksumAlgorithm, DirectManifestPart,
-    DirectPart, DirectPartChecksum, DirectPartGrant, DirectPlacementRef, DirectProviderProfile,
-    DirectSessionRef, DirectUploadIntent, WireInteger, MAX_DIRECT_PLACEMENTS,
+    DirectChecksumAlgorithm, DirectManifestPart, DirectPart, DirectPartChecksum, DirectPartGrant,
+    DirectPlacementRef, DirectProviderProfile, DirectSessionRef, DirectUploadIntent,
+    MAX_DIRECT_PLACEMENTS, WireInteger, valid_direct_digest, valid_direct_etag,
 };
 use futures_util::StreamExt as _;
-use reqwest::header::{HeaderName, HeaderValue, ETAG};
+use reqwest::header::{ETAG, HeaderName, HeaderValue};
 use tokio::sync::OnceCell;
 use url::Url;
 
@@ -310,21 +310,28 @@ impl ProviderTransport {
         // actual dispatch rather than relying on batch issuance time.
         self.check_grant(context, &part, grant)?;
         let mut ledger = super::provider_observation::Attempt::configured(context, &part, &url);
-        let budget = Arc::clone(&self.byte_budget);
-        let body = source.stream().then(move |chunk| {
-            let budget = Arc::clone(&budget);
-            async move {
-                if let Ok(bytes) = &chunk {
-                    budget.acquire(bytes.len()).await?;
-                }
-                chunk
-            }
-        });
         let body: std::pin::Pin<
             Box<dyn futures_util::Stream<Item = Result<bytes::Bytes, std::io::Error>> + Send>,
-        > = match &ledger {
-            Some(ledger) => Box::pin(ledger.offered(body)),
-            None => Box::pin(body),
+        > = if self.byte_budget.rate == 0 {
+            match &ledger {
+                Some(ledger) => Box::pin(ledger.offered(source.stream())),
+                None => source.stream(),
+            }
+        } else {
+            let budget = Arc::clone(&self.byte_budget);
+            let throttled = source.stream().then(move |chunk| {
+                let budget = Arc::clone(&budget);
+                async move {
+                    if let Ok(bytes) = &chunk {
+                        budget.acquire(bytes.len()).await?;
+                    }
+                    chunk
+                }
+            });
+            match &ledger {
+                Some(ledger) => Box::pin(ledger.offered(throttled)),
+                None => Box::pin(throttled),
+            }
         };
         let mut request = client
             .put(&grant.url)
@@ -435,7 +442,12 @@ impl ProviderTransport {
             .with_connect_timeout(self.options.connect_timeout)
             .with_read_timeout(None)
             .with_timeout(Some(self.options.request_timeout))
-            .with_pool_max_idle_per_host(Some(32))
+            .with_pool_max_idle_per_host(Some(self.options.maximum_parallel_parts))
+            // Parallel large UploadPart PUTs must fan out across the pooled
+            // keep-alive TCP connections rather than multiplexing onto a single
+            // HTTP/2 connection and stalling behind one flow-control window.
+            .with_http1_only(true)
+            .with_tcp_nodelay(true)
             .with_additional_roots(self.options.additional_roots.iter().cloned());
         aos_http::ssrf::resolve_and_pin_client(
             url,
@@ -513,10 +525,7 @@ fn check_address(address: IpAddr, allow_private: bool) -> Result<(), ProviderErr
 
     let forbidden = match address {
         IpAddr::V4(v4) => {
-            v4.is_unspecified()
-                || v4.is_multicast()
-                || v4.octets()[0] == 0
-                || v4.octets()[0] >= 224
+            v4.is_unspecified() || v4.is_multicast() || v4.octets()[0] == 0 || v4.octets()[0] >= 224
         }
         IpAddr::V6(v6) => {
             // `to_ipv4` also maps ::1 to 0.0.0.1. Loopback is a distinct

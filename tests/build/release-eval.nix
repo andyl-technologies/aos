@@ -14,6 +14,8 @@
   discoverSystems,
   releaseQualification,
   releaseTooling,
+  hostedAarch64 ? null,
+  ordinaryBuildPackages ? null,
 }: let
   releasePlatforms = [
     "x86_64-linux"
@@ -22,21 +24,46 @@
     "aarch64-darwin"
   ];
 
-  nativeRelease = import ../.. {
-    inherit system releasePlatforms;
+  # Reuse the ordinary (cache-free) native package set for x86_64-linux policy
+  # and cross `buildPackages` so release-eval avoids redundant native package
+  # graph evaluations without leaking shared-cache wrappers into cross builds.
+  nativePackages =
+    if ordinaryBuildPackages != null
+    then ordinaryBuildPackages
+    else pkgs;
+  nativePlatformSupport = import ../../pkgs/_target-policy.nix {
+    inherit lib releasePlatforms;
+    packages = nativePackages;
   };
-  forPlatform = target:
-    if target == nativeRelease.stdenv.buildPlatform.system
-    then nativeRelease
+  nativeReleasePackageInventory =
+    nativePlatformSupport.releaseInventory nativePackages.allPackageNames;
+  nativeReleasePackageDerivations = nativePlatformSupport.releaseDerivations {
+    system = nativePackages.stdenv.hostPlatform.system;
+    packages = nativePackages;
+    names = nativePackages.allPackageNames;
+  };
+
+  aarch64 =
+    if hostedAarch64 != null && hostedAarch64.pkgs.platformSupport.platforms == releasePlatforms
+    then hostedAarch64
     else
       import ../.. {
         inherit system releasePlatforms;
-        crossSystem = target;
+        crossSystem = "aarch64-linux";
+        sharedBuildPackages = ordinaryBuildPackages;
+        sharedReleaseQualification = releaseQualification;
       };
-
-  aarch64 = forPlatform "aarch64-linux";
-  x86_64Darwin = forPlatform "x86_64-darwin";
-  aarch64Darwin = forPlatform "aarch64-darwin";
+  x86_64Darwin = import ../.. {
+    inherit system releasePlatforms;
+    crossSystem = "x86_64-darwin";
+    sharedBuildPackages = ordinaryBuildPackages;
+  };
+  aarch64Darwin = import ../.. {
+    inherit system releasePlatforms;
+    crossSystem = "aarch64-darwin";
+    sharedBuildPackages = ordinaryBuildPackages;
+    sharedFirmwarePackages = aarch64.pkgs;
+  };
 
   discardJson = name: value:
     builtins.toFile name (
@@ -49,9 +76,9 @@
   experimentalAssemblyAarch64 = aarch64.systems.aos-experimental.build.unsignedImageAssembly;
 
   qualificationFile = discardJson "aos-release-qualification.json" releaseQualification;
-  packageInventoryFile = discardJson "aos-release-package-inventory.json" nativeRelease.releasePackageInventory;
+  packageInventoryFile = discardJson "aos-release-package-inventory.json" nativeReleasePackageInventory;
   derivationFiles = {
-    "x86_64-linux" = discardJson "aos-release-derivations-x86_64-linux.json" nativeRelease.releasePackageDerivations;
+    "x86_64-linux" = discardJson "aos-release-derivations-x86_64-linux.json" nativeReleasePackageDerivations;
     "aarch64-linux" = discardJson "aos-release-derivations-aarch64-linux.json" aarch64.releasePackageDerivations;
     "x86_64-darwin" = discardJson "aos-release-derivations-x86_64-darwin.json" x86_64Darwin.releasePackageDerivations;
     "aarch64-darwin" = discardJson "aos-release-derivations-aarch64-darwin.json" aarch64Darwin.releasePackageDerivations;
@@ -64,10 +91,10 @@
 
   summaryFile = discardJson "aos-release-eval-summary.json" {
     inherit releasePlatforms releaseToolingDrv sandboxBaseTargetSystem;
-    packageInventoryCount = builtins.length nativeRelease.releasePackageInventory.packages;
+    packageInventoryCount = builtins.length nativeReleasePackageInventory.packages;
     qualificationPackageRuleCount = builtins.length releaseQualification.package_rules;
     derivationCounts = {
-      "x86_64-linux" = builtins.length nativeRelease.releasePackageDerivations.packages;
+      "x86_64-linux" = builtins.length nativeReleasePackageDerivations.packages;
       "aarch64-linux" = builtins.length aarch64.releasePackageDerivations.packages;
       "x86_64-darwin" = builtins.length x86_64Darwin.releasePackageDerivations.packages;
       "aarch64-darwin" = builtins.length aarch64Darwin.releasePackageDerivations.packages;
@@ -80,8 +107,8 @@
 in
   assert sandboxBaseTargetSystem == "aarch64-linux";
   assert lib.hasPrefix "/nix/store/" releaseToolingDrv;
-  assert nativeRelease.releasePackageInventory.platforms == releasePlatforms;
-  assert nativeRelease.releasePackageDerivations.platform == "x86_64-linux";
+  assert nativeReleasePackageInventory.platforms == releasePlatforms;
+  assert nativeReleasePackageDerivations.platform == "x86_64-linux";
   assert aarch64.releasePackageDerivations.platform == "aarch64-linux";
   assert x86_64Darwin.releasePackageDerivations.platform == "x86_64-darwin";
   assert aarch64Darwin.releasePackageDerivations.platform == "aarch64-darwin";

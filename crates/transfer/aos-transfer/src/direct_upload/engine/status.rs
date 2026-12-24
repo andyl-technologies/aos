@@ -3,10 +3,10 @@
 use aos_hub_api::direct_upload::*;
 
 use super::{
-    helpers, DirectCheckpointStore, DirectClientError, DirectObservedPart, DirectUploadControl,
-    DirectUploadObject,
+    DirectCheckpointStore, DirectClientError, DirectObservedPart, DirectUploadControl,
+    DirectUploadObject, helpers,
 };
-use crate::direct_upload::{provider::portable_part, PartChecksumAlgorithm, PartSource};
+use crate::direct_upload::{PartChecksumAlgorithm, PartSource};
 
 pub(super) async fn source_part(
     object: &DirectUploadObject,
@@ -23,8 +23,7 @@ pub(super) async fn source_part(
     };
     object
         .source
-        .prepare_part(number, offset, size, algorithm)
-        .await
+        .admitted_part(number, offset, size, algorithm)
         .map_err(|_| DirectClientError::SourceChanged)
 }
 
@@ -33,8 +32,32 @@ pub(super) async fn check_observed(
     placement: &DirectPlacementRef,
     observed: &DirectManifestPart,
 ) -> Result<(), DirectClientError> {
-    let source = source_part(object, placement, observed.part.part_number).await?;
-    if portable_part(&source) != observed.part || !valid_direct_etag(&observed.etag) {
+    let (offset, size) = object
+        .intent
+        .part_range(observed.part.part_number)
+        .map_err(|_| DirectClientError::Invalid)?;
+    let algorithm = match placement.checksum_algorithm {
+        DirectChecksumAlgorithm::Md5 => PartChecksumAlgorithm::Md5,
+        DirectChecksumAlgorithm::Sha256 => PartChecksumAlgorithm::Sha256,
+    };
+    let identity = object
+        .source
+        .admitted_part_identity(observed.part.part_number, offset, size, algorithm)
+        .map_err(|_| DirectClientError::SourceChanged)?;
+    let expected = DirectPart {
+        part_number: identity.part_number,
+        offset: WireInteger::new(identity.offset),
+        byte_size: WireInteger::new(identity.byte_size),
+        sha256: identity.sha256,
+        checksum: DirectPartChecksum {
+            algorithm: match identity.checksum.algorithm {
+                PartChecksumAlgorithm::Md5 => DirectChecksumAlgorithm::Md5,
+                PartChecksumAlgorithm::Sha256 => DirectChecksumAlgorithm::Sha256,
+            },
+            value: identity.checksum.value,
+        },
+    };
+    if expected != observed.part || !valid_direct_etag(&observed.etag) {
         return Err(DirectClientError::Invalid);
     }
     Ok(())

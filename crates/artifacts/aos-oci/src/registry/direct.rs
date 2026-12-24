@@ -17,8 +17,8 @@ use reqwest::header::HeaderMap;
 use reqwest::{Method, StatusCode};
 use tokio_util::sync::CancellationToken;
 
-use super::{check_response, ensure_not_cancelled, repository_path, PushOptions, RegistryClient};
-use crate::layout::open_verified_blob;
+use super::{PushOptions, RegistryClient, check_response, ensure_not_cancelled, repository_path};
+use crate::layout::open_blob_for_admission;
 use crate::reference::RegistryReference;
 
 impl RegistryClient {
@@ -171,7 +171,9 @@ pub(super) async fn upload_blobs_if_required(
                 "OCI source budget refused an empty wave"
             );
         }
-        let file = open_verified_blob(&options.source, descriptor)?;
+        // AdmittedSource::admit verifies exact length, whole-file SHA-256, and
+        // per-part checksums in one pass over this no-follow descriptor.
+        let file = open_blob_for_admission(&options.source, descriptor)?;
         let source = AdmittedSource::admit(
             file,
             descriptor.size,

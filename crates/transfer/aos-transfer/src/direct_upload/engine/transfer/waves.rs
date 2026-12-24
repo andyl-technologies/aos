@@ -25,6 +25,11 @@ struct PartJob {
     refresh: bool,
 }
 
+struct PreparedWave {
+    ready: Vec<(PartJob, DirectPartGrant)>,
+    reports: Vec<DirectPartReport>,
+}
+
 /// Schedules bounded part waves until every active placement has been uploaded
 /// and acknowledged by the control plane.
 pub(super) async fn run_part_transfer_waves<
@@ -38,26 +43,51 @@ pub(super) async fn run_part_transfer_waves<
     work: &mut [Work],
     maximum_parts: usize,
 ) -> Result<(), DirectClientError> {
+    let first_jobs = collect_next_wave_jobs(store, work, maximum_parts).await?;
+    if first_jobs.is_empty() {
+        return Ok(());
+    }
+    let mut current_wave = prepare_wave_grants(control, store, work, first_jobs).await?;
+
     loop {
-        let jobs = collect_jobs(store, work, maximum_parts).await?;
-        if jobs.is_empty() {
-            if work.iter().any(|owner| {
-                owner.status.state == DirectSessionState::Active
-                    && owner.placement_index < owner.object.placements.len()
-            }) {
-                continue;
-            }
+        let next_jobs = collect_next_wave_jobs(store, work, maximum_parts).await?;
+        if next_jobs.is_empty() {
+            let reports =
+                execute_prepared_wave_with_retries(control, store, provider, work, current_wave)
+                    .await?;
+            report_wave_parts(control, store, reports).await?;
             return Ok(());
         }
 
-        let reports = execute_part_wave_with_retries(control, store, provider, work, jobs).await?;
+        // Overlap the next wave's grant batch with the current wave's provider
+        // body uploads so control RTTs do not stall the transfer pipeline.
+        // Next-wave provider uploads still wait for current-wave ReportPartsBatch.
+        let (current_result, next_result) = tokio::join!(
+            execute_prepared_wave_with_retries(control, store, provider, work, current_wave),
+            prepare_wave_grants(control, store, work, next_jobs),
+        );
+        let reports = current_result?;
         report_wave_parts(control, store, reports).await?;
+        current_wave = next_result?;
     }
 }
 
-/// Executes one wave of part jobs with up to [`MAX_PART_RETRY_ROUNDS`] bounded
-/// grant/upload rounds, returning reports for every acknowledged part.
-async fn execute_part_wave_with_retries<
+/// Reserves durable grant attempt ordinals and fetches one wave's part grants.
+async fn prepare_wave_grants<C: DirectUploadControl, S: DirectCheckpointStore>(
+    control: &C,
+    store: &S,
+    work: &[Work],
+    mut jobs: Vec<PartJob>,
+) -> Result<PreparedWave, DirectClientError> {
+    let mut reports = Vec::with_capacity(jobs.len());
+    reserve_attempts(store, work, &mut jobs, false).await?;
+    let ready = fetch_and_match_grants(control, work, jobs, &mut reports).await?;
+    Ok(PreparedWave { ready, reports })
+}
+
+/// Executes one prepared wave of part jobs with up to [`MAX_PART_RETRY_ROUNDS`]
+/// bounded grant/upload rounds, returning reports for every acknowledged part.
+async fn execute_prepared_wave_with_retries<
     C: DirectUploadControl,
     S: DirectCheckpointStore,
     P: DirectPartTransport,
@@ -66,25 +96,27 @@ async fn execute_part_wave_with_retries<
     store: &S,
     provider: &P,
     work: &[Work],
-    mut jobs: Vec<PartJob>,
+    prepared: PreparedWave,
 ) -> Result<Vec<DirectPartReport>, DirectClientError> {
-    let mut reports: Vec<DirectPartReport> = Vec::with_capacity(jobs.len());
-    reserve_attempts(store, work, &mut jobs, false).await?;
+    let PreparedWave {
+        mut ready,
+        mut reports,
+    } = prepared;
 
     for retry in 0..MAX_PART_RETRY_ROUNDS {
-        let ready = fetch_and_match_grants(control, work, jobs, &mut reports).await?;
-        jobs = dispatch_provider_parts(store, provider, work, ready, retry, &mut reports).await?;
+        let mut jobs =
+            dispatch_provider_parts(store, provider, work, ready, retry, &mut reports).await?;
         reserve_attempts(store, work, &mut jobs, true).await?;
         if jobs.is_empty() {
-            break;
+            return Ok(reports);
         }
+        if retry + 1 >= MAX_PART_RETRY_ROUNDS {
+            return Err(DirectClientError::PartUnavailable);
+        }
+        ready = fetch_and_match_grants(control, work, jobs, &mut reports).await?;
     }
 
-    if !jobs.is_empty() {
-        return Err(DirectClientError::PartUnavailable);
-    }
-
-    Ok(reports)
+    Err(DirectClientError::PartUnavailable)
 }
 
 /// Validates retained part receipts, fetches grants for remaining jobs in one
@@ -265,14 +297,43 @@ async fn report_wave_parts<C: DirectUploadControl, S: DirectCheckpointStore>(
     store.record_server_parts(&observations).await
 }
 
-async fn collect_jobs<S: DirectCheckpointStore>(
+/// Advances through already-observed parts until either one non-empty wave is
+/// collected or no active work remains.
+async fn collect_next_wave_jobs<S: DirectCheckpointStore>(
     store: &S,
     work: &mut [Work],
     maximum_parts: usize,
 ) -> Result<Vec<PartJob>, DirectClientError> {
-    let mut jobs = Vec::with_capacity(maximum_parts);
+    let wave_limit = maximum_parts.min(MAX_PROVIDER_REQUESTS);
+    if wave_limit == 0 {
+        return Err(DirectClientError::Invalid);
+    }
+
+    loop {
+        let jobs = collect_jobs(store, work, wave_limit).await?;
+        if !jobs.is_empty() {
+            return Ok(jobs);
+        }
+        if !work.iter().any(|owner| {
+            owner.status.state == DirectSessionState::Active
+                && owner.placement_index < owner.object.placements.len()
+        }) {
+            return Ok(Vec::new());
+        }
+    }
+}
+
+async fn collect_jobs<S: DirectCheckpointStore>(
+    store: &S,
+    work: &mut [Work],
+    wave_limit: usize,
+) -> Result<Vec<PartJob>, DirectClientError> {
+    let mut jobs = Vec::with_capacity(wave_limit);
     let mut bulk_files = 0;
     let mut metadata_files = 0;
+    let mut selected_bulk = Vec::with_capacity(MAX_ACTIVE_BULK_FILES);
+
+    // Pass 1: fair per-file allocation across up to 8 bulk or 32 metadata files.
     for (work_index, owner) in work.iter_mut().enumerate() {
         if owner.status.state != DirectSessionState::Active
             || owner.placement_index >= owner.object.placements.len()
@@ -295,54 +356,92 @@ async fn collect_jobs<S: DirectCheckpointStore>(
                 continue;
             }
             bulk_files += 1;
+            selected_bulk.push(work_index);
         }
+
         let mut assigned = 0;
-        while owner.placement_index < owner.object.placements.len()
-            && assigned < MAX_PARTS_PER_FILE
-            && jobs.len() < maximum_parts
-        {
-            let placement = owner.object.placements[owner.placement_index].clone();
-            let part_count = owner
-                .object
-                .intent
-                .part_count()
-                .map_err(|_| DirectClientError::Invalid)?;
-            if owner.next_part > part_count {
-                owner.placement_index += 1;
-                owner.next_part = 1;
-                continue;
-            }
-            let number = owner.next_part;
-            owner.next_part = owner
-                .next_part
-                .checked_add(1)
-                .ok_or(DirectClientError::Invalid)?;
-            if let Some(observed) = store
-                .observed_part(&owner.status.session, &placement, number)
-                .await?
-            {
-                status::check_observed(&owner.object, &placement, &observed).await?;
-                continue;
-            }
-            let source = status::source_part(&owner.object, &placement, number).await?;
-            let receipt = store
-                .receipt(&owner.status.session, &placement, number)
-                .await?;
-            jobs.push(PartJob {
-                work_index,
-                placement,
-                source,
-                receipt,
-                attempt: 0,
-                refresh: false,
-            });
+        while assigned < MAX_PARTS_PER_FILE && jobs.len() < wave_limit {
+            let Some(job) = take_next_part_job(store, owner, work_index).await? else {
+                break;
+            };
+            jobs.push(job);
             assigned += 1;
         }
-        if jobs.len() == maximum_parts {
-            break;
+        if jobs.len() == wave_limit {
+            return Ok(jobs);
         }
     }
+
+    // Pass 2: when fewer than 8 bulk files are active (for example a single
+    // large OCI layer), fill remaining concurrent provider slots round-robin
+    // instead of leaving slots idle behind MAX_PARTS_PER_FILE.
+    let mut active_bulk = selected_bulk;
+    while jobs.len() < wave_limit && !active_bulk.is_empty() {
+        let mut next_round = Vec::with_capacity(active_bulk.len());
+        for work_index in active_bulk {
+            if jobs.len() == wave_limit {
+                break;
+            }
+            if let Some(job) = take_next_part_job(store, &mut work[work_index], work_index).await? {
+                jobs.push(job);
+                if work[work_index].placement_index < work[work_index].object.placements.len() {
+                    next_round.push(work_index);
+                }
+            }
+        }
+        active_bulk = next_round;
+    }
+
     Ok(jobs)
+}
+
+async fn take_next_part_job<S: DirectCheckpointStore>(
+    store: &S,
+    owner: &mut Work,
+    work_index: usize,
+) -> Result<Option<PartJob>, DirectClientError> {
+    let part_count = owner
+        .object
+        .intent
+        .part_count()
+        .map_err(|_| DirectClientError::Invalid)?;
+
+    while owner.placement_index < owner.object.placements.len() {
+        let placement = owner.object.placements[owner.placement_index].clone();
+        if owner.next_part > part_count {
+            owner.placement_index += 1;
+            owner.next_part = 1;
+            continue;
+        }
+        let number = owner.next_part;
+        if number == part_count {
+            owner.placement_index += 1;
+            owner.next_part = 1;
+        } else {
+            owner.next_part = number.checked_add(1).ok_or(DirectClientError::Invalid)?;
+        }
+        if let Some(observed) = store
+            .observed_part(&owner.status.session, &placement, number)
+            .await?
+        {
+            status::check_observed(&owner.object, &placement, &observed).await?;
+            continue;
+        }
+        let source = status::source_part(&owner.object, &placement, number).await?;
+        let receipt = store
+            .receipt(&owner.status.session, &placement, number)
+            .await?;
+        return Ok(Some(PartJob {
+            work_index,
+            placement,
+            source,
+            receipt,
+            attempt: 0,
+            refresh: false,
+        }));
+    }
+
+    Ok(None)
 }
 
 fn grant_request(job: &PartJob, work: &[Work]) -> DirectGrantPartRequest {

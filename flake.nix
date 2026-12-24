@@ -440,6 +440,7 @@
           aos.pkgs.rust
           aos.pkgs.rust.dev
           aos.pkgs.bootstrapTools
+          aos.pkgs.cmake
           aos.pkgs.coreutils
           aos.pkgs.perl
           aos.pkgs.pkg-config
@@ -528,8 +529,10 @@
                 # the AOS libraries; the resulting binary still records SONAMEs.
                 # Bake both library directories into native cargo binaries so
                 # they run directly without an LD_LIBRARY_PATH that would poison
-                # the `nix` subprocesses they launch.
-                export ${cargoHostRustflagsVar}="-C link-arg=-Wl,-rpath,${aos.pkgs.openssl}/lib -C link-arg=-Wl,-rpath,${aos.pkgs.sqlite}/lib -C link-arg=-Wl,-rpath,${aos.pkgs.libssh2}/lib -C link-arg=-Wl,-rpath,${aos.pkgs.zlib}/lib"
+                # the `nix` subprocesses they launch. Use the AOS-built LLD
+                # (already in pkgs.rust's closure) via GCC's -fuse-ld=lld and -B
+                # so native links run multithreaded without shadowing cc/ar/nm.
+                export ${cargoHostRustflagsVar}="-C link-arg=-fuse-ld=lld -C link-arg=-B${aos.pkgs.llvm}/bin -C link-arg=-Wl,-rpath,${aos.pkgs.openssl}/lib -C link-arg=-Wl,-rpath,${aos.pkgs.sqlite}/lib -C link-arg=-Wl,-rpath,${aos.pkgs.libssh2}/lib -C link-arg=-Wl,-rpath,${aos.pkgs.zlib}/lib"
                 # Bound libtest's default thread pool on high-core-count hosts
                 # so single-process `cargo test` runs do not spawn hundreds of
                 # threads contending on SQLite and allocator mutexes. Leave any

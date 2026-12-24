@@ -18,8 +18,12 @@ use futures_util::{Stream, stream};
 use md5::Digest as _;
 use sha2::Digest as _;
 
-/// Maximum application-owned payload buffer for one source stream.
-pub const SOURCE_CHUNK_BYTES: usize = 64 * 1024;
+/// Maximum application-owned payload buffer for one source stream (256 KiB).
+///
+/// Thirty-two concurrent provider streams bound total application payload
+/// buffers to 8 MiB while reducing `spawn_blocking` dispatches and positional
+/// read syscalls by 4x compared to 64 KiB chunks.
+pub const SOURCE_CHUNK_BYTES: usize = 256 * 1024;
 
 const MAX_SOURCE_BYTES: u64 = 16 * 1024 * 1024 * 1024;
 
@@ -186,10 +190,10 @@ impl AdmittedSource {
     /// Retrieves one exact original part identity before requesting a grant.
     ///
     /// Whole-object and part hashes are collected in the same admission pass.
-    /// This operation rehashes the requested part with64 KiB reads against that
-    /// original catalogue before a grant can be requested. Metadata alone cannot
-    /// detect every write within filesystem timestamp resolution. Later source
-    /// changes cannot replace a part's original checksum.
+    /// This operation rehashes the requested part with bounded reads against
+    /// that original catalogue before a grant can be requested. Metadata alone
+    /// cannot detect every write within filesystem timestamp resolution. Later
+    /// source changes cannot replace a part's original checksum.
     ///
     /// # Errors
     ///
@@ -202,25 +206,9 @@ impl AdmittedSource {
         byte_size: u64,
         algorithm: PartChecksumAlgorithm,
     ) -> Result<PartSource, SourceError> {
-        if part_number == 0
-            || part_number > 10_000
-            || byte_size == 0
-            || offset
-                .checked_add(byte_size)
-                .is_none_or(|end| end > self.byte_size)
-        {
-            return Err(SourceError::InvalidRange);
-        }
+        let (part, identity) =
+            self.admitted_part_record(part_number, offset, byte_size, algorithm)?;
         self.stamp.check(&self.file, self.byte_size)?;
-        let expected_offset = u64::from(part_number - 1) * self.part_size;
-        let expected_size = self.part_size.min(self.byte_size - offset);
-        if offset != expected_offset || byte_size != expected_size {
-            return Err(SourceError::InvalidRange);
-        }
-        let part = self
-            .parts
-            .get((part_number - 1) as usize)
-            .ok_or(SourceError::InvalidRange)?;
         let file = Arc::clone(&self.file);
         let expected = part.sha256;
         let cancellation = tokio_util::sync::CancellationToken::new();
@@ -235,6 +223,76 @@ impl AdmittedSource {
         }
         self.stamp.check(&self.file, self.byte_size)?;
 
+        Ok(PartSource {
+            source: self.clone(),
+            identity,
+        })
+    }
+
+    /// Returns one admitted part identity directly from the immutable admission
+    /// catalogue without re-reading the file from disk.
+    ///
+    /// Used when validating provider replies, checkpoints, and completion
+    /// manifests against the original admitted geometry and digests.
+    pub(crate) fn admitted_part_identity(
+        &self,
+        part_number: u32,
+        offset: u64,
+        byte_size: u64,
+        algorithm: PartChecksumAlgorithm,
+    ) -> Result<PartIdentity, SourceError> {
+        let (_, identity) = self.admitted_part_record(part_number, offset, byte_size, algorithm)?;
+        Ok(identity)
+    }
+
+    /// Builds a replayable [`PartSource`] from the immutable admission
+    /// catalogue after checking descriptor metadata custody.
+    ///
+    /// Avoids a redundant full-part disk read before grant dispatch while
+    /// keeping end-to-end byte integrity enforced by [`PartSource::stream`]
+    /// (which hashes every streamed byte and checks descriptor metadata at
+    /// start and finish) and by the provider's mandatory checksum header.
+    pub(crate) fn admitted_part(
+        &self,
+        part_number: u32,
+        offset: u64,
+        byte_size: u64,
+        algorithm: PartChecksumAlgorithm,
+    ) -> Result<PartSource, SourceError> {
+        self.stamp.check(&self.file, self.byte_size)?;
+        let (_, identity) = self.admitted_part_record(part_number, offset, byte_size, algorithm)?;
+        Ok(PartSource {
+            source: self.clone(),
+            identity,
+        })
+    }
+
+    fn admitted_part_record(
+        &self,
+        part_number: u32,
+        offset: u64,
+        byte_size: u64,
+        algorithm: PartChecksumAlgorithm,
+    ) -> Result<(&HashedPart, PartIdentity), SourceError> {
+        if part_number == 0
+            || part_number > 10_000
+            || byte_size == 0
+            || offset
+                .checked_add(byte_size)
+                .is_none_or(|end| end > self.byte_size)
+        {
+            return Err(SourceError::InvalidRange);
+        }
+        let expected_offset = u64::from(part_number - 1) * self.part_size;
+        let expected_size = self.part_size.min(self.byte_size - offset);
+        if offset != expected_offset || byte_size != expected_size {
+            return Err(SourceError::InvalidRange);
+        }
+        let part = self
+            .parts
+            .get((part_number - 1) as usize)
+            .ok_or(SourceError::InvalidRange)?;
+
         let checksum = PartChecksum {
             algorithm,
             value: match algorithm {
@@ -247,16 +305,16 @@ impl AdmittedSource {
             },
         };
 
-        Ok(PartSource {
-            source: self.clone(),
-            identity: PartIdentity {
+        Ok((
+            part,
+            PartIdentity {
                 part_number,
                 offset,
                 byte_size,
                 sha256: hex::encode(part.sha256),
                 checksum,
             },
-        })
+        ))
     }
 }
 
@@ -293,7 +351,7 @@ pub struct PartIdentity {
     pub checksum: PartChecksum,
 }
 
-/// A replayable part stream whose application buffers are at most 64 KiB.
+/// A replayable part stream whose application buffers are at most [`SOURCE_CHUNK_BYTES`].
 #[derive(Clone)]
 pub struct PartSource {
     source: AdmittedSource,
@@ -327,12 +385,13 @@ impl PartSource {
     /// final chunk; earlier chunks may already have reached the provider. This
     /// does not replace provider checksum enforcement or Worker full-object SHA.
     pub fn stream(&self) -> Pin<Box<dyn Stream<Item = Result<Bytes, io::Error>> + Send>> {
+        let algorithm = self.identity.checksum.algorithm;
         let state = StreamState {
             source: self.clone(),
             consumed: 0,
-            digests: Digests::new(),
+            digests: StreamDigests::new(algorithm),
         };
-        Box::pin(stream::try_unfold(state, |mut state| async move {
+        Box::pin(stream::try_unfold(state, move |mut state| async move {
             let remaining = state.source.identity.byte_size - state.consumed;
             if remaining == 0 {
                 return Ok(None);
@@ -362,9 +421,7 @@ impl PartSource {
                     .stamp
                     .check(&state.source.source.file, state.source.source.byte_size)
                     .map_err(io::Error::other)?;
-                let actual = state
-                    .digests
-                    .finish(state.source.identity.checksum.algorithm);
+                let actual = state.digests.finish();
                 if actual.sha256 != state.source.identity.sha256
                     || actual.checksum != state.source.identity.checksum
                 {
@@ -372,7 +429,7 @@ impl PartSource {
                 }
                 // The completed state is never read again, but keeps a valid
                 // accumulator so the stream remains a regular state machine.
-                state.digests = Digests::new();
+                state.digests = StreamDigests::new(algorithm);
             }
             Ok(Some((Bytes::from(bytes), state)))
         }))
@@ -382,7 +439,60 @@ impl PartSource {
 struct StreamState {
     source: PartSource,
     consumed: u64,
-    digests: Digests,
+    digests: StreamDigests,
+}
+
+enum StreamDigests {
+    Sha256Only(sha2::Sha256),
+    Sha256AndMd5 { sha256: sha2::Sha256, md5: md5::Md5 },
+}
+
+impl StreamDigests {
+    fn new(algorithm: PartChecksumAlgorithm) -> Self {
+        match algorithm {
+            PartChecksumAlgorithm::Sha256 => Self::Sha256Only(sha2::Sha256::new()),
+            PartChecksumAlgorithm::Md5 => Self::Sha256AndMd5 {
+                sha256: sha2::Sha256::new(),
+                md5: md5::Md5::new(),
+            },
+        }
+    }
+
+    fn update(&mut self, bytes: &[u8]) {
+        match self {
+            Self::Sha256Only(sha256) => sha256.update(bytes),
+            Self::Sha256AndMd5 { sha256, md5 } => {
+                sha256.update(bytes);
+                md5.update(bytes);
+            }
+        }
+    }
+
+    fn finish(self) -> RangeDigest {
+        match self {
+            Self::Sha256Only(sha256) => {
+                let sha_bytes: [u8; 32] = sha256.finalize().into();
+                RangeDigest {
+                    sha256: hex::encode(sha_bytes),
+                    checksum: PartChecksum {
+                        algorithm: PartChecksumAlgorithm::Sha256,
+                        value: base64::engine::general_purpose::STANDARD.encode(sha_bytes),
+                    },
+                }
+            }
+            Self::Sha256AndMd5 { sha256, md5 } => {
+                let sha_bytes: [u8; 32] = sha256.finalize().into();
+                let md5_bytes: [u8; 16] = md5.finalize().into();
+                RangeDigest {
+                    sha256: hex::encode(sha_bytes),
+                    checksum: PartChecksum {
+                        algorithm: PartChecksumAlgorithm::Md5,
+                        value: base64::engine::general_purpose::STANDARD.encode(md5_bytes),
+                    },
+                }
+            }
+        }
+    }
 }
 
 struct RangeDigest {
@@ -416,22 +526,6 @@ impl Digests {
     fn update(&mut self, bytes: &[u8]) {
         self.sha256.update(bytes);
         self.md5.update(bytes);
-    }
-
-    fn finish(self, algorithm: PartChecksumAlgorithm) -> RangeDigest {
-        let part = self.finish_all();
-        let value = match algorithm {
-            PartChecksumAlgorithm::Md5 => {
-                base64::engine::general_purpose::STANDARD.encode(part.md5)
-            }
-            PartChecksumAlgorithm::Sha256 => {
-                base64::engine::general_purpose::STANDARD.encode(part.sha256)
-            }
-        };
-        RangeDigest {
-            sha256: hex::encode(part.sha256),
-            checksum: PartChecksum { algorithm, value },
-        }
     }
 
     fn finish_all(self) -> HashedPart {
@@ -492,7 +586,7 @@ fn hash_range(
     cancellation: &tokio_util::sync::CancellationToken,
 ) -> Result<[u8; 32], SourceError> {
     let mut digest = sha2::Sha256::new();
-    let mut buffer = [0_u8; SOURCE_CHUNK_BYTES];
+    let mut buffer = vec![0_u8; SOURCE_CHUNK_BYTES];
     while remaining > 0 {
         if cancellation.is_cancelled() {
             return Err(SourceError::Cancelled);

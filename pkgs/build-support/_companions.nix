@@ -34,40 +34,56 @@
         owner = packageName;
         probe = package.smokeTest;
       };
-      dependencies = builtins.genericClosure {
-        startSet = [
+      selfOnlySelectors = builtins.all (selector: selector.package == packageName) projected.selectors;
+      selectedPackageNames = lib.unique (map (selector: selector.package) projected.selectors);
+      dependencies =
+        if selfOnlySelectors
+        then [
           {
             key = builtins.toString package;
             value = package;
           }
-        ];
-        operator = item:
-          map (dependency: {
-            key = builtins.toString dependency;
-            value = dependency;
-          }) ((item.value.runtimeDeps or [])
-            ++ (item.value.buildDeps or [])
-            ++ (item.value.propagatedDeps or [])
-            ++ (map moduleDependencies.seed (item.value.moduleDeps or [])));
-      };
+        ]
+        else
+          builtins.genericClosure {
+            startSet = [
+              {
+                key = builtins.toString package;
+                value = package;
+              }
+            ];
+            operator = item:
+              map (dependency: {
+                key = builtins.toString dependency;
+                value = dependency;
+              }) ((item.value.runtimeDeps or [])
+                ++ (item.value.buildDeps or [])
+                ++ (item.value.propagatedDeps or [])
+                ++ (map moduleDependencies.seed (item.value.moduleDeps or [])));
+          };
       retainOutput = item: knownOutputs: output: let
-        selector = {
-          package = item.value.catalogName or item.value.pname or item.value.name;
-          inherit output;
-        };
-        key = builtins.toJSON selector;
-        path = builtins.toString (item.value.${output} or item.value);
+        itemPackageName = item.value.catalogName or item.value.pname or item.value.name;
       in
-        if !(builtins.elem selector projected.selectors)
+        if !(builtins.elem itemPackageName selectedPackageNames)
         then knownOutputs
-        # A package qualifies its own outputs, even when building or testing
-        # it needs an earlier variant of that same package. Dependency
-        # selectors still require a unique artifact in the declared closure.
-        else if selector.package == packageName && item.key != builtins.toString package
-        then knownOutputs
-        else if knownOutputs ? ${key} && knownOutputs.${key} != path
-        then throw "Package '${packageName}' smoke test selects conflicting artifacts for ${key}."
-        else knownOutputs // {${key} = path;};
+        else let
+          selector = {
+            package = itemPackageName;
+            inherit output;
+          };
+          key = builtins.toJSON selector;
+          path = builtins.toString (item.value.${output} or item.value);
+        in
+          if !(builtins.elem selector projected.selectors)
+          then knownOutputs
+          # A package qualifies its own outputs, even when building or testing
+          # it needs an earlier variant of that same package. Dependency
+          # selectors still require a unique artifact in the declared closure.
+          else if selector.package == packageName && item.key != builtins.toString package
+          then knownOutputs
+          else if knownOutputs ? ${key} && knownOutputs.${key} != path
+          then throw "Package '${packageName}' smoke test selects conflicting artifacts for ${key}."
+          else knownOutputs // {${key} = path;};
       outputs = builtins.foldl' (known: item:
         builtins.foldl' (retainOutput item) known (item.value.outputs or ["out"])) {}
       dependencies;
@@ -116,6 +132,16 @@
 
   deploymentLib = import ../../lib {system = stdenv.hostPlatform.system;};
   compatibility = deploymentLib.releaseCompatibility;
+  # Most packages declare neither a Nix module nor moduleDeps. Evaluate the
+  # base empty-module documentation fixed point once per platform so each
+  # module-free package reuses its invariant options and abilities tables
+  # without running lib.evalModules hundreds of times per platform.
+  emptyModuleDocumentation =
+    (deploymentLib.evalPackageModules {
+      scope = ["package" "_empty"];
+      packages = [];
+    })
+    .documentation;
 
   nativeArtifactsFor = package: let
     # Stdenv-linked cross packages do not pass through pkgs/default.nix's
@@ -127,22 +153,48 @@
       then package
       else package // {targetSystem = stdenv.hostPlatform.system;};
     packageName = artifactLib.nameFor packageWithTarget;
-    deployment = assert compatibility.checkSeeds [packageWithTarget]; artifactLib.envelope packageWithTarget;
+    hasModuleMetadata =
+      (packageWithTarget.module or null)
+      != null
+      || (packageWithTarget.moduleDeps or []) != []
+      || (packageWithTarget.osVersion or null) != null;
+    # Packages without moduleDeps trivially satisfy checkSeeds without walking
+    # the module resolver and re-checking runtime dependency references.
+    deployment = assert (packageWithTarget.moduleDeps or []) == [] || compatibility.checkSeeds [packageWithTarget];
+      artifactLib.envelope packageWithTarget;
     documentation =
-      (deploymentLib.evalPackageModules {
+      if !hasModuleMetadata
+      then {
+        schema = "aos.module.documentation";
         scope = ["package" packageName];
-        packages = [packageWithTarget];
-      })
-      .documentation;
+        system = stdenv.hostPlatform.system;
+        packages = [(artifactLib.releaseIdentity packageWithTarget)];
+        inherit (emptyModuleDocumentation) options abilities;
+        osRelease = null;
+        osRequirements = [];
+        moduleRequirements = [];
+      }
+      else
+        (deploymentLib.evalPackageModules {
+          scope = ["package" packageName];
+          packages = [packageWithTarget];
+        })
+        .documentation;
     documentationSources =
-      builtins.map (record: record.configRoot)
-      (deploymentLib.packageModules.closure [packageWithTarget]);
+      if !hasModuleMetadata
+      then []
+      else
+        builtins.map (record: record.configRoot)
+        (deploymentLib.packageModules.closure [packageWithTarget]);
     # Documentation can describe available payloads without selecting them.
     # Only its authenticated module source locations carry retention contexts.
     documentationText =
-      builtins.appendContext
-      (builtins.unsafeDiscardStringContext (builtins.toJSON documentation))
-      (builtins.getContext (builtins.toJSON documentationSources));
+      if documentationSources == []
+      then builtins.unsafeDiscardStringContext (builtins.toJSON documentation)
+      else
+        builtins.appendContext
+        (builtins.unsafeDiscardStringContext (builtins.toJSON documentation))
+        (builtins.getContext (builtins.toJSON documentationSources));
   in {
     inherit deployment documentation;
     deploymentArtifact = artifactBuilders.writeTextFile {
