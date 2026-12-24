@@ -344,10 +344,13 @@ impl Database {
                     "UPDATE object_placements
                      SET etag = ?7,
                          observed_at = ?8,
-                         observed_inventory_generation = COALESCE(
-                           (SELECT MAX(existing.observed_inventory_generation)
-                            FROM object_placements existing
-                            WHERE existing.placement_id = ?6), 0) + 1
+                         observed_inventory_generation = (
+                           SELECT next_gen FROM (
+                             SELECT COALESCE(MAX(existing.observed_inventory_generation), 0) + 1 AS next_gen
+                             FROM object_placements existing
+                             WHERE existing.placement_id = ?6
+                           ) AS placement_generations
+                         )
                      WHERE surface_object_id = ?1 AND registry_id = ?2
                        AND placement_id = ?6 AND state = 'present'
                        AND observed_hash = ?4 AND observed_size = ?5

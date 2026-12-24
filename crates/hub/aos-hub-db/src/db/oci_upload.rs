@@ -1487,11 +1487,6 @@ impl Database {
         let digest = input.digest.to_string();
         let encoded = input.digest.encoded();
         let object_key = oci_blob_object_key(input.digest);
-        let upload_expiry_p2 = if allow_expired {
-            ""
-        } else {
-            " AND upload.expires_at > ?2"
-        };
         let bare_expiry_p2 = if allow_expired {
             ""
         } else {
@@ -1507,6 +1502,38 @@ impl Database {
         } else {
             " AND expires_at > ?5"
         };
+        // Keep parameter indices contiguous (`?1..?5`, plus `?6` only when
+        // `!allow_expired`) so PostgreSQL never sees an unreferenced `$k`
+        // parameter (`42P18`) on the `allow_expired = true` branch.
+        let (org_lock_expiry_clause, org_lock_params) = if allow_expired {
+            (
+                "",
+                vals![
+                    input.upload_id,
+                    input.writer_id,
+                    input.token_id,
+                    input.expected_resource_version,
+                    digest
+                ],
+            )
+        } else {
+            (
+                " AND upload.expires_at > ?6",
+                vals![
+                    input.upload_id,
+                    input.writer_id,
+                    input.token_id,
+                    input.expected_resource_version,
+                    digest,
+                    input.now
+                ],
+            )
+        };
+        let upload_expiry_p2 = if allow_expired {
+            ""
+        } else {
+            " AND upload.expires_at > ?2"
+        };
         Ok(vec![
             // Lock org_usage before oci_registry_state (`org_usage < oci_registry_state < guarded`)
             // so concurrent quota accounting, OCI GC apply, and purge-fence acquisition
@@ -1517,20 +1544,13 @@ impl Database {
                  WHERE org_id = (SELECT reservation.org_id
                    FROM oci_quota_reservations reservation JOIN oci_upload_sessions upload
                      ON upload.quota_reservation_id = reservation.id
-                   WHERE upload.id = ?1 AND upload.writer_id = ?3
-                     AND upload.token_id = ?4 AND upload.state = 'completing'
-                     AND upload.resource_version = ?5
-                     {upload_expiry_p2} AND upload.final_digest = ?6
+                   WHERE upload.id = ?1 AND upload.writer_id = ?2
+                     AND upload.token_id = ?3 AND upload.state = 'completing'
+                     AND upload.resource_version = ?4
+                     AND upload.final_digest = ?5{org_lock_expiry_clause}
                      AND reservation.state = 'reserved')"
                 ),
-                vals![
-                    input.upload_id,
-                    input.now,
-                    input.writer_id,
-                    input.token_id,
-                    input.expected_resource_version,
-                    digest
-                ],
+                org_lock_params,
             )
             .expecting(1),
             Statement::new(

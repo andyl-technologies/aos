@@ -832,28 +832,48 @@ fn legacy_final_copy_pending_is_recoverable_while_create_and_close_stay_fenced()
 fn expired_unpromoted_owner_allows_takeover_while_active_and_published_remain_fenced() {
     use super::state::{
         GuardClosureOutcome, GuardClosureRecord, ReserveDecision, StoredClosureRecord,
-        check_closure_compatible, evaluate_reserve_at,
+        check_closure_compatible, check_expired_takeover_allowed, evaluate_reserve_at,
+        publishing_step_name,
     };
 
     let owner = fixture::reservation("fixture-deployment", "fixture/final");
     let expires_at = owner.admission.expires_at.get();
     assert!(owner.final_record.is_none());
     assert!(!owner.is_released());
+    assert_eq!(publishing_step_name(&owner), "final-close");
 
-    // Active (non-expired) reservation owned by another session remains fenced,
-    // including one second before expiry.
-    assert!(evaluate_reserve_at(Some(&owner), "later-session", false, expires_at - 1).is_err());
+    let mut zero_byte_owner = owner.clone();
+    zero_byte_owner.source.byte_size = WireInteger::new(0);
+    assert_eq!(publishing_step_name(&zero_byte_owner), "final-create");
 
-    // Once `now >= owner.admission.expires_at` with no final publication, another
-    // session may close the expired prior session as aborted and acquire the key.
+    // Conservative lower bound `earliest_now = now.saturating_sub(uncertainty)`
+    // keeps a near-expiry reservation fenced until `now - uncertainty >= expires_at`.
+    let uncertainty = 2u64;
+    for wall_now in [expires_at - 1, expires_at, expires_at + uncertainty - 1] {
+        let earliest_now = wall_now.saturating_sub(uncertainty);
+        assert!(evaluate_reserve_at(Some(&owner), "later-session", false, earliest_now).is_err());
+        assert!(check_expired_takeover_allowed(&owner, earliest_now, false, false).is_err());
+    }
+
+    // Once `earliest_now >= owner.admission.expires_at` with no final publication,
+    // another session may close the expired prior session as aborted and acquire the key.
+    let earliest_at_expiry = (expires_at + uncertainty).saturating_sub(uncertainty);
+    assert_eq!(earliest_at_expiry, expires_at);
     assert_eq!(
-        evaluate_reserve_at(Some(&owner), "later-session", false, expires_at).unwrap(),
+        evaluate_reserve_at(Some(&owner), "later-session", false, earliest_at_expiry).unwrap(),
         ReserveDecision::CloseExpiredAndAcquireNew
     );
     assert_eq!(
         evaluate_reserve_at(Some(&owner), "later-session", false, expires_at + 60).unwrap(),
         ReserveDecision::CloseExpiredAndAcquireNew
     );
+    check_expired_takeover_allowed(&owner, earliest_at_expiry, false, false).unwrap();
+
+    // Crash window between publishing (`final-close`/`final-create` or `final_key`)
+    // and updating `OWNER.final_record` MUST remain strictly fenced even after expiry.
+    assert!(check_expired_takeover_allowed(&owner, expires_at + 3_600, true, false).is_err());
+    assert!(check_expired_takeover_allowed(&owner, expires_at + 3_600, false, true).is_err());
+    assert!(check_expired_takeover_allowed(&owner, expires_at + 3_600, true, true).is_err());
 
     // Recording the permanent Aborted closure for the expired prior session
     // succeeds and permanently bars delayed requests from the prior session.
@@ -970,6 +990,19 @@ fn superseded_native_commit_replay_requires_matching_committed_closure_and_final
             Some(&tampered),
             &owner.admission,
             &record,
+        )
+        .is_err()
+    );
+
+    // A record bound to a different session fails closed even if retained.
+    let mut wrong_session_record = record.clone();
+    wrong_session_record.reservation.session.session_id = "foreign-session".into();
+    assert!(
+        verify_superseded_native_commit_replay(
+            Some(&committed_closure),
+            Some(&wrong_session_record),
+            &owner.admission,
+            &wrong_session_record,
         )
         .is_err()
     );

@@ -1439,3 +1439,221 @@ async fn direct_oci_held_positive_commit_succeeds_after_upload_expiry() {
         .unwrap();
     assert_eq!(settled.state, "complete");
 }
+
+fn assert_portable_placeholders(stmts: &[crate::backend::CheckedStatement], label: &str) {
+    use crate::dialect::Dialect;
+
+    for (index, stmt) in stmts.iter().enumerate() {
+        let pg = Dialect::Postgres
+            .translate(&stmt.statement.sql)
+            .unwrap_or_else(|err| panic!("{label}[{index}] Postgres translate failed: {err}"));
+        let mysql = Dialect::Mysql
+            .translate(&stmt.statement.sql)
+            .unwrap_or_else(|err| panic!("{label}[{index}] MySQL translate failed: {err}"));
+        assert!(
+            !mysql.sql.is_empty(),
+            "{label}[{index}] empty MySQL translation"
+        );
+
+        let mut seen = std::collections::BTreeSet::new();
+        let bytes = pg.sql.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'$' {
+                let start = i + 1;
+                let mut end = start;
+                while end < bytes.len() && bytes[end].is_ascii_digit() {
+                    end += 1;
+                }
+                if end > start {
+                    let num: usize = pg.sql[start..end].parse().unwrap();
+                    seen.insert(num);
+                    i = end;
+                    continue;
+                }
+            }
+            i += 1;
+        }
+        let expected: std::collections::BTreeSet<usize> =
+            (1..=stmt.statement.params.len()).collect();
+        assert_eq!(
+            seen,
+            expected,
+            "{label}[{index}] PostgreSQL placeholders {seen:?} must match contiguous 1..={} in SQL:\n{}",
+            stmt.statement.params.len(),
+            pg.sql
+        );
+    }
+}
+
+#[tokio::test]
+async fn direct_oci_completion_sql_binds_contiguous_postgres_params_and_mysql_safe_etag_refresh() {
+    let (db, input) = fixture().await;
+    completion_contract(&db, &input, 8, false).await;
+
+    let mut second_input = input.clone();
+    second_input.client_operation_id = hex::encode([9u8; 32]);
+    let upload = db.begin_direct_oci_upload(&second_input).await.unwrap();
+    let row = db
+        .list_surface_placements(SurfaceTarget::Registry(input.registry_id))
+        .await
+        .unwrap()
+        .into_iter()
+        .next()
+        .unwrap();
+    let binding = db
+        .ensure_instance_default_binding("deployment_r2", None, Some("bucket"))
+        .await
+        .unwrap();
+    let existing = db
+        .surface_object_named(
+            SurfaceTarget::Registry(input.registry_id),
+            &oci_blob_object_key(input.expected_digest),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+
+    // Verify `complete_oci_upload_statements` (`allow_expired = false`),
+    // `complete_direct_oci_upload_statements` (`allow_expired = true`),
+    // `complete_native_direct_oci_upload_statements` (`allow_expired = true`),
+    // and both same-ETag and refreshed-ETag `direct_oci_object_presence_statements`
+    // bind contiguous `$1..=$N` placeholders for PostgreSQL (preventing 42P18).
+    let ordinary = Database::complete_oci_upload_statements(&CompleteOciUpload {
+        upload_id: upload.id.clone(),
+        writer_id: upload.writer_id.clone(),
+        token_id: upload.token_id.clone(),
+        expected_resource_version: upload.resource_version + 1,
+        digest: input.expected_digest,
+        byte_size: input.expected_size,
+        surface_object_id: existing.id,
+        placement_id: row.id,
+        now: input.now,
+    })
+    .unwrap();
+    assert_portable_placeholders(&ordinary, "complete_oci_upload_statements");
+
+    let credential = |purpose: &str| DirectCredentialRevision {
+        purpose: purpose.into(),
+        credential_id: "managed-profile".into(),
+        generation: WireInteger::new(1),
+        secret_version_ref: "managed-profile:1".into(),
+        credential_fingerprint: "a".repeat(64),
+    };
+    let placement = DirectPlacement {
+        placement_id: WireInteger::new(row.id as u64),
+        placement_resource_version: WireInteger::new(row.resource_version as u64),
+        write_spec_version: WireInteger::new(row.write_spec_version as u64),
+        binding_id: WireInteger::new(binding.id as u64),
+        binding_resource_version: WireInteger::new(binding.resource_version as u64),
+        binding_write_revision: WireInteger::new(1),
+        final_key: format!("images/{}", oci_blob_object_key(input.expected_digest)),
+        staging_prefix: ".aos-direct-upload".into(),
+        private_stage_policy: DirectPrivateStagePolicyRef {
+            policy_id: "private".into(),
+            policy_digest: "b".repeat(64),
+            namespace: "bucket".into(),
+        },
+        protected_profile_digest: "c".repeat(64),
+        checksum_algorithm: DirectChecksumAlgorithm::Sha256,
+        physical: DirectPhysicalContext::DeploymentR2 {
+            deployment_id: input.deployment_id.clone(),
+            bucket_namespace: "bucket".into(),
+        },
+        write_credential: credential("write"),
+        read_credential: credential("read"),
+        presign_credential: credential("presign"),
+    };
+    let mut admission = DirectUploadAdmission {
+        session_id: "oci-placeholder-check".into(),
+        principal_id: upload.writer_id.clone(),
+        actor_slot: input.actor.clone(),
+        logical_fingerprint: String::new(),
+        expires_at: WireInteger::new(input.expires_at as u64),
+        placements: vec![placement],
+        intent: DirectUploadIntent {
+            version: 1,
+            client_operation_id: second_input.client_operation_id.clone(),
+            target: DirectUploadTarget::OciBlob {
+                upload_id: upload.id.clone(),
+            },
+            expected_sha256: input.expected_digest.encoded(),
+            byte_size: WireInteger::new(input.expected_size),
+            part_size: WireInteger::new(MIN_DIRECT_PART_BYTES),
+            dependency_phase: DirectDependencyPhase::Content,
+            transfer_mode: DirectTransferMode::DirectRequired,
+        },
+    };
+    admission.logical_fingerprint = admission.fingerprint(&input.deployment_id).unwrap();
+
+    let direct = Database::complete_direct_oci_upload_statements(
+        &upload,
+        &admission,
+        existing.id,
+        row.id,
+        input.expires_at + 60,
+    )
+    .unwrap();
+    assert_portable_placeholders(&direct, "complete_direct_oci_upload_statements");
+
+    let native = Database::complete_native_direct_oci_upload_statements(
+        &upload,
+        &input.deployment_id,
+        "native-placeholder-check",
+        existing.id,
+        row.id,
+        row.resource_version,
+        binding.id,
+        1,
+        input.expires_at + 60,
+    )
+    .unwrap();
+    assert_portable_placeholders(&native, "complete_native_direct_oci_upload_statements");
+
+    let same_etag = db
+        .direct_oci_object_presence_statements(
+            input.registry_id,
+            row.id,
+            input.expected_digest,
+            input.expected_size,
+            "\"final-etag\"",
+            input.now + 5,
+            existing.id,
+        )
+        .await
+        .unwrap();
+    assert_portable_placeholders(&same_etag, "direct_oci_object_presence_statements(same)");
+
+    let refreshed_etag = db
+        .direct_oci_object_presence_statements(
+            input.registry_id,
+            row.id,
+            input.expected_digest,
+            input.expected_size,
+            "\"refreshed-portable-etag-10\"",
+            input.now + 5,
+            existing.id,
+        )
+        .await
+        .unwrap();
+    assert_portable_placeholders(
+        &refreshed_etag,
+        "direct_oci_object_presence_statements(refreshed)",
+    );
+
+    // Confirm the ETag-refresh UPDATE wraps its object_placements aggregate in a
+    // derived table so MySQL does not reject it with ERROR 1093.
+    let update_stmt = refreshed_etag
+        .iter()
+        .find(|stmt| stmt.statement.sql.contains("UPDATE object_placements"))
+        .expect("refreshed ETag plan must update object_placements");
+    assert!(
+        update_stmt.statement.sql.contains("SELECT next_gen FROM (")
+            && update_stmt
+                .statement
+                .sql
+                .contains("AS placement_generations"),
+        "UPDATE object_placements must wrap self-table subquery in a derived table:\n{}",
+        update_stmt.statement.sql
+    );
+}

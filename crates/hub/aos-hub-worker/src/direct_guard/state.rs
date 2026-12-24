@@ -160,6 +160,9 @@ pub(crate) fn verify_superseded_native_commit_replay(
         closure.outcome == GuardClosureOutcome::Committed
             && closure.session_id == admission.session_id
             && closure.logical_fingerprint == admission.logical_fingerprint
+            && expected_record.reservation.session.session_id == admission.session_id
+            && expected_record.reservation.session.logical_fingerprint
+                == admission.logical_fingerprint
             && closure.final_etag.as_deref() == Some(expected_record.final_etag.as_str())
             && closure.final_sha256.as_deref() == Some(expected_record.sha256.as_str()),
         "direct historical Native closure differs"
@@ -442,17 +445,60 @@ pub(crate) fn allows_legacy(owner: Option<&Reservation>) -> bool {
     owner.is_none_or(Reservation::is_released)
 }
 
+/// Returns the provider publishing step name for `owner` (`"final-create"` for
+/// zero-byte `EmptyPut`, `"final-close"` for multipart completion).
+#[must_use]
+pub(crate) fn publishing_step_name(owner: &Reservation) -> &'static str {
+    if owner.source.byte_size.get() == 0 {
+        "final-create"
+    } else {
+        "final-close"
+    }
+}
+
+/// Verifies that an expired, unreleased `prior` reservation has no unrecovered
+/// publication record (`final_key`) or publishing effect (`final-create` /
+/// `final-close`) before closing `prior` as aborted and taking over `OWNER`.
+///
+/// `earliest_now` MUST be the conservative lower bound `now.saturating_sub(uncertainty)`,
+/// symmetric with `latest_now = now + uncertainty`, so clock skew can never
+/// expire a live holder prematurely.
+///
+/// # Errors
+///
+/// Returns an error (`"direct publication reservation remains held"`) if `prior`
+/// is released, already has `final_record`, has not yet reached
+/// `earliest_now >= prior.admission.expires_at`, or still has a retained
+/// `final_key` or publishing `Effect` record in guard storage.
+pub(crate) fn check_expired_takeover_allowed(
+    prior: &Reservation,
+    earliest_now: u64,
+    has_final_record_key: bool,
+    has_publish_effect: bool,
+) -> Result<()> {
+    ensure!(
+        prior.final_record.is_none()
+            && !prior.is_released()
+            && earliest_now >= prior.admission.expires_at.get()
+            && !has_final_record_key
+            && !has_publish_effect,
+        "direct publication reservation remains held"
+    );
+    Ok(())
+}
+
 /// Evaluates whether `session_id` may reuse or acquire the physical reservation
-/// at Unix timestamp `now`.
+/// at conservative lower-bound Unix timestamp `earliest_now`.
 ///
 /// Closed sessions (committed or aborted) are permanently barred from
 /// re-reserving the final key. A later session may acquire the key once the
 /// previous holder is released, OR once an unreleased, unpromoted
 /// (`final_record.is_none()`) prior holder's admission has strictly expired
-/// (`now >= owner.admission.expires_at`), provided the caller has already
-/// verified no unknown `direct-guard/pending/v1` effect remains and records a
-/// permanent `GuardClosureOutcome::Aborted` closure for the prior session
-/// before replacing `OWNER`.
+/// (`earliest_now >= owner.admission.expires_at`), provided the caller has
+/// already verified no unknown `direct-guard/pending/v1` effect remains,
+/// confirmed neither `final_key` nor the publishing `Effect` record exists for
+/// the prior holder, and records a permanent `GuardClosureOutcome::Aborted`
+/// closure for the prior session before replacing `OWNER`.
 ///
 /// # Errors
 ///
@@ -463,7 +509,7 @@ pub(crate) fn evaluate_reserve_at(
     existing: Option<&Reservation>,
     session_id: &str,
     session_closed: bool,
-    now: u64,
+    earliest_now: u64,
 ) -> Result<ReserveDecision> {
     ensure!(
         !session_closed,
@@ -482,7 +528,7 @@ pub(crate) fn evaluate_reserve_at(
     if owner.is_released() {
         return Ok(ReserveDecision::AcquireNew);
     }
-    if owner.final_record.is_none() && now >= owner.admission.expires_at.get() {
+    if owner.final_record.is_none() && earliest_now >= owner.admission.expires_at.get() {
         return Ok(ReserveDecision::CloseExpiredAndAcquireNew);
     }
     anyhow::bail!("direct publication reservation remains held")

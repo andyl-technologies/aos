@@ -524,11 +524,14 @@ async fn reserve(
     .await?
     .is_some_and(|stored| stored.is_closed());
     let now = u64::try_from(aos_hub_model::clock::now_unix_secs())?;
+    // Conservative lower bound symmetric with `latest_now = now + uncertainty`
+    // so clock skew cannot declare a live prior reservation expired early.
+    let earliest_now = now.saturating_sub(qualified.uncertainty);
     let decision = super::state::evaluate_reserve_at(
         existing.as_ref(),
         &turn.admission.session_id,
         session_closed,
-        now,
+        earliest_now,
     )?;
     let mut owner = match decision {
         super::state::ReserveDecision::ReuseActive => {
@@ -556,18 +559,37 @@ async fn reserve(
             if decision == super::state::ReserveDecision::CloseExpiredAndAcquireNew {
                 // `owner.admission.expires_at` strictly bounds every provider
                 // dispatch and promotion permission for `prior`, and we already
-                // verified `direct-guard/pending/v1` is absent. Permanently
-                // record the prior session as aborted before replacing OWNER so
-                // any delayed request for `prior` fails closed.
+                // verified `direct-guard/pending/v1` is absent. Before closing
+                // `prior`, also verify neither `final_key` nor its publishing
+                // `Effect` (`final-create` / `final-close`) exists in storage
+                // so a crash between publishing and updating `OWNER.final_record`
+                // stays strictly fenced.
                 let prior = old
                     .as_ref()
                     .ok_or_else(|| anyhow::anyhow!("direct expired reservation owner absent"))?;
-                ensure!(
-                    prior.final_record.is_none()
-                        && !prior.is_released()
-                        && now >= prior.admission.expires_at.get(),
-                    "direct publication reservation remains held"
-                );
+                let has_final_record_key = read::<DirectFinalGuardRecord>(
+                    storage,
+                    &final_key(&prior.binding.reservation_operation_id),
+                )
+                .await?
+                .is_some();
+                let publish_step = super::state::publishing_step_name(prior);
+                let publish_op = verification::step_id(
+                    &prior.admission,
+                    prior.binding.placement.placement_id,
+                    &prior.complete.operation_id,
+                    publish_step,
+                )?;
+                let has_publish_effect =
+                    read::<Effect>(storage, &format!("direct-guard/effect/v1/{publish_op}"))
+                        .await?
+                        .is_some();
+                super::state::check_expired_takeover_allowed(
+                    prior,
+                    earliest_now,
+                    has_final_record_key,
+                    has_publish_effect,
+                )?;
                 let closure = super::state::GuardClosureRecord {
                     session_id: prior.admission.session_id.clone(),
                     logical_fingerprint: prior.admission.logical_fingerprint.clone(),
