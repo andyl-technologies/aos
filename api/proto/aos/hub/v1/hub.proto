@@ -576,6 +576,8 @@ service PublishService {
       returns (RegistryPublicationManifestSession);
   rpc SealRegistryPublicationManifest(SealRegistryPublicationManifestRequest)
       returns (RegistryPublication);
+  rpc BeginDeltaRegistryPublication(BeginDeltaRegistryPublicationRequest)
+      returns (BeginDeltaRegistryPublicationResponse);
   rpc BeginRegistryPublicationMultipartUpload(
       BeginRegistryPublicationMultipartUploadRequest)
       returns (BeginRegistryPublicationMultipartUploadResponse);
@@ -3117,6 +3119,45 @@ message AppendRegistryPublicationManifestRequest {
 message SealRegistryPublicationManifestRequest {
   string publication_id = 1;
   string lease_token = 2;
+}
+
+// Admits a sealed delta publication relative to a committed parent publication.
+// Unchanged verified objects from `parent_publication_id` are cloned server-side
+// in SQL; only `added_or_updated_objects` and `removed_paths` cross the wire.
+// `expected_inventory_digest` is the SHA-256 of the canonical sorted full
+// inventory tuple list; the server verifies exact parity before sealing.
+message BeginDeltaRegistryPublicationRequest {
+  string registry = 1;
+  string generation = 2;
+  string refs_digest = 3;
+  string default_commit = 4;
+  string parent_publication_id = 5;
+  // Optional client operation identity. When `generation` is empty,
+  // `idempotency_key` anchors the publication generation; when both are
+  // supplied they must match.
+  string idempotency_key = 6;
+  // Canonical SHA-256 digest of the complete resulting publication inventory.
+  string expected_inventory_digest = 7;
+  // New or updated immutable objects and updated mutable pointers.
+  repeated RegistryPublicationObjectInput added_or_updated_objects = 8;
+  // Surface-relative paths present in `parent_publication_id` that are deleted
+  // in the resulting publication.
+  repeated string removed_paths = 9;
+}
+
+// Sealed delta publication result keeping wire traffic O(changed-objects).
+message BeginDeltaRegistryPublicationResponse {
+  // Sealed publication metadata. `publication.objects` is omitted to keep the
+  // reply O(changed-objects); objects requiring upload or echo-back appear in
+  // `upload_objects`.
+  RegistryPublication publication = 1;
+  // Count of unchanged object rows cloned from `parent_publication_id`.
+  uint32 reused_object_count = 2;
+  // Exact total object count in the resulting sealed publication inventory.
+  uint32 total_object_count = 3;
+  // Delta objects (plus any cloned objects not yet verified on all required
+  // placements) with server-assigned object IDs and upload URLs.
+  repeated RegistryPublicationObject upload_objects = 4;
 }
 
 message ListRegistryPublicationsRequest {

@@ -319,6 +319,36 @@ impl PublicationControl {
         }
         Err(DirectClientError::ControlUnavailable)
     }
+
+    pub(super) async fn call_optional_unimplemented<M: PublicationRpc>(
+        &self,
+        method: M,
+        request: &M::Request,
+        maximum_reply: usize,
+    ) -> Result<Option<M::Response>, DirectClientError> {
+        let mut state = self.state.lock().await;
+        for attempt in 0..3 {
+            let hub = authenticate(&self.original, &self.options).await?;
+            if hub.token != state.token {
+                let renewed =
+                    DirectHubControl::new(&hub)?.with_metrics(self.options.metrics.clone());
+                if prove(&renewed).await? != self.identity {
+                    return Err(DirectClientError::Invalid);
+                }
+                *state = renewed;
+            }
+            match state
+                .publication_call_optional_unimplemented(method, request, maximum_reply)
+                .await
+            {
+                Err(DirectClientError::ControlUnavailable) if attempt < 2 => {
+                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                }
+                result => return result,
+            }
+        }
+        Err(DirectClientError::ControlUnavailable)
+    }
 }
 
 async fn authenticate(

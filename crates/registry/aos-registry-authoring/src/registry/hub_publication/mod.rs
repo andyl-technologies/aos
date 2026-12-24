@@ -17,9 +17,11 @@ mod manifest_chunking;
 mod multipart;
 mod upload;
 
-pub use manifest_chunking::begin_registry_publication_chunked;
 #[cfg(test)]
 use manifest_chunking::publication_manifest_digest;
+pub use manifest_chunking::{
+    begin_registry_publication_chunked, begin_registry_publication_delta_or_chunked,
+};
 
 /// Resolves direct-upload options for Hub publication while retaining renewable
 /// Hub authentication when the caller did not supply a custom provider.

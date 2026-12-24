@@ -251,6 +251,79 @@ impl DirectHubControl {
         serde_json::from_slice(&bytes).map_err(|_| DirectClientError::Invalid)
     }
 
+    /// Invokes a publication RPC while distinguishing an older Hub server's
+    /// `UNIMPLEMENTED` / unknown-route response (`Ok(None)`) from real errors.
+    pub(super) async fn publication_call_optional_unimplemented<M: PublicationRpc>(
+        &self,
+        _method: M,
+        request: &M::Request,
+        maximum_reply: usize,
+    ) -> Result<Option<M::Response>, DirectClientError> {
+        let body = encode_direct_control(request).map_err(|_| DirectClientError::Invalid)?;
+        if body.len() > self.maximum_control_bytes {
+            return Err(DirectClientError::Invalid);
+        }
+        if maximum_reply == 0 || maximum_reply > aos_hub_api::limits::MAX_CONNECT_RPC_FRAME_BYTES {
+            return Err(DirectClientError::Invalid);
+        }
+        let path = M::method();
+        let mut http_req = self
+            .http
+            .post(format!("{}{path}", self.base))
+            .header(CONNECT_PROTOCOL_VERSION_HEADER, CONNECT_PROTOCOL_VERSION)
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body(body);
+        if let Some(token) = &self.token {
+            http_req = http_req.bearer_auth(token);
+        }
+        let kind = aos_transfer::direct_upload::DirectControlKind::ManifestBegin;
+        self.metrics.record_control_attempt(kind);
+        let started = std::time::Instant::now();
+        let response = http_req
+            .send()
+            .await
+            .map_err(|error| control_transport_failure(kind, "response", started, &error))?;
+        let status = response.status().as_u16();
+        let bytes = aos_http::body::read_body_capped(response, maximum_reply as u64)
+            .await
+            .map_err(|error| match error {
+                aos_http::body::BodyReadError::Transport(transport) => {
+                    control_transport_failure(kind, "body", started, &transport)
+                }
+                _ => DirectClientError::Invalid,
+            })?;
+        match status {
+            200 => serde_json::from_slice(&bytes)
+                .map(Some)
+                .map_err(|_| DirectClientError::Invalid),
+            501 => Ok(None),
+            404 => {
+                // Only treat 404 as UNIMPLEMENTED when it is NOT a real Connect
+                // `not_found` resource error (for example, an older Hub router
+                // returning an empty 404 for an unknown procedure).
+                #[derive(serde::Deserialize)]
+                struct Envelope {
+                    code: String,
+                }
+                match serde_json::from_slice::<Envelope>(&bytes) {
+                    Ok(env) if env.code == "unimplemented" => Ok(None),
+                    Ok(_) => Err(DirectClientError::Invalid),
+                    Err(_) => Ok(None),
+                }
+            }
+            401 | 403 => Err(DirectClientError::Denied),
+            409 | 412 => Err(DirectClientError::Blocked),
+            429 | 500..=599 => {
+                eprintln!(
+                    "Direct upload control failed: kind={kind:?} phase=response reason=http status={status} elapsed_ms={}",
+                    started.elapsed().as_millis()
+                );
+                Err(DirectClientError::ControlUnavailable)
+            }
+            _ => Err(DirectClientError::Invalid),
+        }
+    }
+
     async fn post_bytes<T: Serialize>(
         &self,
         path: &str,
@@ -296,7 +369,9 @@ impl DirectHubControl {
             Some("CompleteBatch") => Kind::Complete,
             Some("Abort") => Kind::Abort,
             Some("WhoAmI") => Kind::Identity,
-            Some("BeginRegistryPublicationManifest") => Kind::ManifestBegin,
+            Some("BeginRegistryPublicationManifest") | Some("BeginDeltaRegistryPublication") => {
+                Kind::ManifestBegin
+            }
             Some("AppendRegistryPublicationManifest") => Kind::ManifestAppend,
             Some("SealRegistryPublicationManifest") => Kind::ManifestSeal,
             Some("CommitRegistryPublication") => Kind::PublicationCommit,
@@ -395,5 +470,6 @@ impl PublicationRpc for super::hub_rpc::GetRegistryPublication {}
 impl PublicationRpc for super::hub_rpc::BeginRegistryPublicationManifest {}
 impl PublicationRpc for super::hub_rpc::AppendRegistryPublicationManifest {}
 impl PublicationRpc for super::hub_rpc::SealRegistryPublicationManifest {}
+impl PublicationRpc for super::hub_rpc::BeginDeltaRegistryPublication {}
 impl PublicationRpc for super::hub_rpc::CommitRegistryPublication {}
 impl PublicationRpc for super::hub_rpc::WhoAmI {}

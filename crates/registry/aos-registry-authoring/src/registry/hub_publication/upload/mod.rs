@@ -13,7 +13,9 @@ use super::direct_upload;
 use super::inventory::{
     pinned_publication_from_root, publication_from_root, publication_manifest_request,
 };
-use super::manifest_chunking::{begin_registry_publication_chunked, bind_publication_parent};
+use super::manifest_chunking::{
+    begin_registry_publication_delta_or_chunked, bind_publication_parent,
+};
 use super::{PublicationAccess, publication_client, publication_objects_in_upload_order};
 
 use objects::upload_publication_object_class;
@@ -86,7 +88,7 @@ pub(super) async fn upload_registry_publication_with_commit(
         Some(prepared) => prepared.publication.clone(),
         None => {
             bind_publication_parent(&client, &mut pinned.request).await?;
-            begin_registry_publication_chunked(&client, &pinned.request).await?
+            begin_registry_publication_delta_or_chunked(&client, &pinned.request).await?
         }
     };
     let publication_id = publication.publication_id.clone();

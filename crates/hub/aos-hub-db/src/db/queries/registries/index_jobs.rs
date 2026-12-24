@@ -384,9 +384,9 @@ impl Database {
         row.as_ref().map(row_to_registry_index_job).transpose()
     }
 
-    /// Counts how many declared objects in `publication_id` are new or changed
-    /// relative to its parent publication (or total declared objects when there
-    /// is no parent).
+    /// Counts how many objects changed (`added + updated + removed`) in
+    /// `publication_id` relative to its parent publication (or total declared
+    /// objects when there is no parent).
     ///
     /// Used to decide whether `CommitRegistryPublication` should run bounded
     /// synchronous inline indexing (`<= INLINE_INDEX_MAX_OBJECTS`) or defer to
@@ -406,16 +406,29 @@ impl Database {
             Some(parent_id) => self
                 .backend
                 .query(
-                    "SELECT COUNT(*)
-                     FROM registry_publication_objects cur
-                     WHERE cur.publication_id = ?1
-                       AND NOT EXISTS (
-                         SELECT 1
-                         FROM registry_publication_objects prev
-                         WHERE prev.publication_id = ?2
-                           AND prev.surface_object_id = cur.surface_object_id
-                           AND prev.expected_hash = cur.expected_hash
-                       )",
+                    "SELECT
+                       (SELECT COUNT(*)
+                        FROM registry_publication_objects cur
+                        WHERE cur.publication_id = ?1
+                          AND NOT EXISTS (
+                            SELECT 1
+                            FROM registry_publication_objects prev
+                            WHERE prev.publication_id = ?2
+                              AND prev.surface_object_id = cur.surface_object_id
+                              AND prev.object_kind = cur.object_kind
+                              AND prev.expected_hash = cur.expected_hash
+                              AND prev.expected_size = cur.expected_size
+                          ))
+                       +
+                       (SELECT COUNT(*)
+                        FROM registry_publication_objects prev
+                        WHERE prev.publication_id = ?2
+                          AND NOT EXISTS (
+                            SELECT 1
+                            FROM registry_publication_objects cur
+                            WHERE cur.publication_id = ?1
+                              AND cur.surface_object_id = prev.surface_object_id
+                          ))",
                     &vals![publication_id, parent_id],
                 )
                 .await?

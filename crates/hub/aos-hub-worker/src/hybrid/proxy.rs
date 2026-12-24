@@ -305,7 +305,8 @@ pub(crate) async fn proxy_origin(
     let route_class = match (assertion.method.as_str(), assertion.path_and_query.as_str()) {
         ("GET", "/-/instance") => "instance_page",
         ("POST", "/aos.hub.v1.PublishService/UpsertStagedRelease") => "staged_release_metadata",
-        ("POST", "/aos.hub.v1.PublishService/AppendRegistryPublicationManifest") => {
+        ("POST", "/aos.hub.v1.PublishService/AppendRegistryPublicationManifest")
+        | ("POST", "/aos.hub.v1.PublishService/BeginDeltaRegistryPublication") => {
             "publication_manifest_metadata"
         }
         _ => "other",
