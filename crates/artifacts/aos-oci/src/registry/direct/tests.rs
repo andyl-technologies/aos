@@ -198,6 +198,7 @@ fn authority(client: &RegistryClient, caps: DirectUploadCapabilities) -> DirectO
             scope: SCOPE.into(),
             probe: client.url("v2/aos/blobs/sha256:fixture").unwrap(),
             cancellation: CancellationToken::new(),
+            hub_authentication: client.direct_options.authentication.clone(),
         }),
         proved: tokio::sync::Mutex::new(ProvedAllocationToken {
             token: zeroize::Zeroizing::new("original-oci-token".into()),
@@ -899,4 +900,191 @@ async fn local_stage_paths_refuses_fifo_before_any_control_or_provider_effect() 
     }
     assert_eq!(observed.provider_attempts, 0);
     assert_eq!(observed.acknowledged_payload_bytes, 0);
+}
+
+#[tokio::test]
+async fn split_distribution_and_hub_control_origins_route_direct_rpcs_to_control_origin() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let caps = capabilities();
+    let caps_for_control = caps.clone();
+
+    // Distribution origin serves /v2/* only and advertises direct readiness.
+    let distribution = Server::start(|origin| {
+        let challenge =
+            format!("Bearer realm=\"{origin}v2/token\",service=\"cdn\",scope=\"{SCOPE}\"");
+        vec![
+            Reply::status(401).header("WWW-Authenticate", challenge),
+            Reply {
+                body: br#"{"token":"oci-distribution-token"}"#.to_vec(),
+                ..Reply::status(200)
+            },
+            Reply::status(404)
+                .header("Aos-Direct-Upload", "1")
+                .header("Aos-Registry-Id", "registry"),
+            Reply::status(404)
+                .header("Aos-Direct-Upload", "1")
+                .header("Aos-Registry-Id", "registry"),
+            // Stop at allocation so we inspect both origins without touching R2.
+            Reply::status(409),
+        ]
+    })
+    .await;
+
+    // Separate Hub control-plane origin serves DirectUploadService/*.
+    let control = Server::start(move |_| vec![Reply::capabilities(&caps_for_control)]).await;
+
+    let authority_str = distribution
+        .origin
+        .trim_start_matches("http://")
+        .trim_end_matches('/');
+    let reference = RegistryReference::parse(&format!("{authority_str}/aos:latest")).unwrap();
+    let directory = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let direct_options = aos_hub_client::DirectUploadOptions {
+        journal: Some(directory.path().join("split-direct.sqlite")),
+        ..Default::default()
+    };
+    let client = RegistryClient::new(
+        &reference,
+        Some(&distribution.origin),
+        Some("distribution-seed-token".into()),
+    )
+    .unwrap()
+    .with_direct_upload_options(direct_options)
+    .with_direct_control_origin(&control.origin, Some("hub-control-jwt".into()))
+    .unwrap();
+    let options = PushOptions::native(directory.path().to_owned(), directory.path().join("state"));
+
+    let _ = upload_blobs_if_required(&client, &reference, &[descriptor()], SCOPE, &options).await;
+
+    // Hub control origin received GetCapabilities with the Hub control JWT.
+    let control_requests = control.requests();
+    assert_eq!(control_requests.len(), 1);
+    assert_eq!(control_requests[0].method, "POST");
+    assert_eq!(
+        control_requests[0].target,
+        "/aos.hub.v1.DirectUploadService/GetCapabilities"
+    );
+    assert_eq!(
+        control_requests[0].header("authorization"),
+        Some("Bearer hub-control-jwt")
+    );
+
+    // Distribution origin never received DirectUploadService/*; its /v2/token
+    // used the Distribution seed token and its /v2/ blobs/uploads used the OCI
+    // bearer token.
+    let dist_requests = distribution.requests();
+    assert!(
+        dist_requests.iter().all(|request| !request
+            .target
+            .starts_with("/aos.hub.v1.DirectUploadService/")),
+        "DirectUploadService RPCs must not hit the Distribution origin"
+    );
+    assert_eq!(dist_requests[1].method, "GET");
+    assert!(dist_requests[1].target.starts_with("/v2/token?"));
+    assert_eq!(
+        dist_requests[1].header("authorization"),
+        Some("Bearer distribution-seed-token")
+    );
+    if let Some(alloc) = dist_requests.iter().find(|request| {
+        request.method == "POST" && request.target.starts_with("/v2/aos/blobs/uploads/")
+    }) {
+        assert_eq!(
+            alloc.header("authorization"),
+            Some("Bearer oci-distribution-token")
+        );
+    }
+}
+
+#[tokio::test]
+async fn split_control_origin_without_credentials_fails_closed_without_leaking_oci_token() {
+    let distribution = Server::start(|_| {
+        vec![
+            Reply::status(404)
+                .header("Aos-Direct-Upload", "1")
+                .header("Aos-Registry-Id", "registry"),
+            Reply::status(404)
+                .header("Aos-Direct-Upload", "1")
+                .header("Aos-Registry-Id", "registry"),
+        ]
+    })
+    .await;
+    let control = Server::start(|_| vec![]).await;
+
+    let authority_str = distribution
+        .origin
+        .trim_start_matches("http://")
+        .trim_end_matches('/');
+    let reference = RegistryReference::parse(&format!("{authority_str}/aos:latest")).unwrap();
+    let client = RegistryClient::new(&reference, Some(&distribution.origin), None)
+        .unwrap()
+        .with_direct_control_origin(&control.origin, None)
+        .unwrap();
+    client
+        .store_scoped_token(SCOPE, zeroize::Zeroizing::new("oci-only-token".into()))
+        .unwrap();
+    let directory = tempfile::tempdir().unwrap();
+    let options = PushOptions::native(directory.path().to_owned(), directory.path().join("state"));
+
+    assert!(
+        upload_blobs_if_required(&client, &reference, &[descriptor()], SCOPE, &options)
+            .await
+            .is_err()
+    );
+    assert!(
+        control.requests().is_empty(),
+        "OCI bearer token must never be sent to an uncredentialed split Hub control origin"
+    );
+}
+
+#[tokio::test]
+async fn same_origin_seed_token_authenticates_direct_control_while_scoped_token_authenticates_v2() {
+    let caps = capabilities();
+    let server = Server::start(move |origin| {
+        let challenge =
+            format!("Bearer realm=\"{origin}v2/token\",service=\"hub\",scope=\"{SCOPE}\"");
+        vec![
+            Reply::status(401).header("WWW-Authenticate", challenge),
+            Reply {
+                body: br#"{"token":"scoped-oci-token"}"#.to_vec(),
+                ..Reply::status(200)
+            },
+            Reply::status(404)
+                .header("Aos-Direct-Upload", "1")
+                .header("Aos-Registry-Id", "registry"),
+            Reply::status(404)
+                .header("Aos-Direct-Upload", "1")
+                .header("Aos-Registry-Id", "registry"),
+            Reply::capabilities(&caps),
+            Reply::status(409),
+        ]
+    })
+    .await;
+
+    let authority_str = server
+        .origin
+        .trim_start_matches("http://")
+        .trim_end_matches('/');
+    let reference = RegistryReference::parse(&format!("{authority_str}/aos:latest")).unwrap();
+    let client = RegistryClient::new(
+        &reference,
+        Some(&server.origin),
+        Some("hub-seed-jwt".into()),
+    )
+    .unwrap();
+    let directory = tempfile::tempdir().unwrap();
+    let options = PushOptions::native(directory.path().to_owned(), directory.path().join("state"));
+
+    let _ = upload_blobs_if_required(&client, &reference, &[descriptor()], SCOPE, &options).await;
+
+    let requests = server.requests();
+    let caps_request = requests
+        .iter()
+        .find(|r| r.target == "/aos.hub.v1.DirectUploadService/GetCapabilities")
+        .expect("GetCapabilities request");
+    assert_eq!(
+        caps_request.header("authorization"),
+        Some("Bearer hub-seed-jwt")
+    );
 }

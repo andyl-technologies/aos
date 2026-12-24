@@ -13,18 +13,16 @@ impl Database {
         registry_id: i64,
     ) -> Result<Vec<RetentionChannelPartitionRecord>> {
         let releases = self.list_retention_release_snapshots(registry_id).await?;
-        let by_id = releases
-            .into_iter()
-            .map(|release| (release.release_id, release))
+        let by_semver = releases
+            .iter()
+            .map(|release| (release.tag.as_str(), release))
             .collect::<std::collections::BTreeMap<_, _>>();
         let rows = self
             .backend
             .query(
-                "SELECT ch.id, ch.name, cp.bucket, rel.id, rel.semver
+                "SELECT ch.id, ch.name, cp.bucket, cp.release
                  FROM channels ch
                  JOIN channel_partitions cp ON cp.channel_id = ch.id
-                 JOIN releases rel ON rel.registry_id = ch.registry_id
-                   AND rel.semver = cp.release
                  WHERE ch.registry_id = ?1 AND ch.active = 1
                  ORDER BY ch.name, cp.bucket",
                 &vals![registry_id],
@@ -32,16 +30,19 @@ impl Database {
             .await?;
         let mut partitions = Vec::new();
         for row in &rows {
-            let release_id: i64 = row.get(3)?;
-            let Some(release) = by_id.get(&release_id) else {
+            let partition_release: String = row.get(3)?;
+            let Some(release) = by_semver
+                .get(partition_release.as_str())
+                .or_else(|| by_semver.get(normalize_release_semver(&partition_release)))
+            else {
                 continue;
             };
             partitions.push(RetentionChannelPartitionRecord {
                 channel_id: row.get(0)?,
                 channel_name: row.get(1)?,
                 bucket: row.get(2)?,
-                release_id,
-                release_tag: row.get(4)?,
+                release_id: release.release_id,
+                release_tag: release.tag.clone(),
                 snapshot_id: release.snapshot_id.clone(),
                 artifacts: release.artifacts.clone(),
             });
@@ -84,9 +85,10 @@ impl Database {
             let release: Option<String> = row.get(4)?;
             if let (Some(bucket), Some(release), Some(channel)) = (bucket, release, out.last_mut())
                 && let Ok(bucket) = usize::try_from(bucket)
-                    && let Some(slot) = channel.partitions.get_mut(bucket) {
-                        *slot = Some(release);
-                    }
+                && let Some(slot) = channel.partitions.get_mut(bucket)
+            {
+                *slot = Some(release);
+            }
         }
         Ok(out)
     }

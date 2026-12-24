@@ -1081,3 +1081,204 @@ fn empty_write_requests_require_explicit_zero_content_length() {
         assert!(!needs_explicit_zero_content_length(method, 64));
     }
 }
+
+#[tokio::test]
+async fn oci_head_blob_preserves_direct_upload_readiness_headers_and_bypasses_cache() {
+    use axum::routing::head;
+
+    let digest = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let ok_path = format!("/v2/team/app/blobs/{digest}");
+    let missing_path = "/v2/team/app/blobs/sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    let registry_id = "registry:00000000000000000000000000000042";
+
+    let app = Router::new()
+        .route(
+            &ok_path,
+            head(move || async move {
+                (
+                    axum::http::StatusCode::OK,
+                    [
+                        ("docker-distribution-api-version", "registry/2.0"),
+                        ("docker-content-digest", digest),
+                        ("content-length", "128"),
+                        (DIRECT_UPLOAD_READINESS_HEADER, "1"),
+                        (DIRECT_UPLOAD_REGISTRY_ID_HEADER, registry_id),
+                        (PUBLICATION_REVISION_HEADER, "rev-1"),
+                    ],
+                    "",
+                )
+            }),
+        )
+        .route(
+            missing_path,
+            head(move || async move {
+                (
+                    axum::http::StatusCode::NOT_FOUND,
+                    [
+                        ("docker-distribution-api-version", "registry/2.0"),
+                        (DIRECT_UPLOAD_READINESS_HEADER, "1"),
+                        (DIRECT_UPLOAD_REGISTRY_ID_HEADER, registry_id),
+                    ],
+                    "",
+                )
+            }),
+        );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    // Neither internal revision filtering nor hybrid transport filtering may
+    // strip the OCI direct-upload readiness headers.
+    assert!(!is_internal_revision_header(DIRECT_UPLOAD_READINESS_HEADER));
+    assert!(!is_internal_revision_header(
+        DIRECT_UPLOAD_REGISTRY_ID_HEADER
+    ));
+    assert!(!aos_hub_db::hybrid_ingress::is_hybrid_transport_header(
+        DIRECT_UPLOAD_READINESS_HEADER
+    ));
+    assert!(!aos_hub_db::hybrid_ingress::is_hybrid_transport_header(
+        DIRECT_UPLOAD_REGISTRY_ID_HEADER
+    ));
+
+    let shield = OriginShield::new(ShieldLimits::default());
+    for (path, expected_status) in [(ok_path.as_str(), 200u16), (missing_path, 404u16)] {
+        let url = url::Url::parse(&format!("https://cdn.example.test{path}")).unwrap();
+        assert_eq!(
+            origin_class(&Method::HEAD, &url, &HeaderMap::new()),
+            OriginClass::Control
+        );
+        assert!(
+            request_key(
+                "deployment",
+                "v1",
+                BrowseCacheRevision::default(),
+                &Method::HEAD,
+                &url,
+                &HeaderMap::new(),
+            )
+            .is_none(),
+            "HEAD blob probes must never hit the front-door cache"
+        );
+
+        let mut transport = HeadFixtureTransport {
+            address,
+            path: path.to_owned(),
+        };
+        let response = dispatch(
+            &mut transport,
+            &shield,
+            OriginClass::Control,
+            "client",
+            None,
+            100,
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.status().as_u16(), expected_status);
+        assert_eq!(
+            response
+                .headers()
+                .get(DIRECT_UPLOAD_READINESS_HEADER)
+                .and_then(|v| v.to_str().ok()),
+            Some("1")
+        );
+        assert_eq!(
+            response
+                .headers()
+                .get(DIRECT_UPLOAD_REGISTRY_ID_HEADER)
+                .and_then(|v| v.to_str().ok()),
+            Some(registry_id)
+        );
+        assert!(
+            response
+                .headers()
+                .get(PUBLICATION_REVISION_HEADER)
+                .is_none(),
+            "internal revision headers are still stripped"
+        );
+
+        let extracted = direct_upload_readiness_headers(response.headers());
+        assert_eq!(
+            extracted,
+            vec![
+                (DIRECT_UPLOAD_READINESS_HEADER, "1".to_owned()),
+                (DIRECT_UPLOAD_REGISTRY_ID_HEADER, registry_id.to_owned()),
+            ]
+        );
+    }
+
+    assert!(direct_upload_readiness_headers(&HeaderMap::new()).is_empty());
+    server.abort();
+}
+
+struct HeadFixtureTransport {
+    address: std::net::SocketAddr,
+    path: String,
+}
+
+#[async_trait::async_trait]
+impl FrontTransport for HeadFixtureTransport {
+    type Response = Reply;
+    type Error = io::Error;
+
+    async fn cached(&mut self, _key: &str) -> Result<Option<Self::Response>, Self::Error> {
+        Ok(None)
+    }
+
+    async fn origin(&mut self) -> Result<Self::Response, Self::Error> {
+        let mut stream = TcpStream::connect(self.address).await?;
+        let request = format!(
+            "HEAD {} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+            self.path
+        );
+        stream.write_all(request.as_bytes()).await?;
+        let mut raw = Vec::new();
+        stream.read_to_end(&mut raw).await?;
+        let header_end = raw
+            .windows(4)
+            .position(|window| window == b"\r\n\r\n")
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing HTTP header end"))?;
+        let text = std::str::from_utf8(&raw[..header_end])
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+        let mut lines = text.split("\r\n");
+        let status_line = lines
+            .next()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing status line"))?;
+        let status: u16 = status_line
+            .split_whitespace()
+            .nth(1)
+            .and_then(|code| code.parse().ok())
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid status code"))?;
+        let mut builder = Response::builder().status(status);
+        for line in lines {
+            if let Some((name, value)) = line.split_once(':') {
+                let name = name.trim();
+                if is_internal_revision_header(name) {
+                    continue;
+                }
+                builder = builder.header(name, value.trim());
+            }
+        }
+        builder
+            .body(Vec::new())
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
+    }
+
+    async fn store(
+        &mut self,
+        _key: &str,
+        _response: &mut Self::Response,
+    ) -> Result<(), Self::Error> {
+        Ok(())
+    }
+
+    fn refused(&self, _refusal: Refusal) -> Result<Self::Response, Self::Error> {
+        Response::builder()
+            .status(503)
+            .body(Vec::new())
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
+    }
+}

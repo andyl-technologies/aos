@@ -55,6 +55,12 @@ pub const DISTRIBUTION_API_VERSION_HEADER: HeaderName =
 /// Header carrying the canonical content digest.
 pub const CONTENT_DIGEST_HEADER: HeaderName = HeaderName::from_static("docker-content-digest");
 
+/// Header advertising that OCI blob uploads require the direct-upload protocol.
+pub const DIRECT_UPLOAD_HEADER: HeaderName = HeaderName::from_static("aos-direct-upload");
+
+/// Header carrying the owning registry's stable identifier for direct-upload discovery.
+pub const REGISTRY_ID_HEADER: HeaderName = HeaderName::from_static("aos-registry-id");
+
 /// Short-lived pull-token lifetime.
 pub const OCI_PULL_TOKEN_TTL_SECONDS: i64 = 300;
 
@@ -1010,6 +1016,7 @@ impl RpcService {
             };
             return namespace_response(response, prefix, repository_name);
         }
+        let is_blob_head = head && matches!(resolved.request, OciRequest::Blob { .. });
         let creates_repository = matches!(
             (&resolved.request, &method),
             (OciRequest::BlobUploadCollection { .. }, &Method::POST)
@@ -1037,13 +1044,20 @@ impl RpcService {
                 }
             }
             Ok(None) => {
-                return distribution_error_response(
+                let mut response = distribution_error_response(
                     StatusCode::NOT_FOUND,
                     DistributionErrorCode::NameUnknown,
                     "repository unknown",
                     None,
                     head,
                 );
+                // First push to a brand-new repository probes `HEAD /v2/<repo>/blobs/<digest>`
+                // before any repository row exists; emit direct-upload readiness so the
+                // client selects the canonical direct allocator instead of legacy POST.
+                if is_blob_head && self.requires_direct_oci_upload(&registry).await {
+                    add_direct_upload_readiness(&mut response, &registry.stable_id);
+                }
+                return response;
             }
             Err(_) => return unavailable_response("repository catalog is unavailable", head),
         };
@@ -1072,31 +1086,38 @@ impl RpcService {
         }
         let response = match resolved.request {
             OciRequest::Blob { digest, .. } => {
-                let blob = match self.db.oci_blob_for_repository(repository.id, digest).await {
-                    Ok(Some(blob)) => blob,
-                    Ok(None) => {
-                        return distribution_error_response(
+                let mut response =
+                    match self.db.oci_blob_for_repository(repository.id, digest).await {
+                        Ok(Some(blob)) => {
+                            self.serve_oci_object(
+                                &headers,
+                                &method,
+                                registry.id,
+                                blob.object_key,
+                                blob.digest,
+                                blob.byte_size,
+                                blob.media_type,
+                                private,
+                                true,
+                            )
+                            .await
+                        }
+                        Ok(None) => distribution_error_response(
                             StatusCode::NOT_FOUND,
                             DistributionErrorCode::BlobUnknown,
                             "blob unknown",
                             None,
                             head,
-                        );
-                    }
-                    Err(_) => return unavailable_response("blob catalog is unavailable", head),
-                };
-                self.serve_oci_object(
-                    &headers,
-                    &method,
-                    registry.id,
-                    blob.object_key,
-                    blob.digest,
-                    blob.byte_size,
-                    blob.media_type,
-                    private,
-                    true,
-                )
-                .await
+                        ),
+                        Err(_) => return unavailable_response("blob catalog is unavailable", head),
+                    };
+                if is_blob_head
+                    && matches!(response.status(), StatusCode::OK | StatusCode::NOT_FOUND)
+                    && self.requires_direct_oci_upload(&registry).await
+                {
+                    add_direct_upload_readiness(&mut response, &registry.stable_id);
+                }
+                response
             }
             OciRequest::Manifest { reference, .. } => {
                 let manifest = match self
@@ -1158,6 +1179,19 @@ impl RpcService {
             ),
         };
         namespace_response(response, prefix.as_deref(), &repository.name)
+    }
+
+    /// Returns whether OCI blob uploads to `registry` require the direct-upload
+    /// control protocol rather than legacy or Worker-proxied Distribution chunks.
+    async fn requires_direct_oci_upload(&self, registry: &RegistryRecord) -> bool {
+        if !self.hybrid_delivery
+            || self.hybrid_upload_mode != aos_hub_db::hybrid_upload::HybridUploadMode::Direct
+            || self.deployment_id.is_none()
+            || !registry_supports_oci_writes(registry.org_id)
+        {
+            return false;
+        }
+        matches!(self.hybrid_external_oci_writer(registry).await, Ok(false))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1743,6 +1777,21 @@ fn add_distribution_version(response: &mut Response) {
         DISTRIBUTION_API_VERSION_HEADER,
         HeaderValue::from_static(DISTRIBUTION_API_VERSION),
     );
+}
+
+fn add_direct_upload_readiness(response: &mut Response, registry_stable_id: &str) {
+    if !aos_hub_db::direct_upload::valid_direct_identity(registry_stable_id) {
+        return;
+    }
+    let Ok(registry_id) = HeaderValue::from_str(registry_stable_id) else {
+        return;
+    };
+    response
+        .headers_mut()
+        .insert(DIRECT_UPLOAD_HEADER, HeaderValue::from_static("1"));
+    response
+        .headers_mut()
+        .insert(REGISTRY_ID_HEADER, registry_id);
 }
 
 /// Builds one standard Distribution error response.

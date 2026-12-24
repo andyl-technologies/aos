@@ -68,6 +68,19 @@ pub(super) fn validate_origin(origin: &Url, reference_authority: &str) -> Result
     Ok(())
 }
 
+#[cfg(unix)]
+pub(super) fn validate_control_origin(origin: &Url) -> Result<()> {
+    aos_http::url::normalize_origin(origin.as_str(), false)
+        .context("invalid direct control origin")?;
+    if origin.scheme() == "http" {
+        ensure!(
+            is_loopback(origin),
+            "plaintext direct control origins must be loopback"
+        );
+    }
+    Ok(())
+}
+
 pub(super) fn origin_authority(origin: &Url) -> Result<String> {
     let host = origin.host().context("registry origin lacks a host")?;
     let host = match host {
@@ -284,7 +297,11 @@ pub(super) fn repository_path(reference: &RegistryReference) -> String {
     reference.repository().to_string()
 }
 
-pub(super) fn check_response(response: &Response, expected: &[StatusCode], operation: &str) -> Result<()> {
+pub(super) fn check_response(
+    response: &Response,
+    expected: &[StatusCode],
+    operation: &str,
+) -> Result<()> {
     ensure!(
         expected.contains(&response.status()),
         "{operation} failed with HTTP {}",
@@ -304,9 +321,10 @@ pub(super) fn resolve_location(base: &Url, response: &Response) -> Result<Url> {
         .context("resolving registry upload Location")
 }
 
-pub(super) fn build_headers(values: impl IntoIterator<Item = (HeaderName, HeaderValue)>) -> HeaderMap {
+pub(super) fn build_headers(
+    values: impl IntoIterator<Item = (HeaderName, HeaderValue)>,
+) -> HeaderMap {
     let mut headers = HeaderMap::new();
     headers.extend(values);
     headers
 }
-

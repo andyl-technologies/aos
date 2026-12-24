@@ -281,6 +281,13 @@ pub(crate) async fn proxy_origin(
             &crate::hybrid_front::header_map(request.headers())?,
             &target,
         );
+        let readiness_headers = if request.method() == worker::Method::Head {
+            crate::hybrid_front::direct_upload_readiness_headers(&crate::hybrid_front::header_map(
+                &headers,
+            )?)
+        } else {
+            Vec::new()
+        };
         return deliver_storage(
             env,
             context,
@@ -288,6 +295,7 @@ pub(crate) async fn proxy_origin(
             requested_range.as_deref(),
             target,
             cache_key,
+            &readiness_headers,
         )
         .await;
     }
@@ -409,6 +417,7 @@ async fn deliver_storage(
     range_header: Option<&str>,
     target: HybridDeliveryTarget,
     cache_key: Option<String>,
+    preserved_headers: &[(&'static str, String)],
 ) -> Result<Response> {
     if let Some(key) = cache_key.as_deref() {
         if let Some(response) = crate::hybrid_front::cached_response(key).await? {
@@ -493,6 +502,9 @@ async fn deliver_storage(
                 headers.set("content-length", &target.object_size.to_string())?;
             }
         }
+    }
+    for (name, value) in preserved_headers {
+        headers.set(name, value)?;
     }
     let response = match streamed_body {
         Some(body) if !aos_hub_service::fetch::StreamHttpBody::is_end_stream(&body) => {

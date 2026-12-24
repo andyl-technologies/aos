@@ -837,6 +837,11 @@ impl Database {
             .ok_or_else(|| anyhow::anyhow!("release bundle absent for channel advance"))?;
         let bundle_release_id: String = bundle_row.get(0)?;
         let bundle_base_commit: String = bundle_row.get(1)?;
+        // `release_bundles.release_id` stores canonical `release-<version>`
+        // (or `aos-<version>`), whereas the indexer populates `releases.semver`
+        // from the bare Git release tag `<version>`.
+        let normalized_bundle_release_id =
+            super::queries::normalize_release_semver(&bundle_release_id).to_owned();
 
         // Enforce monotonic release-version floor on channel advances so an
         // older release cannot roll back a channel frontier.
@@ -888,7 +893,7 @@ impl Database {
                                    AND (EXISTS (
                                           SELECT 1 FROM releases r
                                            WHERE r.registry_id = ?1
-                                             AND r.semver = bundle.release_id
+                                             AND (r.semver = bundle.release_id OR r.semver = ?15)
                                              AND r.commit_oid = bundle.registry_base_commit)
                                         OR (idx.last_indexed_commit = bundle.registry_base_commit
                                             AND NOT EXISTS (
@@ -912,7 +917,8 @@ impl Database {
                     input.receipt_json,
                     now,
                     bundle_release_id,
-                    bundle_base_commit
+                    bundle_base_commit,
+                    normalized_bundle_release_id
                 ],
                 1,
             ),
@@ -3020,6 +3026,109 @@ mod tests {
                 .iter()
                 .any(|c| c.name == "edge" && c.frontier.as_deref() == Some("2026.04.0")),
             "ledger-advanced channel must remain active after snapshot without channels"
+        );
+    }
+
+    #[tokio::test]
+    async fn channel_advance_matches_canonical_release_prefix_against_indexed_semver() {
+        let db = Database::open_in_memory().await.unwrap();
+        let registry_id = db
+            .register_registry("canonical-prefix-index-match", &[], false)
+            .await
+            .unwrap();
+        let commit = "b".repeat(40);
+        ready_publication(&db, registry_id, "src-pub", "src-gen", '1', &commit).await;
+
+        let bundle = NewReleaseBundle {
+            bundle_digest: "1".repeat(64),
+            registry_id,
+            release_id: "release-2026.12.0-dev.20261217.1".into(),
+            manifest_digest: "2".repeat(64),
+            registry_base_commit: commit.clone(),
+            staging_deployment_id: "staging-deployment".into(),
+            production_deployment_id: "production-deployment".into(),
+        };
+        db.admit_release_bundle(&bundle, "src-pub", 10)
+            .await
+            .unwrap();
+        db.record_release_bundle_publication(
+            &NewReleaseBundlePublication {
+                bundle_digest: bundle.bundle_digest.clone(),
+                registry_id,
+                environment: "staging".into(),
+                publication_id: "src-pub".into(),
+                deployment_id: "staging-deployment".into(),
+                receipt_digest: "3".repeat(64),
+                receipt_json: "{}".into(),
+                staging_receipt_digest: None,
+            },
+            11,
+        )
+        .await
+        .unwrap();
+
+        // Indexer populates `releases.semver` from the bare Git tag without
+        // the `release-` prefix while `release_bundles.release_id` carries it.
+        let mismatched_snapshot = crate::db::IndexSnapshot {
+            commit: commit.clone(),
+            name: "canonical-prefix-index-match".into(),
+            releases: vec![crate::db::ReleaseRow {
+                semver: "2026.12.0-dev.20261217.9".into(),
+                tag_oid: "1".repeat(40),
+                commit_oid: commit.clone(),
+                signer: Some("maint".into()),
+                tagged_at: Some(10),
+                pack_present: true,
+            }],
+            ..Default::default()
+        };
+        db.apply_snapshot(registry_id, &mismatched_snapshot)
+            .await
+            .unwrap();
+
+        let op = NewReleaseChannelOperation {
+            registry_id,
+            deployment_id: "staging-deployment".into(),
+            channel: "edge".into(),
+            prior_generation: 0,
+            first_partition: 0,
+            last_partition: 255,
+            manifest_digest: bundle.manifest_digest.clone(),
+            publication_receipt_digest: "3".repeat(64),
+            operation_digest: "4".repeat(64),
+            receipt_json: "{}".into(),
+        };
+        assert!(
+            db.advance_release_channel(&op, 12).await.is_err(),
+            "fresh index with a different semver must still reject channel advance"
+        );
+
+        let matching_snapshot = crate::db::IndexSnapshot {
+            commit: commit.clone(),
+            name: "canonical-prefix-index-match".into(),
+            releases: vec![crate::db::ReleaseRow {
+                semver: "2026.12.0-dev.20261217.1".into(),
+                tag_oid: "1".repeat(40),
+                commit_oid: commit.clone(),
+                signer: Some("maint".into()),
+                tagged_at: Some(10),
+                pack_present: true,
+            }],
+            ..Default::default()
+        };
+        db.apply_snapshot(registry_id, &matching_snapshot)
+            .await
+            .unwrap();
+
+        db.advance_release_channel(&op, 13).await.unwrap();
+
+        let channels = db.list_channels(registry_id).await.unwrap();
+        assert!(
+            channels.iter().any(|c| {
+                c.name == "edge"
+                    && c.frontier.as_deref() == Some("release-2026.12.0-dev.20261217.1")
+            }),
+            "channel frontier must advance to the canonical release bundle ID"
         );
     }
 }

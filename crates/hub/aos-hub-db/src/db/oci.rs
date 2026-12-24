@@ -4625,6 +4625,15 @@ mod tests {
                 .unwrap()
         );
         assert!(
+            db.staged_release_commit_indexed(
+                registry_id,
+                &format!("release-{release_tag}"),
+                source_commit,
+            )
+            .await
+            .unwrap()
+        );
+        assert!(
             !db.staged_release_commit_indexed(registry_id, release_tag, "a different candidate")
                 .await
                 .unwrap()
