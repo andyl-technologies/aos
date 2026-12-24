@@ -275,7 +275,7 @@ assert !sharedBazelRemoteExec || sharedBazelRemoteSocket != null; let
         inherit system;
         crossSystem = "aarch64-linux";
         releasePlatforms =
-          if releasePlatforms != null
+          if releasePlatforms != null && builtins.elem "aarch64-linux" releasePlatforms
           then releasePlatforms
           else [
             "x86_64-linux"
@@ -329,6 +329,7 @@ assert !sharedBazelRemoteExec || sharedBazelRemoteSocket != null; let
       releaseQualificationCaseScenarios
       releaseTooling
       hostedAarch64
+      ordinaryBuildPackages
       ;
   };
 in {

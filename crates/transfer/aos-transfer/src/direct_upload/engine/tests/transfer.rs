@@ -440,12 +440,10 @@ async fn multi_wave_transfer_pipelines_next_wave_grants_while_holding_next_wave_
     struct PipelineState {
         grant_batches: AtomicUsize,
         report_batches: AtomicUsize,
-        wave1_gate_taken: AtomicBool,
-        wave1_in_flight: AtomicBool,
+        dispatched: AtomicUsize,
         wave2_grant_overlapped: AtomicBool,
         wave2_sent_before_wave1_report: AtomicBool,
-        wave1_started: tokio::sync::Notify,
-        release_wave1: tokio::sync::Notify,
+        overlap_barrier: tokio::sync::Barrier,
     }
 
     struct PipelinedControl {
@@ -462,20 +460,17 @@ async fn multi_wave_transfer_pipelines_next_wave_grants_while_holding_next_wave_
             match request {
                 DirectUploadRequest::GrantPartsBatch(_) => {
                     let count = self.state.grant_batches.fetch_add(1, Ordering::SeqCst) + 1;
-                    if count == 2 {
-                        if !self.state.wave1_in_flight.load(Ordering::SeqCst) {
-                            let _ = tokio::time::timeout(
-                                std::time::Duration::from_secs(2),
-                                self.state.wave1_started.notified(),
-                            )
-                            .await;
-                        }
-                        if self.state.wave1_in_flight.load(Ordering::SeqCst) {
-                            self.state
-                                .wave2_grant_overlapped
-                                .store(true, Ordering::SeqCst);
-                            self.state.release_wave1.notify_waiters();
-                        }
+                    if count == 2
+                        && tokio::time::timeout(
+                            std::time::Duration::from_secs(2),
+                            self.state.overlap_barrier.wait(),
+                        )
+                        .await
+                        .is_ok()
+                    {
+                        self.state
+                            .wave2_grant_overlapped
+                            .store(true, Ordering::SeqCst);
                     }
                 }
                 DirectUploadRequest::ReportPartsBatch(_) => {
@@ -500,23 +495,18 @@ async fn multi_wave_transfer_pipelines_next_wave_grants_while_holding_next_wave_
             source: &PartSource,
             grant: &DirectPartGrant,
         ) -> Result<DirectManifestPart, ProviderError> {
-            if !self.state.wave1_gate_taken.swap(true, Ordering::SeqCst) {
-                self.state.wave1_in_flight.store(true, Ordering::SeqCst);
-                self.state.wave1_started.notify_waiters();
-                if !self.state.wave2_grant_overlapped.load(Ordering::SeqCst) {
-                    let _ = tokio::time::timeout(
-                        std::time::Duration::from_secs(2),
-                        self.state.release_wave1.notified(),
-                    )
-                    .await;
-                }
-                self.state.wave1_in_flight.store(false, Ordering::SeqCst);
-            } else if self.inner.attempts.load(Ordering::SeqCst) >= 32
-                && self.state.report_batches.load(Ordering::SeqCst) == 0
-            {
+            let dispatch_index = self.state.dispatched.fetch_add(1, Ordering::SeqCst);
+            if dispatch_index >= 32 && self.state.report_batches.load(Ordering::SeqCst) == 0 {
                 self.state
                     .wave2_sent_before_wave1_report
                     .store(true, Ordering::SeqCst);
+            }
+            if dispatch_index == 0 {
+                let _ = tokio::time::timeout(
+                    std::time::Duration::from_secs(2),
+                    self.state.overlap_barrier.wait(),
+                )
+                .await;
             }
             self.inner.send_part(context, source, grant).await
         }
@@ -527,12 +517,10 @@ async fn multi_wave_transfer_pipelines_next_wave_grants_while_holding_next_wave_
     let state = Arc::new(PipelineState {
         grant_batches: AtomicUsize::new(0),
         report_batches: AtomicUsize::new(0),
-        wave1_gate_taken: AtomicBool::new(false),
-        wave1_in_flight: AtomicBool::new(false),
+        dispatched: AtomicUsize::new(0),
         wave2_grant_overlapped: AtomicBool::new(false),
         wave2_sent_before_wave1_report: AtomicBool::new(false),
-        wave1_started: tokio::sync::Notify::new(),
-        release_wave1: tokio::sync::Notify::new(),
+        overlap_barrier: tokio::sync::Barrier::new(2),
     });
     let control = PipelinedControl {
         inner: Control::new(destinations),

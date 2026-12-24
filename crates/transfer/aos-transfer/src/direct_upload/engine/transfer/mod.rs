@@ -29,9 +29,11 @@ struct Work {
 /// Stages a bounded batch directly and returns actual retained completion states.
 ///
 /// Each batch contains at most 64 independent objects. Provider work uses at
-/// most 32 requests, eight active bulk files, four parts per file, or 32 small
-/// metadata files. Caller orchestration streams subsequent batches and keeps
-/// final publication behind the server's authoritative graph/visibility barrier.
+/// most 32 requests, eight active bulk files (at least four parts per file,
+/// filling remaining wave slots round-robin when fewer files are active), or
+/// 32 small metadata files. Caller orchestration streams subsequent batches and
+/// keeps final publication behind the server's authoritative graph/visibility
+/// barrier.
 /// `Freezing` and `CompletingStaging` remain pending server work, while
 /// `StagedVerified` is verified but still cannot commit release visibility.
 ///

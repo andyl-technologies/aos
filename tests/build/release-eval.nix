@@ -15,6 +15,7 @@
   releaseQualification,
   releaseTooling,
   hostedAarch64 ? null,
+  ordinaryBuildPackages ? null,
 }: let
   releasePlatforms = [
     "x86_64-linux"
@@ -23,40 +24,44 @@
     "aarch64-darwin"
   ];
 
-  # Reuse the already-evaluated native package set for x86_64-linux policy and
-  # share it as `buildPackages` across cross evaluations so release-eval does
-  # not instantiate redundant copies of the native package graph.
+  # Reuse the ordinary (cache-free) native package set for x86_64-linux policy
+  # and cross `buildPackages` so release-eval avoids redundant native package
+  # graph evaluations without leaking shared-cache wrappers into cross builds.
+  nativePackages =
+    if ordinaryBuildPackages != null
+    then ordinaryBuildPackages
+    else pkgs;
   nativePlatformSupport = import ../../pkgs/_target-policy.nix {
     inherit lib releasePlatforms;
-    packages = pkgs;
+    packages = nativePackages;
   };
   nativeReleasePackageInventory =
-    nativePlatformSupport.releaseInventory pkgs.allPackageNames;
+    nativePlatformSupport.releaseInventory nativePackages.allPackageNames;
   nativeReleasePackageDerivations = nativePlatformSupport.releaseDerivations {
-    system = pkgs.stdenv.hostPlatform.system;
-    packages = pkgs;
-    names = pkgs.allPackageNames;
+    system = nativePackages.stdenv.hostPlatform.system;
+    packages = nativePackages;
+    names = nativePackages.allPackageNames;
   };
 
   aarch64 =
-    if hostedAarch64 != null
+    if hostedAarch64 != null && hostedAarch64.pkgs.platformSupport.platforms == releasePlatforms
     then hostedAarch64
     else
       import ../.. {
         inherit system releasePlatforms;
         crossSystem = "aarch64-linux";
-        sharedBuildPackages = pkgs;
+        sharedBuildPackages = ordinaryBuildPackages;
         sharedReleaseQualification = releaseQualification;
       };
   x86_64Darwin = import ../.. {
     inherit system releasePlatforms;
     crossSystem = "x86_64-darwin";
-    sharedBuildPackages = pkgs;
+    sharedBuildPackages = ordinaryBuildPackages;
   };
   aarch64Darwin = import ../.. {
     inherit system releasePlatforms;
     crossSystem = "aarch64-darwin";
-    sharedBuildPackages = pkgs;
+    sharedBuildPackages = ordinaryBuildPackages;
     sharedFirmwarePackages = aarch64.pkgs;
   };
 
