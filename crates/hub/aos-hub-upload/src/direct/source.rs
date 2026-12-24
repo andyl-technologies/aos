@@ -72,7 +72,7 @@ async fn hash_range(
 /// Returns an error for changed source bytes/range or a failed slice read.
 pub(super) async fn verified_part(file: &File, original: &SourcePart) -> Result<Blob, String> {
     let (sha, parts) = hash_range(file, original.offset, original.size, |_| {}).await?;
-    if sha != original.sha256 || parts.len() != 1 || parts[0].md5 != original.md5 {
+    if sha != original.sha256 || parts.len() != 1 || parts[0].sha256 != original.sha256 {
         return Err("The selected file changed; reselect the original upload source".into());
     }
     let end = original

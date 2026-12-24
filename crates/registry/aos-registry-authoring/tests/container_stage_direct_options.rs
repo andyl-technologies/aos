@@ -107,7 +107,7 @@ fn capabilities() -> DirectUploadCapabilities {
             binding_id: WireInteger::new(1),
             binding_resource_version: WireInteger::new(1),
             binding_write_revision: WireInteger::new(1),
-            checksum_algorithm: DirectChecksumAlgorithm::Md5,
+            checksum_algorithm: DirectChecksumAlgorithm::Sha256,
             provider_origin: "https://provider.invalid".into(),
             profile_fingerprint: "af".repeat(32),
             private_policy_digest: "fe".repeat(32),

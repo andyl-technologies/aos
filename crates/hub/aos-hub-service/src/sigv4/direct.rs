@@ -71,8 +71,7 @@ pub fn presign_direct_upload_part(
         .decoded()
         .map_err(|_| anyhow::anyhow!("invalid direct provider checksum"))?;
     ensure!(
-        part.checksum.algorithm != aos_hub_db::direct_upload::DirectChecksumAlgorithm::Sha256
-            || hex::encode(checksum) == part.sha256,
+        hex::encode(checksum) == part.sha256,
         "direct provider checksum mismatch"
     );
     let headers = [
@@ -182,14 +181,15 @@ pub fn presign_direct_list_parts(
     )
 }
 
-/// Signs server-owned staging creation with its exact checksum negotiation.
+/// Signs server-owned staging creation for a direct multipart upload.
 ///
-/// SHA-256 part checksums require an explicitly selected SHA256 multipart
-/// algorithm; Content-MD5 parts use the provider's normal multipart creation.
-/// This does not qualify either checksum algorithm on a provider deployment.
+/// Direct uploads enforce per-part integrity with SigV4 `x-amz-content-sha256`
+/// headers on `UploadPart` rather than S3 composite checksum mode, so multipart
+/// creation uses the provider's standard `POST ?uploads` request without
+/// `x-amz-checksum-algorithm`.
 ///
 /// # Errors
-/// Returns an error for invalid coordinates, algorithm lifetime or signing.
+/// Returns an error for invalid coordinates, lifetime or signing.
 pub fn presign_direct_create_multipart(
     p: &PresignParams<'_>,
     checksum: aos_hub_db::direct_upload::DirectChecksumAlgorithm,
@@ -198,15 +198,15 @@ pub fn presign_direct_create_multipart(
     presign_direct_create_multipart_with_attempt(p, checksum, None, maximum_expires_secs)
 }
 
-/// Signs server-owned multipart creation with exact checksum negotiation and
-/// an optional monotonic guard attempt stamp (`EFF-3`).
+/// Signs server-owned multipart creation with an optional monotonic guard
+/// attempt stamp (`EFF-3`).
 ///
 /// When `attempt` is `Some(n)` (`n >= 1`), `x-amz-meta-aos-guard-attempt` is
 /// folded into the SigV4 signature and returned in `required_headers` so the
 /// completed S3 object retains the attempt stamp for read-back disambiguation.
 ///
 /// # Errors
-/// Returns an error for zero attempt, invalid coordinates, algorithm lifetime,
+/// Returns an error for zero attempt, invalid coordinates, lifetime,
 /// or signing failure.
 pub fn presign_direct_create_multipart_with_attempt(
     p: &PresignParams<'_>,
@@ -215,12 +215,8 @@ pub fn presign_direct_create_multipart_with_attempt(
     maximum_expires_secs: u32,
 ) -> Result<DirectSignedProviderRequest> {
     validate(p, None, maximum_expires_secs)?;
-    let mut headers = match checksum {
-        aos_hub_db::direct_upload::DirectChecksumAlgorithm::Md5 => Vec::new(),
-        aos_hub_db::direct_upload::DirectChecksumAlgorithm::Sha256 => {
-            vec![("x-amz-checksum-algorithm", "SHA256".to_owned())]
-        }
-    };
+    let _ = checksum;
+    let mut headers = Vec::new();
     if let Some(attempt) = attempt {
         ensure!(attempt > 0, "guard attempt stamp must be positive");
         headers.push((super::S3_GUARD_ATTEMPT_HEADER, attempt.to_string()));
@@ -256,7 +252,10 @@ pub fn presign_external_oci_empty_put_with_attempt(
     validate(parameters, None, maximum_expires_secs)?;
     let mut headers = vec![
         ("content-length", "0".into()),
-        ("content-md5", "1B2M2Y8AsgTpgAmY7PhCfg==".into()),
+        (
+            "x-amz-content-sha256",
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855".into(),
+        ),
         ("if-none-match", "*".into()),
     ];
     if let Some(attempt) = attempt {
@@ -287,7 +286,10 @@ pub fn presign_native_empty_put_with_attempt(
     };
     let mut headers = vec![
         ("content-length", "0".to_owned()),
-        ("content-md5", "1B2M2Y8AsgTpgAmY7PhCfg==".to_owned()),
+        (
+            "x-amz-content-sha256",
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855".to_owned(),
+        ),
         condition,
     ];
     if let Some(attempt) = attempt {

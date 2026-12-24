@@ -56,8 +56,8 @@ async fn exercise(request: &mut Request, env: &Env) -> Result<()> {
         byte_size: WireInteger::new(1),
         sha256: original.admission.intent.expected_sha256.clone(),
         checksum: DirectPartChecksum {
-            algorithm: DirectChecksumAlgorithm::Md5,
-            value: "ndTkYSaMgDT1yFZOFVxnpg==".into(),
+            algorithm: DirectChecksumAlgorithm::Sha256,
+            value: original.admission.intent.expected_sha256.clone(),
         },
     };
     let fixture_observed = DirectManifestPart {

@@ -3,7 +3,6 @@
 use std::os::unix::fs::{PermissionsExt as _, symlink};
 
 use aos_hub_api::direct_upload::*;
-use base64::Engine as _;
 use sha2::{Digest as _, Sha256};
 
 use super::*;
@@ -70,7 +69,7 @@ fn part() -> DirectManifestPart {
             sha256: hex::encode(digest),
             checksum: DirectPartChecksum {
                 algorithm: DirectChecksumAlgorithm::Sha256,
-                value: base64::engine::general_purpose::STANDARD.encode(digest),
+                value: hex::encode(digest),
             },
         },
         etag: "\"abc\"".into(),

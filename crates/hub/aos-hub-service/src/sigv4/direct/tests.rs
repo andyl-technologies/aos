@@ -26,8 +26,8 @@ fn part() -> DirectPart {
         byte_size: WireInteger::new(8 * 1024 * 1024),
         sha256: "00".repeat(32),
         checksum: DirectPartChecksum {
-            algorithm: DirectChecksumAlgorithm::Md5,
-            value: "AAAAAAAAAAAAAAAAAAAAAA==".into(),
+            algorithm: DirectChecksumAlgorithm::Sha256,
+            value: "00".repeat(32),
         },
     }
 }
@@ -36,16 +36,16 @@ fn part() -> DirectPart {
 fn upload_part_signature_binds_length_checksum_and_exact_provider_query() {
     let original =
         presign_direct_upload_part(&params(), "retained+/=upload", &part(), 100).unwrap();
-    assert!(original.url.ends_with(
-        "X-Amz-Signature=9f47da74ad38e573440b2d153496a1c9b05303f7a837a045a8798d6bd55bd10d"
-    ));
     assert!(
         original
             .url
-            .contains("X-Amz-SignedHeaders=content-length%3Bcontent-md5%3Bhost")
+            .contains("X-Amz-SignedHeaders=content-length%3Bhost%3Bx-amz-content-sha256")
     );
     assert!(original.url.contains("uploadId=retained%2B%2F%3Dupload"));
+    assert_eq!(original.required_headers[0].name, "content-length");
     assert_eq!(original.required_headers[0].value, "8388608");
+    assert_eq!(original.required_headers[1].name, "x-amz-content-sha256");
+    assert_eq!(original.required_headers[1].value, "00".repeat(32));
     let mut changed = part();
     changed.byte_size = WireInteger::new(1);
     assert_ne!(
@@ -55,13 +55,17 @@ fn upload_part_signature_binds_length_checksum_and_exact_provider_query() {
         original.url
     );
     changed = part();
-    changed.checksum.value = "AQEBAQEBAQEBAQEBAQEBAQ==".into();
+    changed.sha256 = "01".repeat(32);
+    changed.checksum.value = "01".repeat(32);
     assert_ne!(
         presign_direct_upload_part(&params(), "retained+/=upload", &changed, 100)
             .unwrap()
             .url,
         original.url
     );
+    changed = part();
+    changed.checksum.value = "01".repeat(32);
+    assert!(presign_direct_upload_part(&params(), "retained+/=upload", &changed, 100).is_err());
     assert!(presign_direct_upload_part(&params(), "retained+/=upload", &part(), 99).is_err());
 }
 
@@ -96,17 +100,7 @@ fn copy_signature_binds_encoded_source_and_inclusive_range() {
 fn negotiated_creation_and_sparse_list_pages_are_closed() {
     let sha =
         presign_direct_create_multipart(&params(), DirectChecksumAlgorithm::Sha256, 100).unwrap();
-    assert_eq!(
-        sha.required_headers,
-        vec![DirectRequiredHeader {
-            name: "x-amz-checksum-algorithm".into(),
-            value: "SHA256".into()
-        }]
-    );
-    let md5 =
-        presign_direct_create_multipart(&params(), DirectChecksumAlgorithm::Md5, 100).unwrap();
-    assert!(md5.required_headers.is_empty());
-    assert_ne!(sha.url, md5.url);
+    assert!(sha.required_headers.is_empty());
     let page = presign_direct_list_parts(&params(), "upload", 64, 64, 100).unwrap();
     assert!(page.url.contains("part-number-marker=64") && page.url.contains("max-parts=64"));
     assert!(presign_direct_list_parts(&params(), "upload", 10000, 64, 100).is_err());

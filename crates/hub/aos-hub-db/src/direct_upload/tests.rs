@@ -45,7 +45,7 @@ fn placement() -> DirectPlacement {
             namespace: "private-bucket".into(),
         },
         protected_profile_digest: "12".repeat(32),
-        checksum_algorithm: DirectChecksumAlgorithm::Md5,
+        checksum_algorithm: DirectChecksumAlgorithm::Sha256,
         physical: DirectPhysicalContext::DeploymentR2 {
             deployment_id: "deployment".into(),
             bucket_namespace: "permanent-bucket".into(),
@@ -347,7 +347,7 @@ fn managed_profile_commitment_uses_actual_secret_coordinates_and_generation() {
         credential_generation: WireInteger::new(1),
         secret_version_ref: "worker-profile:1".into(),
         credential_fingerprint: String::new(),
-        checksum_algorithm: DirectChecksumAlgorithm::Md5,
+        checksum_algorithm: DirectChecksumAlgorithm::Sha256,
         clock_qualification: "66".repeat(32),
         clock_uncertainty_seconds: WireInteger::new(1),
     };

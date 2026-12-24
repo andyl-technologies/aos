@@ -493,11 +493,7 @@ pub(super) fn placements(count: u64) -> Vec<DirectPlacementRef> {
             binding_write_revision: WireInteger::new(1),
             profile_fingerprint: format!("{id:064x}"),
             private_policy_digest: "a3".repeat(32),
-            checksum_algorithm: if id % 2 == 0 {
-                DirectChecksumAlgorithm::Sha256
-            } else {
-                DirectChecksumAlgorithm::Md5
-            },
+            checksum_algorithm: DirectChecksumAlgorithm::Sha256,
         })
         .collect()
 }

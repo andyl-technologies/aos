@@ -10,10 +10,10 @@
 //! ```
 //!
 //! Like every query-authenticated request of this crate, the canonical
-//! payload hash is `UNSIGNED-PAYLOAD` and `x-amz-content-sha256` is neither
-//! sent nor signed. Body integrity instead rests on the signed
-//! `x-amz-checksum-sha256`, which the provider verifies against the received
-//! body before it applies the write.
+//! payload hash is `UNSIGNED-PAYLOAD`; for the single-request conditional
+//! writes in this module, `x-amz-content-sha256` is neither sent nor signed.
+//! Body integrity instead rests on the signed `x-amz-checksum-sha256`, which
+//! the provider verifies against the received body before it applies the write.
 
 use anyhow::{Result, ensure};
 use base64::Engine as _;

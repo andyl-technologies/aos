@@ -899,7 +899,7 @@ def scenario_e_declarative_direct_upload(env: HybridEnv):
            "DirectUploadService/GetCapabilities verified Worker profile over distinct probe origin")
 
     payload = b"direct-upload-handshake-object\n"
-    psha, pb64 = sha256_hex(payload), base64.b64encode(hashlib.sha256(payload).digest()).decode()
+    psha = sha256_hex(payload)
     begun = env.rpc("DirectUploadService", "BeginBatch", {
         "operationId": secrets.token_hex(32),
         "items": [{
@@ -920,12 +920,22 @@ def scenario_e_declarative_direct_upload(env: HybridEnv):
             "session": sess["session"], "placement": sess["placements"][0],
             "operationId": secrets.token_hex(32),
             "part": {"partNumber": 1, "offset": "0", "byteSize": str(len(payload)), "sha256": psha,
-                     "checksum": {"algorithm": "sha256", "value": pb64}},
+                     "checksum": {"algorithm": "sha256", "value": psha}},
         }],
     })
     grants = granted.get("grants", [])
-    env.ok(len(grants) == 1 and "X-Amz-Signature=" in grants[0].get("url", "") and R2_ACCOUNT_ID in grants[0].get("url", ""),
-           "DirectUploadService/GrantPartsBatch issued presigned R2 UploadPart capability")
+    grant_url = grants[0].get("url", "") if grants else ""
+    grant_headers = {
+        h["name"]: h["value"] for h in grants[0].get("requiredHeaders", [])
+    } if grants else {}
+    env.ok(
+        len(grants) == 1
+        and "X-Amz-Signature=" in grant_url
+        and "X-Amz-SignedHeaders=content-length%3Bhost%3Bx-amz-content-sha256" in grant_url
+        and R2_ACCOUNT_ID in grant_url
+        and grant_headers == {"content-length": str(len(payload)), "x-amz-content-sha256": psha},
+        "DirectUploadService/GrantPartsBatch issued presigned R2 UploadPart capability with x-amz-content-sha256",
+    )
 
     aborted = env.rpc("DirectUploadService", "Abort", {
         "operationId": secrets.token_hex(32),

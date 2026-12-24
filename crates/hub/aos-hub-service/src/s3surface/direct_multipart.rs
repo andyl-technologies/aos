@@ -30,10 +30,12 @@ pub const MAX_DIRECT_MULTIPART_RESPONSE_BYTES: usize = 512 * 1024;
 /// Maximum server-only complete manifest XML, independently of control envelopes.
 pub const MAX_DIRECT_COMPLETE_XML_BYTES: usize = 12 * 1024 * 1024;
 
-/// Encodes a complete ordered provider manifest with negotiated part checksums.
+/// Encodes a complete ordered provider manifest for multipart completion.
 ///
 /// This server-only provider body never crosses Native control. The caller must
 /// retain the exact immutable manifest before dispatching provider completion.
+/// Per-part integrity is enforced via SigV4 `x-amz-content-sha256` on each
+/// `UploadPart` rather than S3 composite checksum XML fields.
 ///
 /// # Errors
 /// Returns an error for empty/incomplete/changed manifest, geometry, checksum,
@@ -48,16 +50,8 @@ pub fn direct_complete_multipart_xml(
     let mut xml = String::from("<CompleteMultipartUpload>");
     for member in parts {
         let etag = member.etag.replace('"', "&quot;");
-        let checksum = if placement.checksum_algorithm == DirectChecksumAlgorithm::Sha256 {
-            format!(
-                "<ChecksumSHA256>{}</ChecksumSHA256>",
-                member.part.checksum.value
-            )
-        } else {
-            String::new()
-        };
         let part = format!(
-            "<Part><PartNumber>{}</PartNumber><ETag>{etag}</ETag>{checksum}</Part>",
+            "<Part><PartNumber>{}</PartNumber><ETag>{etag}</ETag></Part>",
             member.part.part_number
         );
         ensure!(
@@ -364,9 +358,14 @@ fn parse_part(node: &Node<'_>) -> Result<DirectProviderPart> {
                     checksum.part_count.is_none(),
                     "composite checksum is not a part checksum"
                 );
+                let digest =
+                    aos_core::encoding::decode_base64_canonical_exact::<32>(&checksum.value)
+                        .map_err(|_| {
+                            anyhow::anyhow!("invalid direct provider checksum metadata")
+                        })?;
                 Ok(DirectPartChecksum {
                     algorithm: DirectChecksumAlgorithm::Sha256,
-                    value: checksum.value,
+                    value: hex::encode(digest),
                 })
             })
             .transpose()?,
@@ -383,11 +382,8 @@ fn receipt(fields: &BTreeMap<&str, &Node<'_>>) -> Result<DirectProviderObjectRec
             let (base, count) = value
                 .split_once('-')
                 .map_or((value.as_str(), None), |(base, count)| (base, Some(count)));
-            let checksum = DirectPartChecksum {
-                algorithm: DirectChecksumAlgorithm::Sha256,
-                value: base.to_owned(),
-            };
-            checksum.decoded()?;
+            aos_core::encoding::decode_base64_canonical_exact::<32>(base)
+                .map_err(|_| anyhow::anyhow!("invalid direct provider checksum metadata"))?;
             let part_count = count
                 .map(|count| -> Result<u32> {
                     let count = integer(count)?;
@@ -400,7 +396,7 @@ fn receipt(fields: &BTreeMap<&str, &Node<'_>>) -> Result<DirectProviderObjectRec
                 })
                 .transpose()?;
             Ok(DirectProviderSha256Checksum {
-                value: checksum.value,
+                value: base.to_owned(),
                 part_count,
             })
         })

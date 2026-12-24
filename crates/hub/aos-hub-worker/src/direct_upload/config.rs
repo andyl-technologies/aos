@@ -293,7 +293,6 @@ pub(crate) fn managed_descriptor(
             .unwrap_or_else(|_| "sha256".into())
             .as_str()
         {
-            "md5" => DirectChecksumAlgorithm::Md5,
             "sha256" => DirectChecksumAlgorithm::Sha256,
             _ => anyhow::bail!("direct managed checksum unsupported"),
         },

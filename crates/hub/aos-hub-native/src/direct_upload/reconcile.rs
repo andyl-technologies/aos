@@ -434,7 +434,7 @@ mod tests {
                 namespace: "bucket".into(),
             },
             protected_profile_digest: "33".repeat(32),
-            checksum_algorithm: DirectChecksumAlgorithm::Md5,
+            checksum_algorithm: DirectChecksumAlgorithm::Sha256,
             physical: DirectPhysicalContext::DeploymentR2 {
                 deployment_id: "deploy-1".into(),
                 bucket_namespace: "bucket".into(),

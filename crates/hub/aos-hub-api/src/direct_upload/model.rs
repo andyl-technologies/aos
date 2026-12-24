@@ -84,9 +84,7 @@ pub enum DirectTransferMode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DirectChecksumAlgorithm {
-    /// Canonical base64 MD5 sent as Content-MD5.
-    Md5,
-    /// Canonical base64 SHA-256 sent as x-amz-checksum-sha256.
+    /// Canonical lowercase hexadecimal SHA-256 sent as `x-amz-content-sha256`.
     Sha256,
 }
 
@@ -96,7 +94,7 @@ pub enum DirectChecksumAlgorithm {
 pub struct DirectPartChecksum {
     /// Closed checksum algorithm.
     pub algorithm: DirectChecksumAlgorithm,
-    /// Canonical padded standard base64 checksum.
+    /// Canonical 64-character lowercase hexadecimal SHA-256 digest.
     pub value: String,
 }
 

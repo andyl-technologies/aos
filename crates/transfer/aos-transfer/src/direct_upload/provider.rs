@@ -483,7 +483,6 @@ pub(crate) fn portable_part(source: &PartSource) -> DirectPart {
         sha256: identity.sha256.clone(),
         checksum: DirectPartChecksum {
             algorithm: match identity.checksum.algorithm {
-                PartChecksumAlgorithm::Md5 => DirectChecksumAlgorithm::Md5,
                 PartChecksumAlgorithm::Sha256 => DirectChecksumAlgorithm::Sha256,
             },
             value: identity.checksum.value.clone(),

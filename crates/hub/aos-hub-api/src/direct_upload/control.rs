@@ -369,8 +369,7 @@ fn part_shape(part: &DirectPart) -> DirectUploadResult<()> {
     )?;
     let checksum = part.checksum.decoded()?;
     require(
-        part.checksum.algorithm != DirectChecksumAlgorithm::Sha256
-            || hex::encode(checksum) == part.sha256,
+        hex::encode(checksum) == part.sha256,
         "direct-upload checksum mismatch",
     )
 }

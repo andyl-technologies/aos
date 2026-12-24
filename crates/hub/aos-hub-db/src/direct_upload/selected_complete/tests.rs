@@ -17,7 +17,7 @@ fn fixture() -> (
         credential_generation: WireInteger::new(1),
         secret_version_ref: "protected:1".into(),
         credential_fingerprint: "11".repeat(32),
-        checksum_algorithm: DirectChecksumAlgorithm::Md5,
+        checksum_algorithm: DirectChecksumAlgorithm::Sha256,
         clock_qualification: "22".repeat(32),
         clock_uncertainty_seconds: WireInteger::new(2),
     };
