@@ -34,14 +34,8 @@ pub(crate) struct GitTreeDiff {
     /// True when `base_commit` and `target_commit` point to the exact same root
     /// tree OID.
     pub identical_root_tree: bool,
-    /// True when `registry.toml` changed or was added/removed.
-    pub registry_toml_changed: bool,
-    /// True when `keys.toml` changed or was added/removed.
-    pub keys_toml_changed: bool,
     /// True when `closures/` subtree OID changed or was added/removed.
     pub closures_changed: bool,
-    /// True when `containers/v1/index.json` changed or was added/removed.
-    pub container_release_changed: bool,
     /// True when the entire `packages/` subtree OID is unchanged (and present).
     pub packages_tree_unchanged: bool,
     /// True when the target tree has a `packages/` directory.
@@ -56,10 +50,6 @@ pub(crate) struct GitTreeDiff {
     pub removed_package_buckets: BTreeSet<String>,
     /// Package files removed from modified buckets in `target_commit`.
     pub removed_package_files: BTreeSet<(String, String)>,
-    /// Added or modified `images/*.json` entries (`path -> blob OID`).
-    pub changed_images: BTreeMap<String, Oid>,
-    /// Removed `images/*.json` paths.
-    pub removed_images: BTreeSet<String>,
     /// True when `store/` subtree OID changed.
     pub store_changed: bool,
     /// True when `base_commit` lacked `store/` while `target_commit` has it.
@@ -106,11 +96,7 @@ pub(crate) async fn diff_commits(
 
     let mut names = vec![
         "closures".to_string(),
-        "containers".to_string(),
-        "images".to_string(),
-        "keys.toml".to_string(),
         "packages".to_string(),
-        "registry.toml".to_string(),
         store::STORE_DIR.to_string(),
     ];
     names.sort_unstable();
@@ -118,18 +104,11 @@ pub(crate) async fn diff_commits(
     let target_root = reader.read_selected_tree(target.tree, &names).await?;
 
     let mut diff = GitTreeDiff {
-        registry_toml_changed: entry_oid(&base_root, "registry.toml")
-            != entry_oid(&target_root, "registry.toml"),
-        keys_toml_changed: entry_oid(&base_root, "keys.toml")
-            != entry_oid(&target_root, "keys.toml"),
         closures_changed: entry_oid(&base_root, "closures") != entry_oid(&target_root, "closures"),
         packages_tree_present: target_root.contains_key("packages"),
         ..Default::default()
     };
 
-    diff.container_release_changed =
-        diff_container_release(reader, &base_root, &target_root).await?;
-    diff_images_trees(reader, &base_root, &target_root, &mut diff).await?;
     diff_packages_trees(reader, &base_root, &target_root, &mut diff).await?;
     diff_store_trees(reader, &base_root, &target_root, &mut diff).await?;
 
@@ -332,17 +311,30 @@ async fn enrich_incremental_packages_from_store(
     packages: &mut [PackageToml],
 ) -> Result<()> {
     if !root_tree.contains_key(store::STORE_DIR) {
+        if diff.store_changed {
+            // `store/` existed in `base_commit` and was removed in `target_commit`.
+            // Fall back to a full tree walk so previously enriched `nar_hash`,
+            // `nar_size`, and `references` from `base_packages` cannot leak.
+            bail!("store directory removed since base commit; falling back to full tree index");
+        }
         return Ok(());
+    }
+    if diff.store_base_absent {
+        // `store/` was newly introduced since `base_commit`. Fall back cleanly
+        // so every package starts from its raw `.toml` manifest before store
+        // enrichment.
+        bail!("store directory added since base commit; falling back to full tree index");
     }
 
     let changed_keys = &diff.changed_package_files;
     let mut indices_needing_enrichment = Vec::new();
+    let mut unchanged_indices_affected_by_store = Vec::new();
     for (index, package) in packages.iter().enumerate() {
         let key = (
             package_name_bucket(&package.package.name),
             format!("{}.toml", package.package.name),
         );
-        if changed_keys.contains_key(&key) || diff.store_base_absent {
+        if changed_keys.contains_key(&key) {
             indices_needing_enrichment.push(index);
             continue;
         }
@@ -356,6 +348,7 @@ async fn enrich_incremental_packages_from_store(
                         .is_some_and(|shard| diff.removed_store_shards.contains(shard))
             });
             if affected {
+                unchanged_indices_affected_by_store.push((index, key));
                 indices_needing_enrichment.push(index);
             }
         }
@@ -363,6 +356,63 @@ async fn enrich_incremental_packages_from_store(
 
     if indices_needing_enrichment.is_empty() {
         return Ok(());
+    }
+
+    // Re-read raw `.toml` blobs for unchanged packages whose `store/` records
+    // changed: `base_packages` already have prior `dep_ias` baked into
+    // `artifact.references`, and `enrich_packages_from_store` only populates
+    // empty reference lists.
+    if !unchanged_indices_affected_by_store.is_empty() {
+        let packages_entry = root_tree
+            .get("packages")
+            .context("target tree missing packages/ while reloading store-affected packages")?;
+        anyhow::ensure!(
+            packages_entry.is_tree(),
+            "committed packages entry is not a tree"
+        );
+        let needed_buckets: BTreeSet<String> = unchanged_indices_affected_by_store
+            .iter()
+            .map(|(_, (bucket, _))| bucket.clone())
+            .collect();
+        let bucket_names = needed_buckets.into_iter().collect::<Vec<_>>();
+        let bucket_trees = reader
+            .read_selected_tree(packages_entry.oid, &bucket_names)
+            .await?;
+        let mut files_by_bucket: BTreeMap<String, Vec<(usize, String)>> = BTreeMap::new();
+        for (idx, (bucket, file_name)) in unchanged_indices_affected_by_store {
+            files_by_bucket
+                .entry(bucket)
+                .or_default()
+                .push((idx, file_name));
+        }
+        for (bucket, entries) in files_by_bucket {
+            let bucket_entry = bucket_trees.get(&bucket).with_context(|| {
+                format!("target tree missing packages/{bucket} for store-affected package")
+            })?;
+            anyhow::ensure!(
+                bucket_entry.is_tree(),
+                "committed packages/{bucket} entry is not a tree"
+            );
+            let mut file_names = entries
+                .iter()
+                .map(|(_, file_name)| file_name.clone())
+                .collect::<Vec<_>>();
+            file_names.sort_unstable();
+            file_names.dedup();
+            let blob_entries = reader
+                .read_selected_tree(bucket_entry.oid, &file_names)
+                .await?;
+            for (idx, file_name) in entries {
+                let blob_entry = blob_entries.get(&file_name).with_context(|| {
+                    format!("target tree missing packages/{bucket}/{file_name}")
+                })?;
+                anyhow::ensure!(
+                    !blob_entry.is_tree(),
+                    "committed packages/{bucket}/{file_name} is a tree"
+                );
+                packages[idx] = reader.read_package(blob_entry.oid, &file_name).await?;
+            }
+        }
     }
 
     let mut subset = indices_needing_enrichment
@@ -387,128 +437,6 @@ async fn load_container_release_if_present(
 
 fn entry_oid(tree: &BTreeMap<String, object::TreeEntry>, name: &str) -> Option<Oid> {
     tree.get(name).map(|entry| entry.oid)
-}
-
-async fn diff_container_release(
-    reader: &ObjectReader<'_>,
-    base_root: &BTreeMap<String, object::TreeEntry>,
-    target_root: &BTreeMap<String, object::TreeEntry>,
-) -> Result<bool> {
-    if entry_oid(base_root, "containers") == entry_oid(target_root, "containers") {
-        return Ok(false);
-    }
-    let base_oid = container_index_blob_oid(reader, base_root).await?;
-    let target_oid = container_index_blob_oid(reader, target_root).await?;
-    Ok(base_oid != target_oid)
-}
-
-async fn container_index_blob_oid(
-    reader: &ObjectReader<'_>,
-    root_tree: &BTreeMap<String, object::TreeEntry>,
-) -> Result<Option<Oid>> {
-    let Some(containers_entry) = root_tree.get("containers") else {
-        return Ok(None);
-    };
-    anyhow::ensure!(
-        containers_entry.is_tree(),
-        "committed containers entry is not a tree"
-    );
-    let containers = reader
-        .read_selected_tree(containers_entry.oid, &["v1".into()])
-        .await?;
-    let Some(version_entry) = containers.get("v1") else {
-        return Ok(None);
-    };
-    anyhow::ensure!(
-        version_entry.is_tree(),
-        "committed containers/v1 entry is not a tree"
-    );
-    let version = reader
-        .read_selected_tree(version_entry.oid, &["index.json".into()])
-        .await?;
-    Ok(version.get("index.json").map(|entry| entry.oid))
-}
-
-async fn diff_images_trees(
-    reader: &ObjectReader<'_>,
-    base_root: &BTreeMap<String, object::TreeEntry>,
-    target_root: &BTreeMap<String, object::TreeEntry>,
-    diff: &mut GitTreeDiff,
-) -> Result<()> {
-    let base_entry = base_root.get("images");
-    let target_entry = target_root.get("images");
-    if base_entry.map(|e| e.oid) == target_entry.map(|e| e.oid) {
-        return Ok(());
-    }
-    diff_json_subtree(
-        reader,
-        "images",
-        base_entry.filter(|e| e.is_tree()).map(|e| e.oid),
-        target_entry.filter(|e| e.is_tree()).map(|e| e.oid),
-        &mut diff.changed_images,
-        &mut diff.removed_images,
-    )
-    .await
-}
-
-fn diff_json_subtree<'a>(
-    reader: &'a ObjectReader<'_>,
-    prefix: &'a str,
-    base_tree_oid: Option<Oid>,
-    target_tree_oid: Option<Oid>,
-    changed: &'a mut BTreeMap<String, Oid>,
-    removed: &'a mut BTreeSet<String>,
-) -> futures_util::future::BoxFuture<'a, Result<()>> {
-    Box::pin(async move {
-        if base_tree_oid == target_tree_oid {
-            return Ok(());
-        }
-        let base_map = match base_tree_oid {
-            Some(oid) => object::tree_map(&reader.read_kind(oid, ObjectKind::Tree).await?)?,
-            None => BTreeMap::new(),
-        };
-        let target_map = match target_tree_oid {
-            Some(oid) => object::tree_map(&reader.read_kind(oid, ObjectKind::Tree).await?)?,
-            None => BTreeMap::new(),
-        };
-
-        for (name, target_entry) in &target_map {
-            let path = format!("{prefix}/{name}");
-            let base_entry = base_map.get(name);
-            if base_entry
-                .is_some_and(|b| b.oid == target_entry.oid && b.is_tree() == target_entry.is_tree())
-            {
-                continue;
-            }
-            if target_entry.is_tree() {
-                diff_json_subtree(
-                    reader,
-                    &path,
-                    base_entry.filter(|b| b.is_tree()).map(|b| b.oid),
-                    Some(target_entry.oid),
-                    changed,
-                    removed,
-                )
-                .await?;
-            } else if name.ends_with(".json") {
-                changed.insert(path, target_entry.oid);
-            }
-        }
-
-        for (name, base_entry) in &base_map {
-            if target_map.contains_key(name) {
-                continue;
-            }
-            let path = format!("{prefix}/{name}");
-            if base_entry.is_tree() {
-                diff_json_subtree(reader, &path, Some(base_entry.oid), None, changed, removed)
-                    .await?;
-            } else if name.ends_with(".json") {
-                removed.insert(path);
-            }
-        }
-        Ok(())
-    })
 }
 
 async fn diff_packages_trees(

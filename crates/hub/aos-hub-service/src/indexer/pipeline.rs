@@ -312,7 +312,7 @@ pub(super) async fn index_registry_inner(
             .with_context(|| format!("verifying commit {commit_oid}"))?;
     }
 
-    let (mut tree, mut used_incremental_diff) = match diff_base.as_ref() {
+    let (mut tree, used_incremental_diff) = match diff_base.as_ref() {
         Some(base) if base.commit_oid != commit_oid => {
             match load_registry_tree_incremental(
                 &reader,
@@ -692,6 +692,7 @@ pub(super) async fn index_registry_inner(
                 let native_documents = native_documentation::verify_native_documentation_incremental(
                     fetch,
                     &release_tree.packages,
+                    diff_base.map(|base| base.packages.as_slice()),
                     reusable_docs,
                 )
                 .await?;
@@ -822,10 +823,7 @@ pub(super) async fn index_registry_inner(
                     .await
                     {
                         Ok((loaded, _)) => loaded,
-                        Err(_) => {
-                            used_incremental_diff = false;
-                            load_release_tree_with_reader(&reader, release_oid).await?
-                        }
+                        Err(_) => load_release_tree_with_reader(&reader, release_oid).await?,
                     }
                 }
                 None => load_release_tree_with_reader(&reader, release_oid).await?,
@@ -844,7 +842,6 @@ pub(super) async fn index_registry_inner(
         }
         tree.packages.clear();
     }
-    let _ = used_incremental_diff;
 
     // The verified trees own their parsed data. Release the Git caches before
     // documentation and SQL projections expand the selected public catalog.
@@ -884,6 +881,7 @@ pub(super) async fn index_registry_inner(
         let native_documents = native_documentation::verify_native_documentation_incremental(
             fetch,
             &tree.packages,
+            diff_base.as_ref().map(|base| base.packages.as_slice()),
             reusable_docs,
         )
         .await?;

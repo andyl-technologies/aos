@@ -122,7 +122,35 @@ impl Database {
         self.registry_index_job_by_id(&job_id).await
     }
 
+    /// Returns a `running` registry index job back to `pending` when an
+    /// indexing attempt deferred or observed a benign `pending` surface state.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for negative timestamps or database failure.
+    pub async fn release_registry_index_job_to_pending(
+        &self,
+        job_id: &str,
+        now: i64,
+    ) -> Result<bool> {
+        anyhow::ensure!(now >= 0, "index job timestamp cannot be negative");
+        let affected = self
+            .backend
+            .execute(
+                "UPDATE registry_index_jobs
+                 SET state = 'pending',
+                     updated_at = CASE WHEN ?2 >= created_at THEN ?2 ELSE created_at END
+                 WHERE id = ?1 AND state = 'running'",
+                &vals![job_id, now],
+            )
+            .await?;
+        Ok(affected == 1)
+    }
+
     /// Marks an open (`pending` or `running`) registry index job `succeeded`.
+    ///
+    /// Empty `target_commit_oid` strings are ignored so an existing commit OID
+    /// is never overwritten with `""`.
     ///
     /// # Errors
     ///
@@ -134,6 +162,7 @@ impl Database {
         now: i64,
     ) -> Result<bool> {
         anyhow::ensure!(now >= 0, "index job timestamp cannot be negative");
+        let target_commit_oid = target_commit_oid.filter(|commit| !commit.is_empty());
         let affected = self
             .backend
             .execute(
@@ -200,6 +229,7 @@ impl Database {
         now: i64,
     ) -> Result<u64> {
         anyhow::ensure!(now >= 0, "index job timestamp cannot be negative");
+        let commit_oid = commit_oid.filter(|commit| !commit.is_empty());
         match publication_id {
             Some(pub_id) => {
                 self.backend

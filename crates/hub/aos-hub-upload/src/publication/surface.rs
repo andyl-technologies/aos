@@ -17,7 +17,7 @@ pub(crate) const MAX_REFS_BYTES: u64 = 4 * 1024 * 1024;
 /// Largest `HEAD` a publication may contain.
 pub(crate) const MAX_HEAD_BYTES: u64 = 4096;
 /// Most files one publication may contain.
-const MAX_FILES: usize = 250_000;
+const MAX_FILES: usize = aos_hub_api::limits::MAX_PUBLICATION_OBJECTS;
 
 /// One file of the folder, after it was read.
 pub(crate) struct SurfaceFile {

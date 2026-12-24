@@ -328,6 +328,12 @@ pub struct HybridCacheUploadCompletionRequest {
 pub struct HybridCachePartPreflight {
     /// Maximum accepted bytes for the selected active ticket.
     pub maximum_part_bytes: u64,
+    /// Client-declared final object size reserved on the multipart ticket.
+    #[serde(default)]
+    pub declared_object_bytes: u64,
+    /// Bytes already durably admitted across prior parts for this ticket.
+    #[serde(default)]
+    pub prior_uploaded_bytes: u64,
 }
 
 /// Byte identity computed by the Worker before admitting an R2 part write.

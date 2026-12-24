@@ -152,6 +152,9 @@ impl core_reindex::Reindexer for HubReindexer {
                 Some(placement.id),
             )
             .await?;
+            if outcome.pending || outcome.commit.is_empty() {
+                return Ok(None);
+            }
             self.db
                 .record_audit(
                     "system",
@@ -196,6 +199,9 @@ impl core_reindex::Reindexer for HubReindexer {
             Some(placement.id),
         )
         .await?;
+        if outcome.pending || outcome.commit.is_empty() {
+            return Ok(None);
+        }
         // Record an `index` audit row so the publish-pipeline view (and the org
         // audit feed) reflects the inline reindex a managed publish triggers.
         // The actor is the hub itself (`system`); the resulting commit cross-
@@ -307,5 +313,66 @@ impl core_fetch::OriginFetch for ReqwestOriginFetch {
             strong_etag: None,
             snapshot_lease_id: None,
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use aos_hub_db::db::{Database, NewSurfacePlacementSpec, SurfaceTarget};
+    use aos_hub_service::reindex::Reindexer as _;
+
+    #[tokio::test]
+    async fn hub_reindexer_returns_none_when_surface_is_pending_or_empty() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Arc::new(Database::open_in_memory().await.unwrap());
+        let org_id = db.create_org("reindex-pend", "reindex-pend").await.unwrap();
+        let reg_id = db
+            .create_managed_registry(org_id, "", "main", "public", &[], false)
+            .await
+            .unwrap();
+        let registry = db.registry_by_id(reg_id).await.unwrap().unwrap();
+        let binding = db
+            .ensure_instance_default_binding("local_fs", Some(dir.path().to_str().unwrap()), None)
+            .await
+            .unwrap();
+        db.grant_consumer_scope(
+            aos_hub_db::db::GrantResource::Binding {
+                id: binding.id,
+                stable_id: &binding.stable_id,
+            },
+            &registry.owner_scope_key,
+            "instance_default",
+            "system:test",
+            "request:reindex-pend-grant",
+        )
+        .await
+        .unwrap();
+        let placement = db
+            .create_surface_placement(&NewSurfacePlacementSpec {
+                surface: SurfaceTarget::Registry(reg_id),
+                name: "primary".into(),
+                binding_id: binding.id,
+                prefix: "reindex-pend/main".into(),
+                kind: "complete".into(),
+                desired_state: "active".into(),
+                hash_range: None,
+                desired_read_enabled: true,
+                read_order: 0,
+                requires_conditional_writes: false,
+            })
+            .await
+            .unwrap();
+        db.observe_surface_placement(placement.id, "ready", "complete", 1)
+            .await
+            .unwrap();
+
+        // Empty surface with no `info/refs` produces `outcome.pending == true` / empty commit.
+        let reindexer = HubReindexer::new(Arc::clone(&db), None);
+        let commit = reindexer.reindex(&registry).await.unwrap();
+        assert_eq!(
+            commit, None,
+            "HubReindexer must return Ok(None) when outcome.pending || outcome.commit.is_empty()"
+        );
     }
 }

@@ -73,6 +73,12 @@ impl RpcService {
         auth: Option<&str>,
         req: pb::BeginCacheMultipartUploadRequest,
     ) -> Result<pb::BeginCacheMultipartUploadResponse, RpcError> {
+        if self.hybrid_delivery
+            && self.hybrid_upload_mode == aos_hub_db::hybrid_upload::HybridUploadMode::WorkerProxy
+        {
+            aos_hub_api::limits::validate_worker_proxy_object_bytes(&req.path, req.byte_size)
+                .map_err(RpcError::FailedPrecondition)?;
+        }
         let cache = self
             .cache_upload_target(&req.cache_id, &req.delivery_url)
             .await?;

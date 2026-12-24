@@ -793,3 +793,357 @@ async fn missing_prior_commit_falls_back_cleanly_to_full_index() {
         ]
     );
 }
+
+#[tokio::test]
+async fn incremental_store_dep_ias_modification_updates_unchanged_package_references() {
+    let mut surface = RecordingSurface::new();
+    let alpha_store_hash = "00000000000000000000000000000001";
+    let mut alpha = build_package_fixture(
+        &mut surface,
+        "alpha",
+        "1.0.0",
+        "Alpha with store deps",
+        alpha_store_hash,
+        "10000000000000000000000000000001",
+        "alpha.core",
+        false,
+        None,
+    );
+    let pkg_nar_digest = Sha256::digest(b"nar-alpha-1.0.0");
+    let pkg_nar_nix32 = aos_core::nix_base32::encode_nix_base32(&pkg_nar_digest);
+    let old_dep = "20000000000000000000000000000001";
+    let new_dep = "20000000000000000000000000000002";
+
+    // v1.0.0: store record declares dep_ias = [old_dep].
+    let store_v1 = format!("nar:sha256:{pkg_nar_nix32}:1024\n  ia:sha256:{old_dep}\n");
+    alpha.store_oid = surface.put_loose(ObjectKind::Blob, store_v1.as_bytes());
+    let c1 = commit_release(&mut surface, "1.0.0", &[&alpha], &[], None);
+    publish_channel_and_refs(
+        &mut surface,
+        c1.commit_oid,
+        &[("1.0.0", c1.tag_oid)],
+        c1.tag_oid,
+    );
+
+    let db_delta = Database::open_in_memory().await.unwrap();
+    let reg_delta = create_test_registry(&db_delta, "store-dep-delta").await;
+    index_registry(&db_delta, &surface, &reg_delta, None)
+        .await
+        .unwrap();
+
+    // v1.0.1: modify ONLY store/<shard>/<hash> dep_ias to [new_dep]; alpha.toml blob is UNCHANGED!
+    let store_v2 = format!("nar:sha256:{pkg_nar_nix32}:1024\n  ia:sha256:{new_dep}\n");
+    alpha.store_oid = surface.put_loose(ObjectKind::Blob, store_v2.as_bytes());
+    let c2 = commit_release(&mut surface, "1.0.1", &[&alpha], &[], Some(c1.commit_oid));
+    publish_channel_and_refs(
+        &mut surface,
+        c2.commit_oid,
+        &[("1.0.0", c1.tag_oid), ("1.0.1", c2.tag_oid)],
+        c2.tag_oid,
+    );
+
+    index_registry(&db_delta, &surface, &reg_delta, None)
+        .await
+        .unwrap();
+
+    let db_full = Database::open_in_memory().await.unwrap();
+    let reg_full = create_test_registry(&db_full, "store-dep-full").await;
+    index_registry(&db_full, &surface, &reg_full, None)
+        .await
+        .unwrap();
+
+    let delta_browse = db_delta
+        .release_browse_packages(reg_delta.id, "1.0.1")
+        .await
+        .unwrap()
+        .unwrap();
+    let full_browse = db_full
+        .release_browse_packages(reg_full.id, "1.0.1")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        serde_json::to_value(&delta_browse).unwrap(),
+        serde_json::to_value(&full_browse).unwrap()
+    );
+    let delta_refs = delta_browse[0].versions[0]
+        .platforms
+        .get("x86_64-linux")
+        .unwrap()
+        .references
+        .hashes();
+    assert_eq!(delta_refs, &[new_dep.to_owned()]);
+}
+
+#[tokio::test]
+async fn incremental_store_directory_removal_falls_back_cleanly_without_stale_enrichment() {
+    let mut surface = RecordingSurface::new();
+    let alpha_store_hash = "00000000000000000000000000000001";
+    let mut alpha = build_package_fixture(
+        &mut surface,
+        "alpha",
+        "1.0.0",
+        "Alpha with store",
+        alpha_store_hash,
+        "10000000000000000000000000000001",
+        "alpha.core",
+        false,
+        None,
+    );
+    let pkg_nar_digest = Sha256::digest(b"nar-alpha-1.0.0");
+    let pkg_nar_nix32 = aos_core::nix_base32::encode_nix_base32(&pkg_nar_digest);
+    let old_dep = "20000000000000000000000000000009";
+    let store_v1 = format!("nar:sha256:{pkg_nar_nix32}:1024\n  ia:sha256:{old_dep}\n");
+    alpha.store_oid = surface.put_loose(ObjectKind::Blob, store_v1.as_bytes());
+    let c1 = commit_release(&mut surface, "1.0.0", &[&alpha], &[], None);
+    publish_channel_and_refs(
+        &mut surface,
+        c1.commit_oid,
+        &[("1.0.0", c1.tag_oid)],
+        c1.tag_oid,
+    );
+
+    let db_delta = Database::open_in_memory().await.unwrap();
+    let reg_delta = create_test_registry(&db_delta, "store-rm-delta").await;
+    index_registry(&db_delta, &surface, &reg_delta, None)
+        .await
+        .unwrap();
+
+    // v1.0.1: commit the exact same alpha.toml blob WITHOUT a `store/` directory!
+    let registry_toml = surface.put_loose(
+        ObjectKind::Blob,
+        b"[registry]\nname = \"diff-test\"\ndescription = \"Incremental diff fixture\"\n",
+    );
+    let bucket_tree = surface.put_loose(
+        ObjectKind::Tree,
+        &object::encode_tree(&[TreeEntry {
+            mode: "100644".into(),
+            name: "alpha.toml".into(),
+            oid: alpha.blob_oid,
+        }]),
+    );
+    let packages_tree = surface.put_loose(
+        ObjectKind::Tree,
+        &object::encode_tree(&[TreeEntry {
+            mode: "40000".into(),
+            name: alpha.bucket.clone(),
+            oid: bucket_tree,
+        }]),
+    );
+    let root_tree = surface.put_loose(
+        ObjectKind::Tree,
+        &object::encode_tree(&[
+            TreeEntry {
+                mode: "40000".into(),
+                name: "packages".into(),
+                oid: packages_tree,
+            },
+            TreeEntry {
+                mode: "100644".into(),
+                name: "registry.toml".into(),
+                oid: registry_toml,
+            },
+        ]),
+    );
+    let commit_payload = format!(
+        "tree {root_tree}\n\
+         parent {}\n\
+         author Test <test@andyl.com> 1700000100 +0000\n\
+         committer Test <test@andyl.com> 1700000100 +0000\n\
+         \n\
+         Release 1.0.1 without store\n",
+        c1.commit_oid
+    );
+    let c2_oid = surface.put_loose(ObjectKind::Commit, commit_payload.as_bytes());
+    let signing_key = ed25519_dalek::SigningKey::from_bytes(&[7; 32]);
+    let tag_header = format!(
+        "object {c2_oid}\n\
+         type commit\n\
+         tag 1.0.1\n\
+         tagger Test <test@andyl.com> 1700000100 +0000\n\
+         \n\
+         Release 1.0.1\n"
+    );
+    let tag_sig = sshsig::sign_armored(tag_header.as_bytes(), &signing_key);
+    let tag_payload = format!("{tag_header}{tag_sig}");
+    let tag2_oid = surface.put_loose(ObjectKind::Tag, tag_payload.as_bytes());
+    publish_channel_and_refs(
+        &mut surface,
+        c2_oid,
+        &[("1.0.0", c1.tag_oid), ("1.0.1", tag2_oid)],
+        tag2_oid,
+    );
+
+    index_registry(&db_delta, &surface, &reg_delta, None)
+        .await
+        .unwrap();
+
+    let db_full = Database::open_in_memory().await.unwrap();
+    let reg_full = create_test_registry(&db_full, "store-rm-full").await;
+    index_registry(&db_full, &surface, &reg_full, None)
+        .await
+        .unwrap();
+
+    let delta_browse = db_delta
+        .release_browse_packages(reg_delta.id, "1.0.1")
+        .await
+        .unwrap()
+        .unwrap();
+    let full_browse = db_full
+        .release_browse_packages(reg_full.id, "1.0.1")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        serde_json::to_value(&delta_browse).unwrap(),
+        serde_json::to_value(&full_browse).unwrap()
+    );
+    let delta_platform = delta_browse[0].versions[0]
+        .platforms
+        .get("x86_64-linux")
+        .unwrap();
+    assert!(
+        delta_platform.nar_hash.is_empty(),
+        "stale store nar_hash must not survive store/ removal"
+    );
+    assert!(
+        delta_platform.references.hashes().is_empty(),
+        "stale store references must not survive store/ removal"
+    );
+}
+
+#[tokio::test]
+async fn incremental_native_documentation_never_reuses_altered_or_invalid_metadata() {
+    let mut surface = RecordingSurface::new();
+    let doc_hash = "10000000000000000000000000000005";
+    let doc = install_doc_artifact(&mut surface, "alpha", "1.0.0", doc_hash, "alpha.ability");
+
+    let valid_artifact = aos_registry_format::manifest::NativeArtifactMeta {
+        store_path: doc.store_path.clone(),
+        nar_hash: doc.nar_hash_prefixed.clone(),
+        nar_size: doc.nar_size,
+        references: vec![],
+        document_sha256: format!("sha256:{}", doc.doc_sha256),
+        document_size: doc.doc_size,
+    };
+    let base_toml = format!(
+        "[package]\n\
+         name = \"alpha\"\n\
+         description = \"Alpha\"\n\
+         license = \"Apache-2.0\"\n\
+         maintainer = \"test\"\n\
+         \n\
+         [[versions]]\n\
+         version = \"1.0.0\"\n\
+         \n\
+         [versions.platforms.x86_64-linux]\n\
+         store_path = \"/nix/store/00000000000000000000000000000005-alpha-1.0.0\"\n\
+         closure_size = 0\n\
+         source_drv = \"\"\n\
+         source_nar_hash = \"\"\n\
+         requires-features = [\"native-package-modules-v1\"]\n\
+         \n\
+         [versions.platforms.x86_64-linux.references]\n\
+         requires-features = [\"native-package-modules-v1\"]\n\
+         hashes = []\n\
+         \n\
+         [versions.platforms.x86_64-linux.deployment]\n\
+         store_path = \"{store_path}\"\n\
+         nar_hash = \"{nar_hash}\"\n\
+         nar_size = {nar_size}\n\
+         document_sha256 = \"sha256:{doc_sha256}\"\n\
+         document_size = {doc_size}\n\
+         references = []\n\
+         \n\
+         [versions.platforms.x86_64-linux.module_documentation]\n\
+         store_path = \"{store_path}\"\n\
+         nar_hash = \"{nar_hash}\"\n\
+         nar_size = {nar_size}\n\
+         document_sha256 = \"sha256:{doc_sha256}\"\n\
+         document_size = {doc_size}\n\
+         references = []\n",
+        store_path = doc.store_path,
+        nar_hash = doc.nar_hash_prefixed,
+        nar_size = doc.nar_size,
+        doc_sha256 = doc.doc_sha256,
+        doc_size = doc.doc_size,
+    );
+    let make_pkg = |meta: aos_registry_format::manifest::NativeArtifactMeta| {
+        let mut pkg = aos_registry_format::manifest::parse_package_file(&base_toml).unwrap();
+        pkg.versions[0]
+            .platforms
+            .get_mut("x86_64-linux")
+            .unwrap()
+            .module_documentation = Some(meta);
+        pkg
+    };
+
+    let base_packages = vec![make_pkg(valid_artifact.clone())];
+    let reusable = BTreeMap::from([(
+        (
+            "alpha".to_owned(),
+            "1.0.0".to_owned(),
+            "x86_64-linux".to_owned(),
+        ),
+        aos_hub_db::db::NativeDocumentationIndex {
+            package: "alpha".into(),
+            version: "1.0.0".into(),
+            platform: "x86_64-linux".into(),
+            document_sha256: valid_artifact.document_sha256.clone(),
+            store_path: valid_artifact.store_path.clone(),
+            search: vec![],
+        },
+    )]);
+
+    // Case 1: Identical NativeArtifactMeta reuses cached entry without fetching.
+    surface.clear_fetches();
+    let reused = super::native_documentation::verify_native_documentation_incremental(
+        &surface,
+        &base_packages,
+        Some(&base_packages),
+        &reusable,
+    )
+    .await
+    .unwrap();
+    assert_eq!(reused.len(), 1);
+    assert!(surface.recorded_fetches().is_empty());
+
+    // Case 2: Invalid NativeArtifactMeta with identical (document_sha256, store_path)
+    // must fail `artifact.validate()?` immediately, never reuse cached entry.
+    let mut invalid_artifact = valid_artifact.clone();
+    invalid_artifact.nar_size = 0;
+    let invalid_pkgs = vec![make_pkg(invalid_artifact)];
+    assert!(
+        super::native_documentation::verify_native_documentation_incremental(
+            &surface,
+            &invalid_pkgs,
+            Some(&base_packages),
+            &reusable,
+        )
+        .await
+        .is_err(),
+        "invalid NativeArtifactMeta must be rejected even when (document_sha256, store_path) match"
+    );
+
+    // Case 3: Valid but altered NativeArtifactMeta (changed `references`) with identical
+    // (document_sha256, store_path) must NOT reuse cached entry; it must re-fetch and fail closed.
+    let mut altered_artifact = valid_artifact.clone();
+    altered_artifact.references = vec!["3".repeat(32)];
+    let altered_pkgs = vec![make_pkg(altered_artifact)];
+    surface.clear_fetches();
+    assert!(
+        super::native_documentation::verify_native_documentation_incremental(
+            &surface,
+            &altered_pkgs,
+            Some(&base_packages),
+            &reusable,
+        )
+        .await
+        .is_err(),
+        "altered NativeArtifactMeta must trigger full re-verification and reject mismatched references"
+    );
+    assert!(
+        surface.recorded_fetches().contains(&doc.narinfo_path),
+        "altered NativeArtifactMeta must re-fetch narinfo rather than reusing cached row"
+    );
+}

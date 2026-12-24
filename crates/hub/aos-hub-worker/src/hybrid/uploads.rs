@@ -242,6 +242,18 @@ pub(super) async fn upload_cache_part(mut request: Request, env: &Env) -> Result
     {
         return Response::error("cache multipart body limit is invalid", 502);
     }
+    if let Err(message) = crate::hybrid_control_stream::validate_worker_proxy_upload_size(
+        upload_id,
+        preflight.declared_object_bytes,
+    ) {
+        return Response::error(message, 413);
+    }
+    if let Err(message) = crate::hybrid_control_stream::validate_worker_proxy_upload_size(
+        upload_id,
+        preflight.prior_uploaded_bytes,
+    ) {
+        return Response::error(message, 413);
+    }
     let Some(permit) = acquire_upload_permit(preflight.maximum_part_bytes as usize).await else {
         return upload_capacity_exhausted_response();
     };
@@ -254,6 +266,12 @@ pub(super) async fn upload_cache_part(mut request: Request, env: &Env) -> Result
         return Response::error("cache multipart part is empty", 400);
     }
     let size = bytes.len() as u64;
+    if let Err(message) = crate::hybrid_control_stream::validate_worker_proxy_upload_size(
+        upload_id,
+        preflight.prior_uploaded_bytes.saturating_add(size),
+    ) {
+        return Response::error(message, 413);
+    }
     let sha256 = crate::digest::sha256_hex(&bytes, preflight.maximum_part_bytes as usize).await?;
     let admission_body = serde_json::to_vec(&HybridCachePartAdmissionRequest {
         size,

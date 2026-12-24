@@ -2,6 +2,80 @@
 
 use super::*;
 
+/// Reconciles one durable `registry_index_jobs` row after a `Reindexer::reindex`
+/// call returned `Ok(returned_commit)`.
+///
+/// Marks the job `succeeded` only when the reindexer reported a non-empty
+/// indexed commit OR when `registry_index` has actually converged to
+/// `target_commit_oid` (or `"empty"` when `target_commit_oid` is `None`).
+/// Deferred (`QueuedReindexer`) and pending (`outcome.pending == true`) runs
+/// return `Ok(None)` without converging; in those cases the job remains
+/// `pending` (releasing any temporary `running` claim) rather than falsely
+/// reporting `succeeded`.
+async fn settle_job_after_reindex_ok(
+    db: &aos_hub_db::db::Database,
+    registry: &aos_hub_db::db::RegistryRecord,
+    publication_id: &str,
+    job_id: &str,
+    target_commit_oid: Option<&str>,
+    returned_commit: Option<String>,
+    claimed_running: bool,
+) {
+    let now = clock::now_unix_secs();
+    if let Some(commit) = returned_commit.filter(|commit| !commit.is_empty()) {
+        if let Err(error) = db
+            .mark_registry_index_job_succeeded(job_id, Some(&commit), now)
+            .await
+        {
+            tracing::warn!(
+                registry = %registry.slug,
+                publication_id,
+                job_id,
+                error = %format!("{error:#}"),
+                "failed to mark registry index job succeeded"
+            );
+        }
+        return;
+    }
+
+    let status = db.index_status(registry.id).await.ok().flatten();
+    let converged_commit = match (target_commit_oid, status) {
+        (Some(expected), Some(status))
+            if status.state == "fresh"
+                && status.last_indexed_commit.as_deref() == Some(expected) =>
+        {
+            Some(Some(expected.to_owned()))
+        }
+        (None, Some(status)) if status.state == "empty" => Some(None),
+        _ => None,
+    };
+
+    if let Some(commit) = converged_commit {
+        if let Err(error) = db
+            .mark_registry_index_job_succeeded(job_id, commit.as_deref(), now)
+            .await
+        {
+            tracing::warn!(
+                registry = %registry.slug,
+                publication_id,
+                job_id,
+                error = %format!("{error:#}"),
+                "failed to mark converged registry index job succeeded"
+            );
+        }
+    } else if claimed_running
+        && let Err(error) = db.release_registry_index_job_to_pending(job_id, now).await
+    {
+        tracing::warn!(
+            registry = %registry.slug,
+            publication_id,
+            job_id,
+            error = %format!("{error:#}"),
+            "failed to release non-converged registry index job back to pending"
+        );
+    }
+}
+
 impl RpcService {
     /// Reconciles the derived registry index after a publication is visible.
     ///
@@ -30,7 +104,8 @@ impl RpcService {
             .await
             .ok()
             .flatten()
-            .and_then(|publication| publication.default_commit);
+            .and_then(|publication| publication.default_commit)
+            .filter(|commit| !commit.is_empty());
         let changed_objects = match self
             .db
             .registry_publication_changed_object_count(publication_id)
@@ -79,41 +154,42 @@ impl RpcService {
             let reindexer = Arc::clone(&self.reindexer);
             let registry_owned = registry.clone();
             let publication_id_owned = publication_id.to_owned();
+            let target_commit_owned = target_commit_oid.clone();
             let job_id_owned = job_id.clone();
 
             tokio::spawn(async move {
-                if let Some(ref jid) = job_id_owned
-                    && let Err(error) = db
+                let mut claimed_running = false;
+                if let Some(ref jid) = job_id_owned {
+                    match db
                         .claim_registry_index_job(jid, clock::now_unix_secs())
                         .await
-                {
-                    tracing::warn!(
-                        registry = %registry_owned.slug,
-                        publication_id = %publication_id_owned,
-                        job_id = %jid,
-                        error = %format!("{error:#}"),
-                        "failed to claim registry index job"
-                    );
-                }
-
-                match reindexer.reindex(&registry_owned).await {
-                    Ok(commit) => {
-                        if let Some(ref jid) = job_id_owned
-                            && let Err(error) = db
-                                .mark_registry_index_job_succeeded(
-                                    jid,
-                                    commit.as_deref(),
-                                    clock::now_unix_secs(),
-                                )
-                                .await
-                        {
+                    {
+                        Ok(claimed) => claimed_running = claimed,
+                        Err(error) => {
                             tracing::warn!(
                                 registry = %registry_owned.slug,
                                 publication_id = %publication_id_owned,
                                 job_id = %jid,
                                 error = %format!("{error:#}"),
-                                "failed to mark registry index job succeeded"
+                                "failed to claim registry index job"
                             );
+                        }
+                    }
+                }
+
+                match reindexer.reindex(&registry_owned).await {
+                    Ok(commit) => {
+                        if let Some(ref jid) = job_id_owned {
+                            settle_job_after_reindex_ok(
+                                &db,
+                                &registry_owned,
+                                &publication_id_owned,
+                                jid,
+                                target_commit_owned.as_deref(),
+                                commit,
+                                claimed_running,
+                            )
+                            .await;
                         }
                     }
                     Err(error) => {
@@ -158,35 +234,24 @@ impl RpcService {
             return;
         }
 
-        if let Some(ref jid) = job_id {
-            let _ = self
-                .db
-                .claim_registry_index_job(jid, clock::now_unix_secs())
-                .await;
-        }
+        // Do not pre-claim the durable job into `running` before calling
+        // `reindexer.reindex` here: deferred reindexers (such as
+        // `QueuedReindexer`) only enqueue background work and return
+        // `Ok(None)`, so leaving the job `pending` avoids stranding it in
+        // `running` while a worker has not yet started it.
         match self.reindexer.reindex(registry).await {
             Ok(commit) => {
                 if let Some(ref jid) = job_id {
-                    let converged = commit.is_some()
-                        || self
-                            .db
-                            .index_status(registry.id)
-                            .await
-                            .ok()
-                            .flatten()
-                            .is_some_and(|status| {
-                                status.state == "fresh" || status.state == "empty"
-                            });
-                    if converged {
-                        let _ = self
-                            .db
-                            .mark_registry_index_job_succeeded(
-                                jid,
-                                commit.as_deref(),
-                                clock::now_unix_secs(),
-                            )
-                            .await;
-                    }
+                    settle_job_after_reindex_ok(
+                        &self.db,
+                        registry,
+                        publication_id,
+                        jid,
+                        target_commit_oid.as_deref(),
+                        commit,
+                        false,
+                    )
+                    .await;
                 }
             }
             Err(error) => {

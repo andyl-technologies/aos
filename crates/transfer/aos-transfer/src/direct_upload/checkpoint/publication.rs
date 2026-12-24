@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use std::fmt;
 
 /// Bounds the number of objects admitted into one direct publication checkpoint.
-pub const MAX_PUBLICATION_OBJECTS: u32 = 300_000;
+pub const MAX_PUBLICATION_OBJECTS: u32 = aos_hub_api::limits::MAX_PUBLICATION_OBJECTS as u32;
 
 /// Exact original bounded manifest request retained before logical admission.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
