@@ -265,6 +265,10 @@ async fn load_checkpointed_copy_parts(
             existing.push(None);
             continue;
         };
+        if retained.pending_attempt.is_none() && retained.terminal.is_none() {
+            existing.push(None);
+            continue;
+        }
         let expected = Effect::new(
             operation_id,
             &(&owner.binding, &owner.source, &upload_id, spec),
@@ -303,6 +307,11 @@ async fn checkpoint_copied_part(
     let key = format!("direct-guard/effect/v1/{operation_id}");
     let current = read::<Effect>(storage, &key)
         .await?
+        .filter(|retained| {
+            retained.intent_digest == expected.intent_digest
+                || retained.pending_attempt.is_some()
+                || retained.terminal.is_some()
+        })
         .unwrap_or_else(|| expected.clone());
     let nonce = journal::digest(&uuid::Uuid::new_v4().to_string())?;
     let (pending, terminal) = current.begin(&expected, &nonce)?;
@@ -588,6 +597,7 @@ where
         return serde_json::from_value(terminal)
             .map_err(|_| anyhow::anyhow!("direct guard positive receipt malformed"));
     }
+    recover_known_pending(storage).await?;
     ensure!(
         read::<Effect>(storage, "direct-guard/pending/v1")
             .await?
@@ -617,18 +627,35 @@ pub(super) async fn recover_known_pending(storage: &Storage) -> Result<()> {
     let Some(pending) = read::<Effect>(storage, "direct-guard/pending/v1").await? else {
         return Ok(());
     };
-    let terminal: Option<Effect> = read(
-        storage,
-        &format!("direct-guard/effect/v1/{}", pending.operation_id),
-    )
-    .await?;
-    if terminal.as_ref().is_some_and(|closed| {
+    let effect_key = format!("direct-guard/effect/v1/{}", pending.operation_id);
+    let stored: Option<Effect> = read(storage, &effect_key).await?;
+    if stored.as_ref().is_some_and(|closed| {
         closed.operation_id == pending.operation_id
             && closed.intent_digest == pending.intent_digest
             && closed.immutable_read == pending.immutable_read
             && closed.pending_attempt.is_none()
             && closed.terminal.is_some()
     }) {
+        storage.delete("direct-guard/pending/v1").await?;
+        return Ok(());
+    }
+
+    let owner: Option<Reservation> = read(storage, OWNER).await?;
+    if let Some(owner) = owner.as_ref()
+        && super::state::is_recoverable_legacy_copy_pending(owner, &pending)?
+    {
+        if let Some(stale) = stored
+            && stale.operation_id == pending.operation_id
+            && stale.terminal.is_none()
+            && stale.pending_attempt.is_some()
+        {
+            write(
+                storage,
+                &effect_key,
+                &super::state::clear_stale_pending_attempt(&stale),
+            )
+            .await?;
+        }
         storage.delete("direct-guard/pending/v1").await?;
     }
     Ok(())

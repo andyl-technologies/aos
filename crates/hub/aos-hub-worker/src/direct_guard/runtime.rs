@@ -288,14 +288,21 @@ async fn historical_metadata(env: &Env, state: &State, turn: &Turn) -> Result<Re
                 Some(record) => Some(record),
                 None => {
                     let owner: Option<Reservation> = read(&storage, OWNER).await?;
-                    match owner {
-                        Some(owner) => {
+                    match super::state::evaluate_read_publication_owner(
+                        owner.as_ref(),
+                        &turn.admission,
+                        &turn.complete,
+                    )? {
+                        super::state::ReadPublicationOwnerDecision::Unsettled => None,
+                        super::state::ReadPublicationOwnerDecision::RecoverSameSession => {
+                            let owner = owner.ok_or_else(|| {
+                                anyhow::anyhow!("direct physical reservation absent")
+                            })?;
                             check_originals(&owner, turn, &owner.selected)?;
                             // This repairs only an already positive retained SDK
                             // receipt; it performs no provider read or mutation.
                             recover_publication(env, &storage, turn, &owner.selected).await?
                         }
-                        None => None,
                     }
                 }
             };

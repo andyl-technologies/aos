@@ -272,6 +272,109 @@ pub(crate) enum ReserveDecision {
     AcquireNew,
 }
 
+/// Decision for `Operation::ReadPublication` when `final_key(&operation)` is
+/// absent and an `OWNER` reservation may exist in physical-guard storage.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ReadPublicationOwnerDecision {
+    /// No `OWNER` exists or `OWNER` belongs to a different session; the
+    /// queried session has no retained publication (`Reply::Unsettled`), and
+    /// physical exclusion is enforced later by `Operation::Reserve`.
+    Unsettled,
+    /// `OWNER` belongs to the queried session with matching originals; recover
+    /// any already-terminal provider receipt.
+    RecoverSameSession,
+}
+
+/// Evaluates whether `Operation::ReadPublication` should attempt publication
+/// recovery against `existing` `OWNER` or return `Reply::Unsettled`.
+///
+/// Released reservations intentionally remain in `OWNER` so `reserve()` can
+/// advance `reservation_revision`. A later session querying `ReadPublication`
+/// for the same physical key observes `Unsettled` instead of failing with
+/// `"direct physical guard originals changed"`, whereas a request for the same
+/// `session_id` with altered admission or complete originals still fails closed.
+///
+/// # Errors
+///
+/// Returns an error if `existing` belongs to `admission.session_id` and fails
+/// validation or has mismatched `admission` or `complete` originals.
+pub(crate) fn evaluate_read_publication_owner(
+    existing: Option<&Reservation>,
+    admission: &DirectUploadAdmission,
+    complete: &DirectCompleteRequest,
+) -> Result<ReadPublicationOwnerDecision> {
+    let Some(owner) = existing else {
+        return Ok(ReadPublicationOwnerDecision::Unsettled);
+    };
+    if owner.admission.session_id != admission.session_id {
+        return Ok(ReadPublicationOwnerDecision::Unsettled);
+    }
+    owner.validate()?;
+    ensure!(
+        owner.admission == *admission && owner.complete == *complete,
+        "direct physical guard originals changed"
+    );
+    Ok(ReadPublicationOwnerDecision::RecoverSameSession)
+}
+
+/// Reports whether a non-terminal `direct-guard/pending/v1` marker belongs to
+/// a legacy uncommitted multipart `final-copy:<N>` step of `owner`.
+///
+/// Prior to server-side `UploadPartCopy`, each multipart part copy ran under
+/// `effect(...)`, leaving `direct-guard/pending/v1` set on timeout. Because an
+/// uncommitted multipart part publishes nothing at `final_key` until
+/// `CompleteMultipartUpload` (`final-close`), clearing a cryptographically
+/// matched `final-copy:<N>` marker for an uncommitted non-empty reservation is
+/// safe. `final-create` (including zero-byte `EmptyPut`) and `final-close`
+/// remain strictly fenced.
+///
+/// # Errors
+///
+/// Returns an error if canonical digest calculation fails.
+pub(crate) fn is_recoverable_legacy_copy_pending(
+    owner: &Reservation,
+    pending: &crate::direct_upload::journal::Effect,
+) -> Result<bool> {
+    if owner.validate().is_err()
+        || owner.final_record.is_some()
+        || owner.admission.intent.byte_size.get() == 0
+        || pending.immutable_read
+        || pending.terminal.is_some()
+        || pending.pending_attempt.is_none()
+    {
+        return Ok(false);
+    }
+
+    let part_count = owner.admission.intent.part_count()?;
+    let placement_id = owner.binding.placement.placement_id;
+    for part_number in 1..=part_count {
+        let step = format!("final-copy:{part_number}");
+        let operation_id = crate::direct_upload::journal::digest(&(
+            &owner.admission.session_id,
+            &owner.admission.logical_fingerprint,
+            placement_id,
+            &owner.complete.operation_id,
+            step.as_str(),
+        ))?;
+        if pending.operation_id == operation_id {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Clears a stale `pending_attempt` from a non-terminal legacy copy effect
+/// record while preserving its `attempt_count` history.
+#[must_use]
+pub(crate) fn clear_stale_pending_attempt(
+    effect: &crate::direct_upload::journal::Effect,
+) -> crate::direct_upload::journal::Effect {
+    let mut cleared = effect.clone();
+    cleared.pending_attempt = None;
+    cleared.dispatched_at = None;
+    cleared
+}
+
 /// Reports whether a legacy write may proceed on a key with optional direct `owner`.
 #[must_use]
 pub(crate) fn allows_legacy(owner: Option<&Reservation>) -> bool {

@@ -704,3 +704,126 @@ fn up21_guard_closure_records_gate_retirement_and_support_orphan_release() {
     assert!(orphan_released.is_released());
     assert!(allows_legacy(Some(&orphan_released)));
 }
+
+#[test]
+fn read_publication_returns_unsettled_for_other_sessions_and_rejects_same_session_drift() {
+    use super::state::{ReadPublicationOwnerDecision, evaluate_read_publication_owner};
+
+    let owner = fixture::reservation("fixture-deployment", "fixture/final");
+    let committed = owner
+        .acknowledge_publication(fixture::final_record(&owner))
+        .unwrap()
+        .acknowledge_native(&fixture::final_record(&owner))
+        .unwrap();
+    assert!(committed.is_released());
+
+    // No OWNER yet -> Unsettled.
+    assert_eq!(
+        evaluate_read_publication_owner(None, &owner.admission, &owner.complete).unwrap(),
+        ReadPublicationOwnerDecision::Unsettled
+    );
+
+    // Exact same session with matching originals -> RecoverSameSession.
+    assert_eq!(
+        evaluate_read_publication_owner(Some(&owner), &owner.admission, &owner.complete).unwrap(),
+        ReadPublicationOwnerDecision::RecoverSameSession
+    );
+
+    // A new session re-uploading the same key sees Unsettled rather than
+    // failing with originals-changed, whether the previous OWNER is released
+    // (committed/aborted) or still held (reserve() enforces exclusion later).
+    let mut later_admission = owner.admission.clone();
+    later_admission.session_id = "later-session-reupload".into();
+    let mut later_complete = owner.complete.clone();
+    later_complete.session.session_id = "later-session-reupload".into();
+    later_complete.operation_id = "99".repeat(32);
+
+    assert_eq!(
+        evaluate_read_publication_owner(Some(&committed), &later_admission, &later_complete)
+            .unwrap(),
+        ReadPublicationOwnerDecision::Unsettled
+    );
+    assert_eq!(
+        evaluate_read_publication_owner(Some(&owner), &later_admission, &later_complete).unwrap(),
+        ReadPublicationOwnerDecision::Unsettled
+    );
+
+    // Same session with altered Complete or Admission originals still fails closed.
+    let changed = fixture::changed_complete(&owner);
+    assert!(
+        evaluate_read_publication_owner(Some(&owner), &owner.admission, &changed.complete).is_err()
+    );
+    let mut changed_admission = owner.admission.clone();
+    changed_admission.expires_at = WireInteger::new(owner.admission.expires_at.get() + 1);
+    assert!(
+        evaluate_read_publication_owner(Some(&owner), &changed_admission, &owner.complete).is_err()
+    );
+}
+
+#[test]
+fn legacy_final_copy_pending_is_recoverable_while_create_and_close_stay_fenced() {
+    use super::state::{clear_stale_pending_attempt, is_recoverable_legacy_copy_pending};
+    use crate::direct_upload::journal;
+
+    let owner = fixture::reservation("fixture-deployment", "fixture/final");
+    assert!(owner.admission.intent.byte_size.get() > 0);
+    assert_eq!(owner.admission.intent.part_count().unwrap(), 1);
+
+    let step_op = |step: &str| {
+        journal::digest(&(
+            &owner.admission.session_id,
+            &owner.admission.logical_fingerprint,
+            owner.binding.placement.placement_id,
+            &owner.complete.operation_id,
+            step,
+        ))
+        .unwrap()
+    };
+    let make_pending = |op_id: String| {
+        let base = Effect::new(op_id, &(&owner.binding, &owner.source), false).unwrap();
+        let (pending, terminal) = base.begin(&base, &"bb".repeat(32)).unwrap();
+        assert!(terminal.is_none());
+        pending
+    };
+
+    // Uncommitted legacy `final-copy:1` for a non-empty reservation is safely recoverable.
+    let pending_copy = make_pending(step_op("final-copy:1"));
+    assert!(is_recoverable_legacy_copy_pending(&owner, &pending_copy).unwrap());
+
+    // Clearing the stale pending attempt removes `pending_attempt` while preserving attempt history.
+    let cleared = clear_stale_pending_attempt(&pending_copy);
+    assert!(cleared.pending_attempt.is_none());
+    assert!(cleared.dispatched_at.is_none());
+    assert!(cleared.terminal.is_none());
+    assert_eq!(cleared.attempt_count, 1);
+
+    // `final-create` and `final-close` MUST remain strictly fenced.
+    let pending_create = make_pending(step_op("final-create"));
+    let pending_close = make_pending(step_op("final-close"));
+    assert!(!is_recoverable_legacy_copy_pending(&owner, &pending_create).unwrap());
+    assert!(!is_recoverable_legacy_copy_pending(&owner, &pending_close).unwrap());
+
+    // Out-of-range part numbers (0 or > part_count) and foreign step IDs stay fenced.
+    assert!(
+        !is_recoverable_legacy_copy_pending(&owner, &make_pending(step_op("final-copy:0")))
+            .unwrap()
+    );
+    assert!(
+        !is_recoverable_legacy_copy_pending(&owner, &make_pending(step_op("final-copy:2")))
+            .unwrap()
+    );
+    assert!(!is_recoverable_legacy_copy_pending(&owner, &make_pending("aa".repeat(32))).unwrap());
+
+    // Already-published reservation never clears a pending marker via legacy copy recovery.
+    let published = owner
+        .acknowledge_publication(fixture::final_record(&owner))
+        .unwrap();
+    assert!(!is_recoverable_legacy_copy_pending(&published, &pending_copy).unwrap());
+
+    // Zero-byte reservation (EmptyPut) never clears a pending marker.
+    let mut empty_owner = owner.clone();
+    empty_owner.admission.intent.byte_size = WireInteger::new(0);
+    empty_owner.admission.intent.expected_sha256 =
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855".into();
+    assert!(!is_recoverable_legacy_copy_pending(&empty_owner, &pending_copy).unwrap());
+}
