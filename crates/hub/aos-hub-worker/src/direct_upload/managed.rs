@@ -14,6 +14,7 @@ use wasm_bindgen_futures::JsFuture;
 use worker::{Env, Response, ResponseBody};
 
 pub(crate) mod conditional;
+pub(crate) mod s3_copy;
 mod stream;
 
 pub(crate) type ObjectReceipt = DirectHostedSdkObjectReceipt;

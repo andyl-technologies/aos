@@ -34,6 +34,9 @@ mod copy_parts;
 pub(crate) mod copy_progress;
 
 #[cfg(any(test, target_arch = "wasm32"))]
+pub(crate) mod managed_copy;
+
+#[cfg(any(test, target_arch = "wasm32"))]
 pub(crate) mod inline;
 
 #[cfg(target_arch = "wasm32")]

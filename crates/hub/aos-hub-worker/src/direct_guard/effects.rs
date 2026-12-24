@@ -9,6 +9,10 @@ use serde::{Serialize, de::DeserializeOwned};
 use worker::{Env, Storage};
 
 use super::{
+    managed_copy::{
+        self, CopiedPartReceipt, CopyPartSpec, ManagedS3Endpoint, SERVER_COPY_CONCURRENCY,
+        SERVER_COPY_PART_BYTES,
+    },
     runtime::{check_originals, final_key, placement_evidence, read, write},
     state::Reservation,
     transport::{OWNER, Reply, Turn},
@@ -139,6 +143,56 @@ async fn recovered_close_intent(
     let upload_id = created
         .upload_id
         .ok_or_else(|| anyhow::anyhow!("direct recovered original destination UploadId absent"))?;
+
+    if let Ok(intent) = recover_server_copy_close_intent(storage, turn, owner, &upload_id).await {
+        return Ok(intent);
+    }
+
+    recover_legacy_copy_close_intent(env, storage, turn, owner, &upload_id).await
+}
+
+async fn recover_server_copy_close_intent(
+    storage: &Storage,
+    turn: &Turn,
+    owner: &Reservation,
+    upload_id: &str,
+) -> Result<String> {
+    let specs =
+        managed_copy::plan_copy_parts(owner.source.byte_size.get(), SERVER_COPY_PART_BYTES)?;
+    let mut copied = Vec::with_capacity(specs.len());
+    for spec in &specs {
+        let operation_id = verification::step_id(
+            &turn.admission,
+            turn.placement_id,
+            &turn.complete.operation_id,
+            &format!("final-copy:{}", spec.part_number),
+        )?;
+        let receipt: CopiedPartReceipt = positive_receipt(
+            storage,
+            &Effect::new(
+                operation_id,
+                &(&owner.binding, &owner.source, &upload_id, spec),
+                false,
+            )?,
+        )
+        .await?;
+        ensure!(
+            receipt.spec == *spec && valid_direct_etag(&receipt.etag),
+            "direct recovered server copy part changed"
+        );
+        copied.push(receipt);
+    }
+    managed_copy::validate_copied_parts(owner.source.byte_size.get(), &specs, &copied)?;
+    journal::digest(&(&owner.binding, &owner.source, &upload_id, &copied))
+}
+
+async fn recover_legacy_copy_close_intent(
+    env: &Env,
+    storage: &Storage,
+    turn: &Turn,
+    owner: &Reservation,
+    upload_id: &str,
+) -> Result<String> {
     let originals = verification::load_parts(
         env,
         &turn.admission,
@@ -191,6 +245,80 @@ async fn positive_receipt<T: DeserializeOwned>(storage: &Storage, expected: &Eff
     )?)?)
 }
 
+async fn load_checkpointed_copy_parts(
+    storage: &Storage,
+    turn: &Turn,
+    owner: &Reservation,
+    upload_id: &str,
+    specs: &[CopyPartSpec],
+) -> Result<Vec<Option<CopiedPartReceipt>>> {
+    let mut existing = Vec::with_capacity(specs.len());
+    for spec in specs {
+        let operation_id = verification::step_id(
+            &turn.admission,
+            turn.placement_id,
+            &turn.complete.operation_id,
+            &format!("final-copy:{}", spec.part_number),
+        )?;
+        let key = format!("direct-guard/effect/v1/{operation_id}");
+        let Some(retained) = read::<Effect>(storage, &key).await? else {
+            existing.push(None);
+            continue;
+        };
+        let expected = Effect::new(
+            operation_id,
+            &(&owner.binding, &owner.source, &upload_id, spec),
+            false,
+        )?;
+        let terminal = super::state::positive_effect_terminal(&retained, &expected)?;
+        let receipt: CopiedPartReceipt = serde_json::from_value(terminal.clone())
+            .map_err(|_| anyhow::anyhow!("direct guard copy receipt malformed"))?;
+        ensure!(
+            receipt.spec == *spec && valid_direct_etag(&receipt.etag),
+            "direct final copy original descriptor differs"
+        );
+        existing.push(Some(receipt));
+    }
+    Ok(existing)
+}
+
+async fn checkpoint_copied_part(
+    storage: &Storage,
+    turn: &Turn,
+    owner: &Reservation,
+    upload_id: &str,
+    receipt: &CopiedPartReceipt,
+) -> Result<()> {
+    let operation_id = verification::step_id(
+        &turn.admission,
+        turn.placement_id,
+        &turn.complete.operation_id,
+        &format!("final-copy:{}", receipt.spec.part_number),
+    )?;
+    let expected = Effect::new(
+        operation_id.clone(),
+        &(&owner.binding, &owner.source, &upload_id, &receipt.spec),
+        false,
+    )?;
+    let key = format!("direct-guard/effect/v1/{operation_id}");
+    let current = read::<Effect>(storage, &key)
+        .await?
+        .unwrap_or_else(|| expected.clone());
+    let nonce = journal::digest(&uuid::Uuid::new_v4().to_string())?;
+    let (pending, terminal) = current.begin(&expected, &nonce)?;
+    if let Some(terminal) = terminal {
+        let existing: CopiedPartReceipt = serde_json::from_value(terminal)
+            .map_err(|_| anyhow::anyhow!("direct guard copy receipt malformed"))?;
+        ensure!(
+            existing == *receipt,
+            "direct final copy original descriptor differs"
+        );
+        return Ok(());
+    }
+    let finished = pending.finish(&nonce, serde_json::to_value(receipt)?)?;
+    write(storage, &key, &finished).await
+}
+
 pub(super) async fn managed_promote(
     env: &Env,
     storage: &Storage,
@@ -212,22 +340,17 @@ pub(super) async fn managed_promote(
         anyhow::bail!("direct managed positive source closure absent");
     };
     let source_key = direct_staging_key(&turn.admission.session_id, placement)?;
-    let parts = verification::load_parts(
-        env,
-        &turn.admission,
-        turn.placement_id,
-        Some(&owner.selected.manifest),
-    )
-    .await?;
-    managed::verify_class(
-        env,
-        &source_key,
+
+    // The staged object was full-stream SHA-256 verified during `verify-stage`
+    // and is bound to `closed` (`version`, `etag`, `byte_size`). Verify via R2
+    // HEAD that the private staging incarnation has not changed instead of
+    // re-streaming hundreds of MiB through WASM.
+    let pre_copy_source = managed::head(env, &source_key).await?;
+    managed_copy::verify_source_incarnation(
+        pre_copy_source.as_ref(),
         closed,
-        &turn.admission.intent,
-        &parts,
-        crate::direct_upload::provider_capacity::Class::Foreground,
-    )
-    .await?;
+        owner.source.byte_size,
+    )?;
 
     let operation = |step: &str| {
         verification::step_id(
@@ -237,71 +360,157 @@ pub(super) async fn managed_promote(
             step,
         )
     };
-    let created: managed::CreateReceipt = effect(
-        storage,
-        operation("final-create")?,
-        &(&owner.binding, &owner.source),
-        || async {
-            dispatch_time(qualified, turn, permission)?;
-            managed::create_checked(
-                env,
-                &placement.final_key,
-                turn.admission.intent.byte_size.get() == 0,
-                || dispatch_time(qualified, turn, permission),
-            )
-            .await
-        },
-    )
-    .await?;
-    let final_object = if let Some(object) = created.empty {
-        object
+
+    let final_object = if owner.source.byte_size.get() == 0 {
+        dispatch_time(qualified, turn, permission)?;
+        let created: managed::CreateReceipt = effect(
+            storage,
+            operation("final-create")?,
+            &(&owner.binding, &owner.source),
+            || async {
+                dispatch_time(qualified, turn, permission)?;
+                managed::create_checked(env, &placement.final_key, true, || {
+                    dispatch_time(qualified, turn, permission)
+                })
+                .await
+            },
+        )
+        .await?;
+        created
+            .empty
+            .ok_or_else(|| anyhow::anyhow!("direct final acknowledged EmptyPut absent"))?
     } else {
+        let (protected, credentials) = qualified.managed(env)?;
+        let DirectProtectedProfile::Managed { profile, .. } = protected else {
+            anyhow::bail!("direct managed producer physical profile differs");
+        };
+        let endpoint = ManagedS3Endpoint {
+            account_id: &profile.account_id,
+            bucket_name: &profile.bucket_name,
+            access_key: &credentials.access_key,
+            secret_key: &credentials.secret_key,
+        };
+        let specs =
+            managed_copy::plan_copy_parts(owner.source.byte_size.get(), SERVER_COPY_PART_BYTES)?;
+
+        dispatch_time(qualified, turn, permission)?;
+        let created: managed::CreateReceipt = effect(
+            storage,
+            operation("final-create")?,
+            &(&owner.binding, &owner.source),
+            || async {
+                dispatch_time(qualified, turn, permission)?;
+                let upload_id =
+                    managed::s3_copy::create_multipart(&endpoint, &placement.final_key, || {
+                        dispatch_time(qualified, turn, permission)
+                    })
+                    .await?;
+                Ok(managed::CreateReceipt {
+                    upload_id: Some(upload_id),
+                    empty: None,
+                })
+            },
+        )
+        .await?;
         let upload_id = created
             .upload_id
             .ok_or_else(|| anyhow::anyhow!("direct final original upload absent"))?;
-        let mut copied = Vec::with_capacity(parts.len());
-        for original_part in &parts {
-            let part = &original_part.part;
-            let receipt: DirectManifestPart = effect(
-                storage,
-                operation(&format!("final-copy:{}", part.part_number))?,
-                &(&owner.binding, &owner.source, &upload_id, part),
-                || async {
-                    dispatch_time(qualified, turn, permission)?;
-                    managed::copy_part_checked(
-                        env,
-                        &source_key,
-                        closed,
-                        &placement.final_key,
-                        &upload_id,
-                        &turn.admission.intent,
-                        part,
-                        || dispatch_time(qualified, turn, permission),
-                    )
-                    .await
+
+        recover_known_pending(storage).await?;
+        ensure!(
+            read::<Effect>(storage, "direct-guard/pending/v1")
+                .await?
+                .is_none(),
+            "direct guard prior provider effect remains unknown"
+        );
+
+        let existing =
+            load_checkpointed_copy_parts(storage, turn, &owner, &upload_id, &specs).await?;
+        let concurrency = usize::try_from(
+            qualified
+                .runtime
+                .maximum_parallel_provider_requests
+                .get()
+                .min(SERVER_COPY_CONCURRENCY as u64),
+        )
+        .unwrap_or(1)
+        .max(1);
+
+        // Server-side `UploadPartCopy` into the retained `upload_id` publishes
+        // nothing until `CompleteMultipartUpload` and is idempotent per part
+        // number. Checkpointing positive receipts per wave lets transient copy
+        // errors or permission cutoffs resume cleanly without wedging
+        // `direct-guard/pending/v1`.
+        let copied =
+            managed_copy::run_copy_waves(
+                owner.source.byte_size.get(),
+                &specs,
+                existing,
+                concurrency,
+                || dispatch_time(qualified, turn, permission),
+                |spec| {
+                    let endpoint = endpoint.clone();
+                    let source_key = source_key.clone();
+                    let final_key = placement.final_key.clone();
+                    let upload_id = upload_id.clone();
+                    async move {
+                        dispatch_time(qualified, turn, permission)?;
+                        managed::s3_copy::upload_part_copy(
+                            &endpoint,
+                            &source_key,
+                            &final_key,
+                            &upload_id,
+                            &spec,
+                            || dispatch_time(qualified, turn, permission),
+                        )
+                        .await
+                    }
+                },
+                |receipt| {
+                    let owner = &owner;
+                    let upload_id = upload_id.clone();
+                    async move {
+                        checkpoint_copied_part(storage, turn, owner, &upload_id, &receipt).await
+                    }
                 },
             )
             .await?;
-            ensure!(
-                receipt.part == *part,
-                "direct final copy original descriptor differs"
-            );
-            copied.push(receipt);
-        }
+
+        // Confirm the staged source incarnation did not change during copy
+        // before dispatching the irreversible `CompleteMultipartUpload`.
+        let post_copy_source = managed::head(env, &source_key).await?;
+        managed_copy::verify_source_incarnation(
+            post_copy_source.as_ref(),
+            closed,
+            owner.source.byte_size,
+        )?;
+
+        dispatch_time(qualified, turn, permission)?;
         effect(
             storage,
             operation("final-close")?,
             &(&owner.binding, &owner.source, &upload_id, &copied),
             || async {
                 dispatch_time(qualified, turn, permission)?;
-                managed::complete_checked(
-                    env,
+                let completed = managed::s3_copy::complete_multipart(
+                    &endpoint,
                     &placement.final_key,
                     &upload_id,
+                    owner.source.byte_size.get(),
+                    &specs,
                     &copied,
                     || dispatch_time(qualified, turn, permission),
                 )
-                .await
+                .await?;
+                let final_object = managed::head(env, &placement.final_key)
+                    .await?
+                    .ok_or_else(|| anyhow::anyhow!("direct final completed object absent"))?;
+                managed_copy::verify_final_receipt(
+                    &final_object,
+                    &completed.etag,
+                    owner.source.byte_size,
+                )?;
+                Ok(final_object)
             },
         )
         .await?
