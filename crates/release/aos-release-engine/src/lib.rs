@@ -24,6 +24,7 @@ mod container_binding;
 mod contract;
 mod finalize;
 mod finalize_cache;
+mod finalize_container;
 mod finalize_image;
 mod finalize_registry;
 mod fitness_gate;

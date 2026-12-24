@@ -15,6 +15,7 @@ PACKAGE = aos_rust_package(
 
 COMMON_DEPS = [
     "//crates/artifacts/aos-nar:aos_nar",
+    "//crates/artifacts/aos-oci:aos_oci",
     "//crates/artifacts/aos-oci-types:aos_oci_types",
     "//crates/cli/aos-cli-ui:aos_cli_ui",
     "//crates/core/aos-core:aos_core",
@@ -86,6 +87,7 @@ rust_test(
     proc_macro_deps = ["@aos_crates//:async-trait"],
     deps = COMMON_DEPS + [
         "//crates/release/aos-release-format:aos_release_format_test_support",
+        "@aos_crates//:ssh-key",
         "@aos_crates//:zstd",
     ],
 )

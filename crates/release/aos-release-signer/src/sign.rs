@@ -362,8 +362,11 @@ fn sshsig_namespace(request: &SigningRequest) -> Result<&'static str> {
         {
             Ok(CONTAINER_DSSE_SIGNATURE_NAMESPACE)
         }
+        (SigningContext::Container { .. }, SigningOperation::SignPayload) => {
+            Ok(CONTAINER_DSSE_SIGNATURE_NAMESPACE)
+        }
         _ => bail!(
-            "SSHSIG signing requires Git, registry catalog metadata, or provenance DSSE context"
+            "SSHSIG signing requires Git, registry catalog metadata, container DSSE, or provenance DSSE context"
         ),
     }
 }
@@ -595,6 +598,47 @@ mod tests {
             assert!(public.verify(other_namespace, payload, &signature).is_err());
             assert!(public.verify("git", payload, &signature).is_err());
         }
+    }
+
+    #[test]
+    fn container_role_signs_dsse_pae_in_container_namespace() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = config(dir.path());
+        config.keys[1].roles = vec![SignerRole::Container];
+        let payload = b"DSSEv1 container signature input payload";
+        let KeyMaterial::OpensshEd25519 { trust_line, .. } = &config.keys[1].material else {
+            panic!("expected OpenSSH material");
+        };
+        let blob = trust_line.rsplit(':').next().unwrap();
+        let public = ssh_key::PublicKey::from_openssh(&format!("ssh-ed25519 {blob}")).unwrap();
+
+        let mut req = request(SignerRole::Container, "registry-v1", payload);
+        req.algorithm = SignatureAlgorithm::SshsigEd25519;
+        req.context = SigningContext::Container {
+            repository: "aos".into(),
+            image: "aos".into(),
+            release_tag: "2026.12.0".into(),
+        };
+
+        let signed = sign_exchange(&config, &exchange(&req, payload)).unwrap();
+        let armored = base64::engine::general_purpose::STANDARD
+            .decode(&signed.response.signature_base64)
+            .unwrap();
+        let signature = ssh_key::SshSig::from_pem(&armored).unwrap();
+
+        public
+            .verify(CONTAINER_DSSE_SIGNATURE_NAMESPACE, payload, &signature)
+            .unwrap();
+        assert!(
+            public
+                .verify(PROVENANCE_SSHSIG_NAMESPACE, payload, &signature)
+                .is_err()
+        );
+        assert!(public.verify("git", payload, &signature).is_err());
+
+        // Wrong role with SigningContext::Container must be rejected.
+        req.role = SignerRole::Provenance;
+        assert!(sign_exchange(&config, &exchange(&req, payload)).is_err());
     }
 
     #[test]

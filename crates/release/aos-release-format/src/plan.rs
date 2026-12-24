@@ -11,7 +11,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{Context as _, Result, bail};
-use semver::Version;
 use serde::{Deserialize, Serialize};
 
 use crate::RELEASE_PLAN;
@@ -26,11 +25,14 @@ use crate::qualification::QualificationContract;
 use crate::qualification::change_scope::ChangeScope;
 use crate::registry::registry_policy;
 use crate::signing::{SignerRequirement, SignerRole};
+use crate::version::{ReleaseId, ReleaseSourceTag, ReleaseVersion};
 
+pub mod containers;
 pub mod destinations;
 mod request;
 
 pub use crate::qualification::profiles::RolloutRing;
+pub use containers::{ContainerAttestationPlan, ContainerPlan};
 pub use destinations::{
     PlannedDestination, PlannedSurface, ProfileOverrideRef, RequestedDestination, SurfaceKind,
     SurfaceRole, class_allows_channel_kind, parse_destination_name,
@@ -59,29 +61,27 @@ pub enum ReleaseClass {
 }
 
 impl ReleaseClass {
+    /// Derives the class from a canonical [`ReleaseVersion`].
+    #[must_use]
+    pub fn from_release_version(version: &ReleaseVersion) -> Self {
+        if version.is_stable() {
+            Self::Stable
+        } else if version.is_edge() {
+            Self::Edge
+        } else {
+            Self::Candidate
+        }
+    }
+
     /// Derives the class from a calendar version string.
     ///
     /// # Errors
-    /// Returns an error for a `v` prefix, a non-SemVer version, a version
-    /// outside the `YYYY.M.P` calendar form, or an unknown prerelease format.
+    /// Returns an error for a `v` prefix, zero-padded numeric components, a
+    /// non-SemVer version, a version outside the `YYYY.M.P` calendar form, or
+    /// an unknown prerelease format.
     pub fn from_version(value: &str) -> Result<Self> {
-        if value.starts_with('v') {
-            bail!("release version must not have a v prefix");
-        }
-        let version = Version::parse(value).context("parsing release version")?;
-        if version.major < 2026 || !(1..=12).contains(&version.minor) {
-            bail!("release version must use YYYY.M.P calendar components");
-        }
-        let prerelease = version.pre.as_str();
-        if prerelease.is_empty() {
-            Ok(Self::Stable)
-        } else if prerelease.starts_with("dev.") {
-            Ok(Self::Edge)
-        } else if prerelease.starts_with("rc.") {
-            Ok(Self::Candidate)
-        } else {
-            bail!("release version prerelease must be -dev.YYYYMMDD.N or -rc.N: {value}")
-        }
+        let version = ReleaseVersion::parse(value).context("parsing release version")?;
+        Ok(Self::from_release_version(&version))
     }
 
     /// Returns the exact public spelling.
@@ -299,6 +299,9 @@ pub struct ReleasePlan {
     pub packages: Vec<PackagePlan>,
     /// Complete Linux system-image matrix.
     pub images: Vec<ImagePlan>,
+    /// First-class OCI container images built, signed, and published with this release.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub containers: Vec<ContainerPlan>,
     /// Role-separated signer thresholds and public key ids.
     pub signers: Vec<SignerRequirement>,
     /// Staging and production publication surfaces.
@@ -416,7 +419,40 @@ impl ReleasePlan {
         }
         let registry_policy = registry_policy(&self.registry)?;
         require_identifier(&self.release_id, "release id")?;
-        validate_version(&self.version, self.release_class)?;
+        let parsed_version = validate_version(&self.version, self.release_class)?;
+        if !self.is_qualification_snapshot() {
+            let expected_id = parsed_version.release_id();
+            let actual_id = ReleaseId::parse(&self.release_id).with_context(|| {
+                format!(
+                    "release_id '{}' must be canonical '{}'",
+                    self.release_id, expected_id
+                )
+            })?;
+            if actual_id != expected_id {
+                bail!(
+                    "release_id '{}' does not match canonical '{}' for version '{}'",
+                    self.release_id,
+                    expected_id,
+                    self.version
+                );
+            }
+            let expected_tag = parsed_version.source_tag();
+            let actual_tag =
+                ReleaseSourceTag::parse(&self.source.source_tag).with_context(|| {
+                    format!(
+                        "source_tag '{}' must be canonical '{}'",
+                        self.source.source_tag, expected_tag
+                    )
+                })?;
+            if actual_tag != expected_tag {
+                bail!(
+                    "source_tag '{}' does not match canonical '{}' for version '{}'",
+                    self.source.source_tag,
+                    expected_tag,
+                    self.version
+                );
+            }
+        }
         validate_sha256_git_oid(&self.registry_base_commit, "registry base commit")?;
         validate_source_git_oid(&self.source.commit)?;
         require_identifier(&self.source.protected_branch, "protected branch")?;
@@ -472,6 +508,18 @@ impl ReleasePlan {
         }
         if complete && self.images.is_empty() {
             bail!("complete-matrix releases require the Linux image matrix");
+        }
+
+        let mut container_keys = BTreeSet::new();
+        for container in &self.containers {
+            if !container_keys.insert((container.repository.as_str(), container.image.as_str())) {
+                bail!(
+                    "duplicate container plan for repository '{}' image '{}'",
+                    container.repository,
+                    container.image
+                );
+            }
+            container.validate(&parsed_version, &self.packages, &self.qualification)?;
         }
 
         self.validate_signers(complete)?;
@@ -533,6 +581,9 @@ impl ReleasePlan {
         {
             bail!("static publication surfaces require a surface-receipt signer policy");
         }
+        if !self.containers.is_empty() && !roles.contains(&SignerRole::Container) {
+            bail!("planned OCI containers require a container signer policy");
+        }
         if complete {
             for required in [
                 SignerRole::SecureBootDb,
@@ -573,12 +624,13 @@ fn validate_cells(
     Ok(())
 }
 
-fn validate_version(value: &str, release_class: ReleaseClass) -> Result<()> {
-    let derived = ReleaseClass::from_version(value)?;
+fn validate_version(value: &str, release_class: ReleaseClass) -> Result<ReleaseVersion> {
+    let parsed = ReleaseVersion::parse(value).context("parsing release version")?;
+    let derived = ReleaseClass::from_release_version(&parsed);
     if derived != release_class {
         bail!("release class {release_class} differs from the {derived} version format: {value}");
     }
-    Ok(())
+    Ok(parsed)
 }
 
 fn validate_sha256_git_oid(value: &str, label: &str) -> Result<()> {

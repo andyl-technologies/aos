@@ -42,6 +42,7 @@ pub mod media_type;
 pub mod model;
 pub mod reference;
 pub mod release;
+pub use aos_core::version;
 
 pub use annotations::Annotations;
 pub use canonical::to_canonical_json;
@@ -62,3 +63,4 @@ pub use release::{
     ContainerReleaseIdentity, ContainerSignatureInput, ContainerSignatureInputEvidence,
     NixDefinitionIdentity, NixOutputIdentity, definition_attribute_matches_image,
 };
+pub use version::{OciReleaseTag, ReleaseId, ReleaseSourceTag, ReleaseVersion, VersionError};

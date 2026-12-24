@@ -3,7 +3,9 @@
 use anyhow::{Result, bail};
 use aos_release_format::state::ReleaseState;
 
-use super::{FinalizeImageTarget, Next, Options, Output, ReleaseFacts, Step};
+use super::{
+    FinalizeContainerTarget, FinalizeImageTarget, Next, Options, Output, ReleaseFacts, Step,
+};
 
 /// Returns the ordered registry and cache preparation steps that can overlap
 /// with pending image finalizations without crossing any manual gate.
@@ -35,7 +37,14 @@ pub(in super::super) fn overlap_registry_steps(
     {
         return Vec::new();
     }
-    if release.container_required && !release.container_input {
+    if release
+        .containers
+        .iter()
+        .any(|container| container.output != Output::Complete)
+    {
+        return Vec::new();
+    }
+    if release.containers.is_empty() && release.container_required && !release.container_input {
         return Vec::new();
     }
 
@@ -110,10 +119,32 @@ fn built_step(release: &ReleaseFacts, options: &Options) -> Result<Next> {
     if !pending_images.is_empty() {
         return Ok(Next::Run(Step::FinalizeImages(pending_images)));
     }
-    if release.container_required && !release.container_input {
+    for container in &release.containers {
+        if container.output == Output::Incomplete {
+            bail!(
+                "containers/{} holds a failed finalization attempt without finalized/; \
+                 retain it elsewhere, remove it from the work directory, and rerun",
+                container.image
+            );
+        }
+    }
+    let pending_containers: Vec<FinalizeContainerTarget> = release
+        .containers
+        .iter()
+        .filter(|container| container.output == Output::Absent)
+        .map(|container| FinalizeContainerTarget {
+            repository: container.repository.clone(),
+            image: container.image.clone(),
+        })
+        .collect();
+    if !pending_containers.is_empty() {
+        return Ok(Next::Run(Step::FinalizeContainers(pending_containers)));
+    }
+    if release.containers.is_empty() && release.container_required && !release.container_input {
         return Ok(Next::Wait(
-            "place the externally signed OCI release bundle (container-release.json, \
-             signature-input.json, layout/) at inputs/container/, then rerun advance"
+            "this legacy plan lacks ReleasePlan.containers; declare planned containers in \
+             plan.json (recommended) or place a signed OCI release bundle at inputs/container/, \
+             then rerun advance"
                 .to_owned(),
         ));
     }

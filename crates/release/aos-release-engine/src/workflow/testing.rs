@@ -191,6 +191,10 @@ pub(crate) fn sample_plan(release_id: &str) -> Result<aos_release_format::plan::
             })
             .collect(),
     }];
+    let parsed_id = aos_release_format::version::ReleaseId::parse(release_id)?;
+    let version = parsed_id.version().to_string();
+    let source_tag = parsed_id.version().source_tag().to_string();
+    let release_class = ReleaseClass::from_release_version(parsed_id.version());
     let request = ReleasePlanRequest {
         schema_version: PLAN_REQUEST.to_owned(),
         qualification_predecessor: Some(QualificationPredecessor {
@@ -198,19 +202,20 @@ pub(crate) fn sample_plan(release_id: &str) -> Result<aos_release_format::plan::
             release_id: "release-2026.9.0-dev.20260928.1".to_owned(),
             manifest_digest: Sha256Digest::of_bytes("predecessor-manifest"),
         }),
-        release_id: release_id.to_owned(),
-        version: "2026.9.0-dev.20260929.1".to_owned(),
-        release_class: ReleaseClass::Edge,
+        release_id: parsed_id.to_string(),
+        version,
+        release_class,
         registry: "andyl/experimental".to_owned(),
         registry_base_commit: "0".repeat(64),
         registry_base_generation: 1,
         first_release: false,
         source: PlanningSource {
             protected_branch: "master".to_owned(),
-            source_tag: "release/2026.9.0-dev.20260929.1".to_owned(),
+            source_tag: source_tag.clone(),
             contributor_authorization_digest: Sha256Digest::of_bytes("auth"),
         },
         images,
+        containers: Vec::new(),
         signers,
         surfaces: vec![
             PlannedSurface {
@@ -293,7 +298,7 @@ pub(crate) fn sample_plan(release_id: &str) -> Result<aos_release_format::plan::
             commit: "a".repeat(40),
             tree_digest: Sha256Digest::of_bytes("tree"),
             protected_branch: "master".to_owned(),
-            source_tag: "release/2026.9.0-dev.20260929.1".to_owned(),
+            source_tag,
             contributor_authorization_digest: Sha256Digest::of_bytes("auth"),
         },
         contract,

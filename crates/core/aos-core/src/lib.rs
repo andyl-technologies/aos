@@ -33,9 +33,14 @@ pub mod serde_helpers;
 pub mod store_path;
 pub mod text;
 pub mod time;
+pub mod version;
 
 pub use diagnostic::DiagnosticCode;
 pub use digest::{DigestError, NixHashError, Sha256Digest};
 pub use encoding::EncodingError;
 pub use identity::{IdentityError, LocalKey, RelativePath};
 pub use store_path::{StoreHash, StorePathError, StorePathRef};
+pub use version::{
+    LegacyChannelFloor, LegacyFloorKind, OciReleaseTag, ReleaseId, ReleaseSourceTag,
+    ReleaseVersion, VersionError,
+};

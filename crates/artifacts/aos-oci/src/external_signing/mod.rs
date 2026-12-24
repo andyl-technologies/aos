@@ -119,16 +119,40 @@ pub fn finalize_container_publication(
     signature: &Path,
     output: &Path,
 ) -> Result<FinalizedContainerPublication> {
-    let validated = validate_publication_inputs(inputs)?;
-    let signer_key = exact_signer_key(signer)?;
     let signature_bytes = read_regular_bounded(signature, "armored SSHSIG", MAX_SIGNATURE_BYTES)?;
     let armored = std::str::from_utf8(&signature_bytes).context("armored SSHSIG is not UTF-8")?;
+    finalize_container_publication_with_armored_signature(inputs, signer, armored, output)
+}
+
+/// Verifies an in-memory armored SSHSIG (for example from `sign-exchange-v1`
+/// using `SignerRole::Container`) and atomically installs a complete signed
+/// bundle without touching temporary signature files or shelling out to
+/// `ssh-keygen`.
+///
+/// # Errors
+///
+/// Returns an error under the same conditions as
+/// [`finalize_container_publication`], or when `armored_signature` exceeds the
+/// bounded SSHSIG size limit.
+pub fn finalize_container_publication_with_armored_signature(
+    inputs: &Path,
+    signer: &str,
+    armored_signature: &str,
+    output: &Path,
+) -> Result<FinalizedContainerPublication> {
+    let signature_bytes = armored_signature.as_bytes();
+    ensure!(
+        signature_bytes.len() <= MAX_SIGNATURE_BYTES,
+        "armored SSHSIG exceeds the {MAX_SIGNATURE_BYTES}-byte limit"
+    );
+    let validated = validate_publication_inputs(inputs)?;
+    let signer_key = exact_signer_key(signer)?;
     let pae = dsse_pae(
         CONTAINER_SIGNATURE_INPUT_MEDIA_TYPE,
         &validated.signature_input_bytes,
     );
     let verified = aos_sshsig::verify_armored_namespace(
-        armored,
+        armored_signature,
         &pae,
         std::slice::from_ref(&signer_key),
         CONTAINER_DSSE_SIGNATURE_NAMESPACE,
@@ -144,7 +168,7 @@ pub fn finalize_container_publication(
         payload: base64::engine::general_purpose::STANDARD.encode(&validated.signature_input_bytes),
         signatures: vec![ContainerDsseSignature {
             keyid: signer_key.base64_blob().to_string(),
-            sig: base64::engine::general_purpose::STANDARD.encode(&signature_bytes),
+            sig: base64::engine::general_purpose::STANDARD.encode(signature_bytes),
         }],
     };
     let envelope_bytes =

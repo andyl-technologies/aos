@@ -115,6 +115,21 @@ pub(super) fn run(args: &ReleaseBuildArgs, nix: &NixRunner, printer: &Printer) -
         RepeatBuild::Skipped => BTreeMap::new(),
     };
 
+    if !plan.containers.is_empty() {
+        let container_derivations: Vec<PathBuf> = plan
+            .containers
+            .iter()
+            .map(|container| PathBuf::from(&container.derivation))
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        printer.info(&format!(
+            "Realizing {} planned OCI container derivation(s)...",
+            container_derivations.len()
+        ));
+        nix.realise_derivations(&container_derivations, false)?;
+    }
+
     let source_paths = planned
         .values()
         .flat_map(|output| output.source_store_paths)

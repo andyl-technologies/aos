@@ -999,3 +999,39 @@ fn overlap_registry_steps_respects_inputs_manual_gates_and_image_failures() -> a
     assert_eq!(overlap_registry_steps(&release, &options()), Vec::new());
     Ok(())
 }
+
+#[test]
+fn first_class_planned_containers_automate_signing_without_manual_sideband_gate()
+-> anyhow::Result<()> {
+    let mut release = built_release();
+    release.container_required = false;
+    release.container_input = false;
+    release.containers = vec![ContainerFact {
+        repository: "aos".to_owned(),
+        image: "aos".to_owned(),
+        output: Output::Absent,
+    }];
+
+    // Pending planned container runs Step::FinalizeContainers automatically
+    // instead of waiting on manual inputs/container/.
+    assert_eq!(
+        next(&release, &staging(), &options())?,
+        run(Step::FinalizeContainers(vec![FinalizeContainerTarget {
+            repository: "aos".to_owned(),
+            image: "aos".to_owned(),
+        }]))
+    );
+
+    // Incomplete container attempt fails closed.
+    release.containers[0].output = Output::Incomplete;
+    assert!(next(&release, &staging(), &options()).is_err());
+
+    // Once finalized, workflow proceeds directly to PrepareRegistry with no
+    // inputs/container/ directory present.
+    release.containers[0].output = Output::Complete;
+    assert_eq!(
+        next(&release, &staging(), &options())?,
+        run(Step::PrepareRegistry)
+    );
+    Ok(())
+}

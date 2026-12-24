@@ -246,6 +246,7 @@ pub(crate) fn release_fixture() -> anyhow::Result<ReleaseFixture> {
             system_variant: "server".to_owned(),
             platforms: image_cells.clone(),
         }],
+        containers: Vec::new(),
         signers: [
             SignerRole::Registry,
             SignerRole::Cache,
@@ -560,6 +561,7 @@ pub(crate) fn testing_fixture() -> anyhow::Result<(ReleasePlan, ReleaseManifestV
     let (mut plan, mut manifest) = qualification_fixture()?;
     plan.registry = EXPERIMENTAL_REGISTRY.into();
     plan.version = "2026.9.0-dev.20260901.1".into();
+    plan.release_id = format!("release-{}", plan.version);
     plan.release_class = ReleaseClass::Edge;
     plan.source.source_tag = format!("release/{}", plan.version);
     for signer in &mut plan.signers {

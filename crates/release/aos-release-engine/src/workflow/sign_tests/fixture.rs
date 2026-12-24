@@ -253,6 +253,7 @@ pub(super) fn build_plan_and_manifest(
                 })
                 .collect(),
         }],
+        containers: Vec::new(),
         signers,
         surfaces: vec![
             PlannedSurface {

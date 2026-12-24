@@ -285,3 +285,45 @@ fn canonical_metadata_payloads_retain_domain_separation() -> Result<()> {
     assert_ne!(request.payload_digest, Sha256Digest::of_bytes(b"metadata"));
     Ok(())
 }
+
+#[test]
+fn container_signer_role_and_context_round_trip_and_enforce_policy() -> Result<()> {
+    let mut req = request();
+    req.role = SignerRole::Container;
+    req.algorithm = SignatureAlgorithm::SshsigEd25519;
+    req.operation = SigningOperation::SignPayload;
+    req.context = SigningContext::Container {
+        repository: "aos".to_owned(),
+        image: "aos".to_owned(),
+        release_tag: "2026.12.0".to_owned(),
+    };
+    req.payload_digest = Sha256Digest::of_bytes(b"container dsse pae");
+    req.validate()?;
+    req.verify_payload_bytes(b"container dsse pae")?;
+
+    // Serde round-trip preserves exact kebab-case spellings.
+    let encoded = crate::canonical::to_vec(&req)?;
+    let text = std::str::from_utf8(&encoded)?;
+    assert!(text.contains("\"role\":\"container\""), "{text}");
+    assert!(text.contains("\"kind\":\"container\""), "{text}");
+    let decoded: SigningRequest = crate::canonical::from_slice(&encoded, "container request")?;
+    assert_eq!(decoded, req);
+
+    // Rejects non-SSHSIG algorithm, wrong role, and non-canonical release tag.
+    let mut bad_alg = req.clone();
+    bad_alg.algorithm = SignatureAlgorithm::Ed25519;
+    assert!(bad_alg.validate().is_err());
+
+    let mut bad_role = req.clone();
+    bad_role.role = SignerRole::Provenance;
+    assert!(bad_role.validate().is_err());
+
+    let mut bad_tag = req;
+    bad_tag.context = SigningContext::Container {
+        repository: "aos".to_owned(),
+        image: "aos".to_owned(),
+        release_tag: "v2026.12.0".to_owned(),
+    };
+    assert!(bad_tag.validate().is_err());
+    Ok(())
+}

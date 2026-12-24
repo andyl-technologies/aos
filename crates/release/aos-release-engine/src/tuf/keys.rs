@@ -266,6 +266,7 @@ mod tests {
             },
             packages: Vec::new(),
             images: Vec::new(),
+            containers: Vec::new(),
             signers: vec![SignerRequirement {
                 role: TufRole::Targets.signer_role(),
                 threshold: 2,

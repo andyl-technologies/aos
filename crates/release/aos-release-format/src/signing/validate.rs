@@ -104,6 +104,11 @@ impl SigningRequest {
         {
             bail!("registry catalog metadata requires SSHSIG Ed25519 signing");
         }
+        if matches!(self.context, SigningContext::Container { .. })
+            && self.algorithm != SignatureAlgorithm::SshsigEd25519
+        {
+            bail!("OCI container DSSE attestation requires SSHSIG Ed25519 signing");
+        }
 
         if self.algorithm == SignatureAlgorithm::Ed25519Payload
             && !is_authorized_raw_ed25519_payload(self.role, &self.context)
@@ -186,6 +191,11 @@ impl SigningContext {
                     )
                 {
                     bail!("provenance signing requires package or container DSSE payloads");
+                }
+                if matches!(role, SignerRole::Container)
+                    && artifact_kind != "container-provenance-dsse"
+                {
+                    bail!("container signing requires container-provenance-dsse payloads");
                 }
                 if matches!(role, SignerRole::Cache) && artifact_kind != "narinfo-fingerprint" {
                     bail!("cache signing requires narinfo-fingerprint payloads");
@@ -326,6 +336,24 @@ impl SigningContext {
                 }
                 if role != SignerRole::Channel {
                     bail!("channel signing requires the channel role");
+                }
+            }
+            (
+                Self::Container {
+                    repository,
+                    image,
+                    release_tag,
+                },
+                SigningOperation::SignPayload,
+            ) => {
+                aos_oci_types::RepositoryName::parse(repository)
+                    .map_err(anyhow::Error::msg)
+                    .context("validating container signing repository")?;
+                require_identifier(image, "container image name")?;
+                crate::version::OciReleaseTag::parse(release_tag)
+                    .context("validating container signing release tag")?;
+                if role != SignerRole::Container {
+                    bail!("container DSSE signing requires the container role");
                 }
             }
             _ => bail!("signing context is incompatible with the requested operation"),

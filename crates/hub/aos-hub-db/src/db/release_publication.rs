@@ -23,6 +23,7 @@
 
 use anyhow::{Context, Result, bail};
 use aos_release_format::digest::Sha256Digest;
+use aos_release_format::version::ReleaseId;
 
 use crate::backend::CheckedStatement;
 
@@ -849,6 +850,13 @@ impl Database {
             .channel_floor_advance_statements(input.registry_id, &input.channel, &bundle_release_id)
             .await?;
 
+        // Load verified signed container release bindings for this release so
+        // `:<version>`, `:<channel>`, and `:latest` (for `stable`) update in
+        // the exact same atomic transaction as the channel advance.
+        let oci_roots = self
+            .verified_release_oci_roots(input.registry_id, &bundle_release_id)
+            .await?;
+
         // Every statement binds ?1 registry, ?2 channel, ?3 manifest,
         // ?4 authorizing receipt, and ?5 executing deployment so that the
         // shared evidence predicate reads the same parameters everywhere.
@@ -991,7 +999,235 @@ impl Database {
             ));
         }
         statements.extend(floor_statements);
+        statements.extend(self.channel_oci_tag_advance_statements(
+            input,
+            &bundle_release_id,
+            &oci_roots,
+            now,
+        )?);
         self.backend.checked_batch(&statements).await
+    }
+
+    /// Loads verified signed container release roots belonging to the release
+    /// identified by `bundle_release_id` in `registry_id`.
+    async fn verified_release_oci_roots(
+        &self,
+        registry_id: i64,
+        bundle_release_id: &str,
+    ) -> Result<Vec<VerifiedReleaseOciRoot>> {
+        let oci_version_tag = ReleaseId::parse(bundle_release_id)
+            .map(|id| id.version().oci_tag().to_string())
+            .unwrap_or_else(|_| bundle_release_id.to_owned());
+        let rows = self
+            .backend
+            .query(
+                "SELECT root.repository_id, root.release_tag, root.container_name, root.index_digest
+                   FROM oci_release_roots root
+                   JOIN releases rel
+                     ON rel.id = root.release_id
+                    AND rel.registry_id = root.registry_id
+                   JOIN oci_repositories repo
+                     ON repo.id = root.repository_id
+                    AND repo.registry_id = root.registry_id
+                  WHERE root.registry_id = ?1
+                    AND repo.lifecycle_state = 'active'
+                    AND root.source_commit = rel.commit_oid
+                    AND root.verified_tag_oid = rel.tag_oid
+                    AND (root.release_tag = ?2 OR root.release_tag = ?3)
+                  ORDER BY root.repository_id ASC, root.container_name ASC",
+                &vals![registry_id, bundle_release_id, oci_version_tag],
+            )
+            .await?;
+        rows.into_iter()
+            .map(|row| {
+                Ok(VerifiedReleaseOciRoot {
+                    repository_id: row.get(0)?,
+                    release_tag: row.get(1)?,
+                    container_name: row.get(2)?,
+                    index_digest: row.get(3)?,
+                })
+            })
+            .collect()
+    }
+
+    /// Builds atomic, dialect-portable statements that update verified OCI
+    /// release/channel tags (`:<version>`, `:<channel>`, and `:latest` on
+    /// `stable`) inside the same transaction as `AdvanceReleaseChannel`.
+    fn channel_oci_tag_advance_statements(
+        &self,
+        input: &NewReleaseChannelOperation,
+        bundle_release_id: &str,
+        oci_roots: &[VerifiedReleaseOciRoot],
+        now: i64,
+    ) -> Result<Vec<CheckedStatement>> {
+        if oci_roots.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let canonical_version_tag = ReleaseId::parse(bundle_release_id)
+            .map(|id| id.version().oci_tag().to_string())
+            .ok();
+        let actor_id = format!("release-channel:{}", input.deployment_id);
+        let mut statements = Vec::new();
+
+        for root in oci_roots {
+            let version_tag = canonical_version_tag
+                .as_deref()
+                .unwrap_or(&root.release_tag);
+            let mut targets: Vec<(&str, &str, bool)> = vec![
+                (version_tag, "release", true),
+                (input.channel.as_str(), "channel", false),
+            ];
+            if input.channel == "stable" {
+                targets.push(("latest", "channel", false));
+            }
+
+            for (tag_name, source_kind, immutable_release_tag) in targets {
+                let tag_guard = if immutable_release_tag {
+                    // Immutable :<version> tags must never silently retarget to
+                    // a different digest; matching digest is idempotent.
+                    "AND NOT EXISTS (SELECT 1 FROM oci_tags current
+                       WHERE current.repository_id = repo.id
+                         AND current.name = ?8
+                         AND current.digest <> ?9)"
+                } else {
+                    // Channel-managed tags (`:<channel>`, `:latest`) may
+                    // advance across releases, but must never overwrite a
+                    // manual tag.
+                    "AND NOT EXISTS (SELECT 1 FROM oci_tags current
+                       WHERE current.repository_id = repo.id
+                         AND current.name = ?8
+                         AND current.source_kind = 'manual')"
+                };
+                // Guard preconditions atomically inside the transaction before
+                // writing history or upserting the tag.
+                statements.push(CheckedStatement::exact(
+                    format!(
+                        "UPDATE oci_repositories
+                            SET resource_version = resource_version
+                          WHERE id = ?6
+                            AND registry_id = ?1
+                            AND lifecycle_state = 'active'
+                            AND EXISTS (SELECT 1 FROM release_bundles bundle
+                              WHERE bundle.registry_id = ?1 AND bundle.manifest_digest = ?3
+                                AND {CHANNEL_ADVANCE_EVIDENCE})
+                            AND EXISTS (SELECT 1 FROM oci_release_roots root
+                              WHERE root.registry_id = ?1
+                                AND root.repository_id = ?6
+                                AND root.release_tag = ?7
+                                AND root.container_name = ?10
+                                AND root.index_digest = ?9)
+                            AND EXISTS (SELECT 1 FROM oci_repository_objects obj
+                              WHERE obj.registry_id = ?1
+                                AND obj.repository_id = ?6
+                                AND obj.digest = ?9
+                                AND obj.object_kind = 'manifest')
+                            AND EXISTS (SELECT 1 FROM oci_repositories repo
+                              WHERE repo.id = ?6 AND repo.registry_id = ?1
+                                {tag_guard})"
+                    ),
+                    vals![
+                        input.registry_id,
+                        input.channel,
+                        input.manifest_digest,
+                        input.publication_receipt_digest,
+                        input.deployment_id,
+                        root.repository_id,
+                        root.release_tag,
+                        tag_name,
+                        root.index_digest,
+                        root.container_name
+                    ],
+                    1,
+                ));
+
+                let history_id = uuid::Uuid::new_v4().simple().to_string();
+                statements.push(CheckedStatement::unchecked(
+                    "INSERT INTO oci_tag_history
+                       (id, repository_id, registry_id, name, prior_digest,
+                        next_digest, source_kind, actor_id, changed_at,
+                        tag_resource_version)
+                     SELECT ?1, repo.id, repo.registry_id, ?4,
+                            current.digest, ?5, ?6, ?7, ?8,
+                            (SELECT COUNT(*) + 1 FROM oci_tag_history prior
+                              WHERE prior.repository_id = repo.id
+                                AND prior.name = ?4)
+                       FROM oci_repositories repo
+                       LEFT JOIN oci_tags current
+                         ON current.repository_id = repo.id AND current.name = ?4
+                      WHERE repo.id = ?2 AND repo.registry_id = ?3
+                        AND (current.digest IS NULL OR current.digest <> ?5)",
+                    vals![
+                        history_id,
+                        root.repository_id,
+                        input.registry_id,
+                        tag_name,
+                        root.index_digest,
+                        source_kind,
+                        actor_id,
+                        now
+                    ],
+                ));
+
+                statements.push(CheckedStatement::unchecked(
+                    "INSERT INTO oci_tags
+                       (repository_id, registry_id, name, digest, source_kind,
+                        resource_version, updated_at, created_at)
+                     SELECT repo.id, repo.registry_id, ?3, ?4, ?5, 1, ?6, ?6
+                       FROM oci_repositories repo
+                       JOIN oci_repository_objects obj
+                         ON obj.repository_id = repo.id
+                        AND obj.registry_id = repo.registry_id
+                        AND obj.digest = ?4
+                        AND obj.object_kind = 'manifest'
+                      WHERE repo.id = ?1 AND repo.registry_id = ?2
+                        AND repo.lifecycle_state = 'active'
+                     ON CONFLICT(repository_id, name) DO UPDATE SET
+                       digest = excluded.digest, source_kind = excluded.source_kind,
+                       resource_version = oci_tags.resource_version + 1,
+                       updated_at = excluded.updated_at",
+                    vals![
+                        root.repository_id,
+                        input.registry_id,
+                        tag_name,
+                        root.index_digest,
+                        source_kind,
+                        now
+                    ],
+                ));
+
+                // Verify the post-condition row exists with the exact digest
+                // and source_kind across SQLite, PostgreSQL, and MySQL.
+                statements.push(CheckedStatement::exact(
+                    "UPDATE oci_tags
+                        SET resource_version = resource_version
+                      WHERE repository_id = ?1
+                        AND registry_id = ?2
+                        AND name = ?3
+                        AND digest = ?4
+                        AND source_kind = ?5",
+                    vals![
+                        root.repository_id,
+                        input.registry_id,
+                        tag_name,
+                        root.index_digest,
+                        source_kind
+                    ],
+                    1,
+                ));
+            }
+
+            statements.push(CheckedStatement::unchecked(
+                "UPDATE oci_blobs
+                    SET unreferenced_since = NULL, updated_at = ?3
+                  WHERE registry_id = ?1
+                    AND digest = ?2
+                    AND lifecycle_state = 'active'",
+                vals![input.registry_id, root.index_digest, now],
+            ));
+        }
+
+        Ok(statements)
     }
 
     /// Returns a persisted channel operation at one exact new generation.
@@ -1182,7 +1418,202 @@ impl Database {
         let Some(row) = row else {
             return Ok(false);
         };
-        Ok(row.get::<i64>(1)? == expected)
+        if row.get::<i64>(1)? != expected {
+            return Ok(false);
+        }
+
+        let bundle_release_id: String = row.get(0)?;
+        let oci_roots = self
+            .verified_release_oci_roots(input.registry_id, &bundle_release_id)
+            .await?;
+        let canonical_version_tag = ReleaseId::parse(&bundle_release_id)
+            .map(|id| id.version().oci_tag().to_string())
+            .ok();
+        for root in &oci_roots {
+            let version_tag = canonical_version_tag
+                .as_deref()
+                .unwrap_or(&root.release_tag);
+            let mut expected_tags = vec![
+                (version_tag, "release"),
+                (input.channel.as_str(), "channel"),
+            ];
+            if input.channel == "stable" {
+                expected_tags.push(("latest", "channel"));
+            }
+            for (tag_name, source_kind) in expected_tags {
+                let matched = self
+                    .backend
+                    .query_opt(
+                        "SELECT 1 FROM oci_tags
+                          WHERE repository_id = ?1
+                            AND registry_id = ?2
+                            AND name = ?3
+                            AND digest = ?4
+                            AND source_kind = ?5",
+                        &vals![
+                            root.repository_id,
+                            input.registry_id,
+                            tag_name,
+                            root.index_digest,
+                            source_kind
+                        ],
+                    )
+                    .await?;
+                if matched.is_none() {
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(true)
+    }
+}
+
+/// Verified signed OCI release root bound to a release bundle for atomic
+/// channel-advance tag promotion.
+struct VerifiedReleaseOciRoot {
+    repository_id: i64,
+    release_tag: String,
+    container_name: String,
+    index_digest: String,
+}
+
+#[cfg(feature = "test-fixtures")]
+impl Database {
+    /// Seeds a verified signed OCI release root for integration tests exercising
+    /// atomic channel-advance OCI tag promotion.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the indexed release is absent or database writes fail.
+    pub async fn seed_verified_oci_release_root_for_test(
+        &self,
+        registry_id: i64,
+        release_tag: &str,
+        commit_oid: &str,
+        tag_oid: &str,
+        repository_name: &str,
+        index_digest: &str,
+    ) -> Result<i64> {
+        let rel_row = self
+            .backend
+            .query_opt(
+                "SELECT id FROM releases WHERE registry_id = ?1 AND semver = ?2",
+                &vals![registry_id, release_tag],
+            )
+            .await?
+            .context("indexed release row absent")?;
+        let release_row_id: i64 = rel_row.get(0)?;
+
+        let repo_id = portable_relational_id(uuid::Uuid::new_v4());
+        self.backend
+            .execute(
+                "INSERT INTO oci_repositories
+                   (id, registry_id, name, lifecycle_state, resource_version, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, 'active', 1, 10, 10)
+                 ON CONFLICT(registry_id, name) DO NOTHING",
+                &vals![repo_id, registry_id, repository_name],
+            )
+            .await?;
+        let actual_repo_id: i64 = self
+            .backend
+            .query_opt(
+                "SELECT id FROM oci_repositories WHERE registry_id = ?1 AND name = ?2",
+                &vals![registry_id, repository_name],
+            )
+            .await?
+            .context("oci repository absent")?
+            .get(0)?;
+
+        let surface_object_id = portable_relational_id(uuid::Uuid::new_v4());
+        let raw_hex = index_digest.strip_prefix("sha256:").unwrap_or(index_digest);
+        let partition_key = &raw_hex[..32];
+        self.backend
+            .execute(
+                "INSERT INTO surface_objects
+                   (id, registry_id, object_key, object_kind, partition_key, content_hash, size,
+                    lifecycle_state, resource_version, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, 'immutable', ?4, ?5, 512, 'active', 1, 10, 10)
+                 ON CONFLICT(registry_id, object_key) DO NOTHING",
+                &vals![
+                    surface_object_id,
+                    registry_id,
+                    format!("oci/blobs/sha256/{raw_hex}"),
+                    partition_key,
+                    raw_hex
+                ],
+            )
+            .await?;
+        let actual_surface_object_id: i64 = self
+            .backend
+            .query_opt(
+                "SELECT id FROM surface_objects WHERE registry_id = ?1 AND object_key = ?2",
+                &vals![registry_id, format!("oci/blobs/sha256/{raw_hex}")],
+            )
+            .await?
+            .context("surface object absent")?
+            .get(0)?;
+
+        self.backend
+            .execute(
+                "INSERT INTO oci_blobs
+                   (registry_id, digest, byte_size, media_type, surface_object_id,
+                    quota_bytes, lifecycle_state, created_at, updated_at)
+                 VALUES (?1, ?2, 512, 'application/vnd.oci.image.index.v1+json', ?3,
+                         512, 'active', 10, 10)
+                 ON CONFLICT(registry_id, digest) DO NOTHING",
+                &vals![registry_id, index_digest, actual_surface_object_id],
+            )
+            .await?;
+        self.backend
+            .execute(
+                "INSERT INTO oci_repository_objects
+                   (repository_id, registry_id, digest, object_kind, linked_at, media_type)
+                 VALUES (?1, ?2, ?3, 'manifest', 10, 'application/vnd.oci.image.index.v1+json')
+                 ON CONFLICT(repository_id, digest) DO NOTHING",
+                &vals![actual_repo_id, registry_id, index_digest],
+            )
+            .await?;
+        self.backend
+            .execute(
+                "INSERT INTO oci_release_roots
+                   (registry_id, release_id, release_tag, repository_id, container_name,
+                    index_digest, source_commit, verified_tag_oid, catalog_digest, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 10)",
+                &vals![
+                    registry_id,
+                    release_row_id,
+                    release_tag,
+                    actual_repo_id,
+                    repository_name,
+                    index_digest,
+                    commit_oid,
+                    tag_oid,
+                    "e".repeat(64)
+                ],
+            )
+            .await?;
+        Ok(actual_repo_id)
+    }
+
+    /// Reads one `(digest, source_kind)` pair from `oci_tags` for integration tests.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error on database failure.
+    pub async fn oci_tag_digest_and_source_for_test(
+        &self,
+        repository_id: i64,
+        name: &str,
+    ) -> Result<Option<(String, String)>> {
+        self.backend
+            .query_opt(
+                "SELECT digest, source_kind FROM oci_tags
+                  WHERE repository_id = ?1 AND name = ?2",
+                &vals![repository_id, name],
+            )
+            .await?
+            .map(|row| Ok((row.get(0)?, row.get(1)?)))
+            .transpose()
     }
 }
 
@@ -3129,6 +3560,371 @@ mod tests {
                     && c.frontier.as_deref() == Some("release-2026.12.0-dev.20261217.1")
             }),
             "channel frontier must advance to the canonical release bundle ID"
+        );
+    }
+
+    async fn seed_verified_oci_release_root(
+        db: &Database,
+        registry_id: i64,
+        release_tag: &str,
+        commit_oid: &str,
+        tag_oid: &str,
+        repository_name: &str,
+        index_digest: &str,
+    ) -> i64 {
+        let rel_row = db
+            .backend
+            .query_opt(
+                "SELECT id FROM releases WHERE registry_id = ?1 AND semver = ?2",
+                &vals![registry_id, release_tag],
+            )
+            .await
+            .unwrap()
+            .expect("indexed release row");
+        let release_row_id: i64 = rel_row.get(0).unwrap();
+
+        let repo_id = portable_relational_id(uuid::Uuid::new_v4());
+        db.backend
+            .execute(
+                "INSERT INTO oci_repositories
+                   (id, registry_id, name, lifecycle_state, resource_version, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, 'active', 1, 10, 10)
+                 ON CONFLICT(registry_id, name) DO NOTHING",
+                &vals![repo_id, registry_id, repository_name],
+            )
+            .await
+            .unwrap();
+        let actual_repo_id: i64 = db
+            .backend
+            .query_opt(
+                "SELECT id FROM oci_repositories WHERE registry_id = ?1 AND name = ?2",
+                &vals![registry_id, repository_name],
+            )
+            .await
+            .unwrap()
+            .expect("oci repository")
+            .get(0)
+            .unwrap();
+
+        let surface_object_id = portable_relational_id(uuid::Uuid::new_v4());
+        let raw_hex = index_digest.strip_prefix("sha256:").unwrap_or(index_digest);
+        let partition_key = &raw_hex[..32];
+        db.backend
+            .execute(
+                "INSERT INTO surface_objects
+                   (id, registry_id, object_key, object_kind, partition_key, content_hash, size,
+                    lifecycle_state, resource_version, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, 'immutable', ?4, ?5, 512, 'active', 1, 10, 10)
+                 ON CONFLICT(registry_id, object_key) DO NOTHING",
+                &vals![
+                    surface_object_id,
+                    registry_id,
+                    format!("oci/blobs/sha256/{raw_hex}"),
+                    partition_key,
+                    raw_hex
+                ],
+            )
+            .await
+            .unwrap();
+        let actual_surface_object_id: i64 = db
+            .backend
+            .query_opt(
+                "SELECT id FROM surface_objects WHERE registry_id = ?1 AND object_key = ?2",
+                &vals![registry_id, format!("oci/blobs/sha256/{raw_hex}")],
+            )
+            .await
+            .unwrap()
+            .expect("surface object")
+            .get(0)
+            .unwrap();
+
+        db.backend
+            .execute(
+                "INSERT INTO oci_blobs
+                   (registry_id, digest, byte_size, media_type, surface_object_id,
+                    quota_bytes, lifecycle_state, created_at, updated_at)
+                 VALUES (?1, ?2, 512, 'application/vnd.oci.image.index.v1+json', ?3,
+                         512, 'active', 10, 10)
+                 ON CONFLICT(registry_id, digest) DO NOTHING",
+                &vals![registry_id, index_digest, actual_surface_object_id],
+            )
+            .await
+            .unwrap();
+        db.backend
+            .execute(
+                "INSERT INTO oci_repository_objects
+                   (repository_id, registry_id, digest, object_kind, linked_at, media_type)
+                 VALUES (?1, ?2, ?3, 'manifest', 10, 'application/vnd.oci.image.index.v1+json')
+                 ON CONFLICT(repository_id, digest) DO NOTHING",
+                &vals![actual_repo_id, registry_id, index_digest],
+            )
+            .await
+            .unwrap();
+        db.backend
+            .execute(
+                "INSERT INTO oci_release_roots
+                   (registry_id, release_id, release_tag, repository_id, container_name,
+                    index_digest, source_commit, verified_tag_oid, catalog_digest, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 10)",
+                &vals![
+                    registry_id,
+                    release_row_id,
+                    release_tag,
+                    actual_repo_id,
+                    repository_name,
+                    index_digest,
+                    commit_oid,
+                    tag_oid,
+                    "e".repeat(64)
+                ],
+            )
+            .await
+            .unwrap();
+        actual_repo_id
+    }
+
+    async fn read_oci_tag(
+        db: &Database,
+        repository_id: i64,
+        name: &str,
+    ) -> Option<(String, String)> {
+        db.backend
+            .query_opt(
+                "SELECT digest, source_kind FROM oci_tags
+                  WHERE repository_id = ?1 AND name = ?2",
+                &vals![repository_id, name],
+            )
+            .await
+            .unwrap()
+            .map(|row| (row.get(0).unwrap(), row.get(1).unwrap()))
+    }
+
+    #[tokio::test]
+    async fn advance_release_channel_atomically_promotes_oci_tags_and_rolls_back_on_conflict() {
+        let db = Database::open_in_memory().await.unwrap();
+        let registry_id = db
+            .register_registry("atomic-oci-channel", &[], false)
+            .await
+            .unwrap();
+        let commit_oid = "a".repeat(64);
+        let tag_oid = "b".repeat(64);
+        let index_digest = format!("sha256:{}", "c".repeat(64));
+        let conflict_digest = format!("sha256:{}", "d".repeat(64));
+
+        ready_publication(&db, registry_id, "pub-1", "gen-1", '1', &commit_oid).await;
+        let bundle = NewReleaseBundle {
+            bundle_digest: "1".repeat(64),
+            registry_id,
+            release_id: "release-2026.12.0".into(),
+            manifest_digest: "2".repeat(64),
+            registry_base_commit: commit_oid.clone(),
+            staging_deployment_id: "staging-deployment".into(),
+            production_deployment_id: "production-deployment".into(),
+        };
+        db.admit_release_bundle(&bundle, "pub-1", 10).await.unwrap();
+        db.record_release_bundle_publication(
+            &NewReleaseBundlePublication {
+                bundle_digest: bundle.bundle_digest.clone(),
+                registry_id,
+                environment: "staging".into(),
+                publication_id: "pub-1".into(),
+                deployment_id: "staging-deployment".into(),
+                receipt_digest: "3".repeat(64),
+                receipt_json: "{}".into(),
+                staging_receipt_digest: None,
+            },
+            11,
+        )
+        .await
+        .unwrap();
+
+        let snapshot = crate::db::IndexSnapshot {
+            commit: commit_oid.clone(),
+            name: "atomic-oci-channel".into(),
+            releases: vec![crate::db::ReleaseRow {
+                semver: "release-2026.12.0".into(),
+                tag_oid: tag_oid.clone(),
+                commit_oid: commit_oid.clone(),
+                signer: Some("maint".into()),
+                tagged_at: Some(10),
+                pack_present: true,
+            }],
+            ..Default::default()
+        };
+        db.apply_snapshot(registry_id, &snapshot).await.unwrap();
+
+        let repo_id = seed_verified_oci_release_root(
+            &db,
+            registry_id,
+            "release-2026.12.0",
+            &commit_oid,
+            &tag_oid,
+            "aos",
+            &index_digest,
+        )
+        .await;
+
+        // 1. Precondition failure on channel evidence must leave zero OCI tags.
+        let bad_evidence = NewReleaseChannelOperation {
+            registry_id,
+            deployment_id: "staging-deployment".into(),
+            channel: "edge".into(),
+            prior_generation: 0,
+            first_partition: 0,
+            last_partition: 255,
+            manifest_digest: bundle.manifest_digest.clone(),
+            publication_receipt_digest: "9".repeat(64),
+            operation_digest: "4".repeat(64),
+            receipt_json: "{}".into(),
+        };
+        assert!(db.advance_release_channel(&bad_evidence, 12).await.is_err());
+        assert!(read_oci_tag(&db, repo_id, "2026.12.0").await.is_none());
+        assert!(read_oci_tag(&db, repo_id, "edge").await.is_none());
+        assert!(read_oci_tag(&db, repo_id, "latest").await.is_none());
+
+        // 2. Non-stable channel (`edge`) updates `:<version>` and `:edge`, NOT `:latest`.
+        let edge_op = NewReleaseChannelOperation {
+            registry_id,
+            deployment_id: "staging-deployment".into(),
+            channel: "edge".into(),
+            prior_generation: 0,
+            first_partition: 0,
+            last_partition: 255,
+            manifest_digest: bundle.manifest_digest.clone(),
+            publication_receipt_digest: "3".repeat(64),
+            operation_digest: "4".repeat(64),
+            receipt_json: "{}".into(),
+        };
+        db.advance_release_channel(&edge_op, 13).await.unwrap();
+        assert_eq!(
+            read_oci_tag(&db, repo_id, "2026.12.0").await,
+            Some((index_digest.clone(), "release".to_owned()))
+        );
+        assert_eq!(
+            read_oci_tag(&db, repo_id, "edge").await,
+            Some((index_digest.clone(), "channel".to_owned()))
+        );
+        assert!(read_oci_tag(&db, repo_id, "latest").await.is_none());
+        // Idempotent retry verifies both channel projection and OCI tag projection.
+        db.advance_release_channel(&edge_op, 13).await.unwrap();
+
+        // 3. Promoting to `stable` atomically updates `:<version>`, `:stable`, AND `:latest`.
+        let stable_op = NewReleaseChannelOperation {
+            registry_id,
+            deployment_id: "staging-deployment".into(),
+            channel: "stable".into(),
+            prior_generation: 0,
+            first_partition: 0,
+            last_partition: 255,
+            manifest_digest: bundle.manifest_digest.clone(),
+            publication_receipt_digest: "3".repeat(64),
+            operation_digest: "5".repeat(64),
+            receipt_json: "{}".into(),
+        };
+        db.advance_release_channel(&stable_op, 14).await.unwrap();
+        assert_eq!(
+            read_oci_tag(&db, repo_id, "2026.12.0").await,
+            Some((index_digest.clone(), "release".to_owned()))
+        );
+        assert_eq!(
+            read_oci_tag(&db, repo_id, "stable").await,
+            Some((index_digest.clone(), "channel".to_owned()))
+        );
+        assert_eq!(
+            read_oci_tag(&db, repo_id, "latest").await,
+            Some((index_digest.clone(), "channel".to_owned()))
+        );
+
+        // 4. Atomic rollback: seed a manual `:candidate` tag with a conflicting
+        // digest and attempt a `candidate` channel advance. The OCI tag guard
+        // must abort the transaction AND roll back the channel advance, channel
+        // frontier, and channel floor completely!
+        let conflict_hex = conflict_digest.strip_prefix("sha256:").unwrap();
+        let conflict_partition = &conflict_hex[..32];
+        let conflict_so_id = portable_relational_id(uuid::Uuid::new_v4());
+        db.backend
+            .execute(
+                "INSERT INTO surface_objects
+                   (id, registry_id, object_key, object_kind, partition_key, content_hash, size,
+                    lifecycle_state, resource_version, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, 'immutable', ?4, ?5, 512, 'active', 1, 10, 10)",
+                &vals![
+                    conflict_so_id,
+                    registry_id,
+                    format!("oci/blobs/sha256/{conflict_hex}"),
+                    conflict_partition,
+                    conflict_hex
+                ],
+            )
+            .await
+            .unwrap();
+        db.backend
+            .execute(
+                "INSERT INTO oci_blobs
+                   (registry_id, digest, byte_size, media_type, surface_object_id,
+                    quota_bytes, lifecycle_state, created_at, updated_at)
+                 VALUES (?1, ?2, 512, 'application/vnd.oci.image.index.v1+json', ?3,
+                         512, 'active', 10, 10)",
+                &vals![registry_id, conflict_digest, conflict_so_id],
+            )
+            .await
+            .unwrap();
+        db.backend
+            .execute(
+                "INSERT INTO oci_repository_objects
+                   (repository_id, registry_id, digest, object_kind, linked_at, media_type)
+                 VALUES (?1, ?2, ?3, 'manifest', 10, 'application/vnd.oci.image.index.v1+json')",
+                &vals![repo_id, registry_id, conflict_digest],
+            )
+            .await
+            .unwrap();
+        db.backend
+            .execute(
+                "INSERT INTO oci_tags
+                   (repository_id, registry_id, name, digest, source_kind, resource_version, updated_at, created_at)
+                 VALUES (?1, ?2, 'candidate', ?3, 'manual', 1, 14, 14)",
+                &vals![repo_id, registry_id, conflict_digest],
+            )
+            .await
+            .unwrap();
+
+        let blocked_candidate = NewReleaseChannelOperation {
+            registry_id,
+            deployment_id: "staging-deployment".into(),
+            channel: "candidate".into(),
+            prior_generation: 0,
+            first_partition: 0,
+            last_partition: 255,
+            manifest_digest: bundle.manifest_digest.clone(),
+            publication_receipt_digest: "3".repeat(64),
+            operation_digest: "6".repeat(64),
+            receipt_json: "{}".into(),
+        };
+        assert!(
+            db.advance_release_channel(&blocked_candidate, 15)
+                .await
+                .is_err(),
+            "manual OCI tag conflict must reject the channel advance"
+        );
+        // Verify BOTH channel advance and channel floor rolled back completely!
+        assert!(
+            db.release_channel_operation(registry_id, "candidate", 1)
+                .await
+                .unwrap()
+                .is_none(),
+            "channel advance row must roll back when OCI tag precondition fails"
+        );
+        assert!(
+            db.channel_floor(registry_id, "candidate")
+                .await
+                .unwrap()
+                .is_none(),
+            "channel floor must roll back when OCI tag precondition fails"
+        );
+        assert_eq!(
+            read_oci_tag(&db, repo_id, "candidate").await,
+            Some((conflict_digest, "manual".to_owned())),
+            "conflicting manual OCI tag must remain untouched"
         );
     }
 }

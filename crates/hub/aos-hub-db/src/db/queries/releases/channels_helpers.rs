@@ -1,5 +1,7 @@
 //! Channels helpers in the releases capability.
 
+use aos_release_format::version::{LegacyChannelFloor, ReleaseId};
+
 use super::*;
 
 /// Strips the canonical `release-` or `aos-` bundle prefix to match the bare
@@ -12,61 +14,39 @@ pub(in crate::db) fn normalize_release_semver(value: &str) -> &str {
         .unwrap_or(value)
 }
 
-/// Parses a release version for monotonic channel-floor comparisons.
+/// Parses a release frontier for monotonic channel-floor comparisons.
 ///
-/// Accepts standard SemVer (`1.2.3`, `2026.10.0-rc.1`), canonical `aos-` and
-/// `release-` bundle release identifiers (`aos-2026.9.0-rc.1`,
-/// `release-2026.12.0-dev.20261217.1`), and CalVer-style dotted numeric
-/// triples with zero-padded month or patch components such as `2026.03.0` or
-/// `release-2026.03.0`, normalizing leading zeros on numeric core components so
-/// monotonic ordering matches SemVer precedence.
+/// Prefers canonical [`ReleaseId::parse_monotonic`] (`release-<ReleaseVersion>`
+/// or `<ReleaseVersion>`). Falls back to [`LegacyChannelFloor::parse`] for
+/// third-party SemVer registries and zero-padded CalVer fixtures, while
+/// rejecting retired `aos-*` prefixes on new channel advances.
 ///
 /// # Errors
 ///
-/// Returns an error if `value` cannot be parsed as a valid version.
+/// Returns an error if `value` is malformed, uses a retired `aos-*` prefix, or
+/// cannot be parsed as a valid version.
 pub(in crate::db) fn parse_monotonic_release_version(value: &str) -> Result<semver::Version> {
-    let candidate = normalize_release_semver(value);
-    if let Ok(version) = semver::Version::parse(candidate) {
+    if let Ok(version) = ReleaseId::parse_monotonic(value) {
         return Ok(version);
     }
-    let (core_and_pre, build) = match candidate.split_once('+') {
-        Some((left, right)) => (left, Some(right)),
-        None => (candidate, None),
-    };
-    let (core, pre) = match core_and_pre.split_once('-') {
-        Some((left, right)) => (left, Some(right)),
-        None => (core_and_pre, None),
-    };
-    let mut parts = core.split('.');
-    let (Some(major), Some(minor), Some(patch), None) =
-        (parts.next(), parts.next(), parts.next(), parts.next())
-    else {
-        bail!("invalid release version '{value}'");
-    };
-    let normalize = |component: &str| -> Result<u64> {
-        if component.is_empty() || !component.bytes().all(|byte| byte.is_ascii_digit()) {
-            bail!("invalid numeric version component '{component}'");
-        }
-        component
-            .parse::<u64>()
-            .with_context(|| format!("version component '{component}' overflowed"))
-    };
-    let mut normalized = format!(
-        "{}.{}.{}",
-        normalize(major)?,
-        normalize(minor)?,
-        normalize(patch)?
+    let floor = LegacyChannelFloor::parse(value)
+        .with_context(|| format!("invalid release version '{value}'"))?;
+    anyhow::ensure!(
+        !floor.is_aos_prefix(),
+        "legacy 'aos-' release identifier '{value}' cannot advance a channel frontier; use canonical 'release-<version>'"
     );
-    if let Some(pre) = pre {
-        normalized.push('-');
-        normalized.push_str(pre);
-    }
-    if let Some(build) = build {
-        normalized.push('+');
-        normalized.push_str(build);
-    }
-    semver::Version::parse(&normalized)
-        .with_context(|| format!("invalid release version '{value}'"))
+    Ok(floor.into_semver())
+}
+
+/// Parses an existing recorded channel floor from `channel_floors`.
+///
+/// Reads both canonical identifiers and historical pre-migration rows
+/// (`aos-*`, zero-padded CalVer, bare SemVer) via [`LegacyChannelFloor`] so
+/// existing database rows remain monotonically comparable without migration.
+fn parse_recorded_channel_floor(value: &str) -> Result<semver::Version> {
+    LegacyChannelFloor::parse(value)
+        .map(LegacyChannelFloor::into_semver)
+        .with_context(|| format!("invalid recorded channel floor '{value}'"))
 }
 
 impl Database {
@@ -83,7 +63,7 @@ impl Database {
         let mut statements = Vec::new();
         let floor = self.channel_floor(registry_id, channel_name).await?;
         if let Some(floor) = floor {
-            let floor_version = parse_monotonic_release_version(&floor).with_context(|| {
+            let floor_version = parse_recorded_channel_floor(&floor).with_context(|| {
                 format!("channel '{channel_name}' has an invalid recorded floor")
             })?;
             anyhow::ensure!(
@@ -146,7 +126,7 @@ mod tests {
         assert_eq!(dev.pre.as_str(), "dev.20261217.1");
 
         let calver = parse_monotonic_release_version("release-2026.03.0")
-            .expect("canonical CalVer ID with zero-padded month");
+            .expect("legacy CalVer ID with zero-padded month");
         assert_eq!(calver, semver::Version::new(2026, 3, 0));
     }
 
@@ -169,7 +149,7 @@ mod tests {
     }
 
     #[test]
-    fn parse_monotonic_release_version_rejects_invalid_prefixed_values() {
+    fn parse_monotonic_release_version_rejects_invalid_and_aos_prefixed_values() {
         for invalid in [
             "",
             "release-",
@@ -177,6 +157,8 @@ mod tests {
             "release-release-2026.03.0",
             "release-2026.03",
             "release-2026.03.0.1",
+            "v2026.12.0",
+            "aos-2026.9.0-rc.1",
         ] {
             assert!(
                 parse_monotonic_release_version(invalid).is_err(),
@@ -228,6 +210,53 @@ mod tests {
             .await
             .is_err(),
             "rollback to older canonical release ID must fail"
+        );
+    }
+
+    #[tokio::test]
+    async fn channel_floor_reads_legacy_aos_and_bare_floors_and_blocks_rollback() {
+        let db = Database::open_in_memory().await.expect("in-memory db");
+        let registry_id = db
+            .register_registry("legacy-floor", &[], false)
+            .await
+            .expect("register registry");
+
+        // Seed a historical DB row written before canonical release-<version>.
+        db.set_channel_floor(registry_id, "candidate", "aos-2026.9.0-rc.1")
+            .await
+            .expect("seed legacy aos floor");
+
+        // Rolling back below the historical aos- floor must fail closed.
+        assert!(
+            db.channel_floor_advance_statements(registry_id, "candidate", "release-2026.8.0")
+                .await
+                .is_err(),
+            "rollback below legacy aos-* floor must be rejected"
+        );
+
+        // Advancing with a new aos-* frontier is refused.
+        assert!(
+            db.channel_floor_advance_statements(registry_id, "candidate", "aos-2026.9.0-rc.2")
+                .await
+                .is_err(),
+            "new aos-* frontier must be rejected"
+        );
+
+        // Advancing to canonical release-2026.9.0-rc.2 succeeds and upgrades the floor.
+        let upgrade = db
+            .channel_floor_advance_statements(registry_id, "candidate", "release-2026.9.0-rc.2")
+            .await
+            .expect("advance from legacy aos-* floor to canonical release id");
+        db.backend
+            .checked_batch(&upgrade)
+            .await
+            .expect("apply upgraded floor");
+
+        assert_eq!(
+            db.channel_floor(registry_id, "candidate")
+                .await
+                .expect("read floor"),
+            Some("release-2026.9.0-rc.2".to_owned())
         );
     }
 }

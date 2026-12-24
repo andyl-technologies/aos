@@ -51,6 +51,7 @@ impl Driver<'_> {
         match step {
             Step::Build => self.build(),
             Step::FinalizeImages(targets) => self.finalize_images(targets).await,
+            Step::FinalizeContainers(targets) => self.finalize_containers(targets).await,
             Step::PrepareRegistry => self.prepare_registry().await,
             Step::AcceptTransaction => self.accept_transaction(),
             Step::FinalizeRegistry => self.finalize_registry().await,

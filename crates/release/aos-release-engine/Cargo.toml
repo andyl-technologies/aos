@@ -22,6 +22,7 @@ aos-image-finalizer.workspace = true
 aos-nar = { workspace = true, features = ["compression"] }
 aos-nix.workspace = true
 aos-nix-cache.workspace = true
+aos-oci.workspace = true
 aos-oci-types.workspace = true
 aos-proc = { workspace = true, features = ["tokio"] }
 aos-registry-authoring.workspace = true
@@ -50,6 +51,7 @@ url.workspace = true
 
 [dev-dependencies]
 aos-release-format = { workspace = true, features = ["test-support"] }
+ssh-key.workspace = true
 zstd.workspace = true
 
 [lints.clippy]

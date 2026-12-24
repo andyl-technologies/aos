@@ -17,12 +17,13 @@
 //! contract.json                    exported contract the request binds
 //! contributor-authorization.json   public summary bound by the plan
 //! inputs/source-registry/          operator: clean authoring registry at the base
-//! inputs/container/                operator: signed OCI release bundle
+//! inputs/container/                legacy fallback: externally signed OCI release bundle
 //! inputs/advisory-disposition.json operator: reviewed advisory disposition
 //! bootstrap/<role>/                operator: step bootstrap output of a first
 //!                                  release (signed-intents/, bootstrap-evidence.json)
 //! build/                           build report, SBOM, build journal
 //! images/<platform>/<variant>/     finalize-image work, finalized/ output
+//! containers/<image>/finalized/    sign-exchange-v1 signed OCI release bundle
 //! registry/prepared/               isolated registry (finalized in place)
 //! registry/transaction.json        transaction for operator review
 //! registry/transaction-accepted.json
@@ -226,9 +227,19 @@ impl WorkDir {
         self.join(format!("bootstrap/{role}"))
     }
 
-    /// Returns the operator-supplied signed OCI release bundle.
+    /// Returns the legacy operator-supplied signed OCI release bundle path.
     pub(super) fn container(&self) -> PathBuf {
         self.join("inputs/container")
+    }
+
+    /// Returns the per-image work directory for a first-class planned OCI container.
+    pub(super) fn container_work(&self, image: &str) -> PathBuf {
+        self.join("containers").join(image)
+    }
+
+    /// Returns the finalized OCI bundle directory for a first-class planned container.
+    pub(super) fn container_finalized(&self, image: &str) -> PathBuf {
+        self.container_work(image).join("finalized")
     }
 
     /// Returns the operator-supplied reviewed advisory disposition.

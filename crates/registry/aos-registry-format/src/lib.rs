@@ -67,6 +67,7 @@ pub mod support;
 pub mod tag;
 pub mod tagobject;
 pub mod url_scheme;
+pub use aos_core::version;
 
 /// Portable registry consumer records and source configuration.
 pub mod consumer;

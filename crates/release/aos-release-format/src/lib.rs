@@ -68,7 +68,7 @@ pub mod advisory;
 pub mod artifact;
 pub mod artifact_profile;
 pub mod build;
-pub use aos_core::{digest, json as canonical};
+pub use aos_core::{digest, json as canonical, version};
 mod crypto;
 pub mod fitness;
 pub mod inventory;

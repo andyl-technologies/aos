@@ -585,6 +585,7 @@ async fn native_companions_and_source_identity_flow_end_to_end() -> Result<()> {
                 })
                 .collect(),
         }],
+        containers: Vec::new(),
         signers,
         surfaces: vec![
             PlannedSurface {
