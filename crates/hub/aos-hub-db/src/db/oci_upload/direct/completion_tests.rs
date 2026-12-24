@@ -818,3 +818,624 @@ async fn direct_oci_existing_object_presence_bumps_epoch_and_enforces_lock_and_f
         .unwrap();
     assert!(db.backend.checked_batch(&fenced_stmts).await.is_err());
 }
+
+#[tokio::test]
+async fn direct_oci_reupload_with_different_etag_refreshes_placement_without_double_charging() {
+    let (db, input) = fixture().await;
+    let first = completion_contract(&db, &input, 5, false).await;
+
+    // Re-upload the exact same digest + size whose server-side multipart copy
+    // yields a different strong ETag (e.g. 64 MiB UploadPartCopy `"-10"`
+    // replacing an earlier 8 MiB `"-80"` upload) and complete the full direct
+    // upload session.
+    let mut second_input = input.clone();
+    second_input.client_operation_id = hex::encode([6u8; 32]);
+    let upload = db.begin_direct_oci_upload(&second_input).await.unwrap();
+    db.reserve_direct_oci_source(&upload, second_input.now + 1)
+        .await
+        .unwrap();
+    let row = db
+        .list_surface_placements(SurfaceTarget::Registry(input.registry_id))
+        .await
+        .unwrap()
+        .into_iter()
+        .next()
+        .unwrap();
+    let binding = db
+        .ensure_instance_default_binding("deployment_r2", None, Some("bucket"))
+        .await
+        .unwrap();
+    let existing = db
+        .surface_object_named(
+            SurfaceTarget::Registry(input.registry_id),
+            &oci_blob_object_key(input.expected_digest),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let credential = |purpose: &str| DirectCredentialRevision {
+        purpose: purpose.into(),
+        credential_id: "managed-profile".into(),
+        generation: WireInteger::new(1),
+        secret_version_ref: "managed-profile:1".into(),
+        credential_fingerprint: "a".repeat(64),
+    };
+    let placement = DirectPlacement {
+        placement_id: WireInteger::new(row.id as u64),
+        placement_resource_version: WireInteger::new(row.resource_version as u64),
+        write_spec_version: WireInteger::new(row.write_spec_version as u64),
+        binding_id: WireInteger::new(binding.id as u64),
+        binding_resource_version: WireInteger::new(binding.resource_version as u64),
+        binding_write_revision: WireInteger::new(1),
+        final_key: format!("images/{}", oci_blob_object_key(input.expected_digest)),
+        staging_prefix: ".aos-direct-upload".into(),
+        private_stage_policy: DirectPrivateStagePolicyRef {
+            policy_id: "private".into(),
+            policy_digest: "b".repeat(64),
+            namespace: "bucket".into(),
+        },
+        protected_profile_digest: "c".repeat(64),
+        checksum_algorithm: DirectChecksumAlgorithm::Sha256,
+        physical: DirectPhysicalContext::DeploymentR2 {
+            deployment_id: input.deployment_id.clone(),
+            bucket_namespace: "bucket".into(),
+        },
+        write_credential: credential("write"),
+        read_credential: credential("read"),
+        presign_credential: credential("presign"),
+    };
+    let mut admission = DirectUploadAdmission {
+        session_id: "oci-refreshed-etag".into(),
+        principal_id: upload.writer_id.clone(),
+        actor_slot: input.actor.clone(),
+        logical_fingerprint: String::new(),
+        expires_at: WireInteger::new(input.expires_at as u64),
+        placements: vec![placement.clone()],
+        intent: DirectUploadIntent {
+            version: 1,
+            client_operation_id: second_input.client_operation_id.clone(),
+            target: DirectUploadTarget::OciBlob {
+                upload_id: upload.id.clone(),
+            },
+            expected_sha256: input.expected_digest.encoded(),
+            byte_size: WireInteger::new(input.expected_size),
+            part_size: WireInteger::new(MIN_DIRECT_PART_BYTES),
+            dependency_phase: DirectDependencyPhase::Content,
+            transfer_mode: DirectTransferMode::DirectRequired,
+        },
+    };
+    admission.logical_fingerprint = admission.fingerprint(&input.deployment_id).unwrap();
+    let scope = db
+        .registry_authorization_scope(input.registry_id)
+        .await
+        .unwrap();
+    let record = db
+        .admit_direct_upload(
+            &input.deployment_id,
+            &admission,
+            &scope,
+            &DirectSqlOwner::Oci,
+            second_input.now + 1,
+        )
+        .await
+        .unwrap();
+    let complete = DirectCompleteRequest {
+        session: DirectSessionRef {
+            session_id: admission.session_id.clone(),
+            logical_fingerprint: admission.logical_fingerprint.clone(),
+        },
+        operation_id: "d".repeat(64),
+        expected_resource_version: record.resource_version,
+        manifests: vec![DirectManifestCommitment {
+            placement: placement.public_ref(&input.deployment_id).unwrap(),
+            manifest_digest: "e".repeat(64),
+            part_count: 1,
+        }],
+    };
+    let record = db
+        .retain_direct_complete(
+            &input.deployment_id,
+            &admission.session_id,
+            &complete,
+            second_input.now + 1,
+        )
+        .await
+        .unwrap();
+    let incarnation = DirectObjectIncarnation::ProviderVersion {
+        version: "source-refreshed".into(),
+    };
+    let stage = DirectVerifiedStageEvidence {
+        session_id: admission.session_id.clone(),
+        logical_fingerprint: admission.logical_fingerprint.clone(),
+        operation_id: complete.operation_id.clone(),
+        part_count: 1,
+        sha256: admission.intent.expected_sha256.clone(),
+        byte_size: admission.intent.byte_size,
+        placements: vec![DirectStagePlacementEvidence {
+            placement: complete.manifests[0].placement.clone(),
+            manifest: complete.manifests[0].clone(),
+            verification_operation_id: "f".repeat(64),
+            staging_incarnation: incarnation.clone(),
+        }],
+        projection: None,
+    };
+    db.retain_direct_verified_stage(
+        &input.deployment_id,
+        &record,
+        &stage,
+        DirectDependencyPhase::Content,
+        second_input.now + 1,
+    )
+    .await
+    .unwrap();
+    let record = db
+        .direct_upload_session(&input.deployment_id, &admission.session_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let promotion = direct_destination_promotion_operation_id(
+        &complete.session,
+        placement.placement_id,
+        &complete.operation_id,
+    )
+    .unwrap();
+    let new_etag = "\"refreshed-64m-etag-10\"";
+    let evidence = DirectCompletionEvidence {
+        session_id: admission.session_id.clone(),
+        logical_fingerprint: admission.logical_fingerprint.clone(),
+        operation_id: complete.operation_id.clone(),
+        part_count: 1,
+        sha256: admission.intent.expected_sha256.clone(),
+        byte_size: admission.intent.byte_size,
+        projection: None,
+        placements: vec![DirectPlacementEvidence {
+            placement_id: placement.placement_id,
+            placement_resource_version: placement.placement_resource_version,
+            write_spec_version: placement.write_spec_version,
+            binding_id: placement.binding_id,
+            binding_resource_version: placement.binding_resource_version,
+            binding_write_revision: placement.binding_write_revision,
+            manifest: complete.manifests[0].clone(),
+            promotion_operation_id: promotion.clone(),
+            staging_incarnation: incarnation.clone(),
+            final_incarnation: DirectObjectIncarnation::ProviderVersion {
+                version: "final-refreshed-64m".into(),
+            },
+            final_etag: new_etag.into(),
+        }],
+    };
+    let guard = DirectFinalGuardRecord {
+        version: 1,
+        reservation: DirectDestinationBaselineBinding {
+            deployment_id: input.deployment_id.clone(),
+            session: complete.session.clone(),
+            admission_expires_at: admission.expires_at,
+            complete_operation_id: complete.operation_id.clone(),
+            complete_intent_digest: complete.fingerprint().unwrap(),
+            placement: complete.manifests[0].placement.clone(),
+            protected_profile_digest: placement.protected_profile_digest.clone(),
+            final_key_digest: direct_destination_key_digest(&placement.final_key).unwrap(),
+            scope: DirectDestinationReservationScope::Managed {
+                bucket_namespace: "bucket".into(),
+            },
+            reservation_operation_id: promotion,
+            reservation_nonce: hex::encode([6u8; 32]),
+            reservation_revision: WireInteger::new(2),
+        },
+        selected: DirectSelectedCompleteCommitment {
+            version: 1,
+            session: complete.session.clone(),
+            operation_id: complete.operation_id.clone(),
+            expected_resource_version: complete.expected_resource_version,
+            complete_intent_digest: complete.fingerprint().unwrap(),
+            manifest: complete.manifests[0].clone(),
+            protected_profile_digest: placement.protected_profile_digest.clone(),
+        },
+        sha256: stage.sha256.clone(),
+        byte_size: stage.byte_size,
+        source_incarnation: incarnation,
+        final_incarnation: evidence.placements[0].final_incarnation.clone(),
+        final_etag: new_etag.into(),
+    };
+    let baseline = DirectDestinationBaselineEvidence {
+        binding: guard.reservation.clone(),
+        observation_operation_id: "a".repeat(64),
+        issued_at: WireInteger::new((second_input.now + 1) as u64),
+        expires_at: WireInteger::new((second_input.now + 30) as u64),
+        state: DirectDestinationBaselineState::Missing {},
+    };
+    db.retain_direct_baselines(
+        &input.deployment_id,
+        &record,
+        &[baseline],
+        Vec::new(),
+        Vec::new(),
+        second_input.now + 1,
+    )
+    .await
+    .unwrap();
+    let record = db
+        .direct_upload_session(&input.deployment_id, &admission.session_id)
+        .await
+        .unwrap()
+        .unwrap();
+
+    let mut plan = db
+        .direct_oci_object_presence_statements(
+            input.registry_id,
+            row.id,
+            input.expected_digest,
+            input.expected_size,
+            new_etag,
+            second_input.now + 10,
+            existing.id,
+        )
+        .await
+        .unwrap();
+    plan.extend(
+        Database::complete_direct_oci_upload_statements(
+            &upload,
+            &admission,
+            existing.id,
+            row.id,
+            second_input.now + 10,
+        )
+        .unwrap(),
+    );
+    db.commit_direct_upload(
+        &input.deployment_id,
+        &record,
+        &evidence,
+        &[guard],
+        plan,
+        second_input.now + 10,
+    )
+    .await
+    .unwrap();
+
+    let stored_etag: String = db
+        .backend
+        .query_opt(
+            "SELECT etag FROM object_placements
+             WHERE surface_object_id = ?1 AND placement_id = ?2",
+            &vals![existing.id, row.id],
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .get(0)
+        .unwrap();
+    assert_eq!(stored_etag, new_etag);
+
+    // Quota remains charged for one unique blob despite the refreshed ETag.
+    let org = db
+        .registry_by_id(input.registry_id)
+        .await
+        .unwrap()
+        .unwrap()
+        .org_id
+        .unwrap();
+    let usage = db.org_usage(org).await.unwrap();
+    assert_eq!(usage.used_bytes, input.expected_size as i64);
+    assert_eq!(usage.object_count, 1);
+    assert_ne!(first, upload.id);
+}
+
+#[tokio::test]
+async fn direct_oci_held_positive_commit_succeeds_after_upload_expiry() {
+    let (db, input) = fixture().await;
+    let mut late_input = input.clone();
+    late_input.client_operation_id = hex::encode([7u8; 32]);
+    let upload = db.begin_direct_oci_upload(&late_input).await.unwrap();
+    db.reserve_direct_oci_source(&upload, late_input.now)
+        .await
+        .unwrap();
+    let binding = db
+        .ensure_instance_default_binding("deployment_r2", None, Some("bucket"))
+        .await
+        .unwrap();
+    let registry = db
+        .registry_by_id(late_input.registry_id)
+        .await
+        .unwrap()
+        .unwrap();
+    db.grant_consumer_scope(
+        crate::db::GrantResource::Binding {
+            id: binding.id,
+            stable_id: &binding.stable_id,
+        },
+        &registry.owner_scope_key,
+        "instance_default",
+        "system:test",
+        "test-direct-placement",
+    )
+    .await
+    .unwrap();
+    let row = db
+        .create_surface_placement(&NewSurfacePlacementSpec {
+            surface: SurfaceTarget::Registry(late_input.registry_id),
+            name: "primary".into(),
+            binding_id: binding.id,
+            prefix: "images".into(),
+            kind: "complete".into(),
+            desired_state: "active".into(),
+            hash_range: None,
+            desired_read_enabled: true,
+            read_order: 0,
+            requires_conditional_writes: false,
+        })
+        .await
+        .unwrap();
+    db.observe_surface_placement(row.id, "ready", "complete", 1)
+        .await
+        .unwrap();
+    db.bind_surface_placement_write_capability(row.id, 1)
+        .await
+        .unwrap();
+    db.create_surface_write_authority(
+        SurfaceTarget::Registry(late_input.registry_id),
+        "direct-writer",
+        row.id,
+        row.resource_version,
+        row.write_spec_version,
+        1,
+    )
+    .await
+    .unwrap();
+    let row = db.surface_placement(row.id).await.unwrap().unwrap();
+    let credential = |purpose: &str| DirectCredentialRevision {
+        purpose: purpose.into(),
+        credential_id: "managed-profile".into(),
+        generation: WireInteger::new(1),
+        secret_version_ref: "managed-profile:1".into(),
+        credential_fingerprint: "a".repeat(64),
+    };
+    let placement = DirectPlacement {
+        placement_id: WireInteger::new(row.id as u64),
+        placement_resource_version: WireInteger::new(row.resource_version as u64),
+        write_spec_version: WireInteger::new(row.write_spec_version as u64),
+        binding_id: WireInteger::new(binding.id as u64),
+        binding_resource_version: WireInteger::new(binding.resource_version as u64),
+        binding_write_revision: WireInteger::new(1),
+        final_key: format!("images/{}", oci_blob_object_key(late_input.expected_digest)),
+        staging_prefix: ".aos-direct-upload".into(),
+        private_stage_policy: DirectPrivateStagePolicyRef {
+            policy_id: "private".into(),
+            policy_digest: "b".repeat(64),
+            namespace: "bucket".into(),
+        },
+        protected_profile_digest: "c".repeat(64),
+        checksum_algorithm: DirectChecksumAlgorithm::Sha256,
+        physical: DirectPhysicalContext::DeploymentR2 {
+            deployment_id: late_input.deployment_id.clone(),
+            bucket_namespace: "bucket".into(),
+        },
+        write_credential: credential("write"),
+        read_credential: credential("read"),
+        presign_credential: credential("presign"),
+    };
+    let mut admission = DirectUploadAdmission {
+        session_id: "oci-late-commit".into(),
+        principal_id: upload.writer_id.clone(),
+        actor_slot: late_input.actor.clone(),
+        logical_fingerprint: String::new(),
+        expires_at: WireInteger::new(late_input.expires_at as u64),
+        placements: vec![placement.clone()],
+        intent: DirectUploadIntent {
+            version: 1,
+            client_operation_id: late_input.client_operation_id.clone(),
+            target: DirectUploadTarget::OciBlob {
+                upload_id: upload.id.clone(),
+            },
+            expected_sha256: late_input.expected_digest.encoded(),
+            byte_size: WireInteger::new(late_input.expected_size),
+            part_size: WireInteger::new(MIN_DIRECT_PART_BYTES),
+            dependency_phase: DirectDependencyPhase::Content,
+            transfer_mode: DirectTransferMode::DirectRequired,
+        },
+    };
+    admission.logical_fingerprint = admission.fingerprint(&late_input.deployment_id).unwrap();
+    let scope = db
+        .registry_authorization_scope(late_input.registry_id)
+        .await
+        .unwrap();
+    let record = db
+        .admit_direct_upload(
+            &late_input.deployment_id,
+            &admission,
+            &scope,
+            &DirectSqlOwner::Oci,
+            late_input.now,
+        )
+        .await
+        .unwrap();
+    let complete = DirectCompleteRequest {
+        session: DirectSessionRef {
+            session_id: admission.session_id.clone(),
+            logical_fingerprint: admission.logical_fingerprint.clone(),
+        },
+        operation_id: "d".repeat(64),
+        expected_resource_version: record.resource_version,
+        manifests: vec![DirectManifestCommitment {
+            placement: placement.public_ref(&late_input.deployment_id).unwrap(),
+            manifest_digest: "e".repeat(64),
+            part_count: 1,
+        }],
+    };
+    let record = db
+        .retain_direct_complete(
+            &late_input.deployment_id,
+            &admission.session_id,
+            &complete,
+            late_input.now,
+        )
+        .await
+        .unwrap();
+    let incarnation = DirectObjectIncarnation::ProviderVersion {
+        version: "source-late".into(),
+    };
+    let stage = DirectVerifiedStageEvidence {
+        session_id: admission.session_id.clone(),
+        logical_fingerprint: admission.logical_fingerprint.clone(),
+        operation_id: complete.operation_id.clone(),
+        part_count: 1,
+        sha256: admission.intent.expected_sha256.clone(),
+        byte_size: admission.intent.byte_size,
+        placements: vec![DirectStagePlacementEvidence {
+            placement: complete.manifests[0].placement.clone(),
+            manifest: complete.manifests[0].clone(),
+            verification_operation_id: "f".repeat(64),
+            staging_incarnation: incarnation.clone(),
+        }],
+        projection: None,
+    };
+    db.retain_direct_verified_stage(
+        &late_input.deployment_id,
+        &record,
+        &stage,
+        DirectDependencyPhase::Content,
+        late_input.now,
+    )
+    .await
+    .unwrap();
+    let record = db
+        .direct_upload_session(&late_input.deployment_id, &admission.session_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let promotion = direct_destination_promotion_operation_id(
+        &complete.session,
+        placement.placement_id,
+        &complete.operation_id,
+    )
+    .unwrap();
+    let evidence = DirectCompletionEvidence {
+        session_id: admission.session_id.clone(),
+        logical_fingerprint: admission.logical_fingerprint.clone(),
+        operation_id: complete.operation_id.clone(),
+        part_count: 1,
+        sha256: admission.intent.expected_sha256.clone(),
+        byte_size: admission.intent.byte_size,
+        projection: None,
+        placements: vec![DirectPlacementEvidence {
+            placement_id: placement.placement_id,
+            placement_resource_version: placement.placement_resource_version,
+            write_spec_version: placement.write_spec_version,
+            binding_id: placement.binding_id,
+            binding_resource_version: placement.binding_resource_version,
+            binding_write_revision: placement.binding_write_revision,
+            manifest: complete.manifests[0].clone(),
+            promotion_operation_id: promotion.clone(),
+            staging_incarnation: incarnation.clone(),
+            final_incarnation: DirectObjectIncarnation::ProviderVersion {
+                version: "final-late".into(),
+            },
+            final_etag: "\"late-etag-1\"".into(),
+        }],
+    };
+    let guard = DirectFinalGuardRecord {
+        version: 1,
+        reservation: DirectDestinationBaselineBinding {
+            deployment_id: late_input.deployment_id.clone(),
+            session: complete.session.clone(),
+            admission_expires_at: admission.expires_at,
+            complete_operation_id: complete.operation_id.clone(),
+            complete_intent_digest: complete.fingerprint().unwrap(),
+            placement: complete.manifests[0].placement.clone(),
+            protected_profile_digest: placement.protected_profile_digest.clone(),
+            final_key_digest: direct_destination_key_digest(&placement.final_key).unwrap(),
+            scope: DirectDestinationReservationScope::Managed {
+                bucket_namespace: "bucket".into(),
+            },
+            reservation_operation_id: promotion,
+            reservation_nonce: hex::encode([7u8; 32]),
+            reservation_revision: WireInteger::new(1),
+        },
+        selected: DirectSelectedCompleteCommitment {
+            version: 1,
+            session: complete.session.clone(),
+            operation_id: complete.operation_id.clone(),
+            expected_resource_version: complete.expected_resource_version,
+            complete_intent_digest: complete.fingerprint().unwrap(),
+            manifest: complete.manifests[0].clone(),
+            protected_profile_digest: placement.protected_profile_digest.clone(),
+        },
+        sha256: stage.sha256.clone(),
+        byte_size: stage.byte_size,
+        source_incarnation: incarnation,
+        final_incarnation: evidence.placements[0].final_incarnation.clone(),
+        final_etag: "\"late-etag-1\"".into(),
+    };
+    let baseline = DirectDestinationBaselineEvidence {
+        binding: guard.reservation.clone(),
+        observation_operation_id: "a".repeat(64),
+        issued_at: WireInteger::new(late_input.now as u64),
+        expires_at: WireInteger::new((late_input.now + 30) as u64),
+        state: DirectDestinationBaselineState::Missing {},
+    };
+    db.retain_direct_baselines(
+        &late_input.deployment_id,
+        &record,
+        &[baseline],
+        Vec::new(),
+        Vec::new(),
+        late_input.now,
+    )
+    .await
+    .unwrap();
+    let record = db
+        .direct_upload_session(&late_input.deployment_id, &admission.session_id)
+        .await
+        .unwrap()
+        .unwrap();
+
+    // Commit strictly AFTER `upload.expires_at` using recovery lookup + post-permit SQL.
+    let overdue = late_input.expires_at + 120;
+    let recovered = db
+        .direct_oci_upload_for_actor_recovery(
+            &late_input.deployment_id,
+            &late_input.actor,
+            &upload.id,
+        )
+        .await
+        .unwrap();
+    let object_id = 9100;
+    let mut plan = db
+        .direct_oci_object_presence_statements(
+            late_input.registry_id,
+            row.id,
+            late_input.expected_digest,
+            late_input.expected_size,
+            "\"late-etag-1\"",
+            overdue,
+            object_id,
+        )
+        .await
+        .unwrap();
+    plan.extend(
+        Database::complete_direct_oci_upload_statements(
+            &recovered, &admission, object_id, row.id, overdue,
+        )
+        .unwrap(),
+    );
+    db.commit_direct_upload(
+        &late_input.deployment_id,
+        &record,
+        &evidence,
+        &[guard],
+        plan,
+        overdue,
+    )
+    .await
+    .unwrap();
+
+    let settled = db
+        .direct_oci_upload_for_actor_recovery(
+            &late_input.deployment_id,
+            &late_input.actor,
+            &upload.id,
+        )
+        .await
+        .unwrap();
+    assert_eq!(settled.state, "complete");
+}

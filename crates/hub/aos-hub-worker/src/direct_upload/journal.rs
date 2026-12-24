@@ -321,10 +321,19 @@ pub(crate) fn stage_cleanup_operation_id(
 
 /// Enforces journal-level guards on `Operation::Begin` before admitting an effect.
 ///
+/// Exact replays of an already-terminal same-side effect (`Completion` on a
+/// `Committed` journal, such as post-commit `cleanup-stage` during an
+/// idempotent `CompleteBatch` retry, or `Abort` on an `Aborted` journal) are
+/// permitted to proceed to `Effect::begin_at`, which verifies exact
+/// `intent_digest` parity and returns the retained terminal receipt without
+/// performing any storage writes. Every non-terminal, cross-side, or lifecycle
+/// effect on a settled journal remains rejected.
+///
 /// # Errors
 ///
 /// Returns an error when:
-/// - `settled/v1` is already present (`already_settled`);
+/// - `settled/v1` is already present for a non-terminal, cross-side, or
+///   lifecycle effect (`already_settled`);
 /// - a non-abort effect attempts to start after `abort/v1` is retained (`side_closed`);
 /// - another mutation is already recorded in `pending/v1` (`effect_busy`).
 pub(crate) fn check_begin_allowed(
@@ -336,7 +345,15 @@ pub(crate) fn check_begin_allowed(
     side: EffectSide,
     has_terminal_receipt: bool,
 ) -> Result<()> {
-    ensure!(settled.is_none(), "direct journal already settled");
+    if let Some(outcome) = settled {
+        let same_side_terminal_replay = has_terminal_receipt
+            && matches!(
+                (outcome, side),
+                (JournalOutcome::Committed, EffectSide::Completion)
+                    | (JournalOutcome::Aborted, EffectSide::Abort)
+            );
+        ensure!(same_side_terminal_replay, "direct journal already settled");
+    }
     if side != EffectSide::Abort {
         ensure!(!has_abort, "direct journal side closed");
     }
@@ -1461,7 +1478,7 @@ mod tests {
         )
         .unwrap();
 
-        // Already settled refuses Begin.
+        // Already settled refuses non-terminal Begin.
         let err = check_begin_allowed(
             Some(JournalOutcome::Committed),
             false,
@@ -1473,6 +1490,71 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(refusal_category(&err), "already_settled");
+
+        // Settled journals permit exact same-side terminal receipt replay (e.g.
+        // idempotent CompleteBatch retry replaying `cleanup-stage`) without
+        // permitting non-terminal, cross-side, or lifecycle effects.
+        check_begin_allowed(
+            Some(JournalOutcome::Committed),
+            false,
+            None,
+            &effect,
+            &nonce_b,
+            EffectSide::Completion,
+            true,
+        )
+        .unwrap();
+        check_begin_allowed(
+            Some(JournalOutcome::Aborted),
+            true,
+            None,
+            &effect,
+            &nonce_b,
+            EffectSide::Abort,
+            true,
+        )
+        .unwrap();
+        for (outcome, side, has_terminal) in [
+            (JournalOutcome::Committed, EffectSide::Abort, true),
+            (JournalOutcome::Committed, EffectSide::Lifecycle, true),
+            (JournalOutcome::Aborted, EffectSide::Completion, true),
+            (JournalOutcome::Aborted, EffectSide::Lifecycle, true),
+            (JournalOutcome::Aborted, EffectSide::Abort, false),
+        ] {
+            let err = check_begin_allowed(
+                Some(outcome),
+                outcome == JournalOutcome::Aborted,
+                None,
+                &effect,
+                &nonce_b,
+                side,
+                has_terminal,
+            )
+            .unwrap_err();
+            assert_eq!(refusal_category(&err), "already_settled");
+        }
+
+        // Terminal replay via `Effect::begin_at` verifies exact intent parity
+        // and returns the retained receipt without mutating the effect record.
+        let (in_flight, first_terminal) = effect.begin_at(&effect, &nonce_a, Some(100)).unwrap();
+        assert!(first_terminal.is_none());
+        let disposition = serde_json::json!({ "kind": "deleted", "placement_id": "1" });
+        let settled_effect = in_flight.finish(&nonce_a, disposition.clone()).unwrap();
+        let (replayed_effect, replayed_terminal) = settled_effect
+            .begin_at(&effect, &nonce_b, Some(200))
+            .unwrap();
+        assert_eq!(replayed_effect.operation_id, settled_effect.operation_id);
+        assert_eq!(replayed_effect.intent_digest, settled_effect.intent_digest);
+        assert_eq!(replayed_effect.attempt_count, settled_effect.attempt_count);
+        assert!(replayed_effect.pending_attempt.is_none());
+        assert_eq!(replayed_effect.terminal, Some(disposition.clone()));
+        assert_eq!(replayed_terminal, Some(disposition));
+        let tampered = Effect::new("11".repeat(32), &"different-intent", false).unwrap();
+        assert!(
+            settled_effect
+                .begin_at(&tampered, &nonce_b, Some(200))
+                .is_err()
+        );
 
         // Retained abort closes Lifecycle and Completion sides, while permitting Abort side.
         let err = check_begin_allowed(

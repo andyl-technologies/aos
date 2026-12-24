@@ -679,12 +679,31 @@ impl DirectUploadService {
         for (item, result) in verified {
             let result = match result {
                 Ok(FinalCommit::Retained(record)) => Ok(record),
-                Ok(FinalCommit::Verified { session, .. }) => match outcomes.next() {
+                Ok(FinalCommit::Verified {
+                    session, guards, ..
+                }) => match outcomes.next() {
                     Some(Ok(())) => {
                         self.reload_committed(claims, context, &session, actor, now)
                             .await
                     }
-                    Some(Err(error)) => Err(error),
+                    Some(Err(error)) => {
+                        // A concurrent Commit retry may have won the CAS between
+                        // load and SQL execution. Reload under the same deadline
+                        // and accept only an exact matching committed receipt.
+                        match self
+                            .reload_committed(claims, context, &session, actor, now)
+                            .await
+                        {
+                            Ok(reloaded)
+                                if reloaded.state == DirectSessionState::Committed
+                                    && reloaded.completion_evidence.as_ref() == Some(item)
+                                    && reloaded.final_guards == guards =>
+                            {
+                                Ok(reloaded)
+                            }
+                            _ => Err(error),
+                        }
+                    }
                     None => Err(anyhow::anyhow!("direct final SQL outcome absent")),
                 },
                 Err(error) => Err(error),

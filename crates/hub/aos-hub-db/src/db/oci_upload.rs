@@ -1471,6 +1471,15 @@ impl Database {
     pub fn complete_oci_upload_statements(
         input: &CompleteOciUpload,
     ) -> Result<Vec<CheckedStatement>> {
+        Self::complete_oci_upload_statements_inner(input, false)
+    }
+
+    /// Builds atomic OCI completion statements, optionally permitting
+    /// post-permit direct-upload settlement after the upload's original expiry.
+    pub(super) fn complete_oci_upload_statements_inner(
+        input: &CompleteOciUpload,
+        allow_expired: bool,
+    ) -> Result<Vec<CheckedStatement>> {
         if input.now <= 0 || input.expected_resource_version < 1 {
             bail!("OCI upload completion metadata is invalid");
         }
@@ -1478,20 +1487,42 @@ impl Database {
         let digest = input.digest.to_string();
         let encoded = input.digest.encoded();
         let object_key = oci_blob_object_key(input.digest);
+        let upload_expiry_p2 = if allow_expired {
+            ""
+        } else {
+            " AND upload.expires_at > ?2"
+        };
+        let bare_expiry_p2 = if allow_expired {
+            ""
+        } else {
+            " AND expires_at > ?2"
+        };
+        let upload_expiry_p7 = if allow_expired {
+            ""
+        } else {
+            " AND upload.expires_at > ?7"
+        };
+        let bare_expiry_p5 = if allow_expired {
+            ""
+        } else {
+            " AND expires_at > ?5"
+        };
         Ok(vec![
             // Lock org_usage before oci_registry_state (`org_usage < oci_registry_state < guarded`)
             // so concurrent quota accounting, OCI GC apply, and purge-fence acquisition
             // serialize on the same lock order before any catalog row is mutated.
             Statement::new(
-                "UPDATE org_usage SET updated_at = updated_at
+                format!(
+                    "UPDATE org_usage SET updated_at = updated_at
                  WHERE org_id = (SELECT reservation.org_id
                    FROM oci_quota_reservations reservation JOIN oci_upload_sessions upload
                      ON upload.quota_reservation_id = reservation.id
                    WHERE upload.id = ?1 AND upload.writer_id = ?3
                      AND upload.token_id = ?4 AND upload.state = 'completing'
                      AND upload.resource_version = ?5
-                     AND upload.expires_at > ?2 AND upload.final_digest = ?6
-                     AND reservation.state = 'reserved')",
+                     {upload_expiry_p2} AND upload.final_digest = ?6
+                     AND reservation.state = 'reserved')"
+                ),
                 vals![
                     input.upload_id,
                     input.now,
@@ -1512,17 +1543,19 @@ impl Database {
             )
             .unchecked(),
             Statement::new(
-                "UPDATE oci_registry_state
+                format!(
+                    "UPDATE oci_registry_state
                  SET mutation_epoch = mutation_epoch + 1, updated_at = ?2
                  WHERE registry_id = (SELECT registry_id FROM oci_upload_sessions
                    WHERE id = ?1 AND writer_id = ?3 AND token_id = ?4
                      AND state = 'completing' AND resource_version = ?5
-                     AND expires_at > ?2 AND final_digest = ?6)
+                     {bare_expiry_p2} AND final_digest = ?6)
                    AND NOT EXISTS (SELECT 1 FROM oci_gc_registry_locks registry_lock
                      WHERE registry_lock.registry_id = oci_registry_state.registry_id)
                    AND NOT EXISTS (SELECT 1 FROM oci_registry_purge_fences purge_fence
                      WHERE purge_fence.registry_id = oci_registry_state.registry_id
-                       AND purge_fence.state = 'collecting')",
+                       AND purge_fence.state = 'collecting')"
+                ),
                 vals![
                     input.upload_id,
                     input.now,
@@ -1534,7 +1567,8 @@ impl Database {
             )
             .expecting(1),
             Statement::new(
-                "INSERT INTO oci_blobs
+                format!(
+                    "INSERT INTO oci_blobs
                    (registry_id, digest, byte_size, media_type, surface_object_id,
                     quota_bytes, lifecycle_state, created_at, updated_at)
                  SELECT upload.registry_id, ?4, ?5, ?6, object.id, ?5,
@@ -1551,7 +1585,7 @@ impl Database {
                  WHERE upload.id = ?1 AND upload.writer_id = ?2
                    AND upload.token_id = ?3 AND upload.state = 'completing'
                    AND upload.resource_version = ?10
-                   AND upload.expires_at > ?7 AND upload.final_digest = ?4
+                   {upload_expiry_p7} AND upload.final_digest = ?4
                    AND (upload.uploaded_size = ?5 OR
                      (upload.authenticated_source_bytes = ?5
                       AND upload.authenticated_source_sha256 = ?12))
@@ -1564,7 +1598,8 @@ impl Database {
                    AND presence.observed_hash = ?12 AND presence.observed_size = ?5
                    AND presence.etag IS NOT NULL
                    AND presence.catalog_object_resource_version = object.resource_version
-                 ON CONFLICT(registry_id, digest) DO NOTHING",
+                 ON CONFLICT(registry_id, digest) DO NOTHING"
+                ),
                 vals![
                     input.upload_id,
                     input.writer_id,
@@ -1582,7 +1617,8 @@ impl Database {
             )
             .unchecked(),
             Statement::new(
-                "INSERT INTO oci_repository_objects
+                format!(
+                    "INSERT INTO oci_repository_objects
                    (repository_id, registry_id, digest, object_kind, media_type, linked_at)
                  SELECT upload.repository_id, upload.registry_id, ?4, ?5, ?6, ?7
                  FROM oci_upload_sessions upload JOIN oci_blobs stored_blob
@@ -1596,7 +1632,7 @@ impl Database {
                  WHERE upload.id = ?1 AND upload.writer_id = ?2
                    AND upload.token_id = ?3 AND upload.state = 'completing'
                    AND upload.resource_version = ?9
-                   AND upload.expires_at > ?7 AND upload.final_digest = ?4
+                   {upload_expiry_p7} AND upload.final_digest = ?4
                    AND stored_blob.byte_size = ?10
                    AND stored_blob.lifecycle_state = 'active'
                    AND object.content_hash = ?11 AND object.object_key = ?12
@@ -1604,7 +1640,8 @@ impl Database {
                    AND presence.state = 'present' AND presence.observed_hash = ?11
                    AND presence.observed_size = ?10 AND presence.etag IS NOT NULL
                    AND presence.catalog_object_resource_version = object.resource_version
-                 ON CONFLICT(repository_id, digest) DO NOTHING",
+                 ON CONFLICT(repository_id, digest) DO NOTHING"
+                ),
                 vals![
                     input.upload_id,
                     input.writer_id,
@@ -1622,7 +1659,8 @@ impl Database {
             )
             .unchecked(),
             Statement::new(
-                "UPDATE org_usage
+                format!(
+                    "UPDATE org_usage
                  SET used_bytes = CASE WHEN used_bytes -
                        (CASE WHEN EXISTS (SELECT 1 FROM oci_blob_claims claim
                           WHERE claim.upload_id = ?1) THEN 0 ELSE
@@ -1646,8 +1684,9 @@ impl Database {
                    WHERE upload.id = ?1 AND upload.writer_id = ?3
                      AND upload.token_id = ?4 AND upload.state = 'completing'
                      AND upload.resource_version = ?5
-                     AND upload.expires_at > ?2 AND upload.final_digest = ?6
-                     AND reservation.state = 'reserved')",
+                     {upload_expiry_p2} AND upload.final_digest = ?6
+                     AND reservation.state = 'reserved')"
+                ),
                 vals![
                     input.upload_id,
                     input.now,
@@ -1659,15 +1698,17 @@ impl Database {
             )
             .expecting(1),
             Statement::new(
-                "UPDATE oci_quota_reservations SET
+                format!(
+                    "UPDATE oci_quota_reservations SET
                    state = CASE WHEN EXISTS (SELECT 1 FROM oci_blob_claims claim
                      WHERE claim.upload_id = ?1) THEN 'committed' ELSE 'released' END,
                    updated_at = ?2
                  WHERE id = (SELECT quota_reservation_id FROM oci_upload_sessions
                    WHERE id = ?1 AND writer_id = ?3 AND token_id = ?4
                      AND state = 'completing' AND resource_version = ?5
-                     AND expires_at > ?2 AND final_digest = ?6)
-                   AND state = 'reserved'",
+                     {bare_expiry_p2} AND final_digest = ?6)
+                   AND state = 'reserved'"
+                ),
                 vals![
                     input.upload_id,
                     input.now,
@@ -1679,7 +1720,8 @@ impl Database {
             )
             .expecting(1),
             Statement::new(
-                "UPDATE oci_upload_sessions SET state = 'complete', finished_at = ?5,
+                format!(
+                    "UPDATE oci_upload_sessions SET state = 'complete', finished_at = ?5,
                     cleanup_state = CASE WHEN EXISTS (SELECT 1 FROM oci_upload_chunks chunk
                       WHERE chunk.upload_id = oci_upload_sessions.id)
                       THEN 'pending' ELSE 'complete' END,
@@ -1690,11 +1732,12 @@ impl Database {
                     resource_version = resource_version + 1
                  WHERE id = ?1 AND writer_id = ?2 AND token_id = ?3
                    AND state = 'completing' AND resource_version = ?4
-                   AND expires_at > ?5 AND final_digest = ?6
+                   {bare_expiry_p5} AND final_digest = ?6
                    AND EXISTS (SELECT 1 FROM oci_repository_objects link
                      WHERE link.repository_id = oci_upload_sessions.repository_id
                        AND link.registry_id = oci_upload_sessions.registry_id
-                       AND link.digest = ?6)",
+                       AND link.digest = ?6)"
+                ),
                 vals![
                     input.upload_id,
                     input.writer_id,

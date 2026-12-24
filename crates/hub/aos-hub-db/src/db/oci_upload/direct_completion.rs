@@ -288,17 +288,18 @@ impl Database {
         now: i64,
         object_id: i64,
     ) -> Result<Vec<CheckedStatement>> {
+        validate_session_identity(etag, "direct OCI etag", 255)?;
         let size = checked_u64(byte_size, "direct OCI size")?;
         let existing = self.backend.query_opt(
-            "SELECT object.id FROM surface_objects object
+            "SELECT presence.etag FROM surface_objects object
              JOIN object_placements presence ON presence.surface_object_id = object.id
              WHERE object.id = ?1 AND object.registry_id = ?2 AND object.object_key = ?3
                AND object.lifecycle_state = 'active' AND object.content_hash = ?4 AND object.size = ?5
                AND presence.placement_id = ?6 AND presence.state = 'present'
-               AND presence.observed_hash = ?4 AND presence.observed_size = ?5 AND presence.etag = ?7",
-            &vals![object_id, registry_id, oci_blob_object_key(digest), digest.encoded(), size, placement_id, etag],
+               AND presence.observed_hash = ?4 AND presence.observed_size = ?5",
+            &vals![object_id, registry_id, oci_blob_object_key(digest), digest.encoded(), size, placement_id],
         ).await?;
-        if existing.is_none() {
+        let Some(existing_row) = existing else {
             return Self::record_oci_uploaded_object_statements(
                 registry_id,
                 placement_id,
@@ -308,8 +309,9 @@ impl Database {
                 now,
                 object_id,
             );
-        }
-        Ok(vec![
+        };
+        let existing_etag: Option<String> = existing_row.get(0)?;
+        let mut statements = vec![
             Statement::new(
                 "INSERT INTO oci_registry_state
                    (registry_id, mutation_epoch, charged_bytes,
@@ -330,6 +332,45 @@ impl Database {
                 vals![registry_id, now],
             )
             .expecting(1),
+        ];
+        if existing_etag.as_deref() != Some(etag) {
+            // Re-promoting identical verified immutable bytes with a different
+            // multipart part geometry produces a new strong ETag on the same
+            // placement. Refresh the observed placement ETag atomically under
+            // the immutable content-hash, size, and GC/purge fences instead of
+            // falling through to `ON CONFLICT DO NOTHING`.
+            statements.push(
+                Statement::new(
+                    "UPDATE object_placements
+                     SET etag = ?7,
+                         observed_at = ?8,
+                         observed_inventory_generation = COALESCE(
+                           (SELECT MAX(existing.observed_inventory_generation)
+                            FROM object_placements existing
+                            WHERE existing.placement_id = ?6), 0) + 1
+                     WHERE surface_object_id = ?1 AND registry_id = ?2
+                       AND placement_id = ?6 AND state = 'present'
+                       AND observed_hash = ?4 AND observed_size = ?5
+                       AND catalog_object_resource_version = (
+                         SELECT resource_version FROM surface_objects
+                         WHERE id = ?1 AND registry_id = ?2 AND object_key = ?3
+                           AND object_kind = 'immutable' AND lifecycle_state = 'active'
+                           AND content_hash = ?4 AND size = ?5)",
+                    vals![
+                        object_id,
+                        registry_id,
+                        oci_blob_object_key(digest),
+                        digest.encoded(),
+                        size,
+                        placement_id,
+                        etag,
+                        now
+                    ],
+                )
+                .expecting(1),
+            );
+        }
+        statements.push(
             Statement::new(
                 "UPDATE surface_objects SET resource_version = resource_version
                  WHERE id = ?1 AND registry_id = ?2 AND object_key = ?3 AND object_kind = 'immutable'
@@ -345,7 +386,8 @@ impl Database {
                 vals![object_id, registry_id, oci_blob_object_key(digest), digest.encoded(), size, placement_id, etag, digest.to_string()],
             )
             .expecting(1),
-        ])
+        );
+        Ok(statements)
     }
 
     /// Builds source attestation, digest ownership and ordinary OCI final accounting.
@@ -386,12 +428,16 @@ impl Database {
             .resource_version
             .checked_add(1)
             .context("direct OCI resource version exhausted")?;
+        // Post-permit OCI completion must not fail solely because the upload's
+        // original expiry passed while final bytes were being promoted or
+        // retried; `authorize_session` and fresh final-guard lookup have already
+        // authenticated held-positive settlement.
         let mut statements = vec![
             Statement::new(
                 "INSERT INTO oci_blob_claims(registry_id, digest, upload_id, claimed_at)
                  SELECT registry_id, ?2, id, ?3 FROM oci_upload_sessions
                  WHERE id = ?1 AND state = 'active' AND resource_version = ?4
-                   AND expires_at > ?3 AND expected_digest = ?2 AND expected_size = ?5
+                   AND expected_digest = ?2 AND expected_size = ?5
                    AND NOT EXISTS (SELECT 1 FROM oci_blobs blob
                      WHERE blob.registry_id = oci_upload_sessions.registry_id
                        AND blob.digest = ?2 AND blob.lifecycle_state = 'active')
@@ -406,12 +452,12 @@ impl Database {
                     materialization_binding_id = ?7, materialization_binding_write_revision = ?8,
                     resource_version = resource_version + 1
                  WHERE id = ?1 AND writer_id = ?9 AND token_id = ?9
-                   AND state = 'active' AND resource_version = ?10 AND expires_at > ?11
+                   AND state = 'active' AND resource_version = ?10
                    AND uploaded_size = 0 AND sha256_total_bytes = 0
                    AND expected_digest = ?2 AND expected_size = ?4
                    AND EXISTS (SELECT 1 FROM direct_upload_sessions session
-                     WHERE session.session_id = ?12 AND session.oci_upload_id = oci_upload_sessions.id
-                       AND session.logical_fingerprint = ?13 AND session.source_sha256 = ?3
+                     WHERE session.session_id = ?11 AND session.oci_upload_id = oci_upload_sessions.id
+                       AND session.logical_fingerprint = ?12 AND session.source_sha256 = ?3
                        AND session.declared_size = ?4 AND session.state = 'staged_verified')
                    AND EXISTS (SELECT 1 FROM oci_quota_reservations reservation
                      WHERE reservation.id = oci_upload_sessions.quota_reservation_id
@@ -425,21 +471,24 @@ impl Database {
                     placement_id, i64::try_from(placement.placement_resource_version.get())?,
                     i64::try_from(placement.binding_id.get())?,
                     i64::try_from(placement.binding_write_revision.get())?,
-                    admission.principal_id, upload.resource_version, now,
+                    admission.principal_id, upload.resource_version,
                     admission.session_id, admission.logical_fingerprint],
             ).expecting(1),
         ];
-        statements.extend(Self::complete_oci_upload_statements(&CompleteOciUpload {
-            upload_id: upload.id.clone(),
-            writer_id: upload.writer_id.clone(),
-            token_id: upload.token_id.clone(),
-            expected_resource_version: completing_version,
-            digest,
-            byte_size: admission.intent.byte_size.get(),
-            surface_object_id,
-            placement_id,
-            now,
-        })?);
+        statements.extend(Self::complete_oci_upload_statements_inner(
+            &CompleteOciUpload {
+                upload_id: upload.id.clone(),
+                writer_id: upload.writer_id.clone(),
+                token_id: upload.token_id.clone(),
+                expected_resource_version: completing_version,
+                digest,
+                byte_size: admission.intent.byte_size.get(),
+                surface_object_id,
+                placement_id,
+                now,
+            },
+            true,
+        )?);
         Ok(statements)
     }
 }
