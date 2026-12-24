@@ -6,27 +6,25 @@ use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
 use tempfile::TempDir;
 
 use super::*;
-use crate::backend::SqlxBackend;
 use crate::backend::sqlite_snapshot::SqliteSnapshotLimits;
-use crate::db::Database;
 
 async fn fixture() -> (TempDir, PathBuf, sqlx::SqlitePool) {
     let directory = TempDir::new().unwrap();
     let path = directory.path().join("hub.db");
+    let template = crate::backend::SqlxBackend::sqlite_template_bytes()
+        .await
+        .unwrap();
+    std::fs::write(&path, template).unwrap();
     let pool = SqlitePoolOptions::new()
         .max_connections(1)
         .connect_with(
             SqliteConnectOptions::new()
                 .filename(&path)
-                .create_if_missing(true)
+                .create_if_missing(false)
                 .journal_mode(SqliteJournalMode::Wal),
         )
         .await
         .unwrap();
-    let db = Database::with_backend(Box::new(SqlxBackend::Sqlite(pool.clone())))
-        .await
-        .unwrap();
-    drop(db);
     (directory, path, pool)
 }
 
@@ -98,6 +96,10 @@ async fn audit_and_enumeration_share_the_original_snapshot() {
 #[tokio::test]
 async fn successful_audit_does_not_write_database_or_wal() {
     let (_directory, path, writer) = fixture().await;
+    sqlx::query("INSERT INTO users(id, email, created_at) VALUES (1, 'wal-seed@example.test', 1)")
+        .execute(&writer)
+        .await
+        .unwrap();
     let wal = path.with_file_name("hub.db-wal");
     let db_before = std::fs::read(&path).unwrap();
     let wal_before = std::fs::read(&wal).unwrap();

@@ -39,7 +39,7 @@
 //! when a request is cancelled. File-backed pools retain the default acquisition
 //! checks and enable WAL. Every pool enforces foreign keys.
 
-mod schema_migration;
+pub(crate) mod schema_migration;
 
 #[cfg(feature = "postgres")]
 mod postgres_locks;
@@ -58,6 +58,33 @@ use super::{CheckedStatement, PoolStats, Statement};
 // drivers (sqlite runs the whole script in one call via `raw_sql`).
 #[cfg(any(feature = "postgres", feature = "mysql"))]
 use super::split_statements;
+
+/// RAII handle for an isolated temporary SQLite database file created by
+/// `Database::open_in_memory()`.
+///
+/// The file and any journal sidecars are removed automatically when the owning
+/// `Database` is dropped (after the connection pool closes).
+#[derive(Debug)]
+pub(crate) struct TempSqliteFile {
+    path: std::path::PathBuf,
+}
+
+impl TempSqliteFile {
+    pub(crate) fn new(path: std::path::PathBuf) -> Self {
+        Self { path }
+    }
+}
+
+impl Drop for TempSqliteFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+        for suffix in ["-wal", "-shm", "-journal"] {
+            let mut sidecar = self.path.as_os_str().to_os_string();
+            sidecar.push(suffix);
+            let _ = std::fs::remove_file(std::path::PathBuf::from(sidecar));
+        }
+    }
+}
 
 /// One SQL engine, behind its concrete `sqlx` connection pool.
 ///
@@ -185,6 +212,28 @@ impl SqlxBackend {
             }
         };
         Ok(Self::Sqlite(pool))
+    }
+
+    /// Opens a fresh, isolated SQLite pool initialized from the process-verified
+    /// pre-migrated SQLite template database.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if template initialization or opening fails.
+    pub(crate) async fn connect_sqlite_in_memory_bootstrapped() -> Result<(Self, TempSqliteFile)> {
+        schema_migration::connect_bootstrapped_in_memory_sqlite().await
+    }
+
+    /// Returns bytes of a verified `DELETE`-mode SQLite template database
+    /// built once per process via the full production migration path.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if creating, migrating, checkpointing, or reading the
+    /// template SQLite database fails.
+    #[cfg(any(test, feature = "test-fixtures"))]
+    pub async fn sqlite_template_bytes() -> Result<&'static [u8]> {
+        schema_migration::sqlite_template_bytes().await
     }
 
     /// Opens an existing SQLite file without schema or journal-mode changes.
@@ -439,18 +488,30 @@ mod sqlite_tests;
 
 /// The sqlite binding, decoding, and statement helpers.
 ///
-/// Source dialect: translation is the identity, so each helper applies
-/// [`prepare`](crate::backend::prepare) for parameter ordering and runs the SQL directly.
+/// Source dialect: DML statements need no textual rewrite and SQLite binds
+/// `?N` numbered placeholders directly from the caller's parameter slice.
+/// Only DDL containing `KEYTEXT*`/`IDTEXT` markers allocates a translated copy.
 mod sqlite {
+    use std::borrow::Cow;
+
     use anyhow::{Context, Result};
     use sqlx::{Row as _, Sqlite, SqlitePool, TypeInfo, ValueRef};
 
     use super::super::super::dialect::Dialect;
     use super::super::super::value::{Row, Value};
-    use super::super::{CheckedStatement, Statement, prepare};
+    use super::super::{CheckedStatement, Statement};
     use super::{
         SQLITE_LOCK_RETRY_INTERVAL, SQLITE_LOCK_RETRY_LIMIT, begin_sqlite_write, sqlite_lock_error,
     };
+
+    /// Translates `sql` for SQLite without allocating when no custom DDL type
+    /// markers (`KEYTEXT*` / `IDTEXT`) appear.
+    fn prepare_sqlite_sql(sql: &str) -> Result<Cow<'_, str>> {
+        if !sql.contains("KEYTEXT") && !sql.contains("IDTEXT") {
+            return Ok(Cow::Borrowed(sql));
+        }
+        Ok(Cow::Owned(Dialect::Sqlite.translate(sql)?.sql))
+    }
 
     /// Binds `params` onto a sqlite query, encoding each [`Value`] in its
     /// native type.
@@ -499,10 +560,10 @@ mod sqlite {
     /// Retries transient `SQLITE_BUSY` / `SQLITE_LOCKED` rejections before the
     /// statement can acquire the writer lock.
     pub(super) async fn execute(pool: &SqlitePool, sql: &str, params: &[Value]) -> Result<u64> {
-        let (sql, params) = prepare(Dialect::Sqlite, sql, params)?;
+        let sql = prepare_sqlite_sql(sql)?;
         let retry_deadline = tokio::time::Instant::now() + SQLITE_LOCK_RETRY_LIMIT;
         loop {
-            match bind(sqlx::query(&sql), &params).execute(pool).await {
+            match bind(sqlx::query(sql.as_ref()), params).execute(pool).await {
                 Ok(result) => return Ok(result.rows_affected()),
                 Err(error)
                     if sqlite_lock_error(&error)
@@ -524,10 +585,10 @@ mod sqlite {
         sql: &str,
         params: &[Value],
     ) -> Result<i64> {
-        let (sql, params) = prepare(Dialect::Sqlite, sql, params)?;
+        let sql = prepare_sqlite_sql(sql)?;
         let retry_deadline = tokio::time::Instant::now() + SQLITE_LOCK_RETRY_LIMIT;
         loop {
-            match bind(sqlx::query(&sql), &params).execute(pool).await {
+            match bind(sqlx::query(sql.as_ref()), params).execute(pool).await {
                 Ok(result) => return Ok(result.last_insert_rowid()),
                 Err(error)
                     if sqlite_lock_error(&error)
@@ -542,8 +603,8 @@ mod sqlite {
 
     /// Runs a `SELECT`/`RETURNING` statement, returning all rows.
     pub(super) async fn query(pool: &SqlitePool, sql: &str, params: &[Value]) -> Result<Vec<Row>> {
-        let (sql, params) = prepare(Dialect::Sqlite, sql, params)?;
-        let rows = bind(sqlx::query(&sql), &params)
+        let sql = prepare_sqlite_sql(sql)?;
+        let rows = bind(sqlx::query(sql.as_ref()), params)
             .fetch_all(pool)
             .await
             .with_context(|| format!("querying {sql}"))?;
@@ -555,8 +616,8 @@ mod sqlite {
     pub(super) async fn batch(pool: &SqlitePool, stmts: &[Statement]) -> Result<()> {
         let mut tx = begin_sqlite_write(pool).await?;
         for stmt in stmts {
-            let (sql, params) = prepare(Dialect::Sqlite, &stmt.sql, &stmt.params)?;
-            bind(sqlx::query(&sql), &params)
+            let sql = prepare_sqlite_sql(&stmt.sql)?;
+            bind(sqlx::query(sql.as_ref()), &stmt.params)
                 .execute(&mut *tx)
                 .await
                 .with_context(|| format!("executing {sql}"))?;
@@ -595,8 +656,8 @@ mod sqlite {
             "sqlite schema version changed while migration was waiting"
         );
         for stmt in stmts {
-            let (sql, params) = prepare(Dialect::Sqlite, &stmt.sql, &stmt.params)?;
-            bind(sqlx::query(&sql), &params)
+            let sql = prepare_sqlite_sql(&stmt.sql)?;
+            bind(sqlx::query(sql.as_ref()), &stmt.params)
                 .execute(&mut *tx)
                 .await
                 .with_context(|| format!("executing {sql}"))?;
@@ -612,12 +673,8 @@ mod sqlite {
         // mutations or holding a transaction while waiting for another writer.
         let mut tx = begin_sqlite_write(pool).await?;
         for checked in stmts {
-            let (sql, params) = prepare(
-                Dialect::Sqlite,
-                &checked.statement.sql,
-                &checked.statement.params,
-            )?;
-            let result = bind(sqlx::query(&sql), &params)
+            let sql = prepare_sqlite_sql(&checked.statement.sql)?;
+            let result = bind(sqlx::query(sql.as_ref()), &checked.statement.params)
                 .execute(&mut *tx)
                 .await
                 .with_context(|| format!("executing {sql}"))?;

@@ -898,6 +898,15 @@ in rec {
                 fi
               ''
               else ''
+                # Bound libtest's default concurrency on high-core-count builders
+                # when no explicit RUST_TEST_THREADS was requested.
+                if [ -z "''${RUST_TEST_THREADS:-}" ]; then
+                  cargoTestThreads="$NIX_BUILD_CORES"
+                  if [ "$cargoTestThreads" -gt 16 ]; then
+                    cargoTestThreads=16
+                  fi
+                  export RUST_TEST_THREADS="$cargoTestThreads"
+                fi
                 cargo test \
                   ${checkProfileFlag} \
                   --frozen \

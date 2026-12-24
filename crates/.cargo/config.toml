@@ -5,3 +5,12 @@
 # to wasm32 builds; native builds use the OS CSPRNG directly.
 [target.wasm32-unknown-unknown]
 rustflags = ['--cfg', 'getrandom_backend="wasm_js"']
+
+# Rust's libtest defaults `--test-threads` to `available_parallelism()`. On
+# high-core-count Linux hosts (64-512 threads), running hundreds of SQLite-
+# backed tests concurrently in one process thrashes libsqlite3's global memory
+# status mutex (`SQLITE_DEFAULT_MEMSTATUS=1`) and kernel futexes. Cap the
+# default when `RUST_TEST_THREADS` is unset; callers can still override via
+# `RUST_TEST_THREADS=N` or `-- --test-threads=N`.
+[env]
+RUST_TEST_THREADS = "8"

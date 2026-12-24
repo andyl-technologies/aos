@@ -854,6 +854,8 @@ pub struct Database {
     pub(super) backend: Box<dyn Backend>,
     #[cfg(not(target_arch = "wasm32"))]
     direct_dependency_plans: direct_target::plan_scope::PublicationPlanCache,
+    #[cfg(not(target_arch = "wasm32"))]
+    _temp_sqlite: Option<crate::backend::TempSqliteFile>,
 }
 
 impl Database {

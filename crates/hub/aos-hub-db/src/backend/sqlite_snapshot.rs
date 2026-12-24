@@ -516,21 +516,28 @@ async fn compile_schema_for_generation(
 ) -> Result<(Vec<SchemaObject>, Vec<SqliteSnapshotTableSchema>)> {
     use crate::backend::Backend as _;
 
-    let scripts = MIGRATIONS
+    let translated = super::sqlx::schema_migration::translated_sqlite_migrations()?;
+    let scripts = translated
         .get(..version)
         .ok_or_else(|| anyhow::anyhow!("snapshot compiled generation is absent"))?;
+    let mut batch = String::with_capacity(256 * 1024);
+    batch.push_str("BEGIN IMMEDIATE;\n");
+    batch.push_str(crate::db::SCHEMA_VERSION_DDL);
+    batch.push_str(";\n");
+    for script in scripts {
+        batch.push_str(script);
+    }
+    batch.push_str("COMMIT;\n");
+
     let pool = SqlitePoolOptions::new()
         .max_connections(1)
         .connect_with(SqliteConnectOptions::new().in_memory(true))
         .await?;
     let backend = super::SqlxBackend::Sqlite(pool.clone());
-    backend.execute(crate::db::SCHEMA_VERSION_DDL, &[]).await?;
-    let statements = scripts
-        .iter()
-        .flat_map(|script| super::split_statements(script))
-        .map(|sql| super::Statement::new(sql, Vec::new()))
-        .collect::<Vec<_>>();
-    backend.batch(&statements).await?;
+    {
+        let _ddl_guard = super::sqlx::schema_migration::lock_sqlite_ddl().await;
+        backend.execute_batch(&batch).await?;
+    }
     let mut connection = pool.acquire().await?;
     let objects = schema_objects(&mut connection).await?;
     let mut tables = Vec::new();

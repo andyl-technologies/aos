@@ -114,6 +114,12 @@ impl SignedDeclaredRoot {
     pub fn as_bytes(&self) -> &[u8] {
         &self.0
     }
+
+    /// Clones the signed root bytes for test fixture reuse.
+    #[cfg(any(test, feature = "test-fixtures"))]
+    pub fn clone_for_test(&self) -> Self {
+        Self(self.0.clone())
+    }
 }
 
 /// Explicitly provisioned external export-signer public trust pins.

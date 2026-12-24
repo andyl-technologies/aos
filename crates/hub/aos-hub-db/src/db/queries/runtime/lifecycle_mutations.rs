@@ -64,8 +64,12 @@ impl Database {
     /// Returns an error if a migration fails.
     #[cfg(not(target_arch = "wasm32"))]
     pub async fn open_in_memory() -> Result<Self> {
-        let backend = SqlxBackend::connect_sqlite(":memory:").await?;
-        Self::with_backend(Box::new(backend)).await
+        let (backend, temp_file) = SqlxBackend::connect_sqlite_in_memory_bootstrapped().await?;
+        Ok(Self {
+            backend: Box::new(backend),
+            direct_dependency_plans: Default::default(),
+            _temp_sqlite: Some(temp_file),
+        })
     }
 
     /// Connect to a hub database by URL, dispatching on the scheme.
@@ -147,6 +151,8 @@ impl Database {
             backend,
             #[cfg(not(target_arch = "wasm32"))]
             direct_dependency_plans: Default::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            _temp_sqlite: None,
         }
     }
 }

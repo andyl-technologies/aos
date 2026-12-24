@@ -7,25 +7,23 @@ use sqlx::Connection;
 use tempfile::TempDir;
 
 use super::*;
-use crate::backend::SqlxBackend;
-use crate::db::Database;
 
 async fn fixture(mode: SqliteJournalMode) -> (TempDir, PathBuf, SqlitePool) {
     let directory = TempDir::new().unwrap();
     let path = directory.path().join("hub.db");
+    let template = crate::backend::SqlxBackend::sqlite_template_bytes()
+        .await
+        .unwrap();
+    std::fs::write(&path, template).unwrap();
     let options = SqliteConnectOptions::new()
         .filename(&path)
-        .create_if_missing(true)
+        .create_if_missing(false)
         .journal_mode(mode);
     let pool = SqlitePoolOptions::new()
         .max_connections(2)
         .connect_with(options)
         .await
         .unwrap();
-    let database = Database::with_backend(Box::new(SqlxBackend::Sqlite(pool.clone())))
-        .await
-        .unwrap();
-    drop(database);
     (directory, path, pool)
 }
 

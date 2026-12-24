@@ -4,6 +4,16 @@ set -eu
 
 : "${AOS_POSTGRESQL_BIN:?}" "${NIX_BUILD_TOP:?}"
 
+# Bound libtest's default thread count on high-core-count builders so each
+# cargo test binary stays well within the ephemeral PostgreSQL connection cap.
+if [ -z "${RUST_TEST_THREADS:-}" ]; then
+  pg_test_threads="${NIX_BUILD_CORES:-8}"
+  if [ "$pg_test_threads" -gt 8 ]; then
+    pg_test_threads=8
+  fi
+  export RUST_TEST_THREADS="$pg_test_threads"
+fi
+
 pg_dir="$NIX_BUILD_TOP/aos-test-postgres"
 pg_data="$pg_dir/data"
 pg_socket="$pg_dir/socket"
