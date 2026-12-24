@@ -47,8 +47,8 @@ in rec {
 
   # Structural eligibility remains independent of release deferral so the
   # qualification contract keeps its complete package classification.
-  releaseDecision = system: name: let
-    decision = publicationDecision system name;
+  releaseDecisionWithSupport = system: support: let
+    decision = publicationDecisionWithSupport system support;
   in
     if decision.state == "eligible" && builtins.elem system deferredPlatforms
     then {
@@ -57,6 +57,9 @@ in rec {
       reason = "Release publication is deferred on this platform";
     }
     else decision;
+
+  releaseDecision = system: name:
+    releaseDecisionWithSupport system (packageSupport name);
 
   releaseDerivationNames = system: names:
     if builtins.elem system deferredPlatforms
@@ -69,9 +72,8 @@ in rec {
   targetPackageNames = system: names:
     builtins.filter (supportsTarget system) names;
 
-  publicationDecision = system: name: let
-    support = packageSupport name;
-    targetSupported = supportsTarget system name;
+  publicationDecisionWithSupport = system: support: let
+    targetSupported = lib.packagePlatform.supports (selectedPlatform system) support.host;
     publicRole = support.role == "public-package";
   in
     if targetSupported && publicRole
@@ -90,6 +92,9 @@ in rec {
         else "Package host constraints do not match the selected release target";
     };
 
+  publicationDecision = system: name:
+    publicationDecisionWithSupport system (packageSupport name);
+
   publicationEligibleNames = system: names:
     builtins.filter (
       name: (publicationDecision system name).state == "eligible"
@@ -98,9 +103,11 @@ in rec {
 
   publicationEligibleNamesAny = names:
     builtins.filter (
-      name:
+      name: let
+        support = packageSupport name;
+      in
         builtins.any (
-          system: (publicationDecision system name).state == "eligible"
+          system: (publicationDecisionWithSupport system support).state == "eligible"
         )
         releaseSystems
     )
@@ -110,12 +117,14 @@ in rec {
     schema_version = "aos.release.package-inventory/v1";
     platforms = releaseSystems;
     packages =
-      map (name: {
+      map (name: let
+        support = packageSupport name;
+      in {
         inherit name;
         platforms =
           map (platform: {
             inherit platform;
-            decision = releaseDecision platform name;
+            decision = releaseDecisionWithSupport platform support;
           })
           releaseSystems;
       })

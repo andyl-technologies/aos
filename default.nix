@@ -37,6 +37,11 @@
   sharedRustIncremental ? false,
   sharedAccacheDir ? null,
   sharedAccacheStateDir ? null,
+  # Internal evaluation-sharing hooks used by host-coordinated release checks
+  # and executors to avoid re-evaluating identical native/firmware package sets.
+  sharedBuildPackages ? null,
+  sharedFirmwarePackages ? null,
+  sharedReleaseQualification ? null,
 }:
 assert (sharedAccacheDir == null) == (sharedAccacheStateDir == null);
 assert !sharedBazelRemoteExec || sharedBazelRemoteSocket != null; let
@@ -85,10 +90,16 @@ assert !sharedBazelRemoteExec || sharedBazelRemoteSocket != null; let
   # Toolchain outputs stay ordinary in development mode, while other build
   # dependencies join the shared-cache package set. This lets expensive
   # intermediate packages reuse compiler work without restarting the ladder.
-  ordinaryBuildPackages = import ./pkgs {
-    inherit lib;
-    stdenv = buildStdenv;
-  };
+  ordinaryBuildPackages =
+    if sharedBuildPackages != null
+    then sharedBuildPackages
+    else if !isCrossBuild && !anySharedCache && releasePlatforms == null
+    then pkgs
+    else
+      import ./pkgs {
+        inherit lib;
+        stdenv = buildStdenv;
+      };
   buildPackages =
     if !isCrossBuild
     then pkgs
@@ -138,44 +149,48 @@ assert !sharedBazelRemoteExec || sharedBazelRemoteSocket != null; let
     if !hostPlatform.isDarwin
     then null
     else if hostPlatform.isAarch64
-    then let
-      firmwarePlatform = lib.mkPlatform "aarch64-linux";
-      firmwareStdenv = import ./stdenv/linux-cross {
-        inherit
-          lib
-          buildStdenv
-          buildPackages
-          buildPlatform
-          ;
-        hostPlatform = firmwarePlatform;
-        targetPlatform = firmwarePlatform;
-      };
-      ordinaryFirmwareToolchainPackages =
-        if anySharedCache
-        then
-          (import ./. {
-            inherit system;
-            crossSystem = "aarch64-linux";
-          })
-          .pkgs
-        else null;
-    in
-      import ./pkgs {
-        inherit
-          lib
-          buildPackages
-          sharedGoCacheDir
-          sharedBazelCacheDir
-          sharedBazelRemoteSocket
-          sharedBazelRemoteExec
-          sharedRustTargetDir
-          sharedRustIncremental
-          sharedAccacheDir
-          sharedAccacheStateDir
-          ;
-        ordinaryToolchainPackages = ordinaryFirmwareToolchainPackages;
-        stdenv = firmwareStdenv;
-      }
+    then
+      if !anySharedCache && sharedFirmwarePackages != null
+      then sharedFirmwarePackages
+      else let
+        firmwarePlatform = lib.mkPlatform "aarch64-linux";
+        firmwareStdenv = import ./stdenv/linux-cross {
+          inherit
+            lib
+            buildStdenv
+            buildPackages
+            buildPlatform
+            ;
+          hostPlatform = firmwarePlatform;
+          targetPlatform = firmwarePlatform;
+        };
+        ordinaryFirmwareToolchainPackages =
+          if anySharedCache
+          then
+            (import ./. {
+              inherit system;
+              crossSystem = "aarch64-linux";
+              sharedBuildPackages = ordinaryBuildPackages;
+            })
+            .pkgs
+          else null;
+      in
+        import ./pkgs {
+          inherit
+            lib
+            buildPackages
+            sharedGoCacheDir
+            sharedBazelCacheDir
+            sharedBazelRemoteSocket
+            sharedBazelRemoteExec
+            sharedRustTargetDir
+            sharedRustIncremental
+            sharedAccacheDir
+            sharedAccacheStateDir
+            ;
+          ordinaryToolchainPackages = ordinaryFirmwareToolchainPackages;
+          stdenv = firmwareStdenv;
+        }
     else buildPackages;
 
   # Host packages produce artifacts for hostPlatform. Package definitions use
@@ -239,7 +254,7 @@ assert !sharedBazelRemoteExec || sharedBazelRemoteSocket != null; let
   # Testing harness and release qualification scenario catalog.
   testing = import ./lib/testing {inherit pkgs lib;};
   qualificationSupport = import ./qualification/scenarios.nix {
-    inherit lib pkgs hostPlatform testing mkFixtureSystem discoverSystems serverSystemState;
+    inherit lib pkgs hostPlatform testing mkFixtureSystem discoverSystems serverSystemState sharedReleaseQualification;
   };
   inherit
     (qualificationSupport)
@@ -253,13 +268,27 @@ assert !sharedBazelRemoteExec || sharedBazelRemoteSocket != null; let
 
   # An x86_64 Linux maintainer host also installs the hosted aarch64-linux
   # executor so release qualification can run aarch64 guests under TCG.
-  hostedExecutors = lib.optionalAttrs (crossSystem == null && hostPlatform.system == "x86_64-linux") {
-    aarch64-linux =
-      (import ./. {
+  hostedAarch64 =
+    if crossSystem == null && hostPlatform.system == "x86_64-linux"
+    then
+      import ./. {
         inherit system;
         crossSystem = "aarch64-linux";
-      })
-      .releaseQualificationExecutor;
+        releasePlatforms =
+          if releasePlatforms != null
+          then releasePlatforms
+          else [
+            "x86_64-linux"
+            "aarch64-linux"
+            "x86_64-darwin"
+            "aarch64-darwin"
+          ];
+        sharedBuildPackages = ordinaryBuildPackages;
+        sharedReleaseQualification = releaseQualification;
+      }
+    else null;
+  hostedExecutors = lib.optionalAttrs (hostedAarch64 != null) {
+    aarch64-linux = hostedAarch64.releaseQualificationExecutor;
   };
   releaseTooling = import ./pkgs/tools/aos/_release-tooling.nix {
     inherit lib;
@@ -299,6 +328,7 @@ assert !sharedBazelRemoteExec || sharedBazelRemoteSocket != null; let
       releaseQualificationScenarios
       releaseQualificationCaseScenarios
       releaseTooling
+      hostedAarch64
       ;
   };
 in {

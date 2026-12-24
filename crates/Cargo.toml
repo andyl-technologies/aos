@@ -410,3 +410,21 @@ disallowed_types = "deny"
 expect_used = "deny"
 float_arithmetic = "deny"
 unwrap_used = "deny"
+
+[profile.dev]
+# Line tables keep file:line backtraces while cutting DWARF size, disk usage,
+# and link times dramatically compared to full debug = 2. Cargo's `test`
+# profile inherits these settings automatically.
+debug = "line-tables-only"
+
+# Keep proc-macros and build scripts fast to compile.
+[profile.dev.build-override]
+opt-level = 0
+debug = false
+
+# Optimize third-party dependencies (hashing, crypto, compression, SQLite, TLS,
+# regex, JSON, async runtime) so debug binaries and test suites run near release
+# speed while workspace crates keep fast unoptimized incremental builds.
+[profile.dev.package."*"]
+opt-level = 2
+debug = false

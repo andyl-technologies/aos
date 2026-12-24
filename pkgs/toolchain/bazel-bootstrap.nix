@@ -50,29 +50,29 @@
     protobufJava = helperScope.bazelProtobufJava;
     xmlResolver = helperScope.bazelXmlResolver;
   };
+  helperCallScope =
+    buildPackages
+    // {
+      # Bootstrap helpers execute while building Bazel, so cross builds must
+      # construct their Java libraries and native tools for the build host.
+      inherit buildPackages fetchgit;
+      inherit
+        (buildPackages)
+        mkDerivation
+        fetchurl
+        lib
+        stdenv
+        protobuf
+        abseil-cpp
+        zlib
+        ;
+    }
+    // helperScope
+    // aliases;
   callHelper = path: overrides: let
     expression = import path;
-    scope =
-      buildPackages
-      // {
-        # Bootstrap helpers execute while building Bazel, so cross builds must
-        # construct their Java libraries and native tools for the build host.
-        inherit buildPackages fetchgit;
-        inherit
-          (buildPackages)
-          mkDerivation
-          fetchurl
-          lib
-          stdenv
-          protobuf
-          abseil-cpp
-          zlib
-          ;
-      }
-      // helperScope
-      // aliases;
   in
-    expression ((builtins.intersectAttrs (builtins.functionArgs expression) scope) // overrides);
+    expression ((builtins.intersectAttrs (builtins.functionArgs expression) helperCallScope) // overrides);
 
   source =
     if bootstrapSource == null

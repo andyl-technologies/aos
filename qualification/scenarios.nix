@@ -7,6 +7,7 @@
   mkFixtureSystem,
   discoverSystems,
   serverSystemState,
+  sharedReleaseQualification ? null,
 }: let
   qualificationPackageNamesByPlatform = builtins.listToAttrs (
     map (platform: {
@@ -30,13 +31,17 @@
     ];
   };
 
-  releaseQualification = import ./default.nix {
-    inherit lib nativeAdapterMatrix nativeOperationSpec;
-    # Classification covers the whole inventory, including inapplicable roots.
-    packageNames = pkgs.allPackageNames;
-    # The package inventory blocks exactly these platforms' cells.
-    inherit (pkgs.platformSupport) deferredPlatforms;
-  };
+  releaseQualification =
+    if sharedReleaseQualification != null
+    then sharedReleaseQualification
+    else
+      import ./default.nix {
+        inherit lib nativeAdapterMatrix nativeOperationSpec;
+        # Classification covers the whole inventory, including inapplicable roots.
+        packageNames = pkgs.allPackageNames;
+        # The package inventory blocks exactly these platforms' cells.
+        inherit (pkgs.platformSupport) deferredPlatforms;
+      };
 
   qualificationExecutorIdentity = "aos-${hostPlatform.system}-qualification-v1";
 

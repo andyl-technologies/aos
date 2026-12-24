@@ -490,6 +490,22 @@ pub(crate) fn open_verified_blob(root: &Path, descriptor: &Descriptor) -> Result
     Ok(file)
 }
 
+/// Opens one descriptor blob through retained no-follow directory handles and
+/// validates its metadata length, deferring full-file SHA-256 verification to
+/// an immediate direct-upload admission pass over the same file descriptor.
+pub(crate) fn open_blob_for_admission(root: &Path, descriptor: &Descriptor) -> Result<File> {
+    let layout = SecureLayout::open(root)?;
+    let file = layout.open_blob(&descriptor.digest)?;
+    let metadata = file.metadata()?;
+    ensure!(
+        metadata.len() == descriptor.size,
+        "descriptor size mismatch: expected {}, got {}",
+        descriptor.size,
+        metadata.len()
+    );
+    Ok(file)
+}
+
 /// Copies one descriptor blob into a newly created destination file while
 /// verifying its exact byte length and SHA-256 digest in a single streaming pass.
 pub(crate) fn copy_verified_blob(

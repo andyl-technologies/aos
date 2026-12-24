@@ -220,6 +220,14 @@ pub struct HttpClientConfig {
     pub no_proxy: bool,
     /// Disable reqwest's built-in transport retry layer (`reqwest::retry::never()`).
     pub disable_reqwest_retry: bool,
+    /// Restrict the client to HTTP/1.1 connections instead of negotiating HTTP/2.
+    ///
+    /// Useful for high-throughput parallel multipart uploads where spreading
+    /// large bodies across pooled TCP connections avoids single-connection
+    /// HTTP/2 flow-control bottlenecks.
+    pub http1_only: bool,
+    /// Enable `TCP_NODELAY` on outgoing sockets.
+    pub tcp_nodelay: bool,
     /// Optional default headers attached to every outgoing request.
     pub default_headers: Option<HeaderMap>,
     /// Additional CA root certificates layered alongside the AOS root store.
@@ -243,6 +251,8 @@ impl fmt::Debug for HttpClientConfig {
             .field("https_only", &self.https_only)
             .field("no_proxy", &self.no_proxy)
             .field("disable_reqwest_retry", &self.disable_reqwest_retry)
+            .field("http1_only", &self.http1_only)
+            .field("tcp_nodelay", &self.tcp_nodelay)
             .field(
                 "default_header_count",
                 &self.default_headers.as_ref().map(HeaderMap::len),
@@ -267,6 +277,8 @@ impl Default for HttpClientConfig {
             https_only: false,
             no_proxy: false,
             disable_reqwest_retry: false,
+            http1_only: false,
+            tcp_nodelay: false,
             default_headers: None,
             additional_roots: Vec::new(),
             dns_resolver: None,
@@ -353,6 +365,20 @@ impl HttpClientConfig {
     #[must_use]
     pub fn with_disable_reqwest_retry(mut self, disable: bool) -> Self {
         self.disable_reqwest_retry = disable;
+        self
+    }
+
+    /// Restricts connections to HTTP/1.1 when `http1_only` is `true`.
+    #[must_use]
+    pub fn with_http1_only(mut self, http1_only: bool) -> Self {
+        self.http1_only = http1_only;
+        self
+    }
+
+    /// Enables `TCP_NODELAY` on outgoing sockets when `tcp_nodelay` is `true`.
+    #[must_use]
+    pub fn with_tcp_nodelay(mut self, tcp_nodelay: bool) -> Self {
+        self.tcp_nodelay = tcp_nodelay;
         self
     }
 
@@ -487,6 +513,12 @@ pub fn client_builder(config: &HttpClientConfig) -> reqwest::ClientBuilder {
     if config.disable_reqwest_retry {
         builder = builder.retry(reqwest::retry::never());
     }
+    if config.http1_only {
+        builder = builder.http1_only();
+    }
+    if config.tcp_nodelay {
+        builder = builder.tcp_nodelay(true);
+    }
     if let Some(ref headers) = config.default_headers {
         builder = builder.default_headers(headers.clone());
     }
@@ -571,6 +603,8 @@ mod tests {
             .with_https_only(true)
             .with_no_proxy(true)
             .with_disable_reqwest_retry(true)
+            .with_http1_only(true)
+            .with_tcp_nodelay(true)
             .with_user_agent("aos-test/0.1")
             .with_resolve_to_addrs("example.invalid", &[addr]);
         let client = build_client(&config);
