@@ -35,12 +35,23 @@ such as `stable-2026.3` has kind `stable`. Each channel keeps the registry's
 256 signed partitions ([versioning and channels](../registry/versioning-and-channels.md));
 those partitions are rollout rings within a channel, not additional channels.
 
+All release-facing crates share one strict, bijective, `Ord`-consistent version
+and identifier grammar (`crates/core/aos-core/src/version.rs`):
+
+```text
+ReleaseVersion   := <YYYY>.<M>.<P> [ -rc.<N> | -dev.<YYYYMMDD>.<N> ]
+ReleaseId        := "release-" <ReleaseVersion>
+ReleaseSourceTag := "release/" <ReleaseVersion>
+OciReleaseTag    := <ReleaseVersion>
+```
+
 Release versions are SemVer without a `v` prefix, with the first three numeric
 fields used as a calendar train (`ReleaseClass::from_version` in
 `crates/release/aos-release-format/src/plan.rs`, with destination and request
 submodules under `crates/release/aos-release-format/src/plan/` (`destinations.rs`,
-`request.rs`)). The prerelease form selects the release class, and the class
-limits which channel kinds it may reach (`class_allows_channel_kind` in
+`request.rs`, `containers.rs`)). The prerelease form selects the release class,
+and the class limits which channel kinds it may reach
+(`class_allows_channel_kind` in
 `crates/release/aos-release-format/src/plan/destinations.rs`):
 
 | Version | Class | Allowed channel kinds |
@@ -136,10 +147,9 @@ qualification exercises transitions from the previous release. A brand-new
 registry has no prior publication yet: planning with `--first-release` sets
 `first_release = true` on the generation-0 `ReleasePlan`, which authorizes
 omitting `qualification_predecessor` (skipping only predecessor-dependent
-transition obligations while keeping every other qualification requirement)
-without building a synthetic non-public `qualification-snapshot` first.
+transition obligations while keeping every other qualification requirement).
 
-## Platform matrix
+## Platform matrix and first-class OCI containers
 
 The package matrix contains exactly four targets: `x86_64-linux`,
 `aarch64-linux`, `x86_64-darwin`, and `aarch64-darwin`
@@ -148,6 +158,18 @@ targets carry system images and recovery artifacts; a Darwin image cell is
 invalid. Package eligibility is a fail-closed, Nix-derived inventory
 (`inventory/`); a profile that requires a complete matrix (`soak`) admits a
 release only when every cell is present and qualified.
+
+Canonical OCI containers are first-class entries in `ReleasePlan.containers`
+(`ContainerPlan` in `crates/release/aos-release-format/src/plan/containers.rs`),
+binding the target repository, Nix `publicationInputs` derivation and output
+store path, non-deferred Linux target platforms, canonical `OciReleaseTag`
+(`:<version>`), and DSSE attestation contract (`aos-container-signature-dsse-v1`).
+During Stage 3 (`sign`), `finalize_container` signs each planned container over
+`sign-exchange-v1` under `SignerRole::Container` and installs its verified
+bundle atomically at `containers/<repo>/<image>/finalized/`. During channel
+promotion, Hub's `AdvanceReleaseChannel` updates the channel frontier,
+partitions, and verified OCI tags (`:<version>`, `:<channel>`, and `:latest`
+for `stable`) in one atomic checked database transaction.
 
 ## Six-stage resumable engine and incremental fast path
 

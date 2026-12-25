@@ -123,25 +123,32 @@ flags.
 ## Verified publication
 
 Signing and OCI transfer are separate steps, and no AOS command reads a private
-key:
+key. Canonical AOS releases bind OCI images as first-class `ContainerPlan`
+entries in `ReleasePlan` (`crates/release/aos-release-format/src/plan/containers.rs`):
 
 1. Nix emits the unsigned `publicationInputs` graph and its
-   `signature-input.json`.
-2. `aos container prepare-signature` writes the exact pre-authentication encoding (PAE)
-   bytes of the DSSE (Dead Simple Signing Envelope) statement; the operator
-   signs them externally as an SSH signature (SSHSIG) in namespace
-   `aos-container-signature-dsse-v1`.
-3. `aos container finalize-signature` verifies the signer identity, namespace,
-   and exact bytes, validates the qualified graph, and atomically creates a
-   bundle containing `layout/`, `image.oci.tar`, `container-release.json`, and
-   `signature-input.json`.
-4. The release transaction commits the `container-release.json` sidecar into
-   the signed package release (`aos maintain release step prepare-registry
-   --container-release ...`), and `aos container publish --stage-only` uploads
-   the immutable graph into the registry candidate without moving a tag.
-5. After Hub indexes and authenticates the signed release, `aos container
-   publish` re-uploads idempotently and commits through the Hub control plane,
-   which advances the tag and marks the root verified.
+   `signature-input.json`, bound into `ReleasePlan.containers`.
+2. During Stage 3 (`sign`) of `aos maintain release run`, `finalize_container`
+   validates every planned field and attestation pin against
+   `signature-input.json`, invokes the external signer over `sign-exchange-v1`
+   under `SignerRole::Container` (`SigningContext::Container`) to produce an
+   SSHSIG signature in namespace `aos-container-signature-dsse-v1` over the
+   DSSE (Dead Simple Signing Envelope) PAE bytes, verifies the returned
+   signature and qualified graph, and atomically installs `layout/`,
+   `image.oci.tar`, `container-release.json`, and `signature-input.json` at
+   `<work>/containers/<repo>/<image>/finalized/` via `RENAME_NOREPLACE`.
+3. `prepare-registry` and `finalize-registry` commit `container-release.json`
+   into the signed package release, and publication stages the complete
+   immutable OCI descriptor graph automatically without moving mutable tags.
+4. When a destination promotes through `PublishService/AdvanceReleaseChannel`,
+   Hub atomically advances the channel frontier, rollout partitions, and
+   verified OCI tags (`:<version>`, `:<channel>`, and `:latest` on `stable`)
+   inside the same checked database transaction.
+
+For ad-hoc standalone container publishing outside canonical releases,
+`aos container prepare-signature`, `aos container finalize-signature`, and
+`aos container publish` remain available to sign externally, stage immutable
+graphs (`--stage-only`), and commit verified tags explicitly.
 
 The sidecar (`release.rs`, strict and rejecting unknown fields) binds the
 package release, the logical container name, the OCI index and per-platform

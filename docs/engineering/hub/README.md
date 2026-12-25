@@ -82,9 +82,24 @@ The indexer reads each registry's committed surface with
 `aos-registry-format`, the same wasm-clean reader `apm` uses, verifies signed
 tags and the trust roster fail-closed with anti-rollback floors, and replaces
 the registry's derived SQL index only after verification succeeds. A failed
-index preserves the previous successful state. The native server re-indexes on
-its own schedule; the Worker's Cron and queue handlers schedule the same
-indexer (`crates/hub/aos-hub-service/src/indexer/`).
+index preserves the previous successful state. Across commits, the indexer uses
+incremental Git-tree diffing to reuse unchanged package buckets, manifests,
+store records, image declarations, container release indexes, and native
+documentation entries, falling back automatically to a full tree walk when a
+prior commit is absent, schemas differ, or diffing fails
+(`crates/hub/aos-hub-service/src/indexer/`).
+
+Post-publish indexing converges deterministically through durable
+`registry_index_jobs` rows: `CommitRegistryPublication` runs bounded
+synchronous inline indexing for small delta publications (up to
+`INLINE_INDEX_MAX_OBJECTS` = 500 changed objects within
+`INLINE_INDEX_BUDGET_SECS` = 25 seconds, defined in
+`crates/hub/aos-hub-api/src/limits.rs`) and otherwise lets the durable index
+job finish asynchronously. Clients poll read-only
+`RegistryService/GetRegistryIndexStatus` (optionally scoped to
+`publication_id`) until `index_state` reaches `fresh` and `latest_job.state`
+succeeds. The native server and Worker Cron/queue handlers drive the same
+indexer.
 
 ## Glossary
 

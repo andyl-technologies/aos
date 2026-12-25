@@ -24,11 +24,13 @@ before any build or signing occurs.
   dm-verity, signed recovery, audit, firewalling, and hardened runtime.
   SELinux is explicitly excluded until labeled-root construction and an
   enforcing boot gate exist.
-- **Command layers:** `aos maintain release` workflow commands (`new`, `advance`,
-  `publish`, `status`, `list`, `explain`, `review`, `sign`, `abort`, `discard`,
-  `retire`, `template`, `fitness`) drives `aos maintain release step ...`
-  in-process against a [maintainer configuration](release-maintainer-machine.md#maintainer-configuration)
-  and [work directory](release-commands.md#work-directory-layout). Every
+- **Command layers:** `aos maintain release` workflow commands (`run`, `new`,
+  `advance`, `publish`, `halt`, `revert`, `override-emergency`, `status`,
+  `list`, `explain`, `review`, `sign`, `abort`, `discard`, `template`,
+  `fitness`) drive `aos maintain release step ...` in-process against a
+  [maintainer configuration](release-maintainer-machine.md#maintainer-configuration)
+  and [work directory](release-commands.md#work-directory-layout) backed by
+  `<work>/state.sqlite` and one exported `<work>/journal.jsonl`. Every
   operation fails closed and supports Hub or
   [static surfaces](release-static-surfaces.md#static-surfaces).
 

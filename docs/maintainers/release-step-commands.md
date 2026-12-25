@@ -2,7 +2,7 @@
 
 Reference for `aos maintain release step`, the fail-closed low-level operations
 driven by [release commands](release-commands.md). Use these steps for manual
-recovery, offline verification, qualification snapshots, and evidence audit;
+recovery, offline verification, and evidence audit;
 run `aos maintain release step <subcommand> --help` for full flag syntax. Part
 of the [canonical release coordinator](canonical-releases.md) reference.
 
@@ -83,31 +83,11 @@ aos maintain release step plan --request release-request.json \
   same version share `release/<version>` on the same commit.
 - **Immutability:** Read-only except `--output`, refuses dirty trees, never
   overwrites; its SHA-256 binds every later step.
-
-### Create a first qualification predecessor
-
-When a registry has no prior signed release, build a non-public qualification
-snapshot from an older protected commit. Omit `qualification_predecessor` and
-set:
-
-```json
-{
-  "release_id": "qualification-snapshot-2026.9.0-dev.20260904.0",
-  "version": "2026.9.0-dev.20260904.0",
-  "source": { "source_tag": "qualification-snapshot/2026.9.0-dev.20260904.0" },
-  "destinations": []
-}
-```
-
-Snapshots do not use `new`. Run `step plan`, `build`, `finalize-image`,
-`prepare-registry`/`finalize-registry`, `finalize-cache`, `assemble`/`finalize`,
-`tuf`, `timestamp refresh`, and `compose-surface`. Do **not** run `bootstrap`,
-`publish`, `qualify-run`, `record`, `timestamp publish`, or `channel` (all
-reject snapshots). Verify offline (`aos --json maintain release step verify ... >
-qualification-snapshot-verification.json`), copy `verification.release_id` and
-`verification.manifest_digest` into the first public plan's
-`qualification_predecessor`, and retain the closed bundle, journal, verification
-JSON, keys, and tag.
+- **First release:** For a registry with no prior signed release, plan
+  generation `0` with `--first-release --source-registry <clone>`
+  ([plan a registry's first release](release-commands.md#plan-a-registrys-first-release)),
+  which sets `"first_release": true` and authorizes omitting
+  `qualification_predecessor` cleanly.
 
 ### Build the frozen package matrix
 
@@ -120,7 +100,9 @@ source NARs (or repo source for internal packages), and writes
 `release-plan.json`, `evidence/build-report.json`, `evidence/sbom.spdx.json`,
 and `release-journal.jsonl`.
 
-- **Production tier (`andyl/main`):** runs Nix `--check` on every derivation;
+- **Production tier (`andyl/main`):** runs Nix `--check` on every changed
+  derivation (reusing verified predecessor `--check` attestations when
+  `--predecessor-bundle` is supplied unless `--no-delta-reuse` is set);
   `step assemble` requires `reproduced` (single-host nondeterminism check, not
   an independent SLSA builder).
 - **Testing tier (`andyl/experimental` and epochs):** skips `--check` and
@@ -155,9 +137,9 @@ config` to the restricted JSON config mapping key IDs to private keys, roles,
 and verification identities (never place keys or config in the repo or Nix
 store).
 
-Signs Ed25519 in-process, OpenSSH SSHSIG (`registry`/`provenance`), RSA PCR
-policies/recovery manifests, and delegates Authenticode/kernel modules to
-`sbsign`/`openssl`. Helpers: `aos-release-signer show` and
+Signs Ed25519 in-process, OpenSSH SSHSIG (`registry`/`provenance`/`container`),
+RSA PCR policies/recovery manifests, and delegates Authenticode/kernel modules
+to `sbsign`/`openssl`. Helpers: `aos-release-signer show` and
 `aos-release-signer sign-evidence --key-id KEY --payload intent.json --output approval.json`
 (`aos.hub.signed-release-evidence/v1`).
 
@@ -241,9 +223,13 @@ chmod -R u+w "$store" && rm -rf "$store"
 
 ### Close and sign the bundle
 
-Author canonical `aos.release.advisory-disposition/v1` binding plan and SBOM
-(`unresolved_advisories` must be empty for `andyl/main`; allowed for
-`andyl/experimental`; see [dependency advisories](dependency-advisories.md)):
+`aos maintain release run` and `advance` automatically evaluate repository
+advisory policy (`security/advisories/`) against the frozen plan and built SBOM
+to write `inputs/advisory-disposition.json` (`unresolved_advisories` must be
+empty for `andyl/main`; allowed for `andyl/experimental`). When driving low-level
+`step assemble` directly, generate and verify canonical
+`aos.release.advisory-disposition/v1` with `aos maintain advisory
+generate-disposition` ([dependency advisories](dependency-advisories.md)):
 
 ```json
 {"authority_id":"release-security-review","plan_digest":"sha256:...","reviewed_at":"2026-09-03T13:30:00Z","sbom_digest":"sha256:...","schema_version":"aos.release.advisory-disposition/v1","sources":[{"name":"osv","snapshot":"sha256:..."}],"unresolved_advisories":[]}
@@ -415,7 +401,7 @@ public downloads (plus `--predecessor-bundle` for image updates).
 
 ```sh
 aos maintain release step qualify-run --to production/candidate --phase staging --bundle release-bundle \
-  --staging-receipt release-staging-candidate/receipt.json --predecessor-bundle /srv/aos-release/qualification-snapshot/bundle \
+  --staging-receipt release-staging-candidate/receipt.json --predecessor-bundle /srv/aos-release/predecessor/bundle \
   --executor x86_64-linux=/run/aos-release/executors/x86_64-linux --executor-identity x86_64-linux=linux-x86-v1 \
   --authority-executable /run/aos-release/signers/qualification --authority-key qualifier-2026=/media/keys/qualifier-2026.pub \
   --executor-nonce <64-hex> --authority-nonce <64-hex> --qualified-at now --prepare-only --output qualification-prepared
