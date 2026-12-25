@@ -299,3 +299,82 @@ async fn staging_receipt_reads_back_only_from_the_staging_deployment() {
         "{mismatched:?}"
     );
 }
+
+#[tokio::test]
+async fn advance_release_channel_rpc_atomically_updates_oci_release_channel_and_latest_tags() {
+    let hub = fixture(STAGING).await;
+    let staging = hub.commit_staging().await;
+    let registry = hub
+        .service
+        .db
+        .registry_by_slug(REGISTRY)
+        .await
+        .unwrap()
+        .expect("registry");
+
+    // Seed an indexed release and verified signed OCI release root matching the
+    // fixture bundle (`2026.03.0` at `BASE_COMMIT`).
+    let commit_oid = BASE_COMMIT.to_owned();
+    let tag_oid = "b".repeat(64);
+    let index_digest = format!("sha256:{}", "c".repeat(64));
+    let snapshot = aos_hub_db::db::IndexSnapshot {
+        commit: commit_oid.clone(),
+        name: REGISTRY.into(),
+        releases: vec![aos_hub_db::db::ReleaseRow {
+            semver: "2026.03.0".into(),
+            tag_oid: tag_oid.clone(),
+            commit_oid: commit_oid.clone(),
+            signer: Some("maint".into()),
+            tagged_at: Some(10),
+            pack_present: true,
+        }],
+        ..Default::default()
+    };
+    hub.service
+        .db
+        .apply_snapshot(registry.id, &snapshot)
+        .await
+        .unwrap();
+
+    let repo_id = hub
+        .service
+        .db
+        .seed_verified_oci_release_root_for_test(
+            registry.id,
+            "2026.03.0",
+            &commit_oid,
+            &tag_oid,
+            "aos",
+            &index_digest,
+        )
+        .await
+        .expect("seed verified OCI release root");
+
+    // Advance `stable` through the ConnectRPC service and verify `:<version>`,
+    // `:stable`, and `:latest` tags are all created atomically.
+    let receipt = hub
+        .advance("stable", &staging.receipt_digest)
+        .await
+        .expect("advance stable channel");
+    let retried = hub
+        .advance("stable", &staging.receipt_digest)
+        .await
+        .expect("idempotent retry");
+    assert_eq!(retried, receipt);
+
+    for (tag_name, expected_kind) in [
+        ("2026.03.0", "release"),
+        ("stable", "channel"),
+        ("latest", "channel"),
+    ] {
+        let entry = hub
+            .service
+            .db
+            .oci_tag_digest_and_source_for_test(repo_id, tag_name)
+            .await
+            .unwrap()
+            .unwrap_or_else(|| panic!("expected OCI tag '{tag_name}' to be created"));
+        assert_eq!(entry.0, index_digest);
+        assert_eq!(entry.1, expected_kind);
+    }
+}

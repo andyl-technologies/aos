@@ -379,7 +379,7 @@ publisher.succeed(textwrap.dedent(f"""
 def new(flags, expect_success=True):
     command = (
         f"{OPERATOR} maintain release new --config {CONFIG} --work {WORK} "
-        "--registry andyl/main --version 2026.9.0-rc.1 --release-id release-2026.9.0-rc.1 "
+        "--registry andyl/main --version 2026.9.0-rc.1 "
         f"--images /var/tmp/release-config/images.json --request-only {flags}"
     )
     status, output, _stderr = publisher.execute(command + " 2>&1", timeout=300)

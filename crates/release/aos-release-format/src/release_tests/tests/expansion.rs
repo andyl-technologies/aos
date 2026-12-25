@@ -370,7 +370,9 @@ fn qualification_binds_private_plan_without_requesting_it_as_a_public_object() -
         .find(|artifact| artifact.kind == ArtifactKind::ReleasePlan)
         .unwrap();
     let mut changed_plan = plan.clone();
-    changed_plan.release_id = "different-release".into();
+    changed_plan.version = "2026.9.1".into();
+    changed_plan.release_id = "release-2026.9.1".into();
+    changed_plan.source.source_tag = "release/2026.9.1".into();
     for phase in [
         QualificationPhase::Build,
         QualificationPhase::Staging,

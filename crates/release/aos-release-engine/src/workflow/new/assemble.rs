@@ -13,6 +13,7 @@ use aos_release_format::platform::MatrixCell;
 use aos_release_format::qualification::QualificationContract;
 use aos_release_format::registry::registry_policy;
 use aos_release_format::release_tests::QualificationPredecessor;
+use aos_release_format::version::{ReleaseId, ReleaseVersion};
 
 use super::inputs::{LiveState, RegistryBase, derive_images, predecessor, registry_base};
 use crate::capture;
@@ -71,11 +72,28 @@ pub(in crate::workflow::new) async fn prepare(
             args.registry
         );
     }
-    let class = ReleaseClass::from_version(&args.version)?;
-    let release_id = args
-        .release_id
-        .clone()
-        .unwrap_or_else(|| format!("release-{}", args.version));
+    let version = ReleaseVersion::parse(&args.version)
+        .with_context(|| format!("validating release version '{}'", args.version))?;
+    let class = ReleaseClass::from_release_version(&version);
+    let canonical_id = version.release_id();
+    let release_id = match &args.release_id {
+        Some(supplied) => {
+            let parsed = ReleaseId::parse(supplied).with_context(|| {
+                format!(
+                    "--release-id '{supplied}' must use canonical form '{canonical_id}' \
+                     (derived automatically from --version)"
+                )
+            })?;
+            if parsed != canonical_id {
+                bail!(
+                    "--release-id '{supplied}' does not match canonical release id \
+                     '{canonical_id}' for version '{version}'"
+                );
+            }
+            parsed.to_string()
+        }
+        None => canonical_id.to_string(),
+    };
     let work = WorkDir::new(
         &args
             .work
@@ -198,10 +216,13 @@ fn assemble_request(
         first_release: inputs.first_release,
         source: PlanningSource {
             protected_branch: config.protected_branch.clone(),
-            source_tag: format!("release/{}", inputs.version),
+            source_tag: ReleaseVersion::parse(&inputs.version)?
+                .source_tag()
+                .to_string(),
             contributor_authorization_digest: Sha256Digest::of_bytes(authorization),
         },
         images: inputs.images.clone(),
+        containers: Vec::new(),
         signers: keys::signer_requirements(config)?,
         surfaces: [SurfaceRole::Staging, SurfaceRole::Production]
             .into_iter()

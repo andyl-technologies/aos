@@ -18,7 +18,7 @@ use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
 
 use super::{
-    ImagePlan, PLAN_REQUEST, PlannedDestination, PlannedSurface, PlanningSource,
+    ContainerPlan, ImagePlan, PLAN_REQUEST, PlannedDestination, PlannedSurface, PlanningSource,
     ProfileOverrideRef, ReleaseClass, ReleasePlan, RequestedDestination, RetentionPolicy,
     SourceIdentity,
 };
@@ -65,6 +65,9 @@ pub struct ReleasePlanRequest {
     pub source: PlanningSource,
     /// Complete Linux system-image intent.
     pub images: Vec<ImagePlan>,
+    /// First-class OCI container images to build, sign, and publish.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub containers: Vec<ContainerPlan>,
     /// Role-separated signer thresholds and public key ids.
     pub signers: Vec<SignerRequirement>,
     /// Staging and production publication surfaces.
@@ -134,6 +137,7 @@ impl ReleasePlanRequest {
             source,
             packages: inventory.package_plan(derivations)?,
             images: self.images,
+            containers: self.containers,
             signers: self.signers,
             surfaces: self.surfaces,
             destinations,

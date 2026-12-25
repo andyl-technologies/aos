@@ -417,6 +417,39 @@ fn first_release_base_accepts_the_alias_and_the_bare_name() -> Result<()> {
 }
 
 #[tokio::test]
+async fn new_rejects_non_canonical_release_id_and_derives_canonical_default() -> Result<()> {
+    let fixture = config_fixture()?;
+    let mut bad = args(&fixture, "andyl/experimental")?;
+    bad.release_id = Some("aos-2026.9.0-dev.20260929.1".to_owned());
+    let err = prepare_error(&bad, &fixture, &StubLive::serving()).await;
+    assert!(err.contains("canonical"), "{err}");
+
+    let mut mismatched = args(&fixture, "andyl/experimental")?;
+    mismatched.release_id = Some("release-2026.10.0".to_owned());
+    let err = prepare_error(&mismatched, &fixture, &StubLive::serving()).await;
+    assert!(err.contains("does not match canonical release id"), "{err}");
+
+    let mut canonical = args(&fixture, "andyl/experimental")?;
+    canonical.release_id = None;
+    let prepared = prepare(
+        &canonical,
+        &fixture.path,
+        &fixture.config,
+        &StubLive::serving(),
+    )
+    .await?;
+    assert_eq!(
+        prepared.request.release_id,
+        "release-2026.9.0-dev.20260929.1"
+    );
+    assert_eq!(
+        prepared.request.source.source_tag,
+        "release/2026.9.0-dev.20260929.1"
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn omitting_images_auto_derives_canonical_linux_image_matrix() -> Result<()> {
     let fixture = config_fixture()?;
     let live = StubLive::serving();

@@ -174,6 +174,18 @@ impl fmt::Display for Tag {
     }
 }
 
+impl From<crate::version::OciReleaseTag> for Tag {
+    fn from(tag: crate::version::OciReleaseTag) -> Self {
+        Self(tag.as_str().to_owned())
+    }
+}
+
+impl From<&crate::version::OciReleaseTag> for Tag {
+    fn from(tag: &crate::version::OciReleaseTag) -> Self {
+        Self(tag.as_str().to_owned())
+    }
+}
+
 impl FromStr for Tag {
     type Err = Error;
 

@@ -23,6 +23,7 @@ rust_library(
     deps = aos_crates_deps([
         "anyhow",
         "base64",
+        "semver",
         "serde",
         "serde_json",
         "sha2",

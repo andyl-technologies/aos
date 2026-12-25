@@ -15,6 +15,8 @@ fn testing_tier_rejects_candidate_releases() -> anyhow::Result<()> {
         ["production/edge", "staging/edge"]
     );
     plan.version = "2026.9.0-rc.1".into();
+    plan.release_id = "release-2026.9.0-rc.1".into();
+    plan.source.source_tag = "release/2026.9.0-rc.1".into();
     plan.release_class = ReleaseClass::Candidate;
     let error = plan.validate().unwrap_err().to_string();
     assert!(error.contains("no destination on the testing"), "{error}");
@@ -30,6 +32,8 @@ fn testing_tier_rejects_candidate_releases() -> anyhow::Result<()> {
 fn production_tier_plans_edge_versions_on_its_own_edge_destinations() -> anyhow::Result<()> {
     let (mut plan, _) = qualification_fixture()?;
     plan.version = "2026.9.0-dev.20260901.1".into();
+    plan.release_id = "release-2026.9.0-dev.20260901.1".into();
+    plan.source.source_tag = "release/2026.9.0-dev.20260901.1".into();
     plan.release_class = ReleaseClass::Edge;
     // A final version's candidate and stable destinations never accept an
     // edge version: the class selects the edge cells and nothing else.

@@ -496,6 +496,7 @@ fn release_plan(
                 })
                 .collect(),
         }],
+        containers: Vec::new(),
         signers: roles
             .into_iter()
             .map(|role| SignerRequirement {

@@ -14,10 +14,11 @@ use crate::options::{
     ReleaseVerifyArgs,
 };
 use crate::workflow::observe::Observation;
-use crate::workflow::planner::{FinalizeImageTarget, Step};
+use crate::workflow::planner::{FinalizeContainerTarget, FinalizeImageTarget, Step};
 use crate::workflow::{keys, sign, workdir};
 use crate::{
-    assemble, build, capture, finalize, finalize_cache, finalize_image, finalize_registry, verify,
+    assemble, build, capture, finalize, finalize_cache, finalize_container, finalize_image,
+    finalize_registry, verify,
 };
 use aos_release_format::plan::PlannedDestination;
 
@@ -172,20 +173,54 @@ impl Driver<'_> {
             .context("the planned image cell lacks its logical-disk assembly store path")
     }
 
+    pub(super) async fn finalize_containers(
+        &self,
+        targets: &[FinalizeContainerTarget],
+    ) -> Result<()> {
+        let config = &self.session.config;
+        let work = &self.session.work;
+        let container_key = keys::single(config, SignerRole::Container)?;
+        for target in targets {
+            let output = work.container_finalized(&target.repository, &target.image);
+            finalize_container::run(
+                &finalize_container::FinalizeContainerArgs {
+                    plan: work.plan(),
+                    repository: target.repository.clone(),
+                    image: target.image.clone(),
+                    inputs: None,
+                    container_key: keys::spec(&container_key),
+                    verification_identity: container_key.verification_identity.clone(),
+                    signer_executable: config.signer.executable.clone(),
+                    signer_config: config.signer.config.clone(),
+                    signer_timeout_seconds: config.signer.timeout_seconds,
+                    output,
+                },
+                self.printer,
+            )
+            .await?;
+        }
+        Ok(())
+    }
+
     pub(super) async fn prepare_registry(&self) -> Result<()> {
         let config = &self.session.config;
         let work = &self.session.work;
         let provenance = keys::single(config, SignerRole::Provenance)?;
         let registry = keys::single(config, SignerRole::Registry)?;
-        let (container_release, container_signature_input) = self.container_inputs();
+        let (container_dir, container_repository) = self.resolved_container_bundle();
+        let (container_release, container_signature_input) =
+            container_dir.as_ref().map_or((None, None), |dir| {
+                (
+                    Some(dir.join("container-release.json")),
+                    Some(dir.join("signature-input.json")),
+                )
+            });
         finalize_registry::prepare(
             &ReleasePrepareRegistryArgs {
                 plan: work.plan(),
                 build_report: work.build_report(),
-                container_layout: container_release
-                    .as_ref()
-                    .map(|_| work.container().join("layout")),
-                container_repository: None,
+                container_layout: container_dir.as_ref().map(|dir| dir.join("layout")),
+                container_repository,
                 container_release,
                 container_signature_input,
                 source_registry: work.source_registry(),
@@ -256,17 +291,38 @@ impl Driver<'_> {
         .await
     }
 
-    /// Returns the container sidecar inputs when the operator supplied a bundle.
-    fn container_inputs(&self) -> (Option<PathBuf>, Option<PathBuf>) {
-        let container = self.session.work.container();
-        if container.is_dir() {
-            (
-                Some(container.join("container-release.json")),
-                Some(container.join("signature-input.json")),
-            )
+    /// Returns the finalized container bundle directory and repository name,
+    /// preferring first-class planned containers (`containers/<image>/finalized/`)
+    /// and falling back to legacy `inputs/container/` only when `plan.containers`
+    /// is empty.
+    fn resolved_container_bundle(&self) -> (Option<PathBuf>, Option<String>) {
+        if let Some(planned) = self.session.plan.containers.first() {
+            let dir = self
+                .session
+                .work
+                .container_finalized(&planned.repository, &planned.image);
+            if dir.is_dir() {
+                return (Some(dir), Some(planned.repository.clone()));
+            }
+            return (None, None);
+        }
+        let legacy = self.session.work.container();
+        if legacy.is_dir() {
+            (Some(legacy), None)
         } else {
             (None, None)
         }
+    }
+
+    /// Returns the container sidecar inputs for registry preparation/finalization.
+    fn container_inputs(&self) -> (Option<PathBuf>, Option<PathBuf>) {
+        let (dir, _) = self.resolved_container_bundle();
+        dir.map_or((None, None), |dir| {
+            (
+                Some(dir.join("container-release.json")),
+                Some(dir.join("signature-input.json")),
+            )
+        })
     }
 
     pub(super) async fn finalize_cache(&self) -> Result<()> {
@@ -365,7 +421,7 @@ impl Driver<'_> {
                     })
             })
             .collect();
-        let container = work.container();
+        let (container_dir, _) = self.resolved_container_bundle();
         assemble::run(
             &ReleaseAssembleArgs {
                 plan: work.plan(),
@@ -378,7 +434,7 @@ impl Driver<'_> {
                 registry: work.registry(),
                 registry_result: work.registry_result(),
                 image_sets,
-                container: container.is_dir().then_some(container),
+                container: container_dir,
                 completed_at: now(),
                 output: work.assembled(),
             },

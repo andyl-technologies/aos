@@ -70,6 +70,8 @@ pub enum SignerRole {
     PcrPolicy,
     /// Provenance DSSE authority.
     Provenance,
+    /// OCI container release DSSE attestation authority.
+    Container,
     /// Release manifest and journal evidence authority.
     ReleaseEvidence,
     /// Aggregate staging qualification authority.
@@ -195,6 +197,15 @@ pub enum SigningContext {
         last_partition: u16,
         /// Exact expected prior channel generation.
         prior_generation: u64,
+    },
+    /// One OCI container DSSE attestation payload bound to a canonical release.
+    Container {
+        /// Target OCI repository within the release registry.
+        repository: String,
+        /// Logical container image name.
+        image: String,
+        /// Canonical OCI release tag (`<ReleaseVersion>`).
+        release_tag: String,
     },
 }
 

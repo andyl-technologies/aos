@@ -30,7 +30,7 @@ use super::super::surface::key_map;
 use super::Session;
 use super::keys;
 use super::planner::{
-    DestinationFacts, ImageFact, Output, PhaseFacts, ReleaseFacts, UploadedCandidate,
+    ContainerFact, DestinationFacts, ImageFact, Output, PhaseFacts, ReleaseFacts, UploadedCandidate,
 };
 use super::workdir::{Phase, WorkDir};
 
@@ -121,11 +121,33 @@ pub(super) fn release(session: &Session) -> Result<Observation> {
         multiparty,
     )?;
 
+    let mut containers = Vec::new();
+    for container in &plan.containers {
+        let work_dir = work.container_work(&container.repository, &container.image);
+        let finalized_release = work
+            .container_finalized(&container.repository, &container.image)
+            .join("container-release.json");
+        let output = if finalized_release.is_file() {
+            Output::Complete
+        } else if work_dir.exists() {
+            Output::Incomplete
+        } else {
+            Output::Absent
+        };
+        containers.push(ContainerFact {
+            repository: container.repository.clone(),
+            image: container.image.clone(),
+            output,
+        });
+    }
+
     let contract = &plan.qualification;
     let release = ReleaseFacts {
         global: journal.as_ref().map(|(_, journal)| journal.summary.global),
         images,
-        container_required: !plan.images.is_empty()
+        containers,
+        container_required: plan.containers.is_empty()
+            && !plan.images.is_empty()
             && contract
                 .targets
                 .iter()

@@ -98,6 +98,7 @@ fn first_release_request_fixture(base_commit: &str) -> Result<ReleasePlanRequest
             contributor_authorization_digest: digest("fleet-contributor-authorization"),
         },
         images: Vec::new(),
+        containers: Vec::new(),
         signers: Vec::new(),
         surfaces: fleet_surfaces(),
         destinations: [SurfaceRole::Staging, SurfaceRole::Production]

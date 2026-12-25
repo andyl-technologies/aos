@@ -70,6 +70,15 @@ pub(super) struct FinalizeImageTarget {
     pub(super) platform: Platform,
 }
 
+/// One planned OCI container image scheduled for `sign-exchange-v1` finalization.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct FinalizeContainerTarget {
+    /// Target OCI repository within the release registry.
+    pub(super) repository: String,
+    /// Logical container image name.
+    pub(super) image: String,
+}
+
 /// A leaf operation the driver runs next.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) enum Step {
@@ -77,6 +86,8 @@ pub(super) enum Step {
     Build,
     /// `step finalize-image` for one or more independent planned Linux cells.
     FinalizeImages(Vec<FinalizeImageTarget>),
+    /// Sign and finalize one or more planned OCI container bundles via `sign-exchange-v1`.
+    FinalizeContainers(Vec<FinalizeContainerTarget>),
     /// `step prepare-registry`.
     PrepareRegistry,
     /// Record the operator's acceptance of the reviewed transaction.
@@ -141,6 +152,17 @@ impl Step {
                         .collect::<Vec<_>>()
                         .join(", ");
                     format!("finalize-image ({listing})")
+                }
+            },
+            Self::FinalizeContainers(targets) => match targets.as_slice() {
+                [only] => format!("finalize-container {}/{}", only.repository, only.image),
+                many => {
+                    let listing = many
+                        .iter()
+                        .map(|target| format!("{}/{}", target.repository, target.image))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    format!("finalize-container ({listing})")
                 }
             },
             Self::PrepareRegistry => "prepare-registry".to_owned(),
@@ -210,6 +232,17 @@ pub(super) struct ImageFact {
     pub(super) output: Output,
 }
 
+/// One planned OCI container and its `sign-exchange-v1` finalization output.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct ContainerFact {
+    /// Target OCI repository within the release registry.
+    pub(super) repository: String,
+    /// Logical container image name.
+    pub(super) image: String,
+    /// Finalization output state.
+    pub(super) output: Output,
+}
+
 /// Multi-party threshold signing progress for one signing request.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(super) struct ThresholdSigningFacts {
@@ -230,9 +263,11 @@ pub(super) struct ReleaseFacts {
     pub(super) global: Option<ReleaseState>,
     /// Planned Linux image cells.
     pub(super) images: Vec<ImageFact>,
-    /// Whether the release must carry the signed OCI bundle.
+    /// First-class planned OCI container targets.
+    pub(super) containers: Vec<ContainerFact>,
+    /// Whether a legacy plan without `plan.containers` requires an OCI bundle.
     pub(super) container_required: bool,
-    /// Whether `inputs/container/` exists.
+    /// Whether legacy `inputs/container/` exists.
     pub(super) container_input: bool,
     /// Whether `inputs/source-registry/` exists.
     pub(super) source_registry_input: bool,

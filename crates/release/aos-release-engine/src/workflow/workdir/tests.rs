@@ -129,7 +129,7 @@ fn implicit_selection_fails_closed_when_multiple_active_releases_exist() -> Resu
     // Once the only release becomes terminal (Failed), ActiveOnly and
     // ReadOnly (which only falls back to Completed) both fail closed with
     // guidance to pass --work or run list.
-    let plan = crate::workflow::testing::sample_plan("release-newer")?;
+    let plan = crate::workflow::testing::sample_plan("release-2026.9.0-dev.20260930.1")?;
     let plan_bytes = canonical::to_vec(&plan)?;
     write_new_file(&newer.plan(), &plan_bytes)?;
     let plan_digest = Sha256Digest::of_bytes(&plan_bytes);
