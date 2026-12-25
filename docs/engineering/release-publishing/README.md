@@ -24,20 +24,32 @@ the registry protocol the pipeline writes is described in
 protected source commit
         |
         v
-plan (frozen destinations, gates, soak, rings) -> hermetic build on the maintainer host
+1. plan     frozen destinations, gates, soak, rings, images, and ContainerPlan targets
         |
         v
-finalize: external role-separated signing over a closed manifest -> signed bundle
+2. build    hermetic realization + predecessor-attested delta --check
         |
         v
-staging surface -> exact-byte qualification under the destination profile
+3. sign     external role-separated signing (images, OCI containers via SignerRole::Container,
+            isolated registry, Nix cache, automatic advisory disposition, manifest)
         |
         v
-publish the same immutable objects to production, without rebuild or re-sign
+4. publish  delta/full immutable publication to staging, deterministic index convergence
         |
         v
-production surface -> advance signed channel rings -> consumers
+5. verify   offline bundle verification + exact-byte qualification under destination profile
+        |
+        v
+6. promote  unchanged publication to production + atomic channel & OCI tag promotion
 ```
+
+`aos maintain release run` drives all six stages from `<work>/state.sqlite`
+(tracking stage transitions, resumable item checkpoints, rollout halts, and
+emergency overrides) and exports one canonical hash-chained
+`<work>/journal.jsonl`. Local staging trees write to sibling `.tmp-*`
+directories and install atomically via `RENAME_NOREPLACE` + `fsync`; resuming
+automatically removes orphaned `.tmp-*` directories without touching committed
+outputs.
 
 ## Invariants
 
@@ -46,9 +58,9 @@ production surface -> advance signed channel rings -> consumers
    or re-signs them.
 2. **Build before signing.** Hermetic build steps cannot read private release
    keys. Signing is a separate finalization stage over a closed manifest.
-3. **No key collapse.** Registry, TUF, Nix cache, Secure Boot, module, PCR
-   policy, provenance, evidence, qualification, channel, and surface-receipt
-   signatures come from separate roles; see
+3. **No key collapse.** Registry, TUF, Nix cache, OCI container attestation,
+   Secure Boot, module, PCR policy, provenance, evidence, qualification,
+   channel, and surface-receipt signatures come from separate roles; see
    [security-and-keys.md](security-and-keys.md).
 4. **The Hub is not a root of trust.** A compromised Hub deployment or its
    storage cannot mint a release, a bootable UKI, a trusted NAR, or provenance.
@@ -74,15 +86,21 @@ production surface -> advance signed channel rings -> consumers
    assembly, continuing without a manual pause when no blocking unresolved
    advisories exist and failing closed on any unresolved production advisory.
 8. **One publisher, minimal local churn.** The designated maintainer host holds
-   the sole authoring clone, serializes mutating operations, and hardlinks
-   read-only immutable payloads (NARs, signed `.narinfo` files, packs, and
-   images) across local staging trees to avoid duplicating or re-hashing
-   multi-gigabyte bundles between steps. Every transition is recorded in the
-   hash-chained journal.
+   the sole authoring clone, serializes mutating operations, stages local
+   outputs into sibling `.tmp-*` directories installed atomically with
+   `RENAME_NOREPLACE`, and hardlinks read-only immutable payloads (NARs, signed
+   `.narinfo` files, packs, and images) across local staging trees to avoid
+   duplicating or re-hashing multi-gigabyte bundles between steps. Every
+   transition is recorded in `<work>/state.sqlite` and exported to one
+   canonical hash-chained `<work>/journal.jsonl`.
 
-## Release journal
+## Release state ledger and journal
 
-Every transition appends an entry to a hash-chained, per-release journal
+Every release work directory persists authoritative stage transitions,
+resumable per-item checkpoints, audited rollout halts, emergency overrides, and
+hash-chained journal entries in `<work>/state.sqlite`
+(`crates/release/aos-release-engine/src/workflow/state_db.rs`), exporting one
+canonical `<work>/journal.jsonl`
 (`crates/release/aos-release-format/src/state.rs`). One global lifecycle covers
 the build; each planned destination then has its own lifecycle:
 

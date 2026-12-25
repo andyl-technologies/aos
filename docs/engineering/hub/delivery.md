@@ -402,20 +402,40 @@ URL through route state and never parses a resource identity from its path.
 
 ### Registry publication transaction
 
-The CLI uses the resumable `BeginRegistryPublicationManifest`,
-`AppendRegistryPublicationManifest`, and `SealRegistryPublicationManifest`
-protocol. Begin fixes the generation, canonical manifest digest, and total
-object count without sending the object inventory. Append accepts at most 256
-objects in strict chunk order under a renewable ownership lease. Every accepted
-chunk has a durable digest record, so retrying a lost response is exact while a
-conflicting or out-of-order retry fails closed. Seal re-derives the complete
-manifest digest from the durable declarations and atomically freezes the
-required placement set.
+Shared transfer, framing, publication, and inline-indexing ceilings live once in
+`crates/hub/aos-hub-api/src/limits.rs`:
 
-`BeginRegistryPublication` is the one-request form of the same declaration:
-its request carries the complete object inventory, up to 50,000 objects
-(`MAX_REGISTRY_PUBLICATION_OBJECTS`), and it begins the same placement-aware
-publication.
+| Constant | Value | Purpose |
+| --- | --- | --- |
+| `MAX_PUBLICATION_OBJECTS` | `300,000` | Maximum objects admitted in one registry publication manifest |
+| `MAX_CONNECT_RPC_FRAME_BYTES` | `64 MiB` | Maximum serialized Connect unary RPC frame size |
+| `MAX_SINGLE_DIRECT_OBJECT_BYTES` | `5 GiB` | Maximum single-PUT direct object-store upload size (larger objects use direct multipart) |
+| `MAX_WORKER_PROXY_OBJECT_BYTES` | `64 MiB` | Fail-closed ceiling on legacy `worker_proxy` single-object uploads; larger objects require `HUB_HYBRID_UPLOAD_MODE=direct` |
+| `INLINE_INDEX_MAX_OBJECTS` | `500` | Maximum changed objects eligible for synchronous inline indexing in `CommitRegistryPublication` |
+| `INLINE_INDEX_BUDGET_SECS` | `25` | Maximum wall-clock seconds spent awaiting inline indexing before returning while the durable index job continues |
+
+For incremental releases against a committed `parent_publication_id`, producers
+prefer `PublishService/BeginDeltaRegistryPublication`: the server clones
+unchanged verified objects from `parent_publication_id` in bulk SQL (with
+500-key chunked path exclusions for portability across SQLite, PostgreSQL, and
+MySQL), accepts only `added_or_updated_objects` and `removed_paths` over the
+wire, and verifies exact canonical SHA-256 parity against
+`expected_inventory_digest` before sealing inside one checked transaction. The
+reply stays `O(changed-objects)` by returning only `upload_objects` that need
+transfer or placement verification. Producers fall back cleanly to the
+resumable `BeginRegistryPublicationManifest`,
+`AppendRegistryPublicationManifest`, and `SealRegistryPublicationManifest`
+chunked protocol for initial publications or servers returning `UNIMPLEMENTED`.
+
+In the chunked manifest flow, Begin fixes the generation, canonical manifest
+digest, and total object count without sending the object inventory. Append
+accepts at most 256 objects in strict chunk order under a renewable ownership
+lease. Every accepted chunk has a durable digest record, so retrying a lost
+response is exact while a conflicting or out-of-order retry fails closed. Seal
+re-derives the complete manifest digest from the durable declarations and
+atomically freezes the required placement set. `BeginRegistryPublication` is
+the one-request form carrying up to `MAX_PUBLICATION_OBJECTS` (`300,000`)
+objects.
 
 The returned object URLs contain opaque publication/object identities rather
 than registry slugs or storage paths. Each upload verifies the declared path,
@@ -425,12 +445,22 @@ sessions and leaves the publication undiscoverable.
 
 `CommitRegistryPublication` is accepted only after exact presence observations
 exist for every declared object on every frozen placement. It writes and
-verifies mutable pointers across that placement set before publishing the
-generation and release/channel discovery state. `AbortRegistryPublication`
-terminalizes any non-committed transaction; clients call it best-effort after
-an upload, response-verification, or commit failure. Retrying begin with the
-same generation and manifest is idempotent. Reusing a generation with a
-different manifest is rejected.
+verifies mutable pointers across that placement set, creates a durable
+`registry_index_jobs` entry (running bounded synchronous inline indexing when
+the publication's changed-object count is at most `INLINE_INDEX_MAX_OBJECTS`),
+and exposes the generation and release discovery state; clients poll
+`RegistryService/GetRegistryIndexStatus` to observe convergence to `fresh`.
+`AbortRegistryPublication` terminalizes any non-committed transaction; clients
+call it best-effort after an upload, response-verification, or commit failure.
+Retrying begin with the same generation and manifest is idempotent; reusing a
+generation with a different manifest is rejected.
+
+When a release advances on a channel via `PublishService/AdvanceReleaseChannel`,
+the checked transaction enforces the monotonic channel version floor, requires
+a fresh signed index attesting the release at `registry_base_commit`, updates
+the channel frontier and rollout partitions, and atomically promotes verified
+OCI container release tags (`:<version>`, `:<channel>`, and `:latest` for
+`stable`) in the exact same database transaction.
 
 The signed sysroot catalog and every referenced `image-info.json` and disk
 encoding participate in this transaction. Image discovery therefore cannot

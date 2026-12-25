@@ -137,8 +137,9 @@ Inspect the exported contract (`aos.release.qualification-contract/v1`):
 aos maintain release step contract --registry andyl/main --to production/stable
 ```
 
-Plans bind `qualification_predecessor` (first public releases use a
-[qualification snapshot](release-step-commands.md#create-a-first-qualification-predecessor)).
+Plans bind `qualification_predecessor` (generation-0 first releases omit it via
+[`--first-release`](release-commands.md#plan-a-registrys-first-release),
+skipping only predecessor-dependent transition obligations).
 
 ### Static surfaces
 

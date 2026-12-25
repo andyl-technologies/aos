@@ -21,6 +21,7 @@ encryption, upload, and receipt keys are separate authorities.
 | Registry Git commit and tag | Dedicated hardware-backed Ed25519 signer |
 | Edge, candidate, and stable channels | Distinct signer per channel; cannot authorize release content |
 | Nix cache | Dedicated non-exportable Ed25519 key for narinfo fingerprints |
+| OCI container attestation (`container`) | Dedicated hardware-backed Ed25519 SSHSIG signer (`aos-container-signature-dsse-v1`) |
 | Release evidence and qualification | Separate hardware-backed authorities bound to release/qualification evidence |
 | Static surface receipts (`surface-receipt`) | Restricted online signer for static surfaces only (Hubs use deployment keys) |
 | Secure Boot PK, KEK, db, module, PCR policy | Distinct hardware-backed authorities per boot role |

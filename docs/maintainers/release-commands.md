@@ -17,13 +17,17 @@ back to the newest completed release).
 
 | Command | Purpose |
 | --- | --- |
+| `run [--version V] [--to <dest>] [--ring N]` | Drive the 6-stage resumable pipeline (`plan -> build -> sign -> publish -> verify -> promote`) backed by `state.sqlite` |
 | `new --registry R --version V [--images PATH]` | Derive request, verify live base/identities, freeze `plan.json` |
-| `advance --to <dest> [--ring N]` | Drive automated steps until complete or `Waiting:` |
+| `advance --to <dest> [--ring N]` | Drive automated steps toward one destination until complete or `Waiting:` |
 | `publish --to <dest> [--stage-revision N]` | Publish a reviewed `--stop-after-upload` candidate |
+| `halt --to <dest> --reason TEXT` | Record an audited rollout halt in `state.sqlite` and `journal.jsonl`, stopping further ring expansion |
+| `revert --bad <release-id> --to-commit <sha>` | Prepare or plan a strictly higher fix-forward patch release from a known-good commit |
+| `override-emergency --to <dest> --reason TEXT --justification TEXT` | Record an audited emergency override without weakening cryptographic or TUF invariants |
 | `list` / `status` / `explain --to <dest>` | Inspect releases, journal state, and blocking gates offline |
 | `review [--to <dest>] [--phase <p>]` | Inspect (`--dry-run`), approve, or reject (`--reject --reason`) pending decisions |
 | `sign status\|prepare\|contribute\|collect` | Asynchronous multi-party threshold signing |
-| `abort` / `discard` / `retire` | Close failed release, discard staged upload, or move stale attempt aside |
+| `abort` / `discard` | Close failed release or discard an unreleased `--stop-after-upload` candidate |
 | `template images\|override` | Emit starter `--images` or profile override JSON |
 | `fitness run <kind>` / `fitness status` | Record or inspect signed environment fitness attestations |
 
@@ -50,48 +54,62 @@ against `predecessor_bundle`, and tier/class destinations, then freezes
 
 #### Plan a registry's first release
 
-When no surface holds a publication yet, plan from the single-commit clone
-created by `apr create`:
+When no surface holds a publication yet, plan generation `0` directly from the
+single-commit clone created by `apr create`:
 
 ```sh
 aos maintain release new --registry andyl/experimental \
-  --version 2026.9.0-dev.20260927.1 --images images.json \
+  --version 2026.9.0-dev.20260927.1 \
   --first-release --source-registry ~/.local/share/apm/registries/andyl-experimental
 ```
 
 `--first-release` and `--source-registry` require each other. `new` verifies
 staging is empty, the clone is a clean non-bare sha256 Git repo at one
 parentless commit, and `registry.toml` matches the registry alias/name, then
-plans generation `0` with `"first_release": true`. Before publishing, run
+plans generation `0` with `"first_release": true` (authorizing omission of
+`qualification_predecessor` without a prior snapshot). Before publishing, run
 [Bootstrap the first registry base](release-step-commands.md#bootstrap-the-first-registry-base)
 into `<work>/bootstrap/{staging,production}` and copy the clean clone to
 `inputs/source-registry/`.
 
-### Advance to a destination
+### Drive the six-stage pipeline (`run` and `advance`)
 
 ```sh
-aos maintain release advance --to staging/candidate
-aos maintain release advance --to production/candidate
-aos maintain release advance --to production/stable --ring 2
+aos maintain release run --version 2026.10.0-rc.2 --to staging/candidate
+aos maintain release run --to production/candidate
+aos maintain release run --to production/stable --ring 2
 ```
 
-Runs remaining steps in order (`build`, `finalize-image`, `prepare-registry`/
-`finalize-registry`, `finalize-cache`, `assemble`/`finalize`/`verify`, staging
-`qualify-run`, fitness check, `record`/`tuf`/`timestamp refresh`/
-`compose-surface`/`publish`/`timestamp publish`, ring `qualify-run --phase
-rollout` + `channel advance`, and for `soak` post-soak `qualify-run --phase
-complete` + `channel complete`). Build/bundle steps run once per release;
-non-`soak` profiles complete on their final ring.
+`run` drives all six stages (`plan -> build -> sign -> publish -> verify ->
+promote`) backed by `<work>/state.sqlite` and one canonical exported
+`<work>/journal.jsonl`, cleaning orphaned `.tmp-*` staging directories
+automatically on resume. Passing `--version` starts Stage 1 (`plan`) when no
+frozen plan exists; omitting `--to` drives every planned destination in order.
+(`advance --to <dest>` remains available to advance one already-planned
+destination.) Both commands execute remaining steps in order (`build`,
+`finalize-image`, `finalize-container` for planned `ContainerPlan` targets via
+`sign-exchange-v1` under `SignerRole::Container`, `prepare-registry`/
+`finalize-registry`, `finalize-cache`, automatic `generate-advisory-disposition`,
+`assemble`/`finalize`/`verify`, staging `qualify-run`, fitness check,
+`record`/`tuf`/`timestamp refresh`/`compose-surface`/`publish`/`timestamp
+publish`, ring `qualify-run --phase rollout` + `channel advance`, and for `soak`
+post-soak `qualify-run --phase complete` + `channel complete`). Build/bundle
+steps run once per release; non-`soak` profiles complete on their final ring.
 
-Idempotent (skipping journal-verified outputs; failing closed on drift) and
-exits 0 with `Waiting:` when human action is required:
+With a verified `predecessor_bundle`, `run` and `advance` automatically reuse
+predecessor-attested `--check` proofs, active-key-verified `.narinfo`
+signatures, and verified unchanged finalized images (pass `--no-delta-reuse` to
+disable reuse). Both commands are idempotent (skipping journal- and
+checkpoint-verified outputs; failing closed on drift) and exit 0 with
+`Waiting:` when human action is required:
 - first-release `bootstrap/<role>/` evidence;
-- `inputs/source-registry/`, `inputs/container/`, and `inputs/advisory-disposition.json`;
+- `inputs/source-registry/` (clean authoring clone at the planned base commit);
 - `--accept-transaction` after `prepare-registry` when required;
 - `review` approvals (qualification reports and `soak` completion);
 - multi-party `sign` shares (`signing_mode = "multiparty"` or pending requests
   in `finalized/signing/` or `publish/<slug>/signing/`);
-- fresh `fitness run` attestations and ring/soak windows.
+- fresh `fitness run` attestations, ring/soak windows, or an active rollout
+  `halt`.
 
 `--ring N` stops after 1-indexed ring `N`. On failure, see
 [if a step fails or is interrupted](release-checklist.md#if-a-step-fails-or-is-interrupted).
@@ -135,13 +153,22 @@ duplicate shares and installs no-clobber.
 
 ### Lifecycle recovery and templates
 
+- `halt --to <dest> --reason TEXT [--yes]`: writes
+  `channels/<slug>/halt-<n>.json`, activates a destination halt in
+  `state.sqlite`, and appends a hash-chained `rollout-halt` entry to
+  `journal.jsonl`, blocking further ring expansion.
+- `revert --bad <release-id> --to-commit <sha> [--version V] [--prepare-only]`:
+  writes `<work>/revert.json` and (unless `--prepare-only`) freezes a strictly
+  higher fix-forward patch release plan from `<sha>`.
+- `override-emergency --to <dest> --reason TEXT --justification TEXT [--yes]`
+  (or `run --to <dest> --emergency-override --emergency-reason TEXT --emergency-justification TEXT`):
+  writes `overrides/emergency-<slug>-<n>.json` and records an audited override
+  in `state.sqlite` and `journal.jsonl` while keeping all cryptographic
+  verification and anti-rollback checks enforced.
 - `abort --reason TEXT [--yes]`: writes `abort/abort-reason.json` and appends
   terminal `failed` to `abort/release-journal.jsonl`.
 - `discard --to <dest> [--stage-revision N] [--yes]`: marks an unreleased
   `--stop-after-upload` candidate `discarded` under lock.
-- `retire --target <image|registry|qualification|timestamp> [--to <dest>] [--phase <p>] [--yes]`:
-  renames a stale/failed attempt to `<name>.retired-<n>` (refuses finalized
-  build/image/registry outputs, completed qualification, or published timestamps).
 - `template images --registry R` / `template override ...`: emit starter JSON.
 
 ### Plan an emergency override
@@ -172,29 +199,36 @@ requires an existing plan.
 
 ### Work directory layout
 
-`<work_root>/<release_id>/` (write-once except atomic `release.toml` and
-`journal.jsonl`; `<slug>` replaces `/` with `-`):
+`<work_root>/<release_id>/` (write-once except atomic `release.toml`,
+`state.sqlite`, and `journal.jsonl`; `<slug>` replaces `/` with `-`; local
+staging uses atomic sibling `.tmp-*` directories cleaned automatically on
+resume):
 
 ```text
-release.toml                      index (registry, version, config digest, latest_journal)
+release.toml                      index (registry, version, release_id, config digest, latest_journal)
+state.sqlite                      authoritative 6-stage SQLite state ledger (0600, NOFOLLOW)
+journal.jsonl                     single canonical exported hash-chained release journal
 request.json / plan.json          derived request and frozen plan (+ plan.superseded-<n>.json)
+revert.json                       fix-forward revert provenance (when created by `revert`)
+overrides/emergency-<slug>-*.json audited emergency override records
 contract.json                     exported qualification contract
 contributor-authorization.json    bound public contributor-authorization summary
-inputs/                           source-registry/, container/, advisory-disposition.json
+inputs/                           source-registry/ (clean base clone), auto-generated advisory-disposition.json
 bootstrap/<role>/                 first-release signed-intents/ and bootstrap-evidence.json
 build/                            build report, SBOM, build journal
 images/<platform>/<variant>/      finalize-image work and finalized/ output
+containers/<repo>/<image>/        sign-exchange-v1 signed OCI bundle (finalized/)
 registry/                         prepared/, transaction.json, transaction-accepted.json, result.json
 cache/                            signed static cache
 assembled/                        closed unsigned payload and manifest payload
-finalized/                        signing/, bundle/, release-journal.jsonl
+finalized/signing/                multi-party manifest signing request & shares
+finalized/                        bundle/, release-journal.jsonl
 verification.json                 offline verification record
 publish/<slug>/                   release-record.json, signing/, tuf/, timestamp/ (+ .retired-<n>/),
                                   uploaded/ (stage.json, staged-upload.json), published/ (receipt.json)
 qualification/<slug>/<phase>/     prepared/, review-<key_id>.json, signed/ (+ .retired-<n>/)
-channels/<slug>/                  ring-<n>/, completion-<key_id>.json, complete/
+channels/<slug>/                  ring-<n>/, halt-<n>.json, completion-<key_id>.json, complete/
 abort/                            abort-reason.json, release-journal.jsonl
-journal.jsonl                     symlink to latest journal
 ```
 
 Only the first destination on a surface writes `tuf/` and `timestamp/`; expired

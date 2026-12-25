@@ -41,10 +41,10 @@ three operational trust boundaries:
    `secure-boot-db`, `kernel-module`, `pcr-policy`): verified directly by UEFI
    firmware, the Linux kernel, TPM2 measured boot, or offline TUF root trust.
 2. **Release and catalog authorization keys** (`registry`, `cache`,
-   `tuf-targets`, `tuf-stable`, `tuf-candidate`, `tuf-edge`, `tuf-snapshot`,
-   `provenance`, `release-evidence`, `qualification`): authorize immutable
-   release contents, Nix cache narinfos, Git tags/commits, and qualification
-   evidence at release time.
+   `container`, `tuf-targets`, `tuf-stable`, `tuf-candidate`, `tuf-edge`,
+   `tuf-snapshot`, `provenance`, `release-evidence`, `qualification`):
+   authorize immutable release contents, Nix cache narinfos, OCI container DSSE
+   attestations, Git tags/commits, and qualification evidence at release time.
 3. **Online freshness and delivery keys** (`tuf-timestamp`, `channel`,
    `surface-receipt`): move short-lived freshness pointers, advance rollout
    partitions, or sign static-origin receipts without any authority to mint
@@ -63,6 +63,7 @@ three operational trust boundaries:
 | `kernel-module` | Kernel module signatures for the production kernel certificate. |
 | `pcr-policy` | Measured-boot PCR policies embedded in reviewed UKIs. |
 | `provenance` | Provenance statements in DSSE (Dead Simple Signing Envelope) form. |
+| `container` | OCI container release DSSE attestations (`SigningContext::Container`, SSHSIG namespace `aos-container-signature-dsse-v1`). |
 | `release-evidence` | The public release manifest, journal evidence, and the completion journal head. |
 | `qualification` | One complete passing qualification matrix over exact staging bytes. |
 | `channel` | Signed channel operations. |

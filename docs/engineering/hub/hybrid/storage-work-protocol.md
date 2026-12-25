@@ -77,22 +77,28 @@ single declarative, secret-free configuration contract on Native:
 1. **Admission:** Native authenticates the caller, checks IAM permissions and
    org quota, reserves a session and quota slot in PostgreSQL, and issues a
    short-lived signed upload grant pinned to the session, placement, expected
-   size, and digest.
+   size, and digest. In legacy `worker_proxy` mode, objects strictly larger
+   than `MAX_WORKER_PROXY_OBJECT_BYTES` (64 MiB, `crates/hub/aos-hub-api/src/limits.rs`)
+   fail closed before streaming; objects larger than 64 MiB require
+   `HUB_HYBRID_UPLOAD_MODE=direct` (up to `MAX_SINGLE_DIRECT_OBJECT_BYTES` =
+   5 GiB single PUT or direct multipart).
 2. **Data transfer:** The client streams parts directly to the Worker / R2
    staging address (`direct` mode by default, or `worker_proxy` when presigning
    is unavailable). Each presigned `UploadPart` binds `content-length`, `host`,
    and the SigV4 `x-amz-content-sha256` header (64-character lowercase
    hexadecimal SHA-256) rather than S3 flexible checksum headers
-   (`x-amz-checksum-sha256` / `x-amz-checksum-algorithm` / `<ChecksumSHA256>`)
-   or `Content-MD5`, because Cloudflare R2 rejects `x-amz-checksum-sha256` on
-   `UploadPart` with `501 Not Implemented` while natively enforcing
-   `x-amz-content-sha256` on every part upload. The Worker independently
-   streams and verifies part sizes and SHA-256 digests without double-buffering
-   payloads in JavaScript.
-3. **Finalization:** After staging completes, Native checks the signed evidence
-   from the Worker/guard, re-verifies the live credential, IAM grant, binding,
-   and placement in PostgreSQL, and atomically commits the catalog row and
-   quota accounting.
+   (`x-amz-checksum-sha256` / `x-amz-checksum-algorithm` / `<ChecksumSHA256>`),
+   because Cloudflare R2 rejects `x-amz-checksum-sha256` on `UploadPart` with
+   `501 Not Implemented` while natively enforcing `x-amz-content-sha256` on
+   every part upload. The Worker independently streams and verifies part sizes
+   and SHA-256 digests without double-buffering payloads in JavaScript.
+3. **Finalization and server-side promotion:** After private staging completes,
+   dedicated bulk/metadata verification checks the staged bytes and the Worker
+   promotes the verified private-stage object into its final public key via
+   server-side `UploadPartCopy` (`presign_direct_upload_part_copy`) serialized
+   through `HybridObjectGuard`. Native checks the signed guard evidence,
+   re-verifies the live credential, IAM grant, binding, and placement in
+   PostgreSQL, and atomically commits the catalog row and quota accounting.
 4. **Cleanup and reaping:** Expired or aborted sessions are reaped by
    owner-fenced background jobs that remove staging objects and release
    uncommitted quota reservations.
