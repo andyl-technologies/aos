@@ -6,12 +6,12 @@ use std::{
     rc::Rc,
 };
 
-use anyhow::{ensure, Result};
+use anyhow::{Result, ensure};
 use aos_hub_db::direct_upload::*;
 use aos_hub_db::storage_work::StorageWorkKey;
 use sha2::{Digest as _, Sha256};
 
-use super::{finish, run, FailurePhase, LogicalReply, Published, Ready, Reserved, Runtime};
+use super::{FailurePhase, LogicalReply, Published, Ready, Reserved, Runtime, finish, run};
 use crate::direct_upload::control;
 
 mod http;
@@ -720,13 +720,15 @@ async fn historical_complete_missing_positive_never_enters_provider_phases() {
     assert_eq!(runtime.store.count(), 0);
     assert!(runtime.promotion_order.borrow().is_empty());
     assert!(runtime.acknowledged.borrow().is_empty());
-    assert!(super::require_historical_original(
-        &fixtures[0].admission,
-        &fixtures[0].complete,
-        &fixtures[0].admission,
-        None,
-    )
-    .is_err());
+    assert!(
+        super::require_historical_original(
+            &fixtures[0].admission,
+            &fixtures[0].complete,
+            &fixtures[0].admission,
+            None,
+        )
+        .is_err()
+    );
     server.stop().await;
 }
 
@@ -772,18 +774,113 @@ async fn full_metadata_batch_keeps_four_bounded_http_calls_for_one_copy_budget()
     );
     assert_eq!(capture.requests.len(), 4);
     assert_eq!(capture.reply_bytes.len(), 4);
-    assert!(capture
-        .reply_bytes
-        .iter()
-        .all(|bytes| *bytes <= MAX_DIRECT_CONTROL_BYTES));
-    assert!(capture
-        .bodies
-        .iter()
-        .all(|bytes| bytes.len() <= MAX_DIRECT_CONTROL_BYTES));
-    assert!(capture
-        .bodies
-        .iter()
-        .all(|bytes| !bytes.windows(BULK.len()).any(|window| window == BULK)));
+    assert!(
+        capture
+            .reply_bytes
+            .iter()
+            .all(|bytes| *bytes <= MAX_DIRECT_CONTROL_BYTES)
+    );
+    assert!(
+        capture
+            .bodies
+            .iter()
+            .all(|bytes| bytes.len() <= MAX_DIRECT_CONTROL_BYTES)
+    );
+    assert!(
+        capture
+            .bodies
+            .iter()
+            .all(|bytes| !bytes.windows(BULK.len()).any(|window| window == BULK))
+    );
     output.validate().unwrap();
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn complete_batch_retry_on_already_committed_session_acknowledges_and_rejects_tampered_commit_reply()
+ {
+    let fixtures = vec![fixture(0)];
+    let (context, public_bytes) = public(&fixtures);
+    let server = http::Server::start(fixtures.clone(), None, false).await;
+    let runtime = PhysicalFixture::new(fixtures.clone(), server.transport());
+    let items = || fixtures.iter().map(|item| item.complete.clone()).collect();
+
+    // First CompleteBatch promotes, commits, and acknowledges.
+    let mut first = response();
+    run(&runtime, &context, &public_bytes, items(), &mut first).await;
+    assert!(first.errors.is_empty());
+    assert!(runtime.failures.borrow().is_empty());
+    assert_eq!(runtime.acknowledged.borrow().len(), 1);
+    assert_eq!(first.sessions[0].state, DirectSessionState::Committed);
+
+    // Idempotent CompleteBatch retry on the already-committed session skips
+    // promotion, hits Commit replay, passes `is_committed`, and acknowledges
+    // without emitting `FailurePhase::CommitAuthorization`.
+    runtime.promotion_order.borrow_mut().clear();
+    runtime.acknowledged.borrow_mut().clear();
+    runtime.nonce.set(50);
+    let mut retry = response();
+    run(&runtime, &context, &public_bytes, items(), &mut retry).await;
+    assert!(retry.errors.is_empty());
+    assert!(runtime.failures.borrow().is_empty());
+    assert!(runtime.promotion_order.borrow().is_empty());
+    assert_eq!(runtime.acknowledged.borrow().len(), 1);
+    assert_eq!(retry.sessions[0].state, DirectSessionState::Committed);
+
+    // Strict monotonicity and tamper checks in `is_committed`: a reply whose
+    // `resource_version` does not strictly exceed `expected_resource_version`,
+    // whose state is not `Committed`, or whose placements differ MUST fail.
+    let ready = Ready {
+        admission: fixtures[0].admission.clone(),
+        complete: fixtures[0].complete.clone(),
+        stage: fixtures[0].stage.clone(),
+        settled: vec![fixtures[0].settled.clone()],
+    };
+    let published = finish(ready, &context).unwrap();
+    let base_status = DirectSessionStatus {
+        session: fixtures[0].complete.session.clone(),
+        resource_version: WireInteger::new(
+            fixtures[0].complete.expected_resource_version.get() + 1,
+        ),
+        intent: fixtures[0].admission.intent.clone(),
+        placements: fixtures[0]
+            .complete
+            .manifests
+            .iter()
+            .map(|manifest| manifest.placement.clone())
+            .collect(),
+        state: DirectSessionState::Committed,
+        parts: Vec::new(),
+        next_cursor: None,
+        outstanding_grants: false,
+    };
+    let make_reply = |status: DirectSessionStatus| DirectUploadLogicalReply {
+        admissions: Vec::new(),
+        sessions: vec![status],
+        session_summaries: Vec::new(),
+        authorizations: Vec::new(),
+        baseline_permissions: Vec::new(),
+        errors: Vec::new(),
+    };
+    assert!(super::is_committed(
+        &published,
+        &make_reply(base_status.clone())
+    ));
+
+    let mut equal_version = base_status.clone();
+    equal_version.resource_version = fixtures[0].complete.expected_resource_version;
+    assert!(!super::is_committed(&published, &make_reply(equal_version)));
+
+    let mut uncommitted = base_status.clone();
+    uncommitted.state = DirectSessionState::Promoting;
+    assert!(!super::is_committed(&published, &make_reply(uncommitted)));
+
+    let mut wrong_placements = base_status;
+    wrong_placements.placements.clear();
+    assert!(!super::is_committed(
+        &published,
+        &make_reply(wrong_placements)
+    ));
+
     server.stop().await;
 }

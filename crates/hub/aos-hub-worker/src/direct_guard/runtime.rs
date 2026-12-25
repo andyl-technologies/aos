@@ -288,14 +288,21 @@ async fn historical_metadata(env: &Env, state: &State, turn: &Turn) -> Result<Re
                 Some(record) => Some(record),
                 None => {
                     let owner: Option<Reservation> = read(&storage, OWNER).await?;
-                    match owner {
-                        Some(owner) => {
+                    match super::state::evaluate_read_publication_owner(
+                        owner.as_ref(),
+                        &turn.admission,
+                        &turn.complete,
+                    )? {
+                        super::state::ReadPublicationOwnerDecision::Unsettled => None,
+                        super::state::ReadPublicationOwnerDecision::RecoverSameSession => {
+                            let owner = owner.ok_or_else(|| {
+                                anyhow::anyhow!("direct physical reservation absent")
+                            })?;
                             check_originals(&owner, turn, &owner.selected)?;
                             // This repairs only an already positive retained SDK
                             // receipt; it performs no provider read or mutation.
                             recover_publication(env, &storage, turn, &owner.selected).await?
                         }
-                        None => None,
                     }
                 }
             };
@@ -322,13 +329,52 @@ async fn historical_metadata(env: &Env, state: &State, turn: &Turn) -> Result<Re
             reply_body,
             reply_signature,
         } => {
-            let owner = retained(&storage).await?;
+            let key = StorageWorkKey::new(env.secret("HUB_STORAGE_WORK_KEY")?.to_string())?;
+            let owner: Option<Reservation> = read(&storage, OWNER).await?;
+            let same_session_owner = owner
+                .as_ref()
+                .is_some_and(|item| item.admission.session_id == turn.admission.session_id);
+            if !same_session_owner {
+                // Once a committed session released OWNER and a later session
+                // reused the physical key, idempotent CompleteBatch retries can
+                // still verify Native's signed commit reply against the retained
+                // closure record and final receipt without touching OWNER.
+                let operation = direct_destination_promotion_operation_id(
+                    &turn.complete.session,
+                    turn.placement_id,
+                    &turn.complete.operation_id,
+                )?;
+                let closed_key = closed_session_key(&turn.admission.session_id)?;
+                let existing_closure: Option<super::state::StoredClosureRecord> =
+                    read(&storage, &closed_key).await?;
+                let retained_final: Option<DirectFinalGuardRecord> =
+                    read(&storage, &final_key(&operation)).await?;
+                super::state::verify_superseded_native_commit_replay(
+                    existing_closure.as_ref(),
+                    retained_final.as_ref(),
+                    &turn.admission,
+                    record,
+                )?;
+                super::state::authenticate_native_commit_for_originals(
+                    &key,
+                    &turn.admission,
+                    &turn.complete,
+                    &turn.context,
+                    public_body.as_bytes(),
+                    reply_body.as_bytes(),
+                    reply_signature,
+                    latest_now()?,
+                )?;
+                return Ok(Reply::Acknowledged);
+            }
+            let owner =
+                owner.ok_or_else(|| anyhow::anyhow!("direct physical reservation absent"))?;
+            owner.validate()?;
             check_originals(&owner, turn, &owner.selected)?;
             ensure!(
                 owner.final_record.as_ref() == Some(record),
                 "direct historical Native acknowledgement differs"
             );
-            let key = StorageWorkKey::new(env.secret("HUB_STORAGE_WORK_KEY")?.to_string())?;
             let committed = super::state::authenticate_native_commit(
                 &key,
                 &owner,
@@ -477,10 +523,15 @@ async fn reserve(
     )
     .await?
     .is_some_and(|stored| stored.is_closed());
-    let decision = super::state::evaluate_reserve(
+    let now = u64::try_from(aos_hub_model::clock::now_unix_secs())?;
+    // Conservative lower bound symmetric with `latest_now = now + uncertainty`
+    // so clock skew cannot declare a live prior reservation expired early.
+    let earliest_now = now.saturating_sub(qualified.uncertainty);
+    let decision = super::state::evaluate_reserve_at(
         existing.as_ref(),
         &turn.admission.session_id,
         session_closed,
+        earliest_now,
     )?;
     let mut owner = match decision {
         super::state::ReserveDecision::ReuseActive => {
@@ -493,7 +544,8 @@ async fn reserve(
             );
             owner
         }
-        super::state::ReserveDecision::AcquireNew => {
+        super::state::ReserveDecision::AcquireNew
+        | super::state::ReserveDecision::CloseExpiredAndAcquireNew => {
             let old = existing;
             ensure!(
                 read::<serde_json::Value>(storage, "pending-mutation")
@@ -504,6 +556,55 @@ async fn reserve(
                         .is_none(),
                 "direct guard prior physical effect unknown"
             );
+            if decision == super::state::ReserveDecision::CloseExpiredAndAcquireNew {
+                // `owner.admission.expires_at` strictly bounds every provider
+                // dispatch and promotion permission for `prior`, and we already
+                // verified `direct-guard/pending/v1` is absent. Before closing
+                // `prior`, also verify neither `final_key` nor its publishing
+                // `Effect` (`final-create` / `final-close`) exists in storage
+                // so a crash between publishing and updating `OWNER.final_record`
+                // stays strictly fenced.
+                let prior = old
+                    .as_ref()
+                    .ok_or_else(|| anyhow::anyhow!("direct expired reservation owner absent"))?;
+                let has_final_record_key = read::<DirectFinalGuardRecord>(
+                    storage,
+                    &final_key(&prior.binding.reservation_operation_id),
+                )
+                .await?
+                .is_some();
+                let publish_step = super::state::publishing_step_name(prior);
+                let publish_op = verification::step_id(
+                    &prior.admission,
+                    prior.binding.placement.placement_id,
+                    &prior.complete.operation_id,
+                    publish_step,
+                )?;
+                let has_publish_effect =
+                    read::<Effect>(storage, &format!("direct-guard/effect/v1/{publish_op}"))
+                        .await?
+                        .is_some();
+                super::state::check_expired_takeover_allowed(
+                    prior,
+                    earliest_now,
+                    has_final_record_key,
+                    has_publish_effect,
+                )?;
+                let closure = super::state::GuardClosureRecord {
+                    session_id: prior.admission.session_id.clone(),
+                    logical_fingerprint: prior.admission.logical_fingerprint.clone(),
+                    outcome: super::state::GuardClosureOutcome::Aborted,
+                    closed_at: now,
+                    final_etag: None,
+                    final_sha256: None,
+                    guard_incarnation: storage.get::<u64>("guard-incarnation").await?,
+                };
+                let prior_closed_key = closed_session_key(&prior.admission.session_id)?;
+                let existing_closure: Option<super::state::StoredClosureRecord> =
+                    read(storage, &prior_closed_key).await?;
+                super::state::check_closure_compatible(existing_closure.as_ref(), &closure)?;
+                write(storage, &prior_closed_key, &closure).await?;
+            }
             let revision = old.as_ref().map_or(1, |old| {
                 old.binding.reservation_revision.get().saturating_add(1)
             });

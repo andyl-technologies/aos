@@ -125,17 +125,20 @@ impl Database {
                     binding_id, binding_write_revision, upload.writer_id, upload.resource_version, deployment, session_id],
             ).expecting(1),
         ];
-        statements.extend(Self::complete_oci_upload_statements(&CompleteOciUpload {
-            upload_id: upload.id.clone(),
-            writer_id: upload.writer_id.clone(),
-            token_id: upload.token_id.clone(),
-            expected_resource_version: completing_version,
-            digest,
-            byte_size: bytes,
-            surface_object_id,
-            placement_id,
-            now,
-        })?);
+        statements.extend(Self::complete_oci_upload_statements_inner(
+            &CompleteOciUpload {
+                upload_id: upload.id.clone(),
+                writer_id: upload.writer_id.clone(),
+                token_id: upload.token_id.clone(),
+                expected_resource_version: completing_version,
+                digest,
+                byte_size: bytes,
+                surface_object_id,
+                placement_id,
+                now,
+            },
+            true,
+        )?);
         Ok(statements)
     }
 }

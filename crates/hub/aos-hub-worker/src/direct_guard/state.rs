@@ -66,11 +66,58 @@ pub(crate) fn authenticate_native_permission(
     Ok(())
 }
 
+/// Authenticates Native's durable target status against the exact public Complete
+/// originals without requiring an active `OWNER` reservation.
+///
+/// # Errors
+/// Returns an error for another public body, signature key, request context,
+/// or a reply lacking the exact durable committed target status.
+pub(crate) fn authenticate_native_commit_for_originals(
+    key: &StorageWorkKey,
+    admission: &DirectUploadAdmission,
+    complete: &DirectCompleteRequest,
+    context: &DirectRequestContext,
+    public_body: &[u8],
+    reply_body: &[u8],
+    reply_signature: &str,
+    latest_now: u64,
+) -> Result<()> {
+    ensure!(
+        hex::encode(Sha256::digest(public_body)) == context.request_body_sha256
+            && context.public_path == "/aos.hub.v1.DirectUploadService/CompleteBatch",
+        "direct Native commit public context differs"
+    );
+    let batch: DirectBatch<DirectCompleteRequest> = decode_direct_control(public_body)?;
+    ensure!(
+        batch.items.contains(complete),
+        "direct Native commit public Complete differs"
+    );
+    let acknowledged =
+        verify_direct_logical_reply(key, reply_signature, reply_body, context, latest_now)?;
+    ensure!(
+        acknowledged.reply.sessions.iter().any(|status| {
+            status.session == complete.session
+                && status.intent == admission.intent
+                && status.state == DirectSessionState::Committed
+                && status.resource_version.get() > complete.expected_resource_version.get()
+                && status.placements
+                    == complete
+                        .manifests
+                        .iter()
+                        .map(|item| item.placement.clone())
+                        .collect::<Vec<_>>()
+        }),
+        "direct Native durable target acknowledgement absent"
+    );
+    Ok(())
+}
+
 /// Authenticates Native's durable target status against the exact public Complete.
 ///
 /// # Errors
 /// Returns an error for another public body, signature key, request context,
 /// incarnation, or a reply lacking the exact durable committed target status.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn authenticate_native_commit(
     key: &StorageWorkKey,
     owner: &Reservation,
@@ -81,37 +128,50 @@ pub(crate) fn authenticate_native_commit(
     reply_signature: &str,
     latest_now: u64,
 ) -> Result<Reservation> {
-    ensure!(
-        hex::encode(Sha256::digest(public_body)) == context.request_body_sha256
-            && context.public_path == "/aos.hub.v1.DirectUploadService/CompleteBatch",
-        "direct Native commit public context differs"
-    );
-    let batch: DirectBatch<DirectCompleteRequest> = decode_direct_control(public_body)?;
-    ensure!(
-        batch.items.contains(&owner.complete),
-        "direct Native commit public Complete differs"
-    );
-    let acknowledged =
-        verify_direct_logical_reply(key, reply_signature, reply_body, context, latest_now)?;
-    ensure!(
-        acknowledged
-            .reply
-            .sessions
-            .iter()
-            .any(|status| status.session == owner.complete.session
-                && status.intent == owner.admission.intent
-                && status.state == DirectSessionState::Committed
-                && status.resource_version.get() > owner.complete.expected_resource_version.get()
-                && status.placements
-                    == owner
-                        .complete
-                        .manifests
-                        .iter()
-                        .map(|item| item.placement.clone())
-                        .collect::<Vec<_>>()),
-        "direct Native durable target acknowledgement absent"
-    );
+    authenticate_native_commit_for_originals(
+        key,
+        &owner.admission,
+        &owner.complete,
+        context,
+        public_body,
+        reply_body,
+        reply_signature,
+        latest_now,
+    )?;
     owner.acknowledge_native(record)
+}
+
+/// Verifies whether a `NativeCommit` replay for a session whose `OWNER` has
+/// already been superseded by a later session matches durable committed history.
+///
+/// # Errors
+/// Returns an error if no matching `Committed` closure record or retained
+/// `DirectFinalGuardRecord` exists for `admission` and `expected_record`.
+pub(crate) fn verify_superseded_native_commit_replay(
+    closure: Option<&StoredClosureRecord>,
+    retained_final: Option<&DirectFinalGuardRecord>,
+    admission: &DirectUploadAdmission,
+    expected_record: &DirectFinalGuardRecord,
+) -> Result<()> {
+    let closure = closure
+        .and_then(StoredClosureRecord::as_record)
+        .ok_or_else(|| anyhow::anyhow!("direct historical Native closure absent"))?;
+    ensure!(
+        closure.outcome == GuardClosureOutcome::Committed
+            && closure.session_id == admission.session_id
+            && closure.logical_fingerprint == admission.logical_fingerprint
+            && expected_record.reservation.session.session_id == admission.session_id
+            && expected_record.reservation.session.logical_fingerprint
+                == admission.logical_fingerprint
+            && closure.final_etag.as_deref() == Some(expected_record.final_etag.as_str())
+            && closure.final_sha256.as_deref() == Some(expected_record.sha256.as_str()),
+        "direct historical Native closure differs"
+    );
+    ensure!(
+        retained_final == Some(expected_record),
+        "direct historical Native acknowledgement differs"
+    );
+    Ok(())
 }
 
 /// One immutable owner of the permanent physical destination.
@@ -263,13 +323,120 @@ pub(crate) fn check_closure_compatible(
     Ok(())
 }
 
-/// Decision for a `Reserve` turn given the retained `OWNER` and closed-session book.
+/// Decision for a `Reserve` turn given the retained `OWNER`, closed-session
+/// book, and current guard Unix timestamp.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ReserveDecision {
     /// Reuse the active, unreleased reservation held by this same session.
     ReuseActive,
     /// Acquire a fresh reservation (no active owner, or prior owner released).
     AcquireNew,
+    /// Permanently close the expired, unreleased, unpromoted prior owner as
+    /// aborted and acquire a fresh reservation for the new session.
+    CloseExpiredAndAcquireNew,
+}
+
+/// Decision for `Operation::ReadPublication` when `final_key(&operation)` is
+/// absent and an `OWNER` reservation may exist in physical-guard storage.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ReadPublicationOwnerDecision {
+    /// No `OWNER` exists or `OWNER` belongs to a different session; the
+    /// queried session has no retained publication (`Reply::Unsettled`), and
+    /// physical exclusion is enforced later by `Operation::Reserve`.
+    Unsettled,
+    /// `OWNER` belongs to the queried session with matching originals; recover
+    /// any already-terminal provider receipt.
+    RecoverSameSession,
+}
+
+/// Evaluates whether `Operation::ReadPublication` should attempt publication
+/// recovery against `existing` `OWNER` or return `Reply::Unsettled`.
+///
+/// Released reservations intentionally remain in `OWNER` so `reserve()` can
+/// advance `reservation_revision`. A later session querying `ReadPublication`
+/// for the same physical key observes `Unsettled` instead of failing with
+/// `"direct physical guard originals changed"`, whereas a request for the same
+/// `session_id` with altered admission or complete originals still fails closed.
+///
+/// # Errors
+///
+/// Returns an error if `existing` belongs to `admission.session_id` and fails
+/// validation or has mismatched `admission` or `complete` originals.
+pub(crate) fn evaluate_read_publication_owner(
+    existing: Option<&Reservation>,
+    admission: &DirectUploadAdmission,
+    complete: &DirectCompleteRequest,
+) -> Result<ReadPublicationOwnerDecision> {
+    let Some(owner) = existing else {
+        return Ok(ReadPublicationOwnerDecision::Unsettled);
+    };
+    if owner.admission.session_id != admission.session_id {
+        return Ok(ReadPublicationOwnerDecision::Unsettled);
+    }
+    owner.validate()?;
+    ensure!(
+        owner.admission == *admission && owner.complete == *complete,
+        "direct physical guard originals changed"
+    );
+    Ok(ReadPublicationOwnerDecision::RecoverSameSession)
+}
+
+/// Reports whether a non-terminal `direct-guard/pending/v1` marker belongs to
+/// a legacy uncommitted multipart `final-copy:<N>` step of `owner`.
+///
+/// Prior to server-side `UploadPartCopy`, each multipart part copy ran under
+/// `effect(...)`, leaving `direct-guard/pending/v1` set on timeout. Because an
+/// uncommitted multipart part publishes nothing at `final_key` until
+/// `CompleteMultipartUpload` (`final-close`), clearing a cryptographically
+/// matched `final-copy:<N>` marker for an uncommitted non-empty reservation is
+/// safe. `final-create` (including zero-byte `EmptyPut`) and `final-close`
+/// remain strictly fenced.
+///
+/// # Errors
+///
+/// Returns an error if canonical digest calculation fails.
+pub(crate) fn is_recoverable_legacy_copy_pending(
+    owner: &Reservation,
+    pending: &crate::direct_upload::journal::Effect,
+) -> Result<bool> {
+    if owner.validate().is_err()
+        || owner.final_record.is_some()
+        || owner.admission.intent.byte_size.get() == 0
+        || pending.immutable_read
+        || pending.terminal.is_some()
+        || pending.pending_attempt.is_none()
+    {
+        return Ok(false);
+    }
+
+    let part_count = owner.admission.intent.part_count()?;
+    let placement_id = owner.binding.placement.placement_id;
+    for part_number in 1..=part_count {
+        let step = format!("final-copy:{part_number}");
+        let operation_id = crate::direct_upload::journal::digest(&(
+            &owner.admission.session_id,
+            &owner.admission.logical_fingerprint,
+            placement_id,
+            &owner.complete.operation_id,
+            step.as_str(),
+        ))?;
+        if pending.operation_id == operation_id {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Clears a stale `pending_attempt` from a non-terminal legacy copy effect
+/// record while preserving its `attempt_count` history.
+#[must_use]
+pub(crate) fn clear_stale_pending_attempt(
+    effect: &crate::direct_upload::journal::Effect,
+) -> crate::direct_upload::journal::Effect {
+    let mut cleared = effect.clone();
+    cleared.pending_attempt = None;
+    cleared.dispatched_at = None;
+    cleared
 }
 
 /// Reports whether a legacy write may proceed on a key with optional direct `owner`.
@@ -278,21 +445,71 @@ pub(crate) fn allows_legacy(owner: Option<&Reservation>) -> bool {
     owner.is_none_or(Reservation::is_released)
 }
 
-/// Evaluates whether `session_id` may reuse or acquire the physical reservation.
+/// Returns the provider publishing step name for `owner` (`"final-create"` for
+/// zero-byte `EmptyPut`, `"final-close"` for multipart completion).
+#[must_use]
+pub(crate) fn publishing_step_name(owner: &Reservation) -> &'static str {
+    if owner.source.byte_size.get() == 0 {
+        "final-create"
+    } else {
+        "final-close"
+    }
+}
+
+/// Verifies that an expired, unreleased `prior` reservation has no unrecovered
+/// publication record (`final_key`) or publishing effect (`final-create` /
+/// `final-close`) before closing `prior` as aborted and taking over `OWNER`.
+///
+/// `earliest_now` MUST be the conservative lower bound `now.saturating_sub(uncertainty)`,
+/// symmetric with `latest_now = now + uncertainty`, so clock skew can never
+/// expire a live holder prematurely.
+///
+/// # Errors
+///
+/// Returns an error (`"direct publication reservation remains held"`) if `prior`
+/// is released, already has `final_record`, has not yet reached
+/// `earliest_now >= prior.admission.expires_at`, or still has a retained
+/// `final_key` or publishing `Effect` record in guard storage.
+pub(crate) fn check_expired_takeover_allowed(
+    prior: &Reservation,
+    earliest_now: u64,
+    has_final_record_key: bool,
+    has_publish_effect: bool,
+) -> Result<()> {
+    ensure!(
+        prior.final_record.is_none()
+            && !prior.is_released()
+            && earliest_now >= prior.admission.expires_at.get()
+            && !has_final_record_key
+            && !has_publish_effect,
+        "direct publication reservation remains held"
+    );
+    Ok(())
+}
+
+/// Evaluates whether `session_id` may reuse or acquire the physical reservation
+/// at conservative lower-bound Unix timestamp `earliest_now`.
 ///
 /// Closed sessions (committed or aborted) are permanently barred from
-/// re-reserving the final key, while a later session may acquire the key once
-/// the previous holder is released.
+/// re-reserving the final key. A later session may acquire the key once the
+/// previous holder is released, OR once an unreleased, unpromoted
+/// (`final_record.is_none()`) prior holder's admission has strictly expired
+/// (`earliest_now >= owner.admission.expires_at`), provided the caller has
+/// already verified no unknown `direct-guard/pending/v1` effect remains,
+/// confirmed neither `final_key` nor the publishing `Effect` record exists for
+/// the prior holder, and records a permanent `GuardClosureOutcome::Aborted`
+/// closure for the prior session before replacing `OWNER`.
 ///
 /// # Errors
 ///
 /// Returns an error if `session_closed` is true, if `session_id` already
-/// released its reservation, or if another session still holds an unreleased
-/// reservation.
-pub(crate) fn evaluate_reserve(
+/// released its reservation, or if another session still holds an active or
+/// already-published unreleased reservation.
+pub(crate) fn evaluate_reserve_at(
     existing: Option<&Reservation>,
     session_id: &str,
     session_closed: bool,
+    earliest_now: u64,
 ) -> Result<ReserveDecision> {
     ensure!(
         !session_closed,
@@ -308,11 +525,30 @@ pub(crate) fn evaluate_reserve(
         );
         return Ok(ReserveDecision::ReuseActive);
     }
-    ensure!(
-        owner.is_released(),
-        "direct publication reservation remains held"
-    );
-    Ok(ReserveDecision::AcquireNew)
+    if owner.is_released() {
+        return Ok(ReserveDecision::AcquireNew);
+    }
+    if owner.final_record.is_none() && earliest_now >= owner.admission.expires_at.get() {
+        return Ok(ReserveDecision::CloseExpiredAndAcquireNew);
+    }
+    anyhow::bail!("direct publication reservation remains held")
+}
+
+/// Evaluates whether `session_id` may reuse or acquire the physical reservation
+/// without taking over expired unpromoted owners (`now = 0`).
+///
+/// # Errors
+///
+/// Returns an error if `session_closed` is true, if `session_id` already
+/// released its reservation, or if another session still holds an unreleased
+/// reservation.
+#[cfg(test)]
+pub(crate) fn evaluate_reserve(
+    existing: Option<&Reservation>,
+    session_id: &str,
+    session_closed: bool,
+) -> Result<ReserveDecision> {
+    evaluate_reserve_at(existing, session_id, session_closed, 0)
 }
 
 impl Reservation {

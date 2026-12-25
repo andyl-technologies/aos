@@ -381,11 +381,10 @@ impl NativeDirectUploadAuthority {
                 );
                 let upload = self
                     .db
-                    .direct_oci_upload_for_actor(
+                    .direct_oci_upload_for_actor_recovery(
                         &self.deployment,
                         &record.admission.actor_slot,
                         upload_id,
-                        now,
                     )
                     .await?;
                 let digest =

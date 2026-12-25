@@ -521,3 +521,349 @@ async fn full_logical_batch_uses_one_invocation_and_eight_independent_reads_at_a
     assert_eq!(reply.errors.len(), 64);
     assert!(reply.sessions.is_empty());
 }
+
+struct RacingCommitAuthority {
+    db: Arc<Database>,
+    latest_time: i64,
+    race_commit_once: Arc<std::sync::atomic::AtomicBool>,
+}
+
+#[async_trait]
+impl DirectUploadAuthority for RacingCommitAuthority {
+    fn invocation(&self) -> Arc<dyn DirectUploadAuthority> {
+        Arc::new(Self {
+            db: Arc::clone(&self.db),
+            latest_time: self.latest_time,
+            race_commit_once: Arc::clone(&self.race_commit_once),
+        })
+    }
+
+    fn current_time(&self) -> Result<i64> {
+        Ok(self.latest_time)
+    }
+
+    async fn capabilities(
+        &self,
+        _claims: &Claims,
+        _target: &DirectCapabilitiesTarget,
+        _now: i64,
+    ) -> Result<DirectUploadCapabilities> {
+        anyhow::bail!("unused")
+    }
+
+    async fn resolve_admission(
+        &self,
+        _claims: &Claims,
+        _context: &DirectRequestContext,
+        _intent: &DirectUploadIntent,
+        _now: i64,
+    ) -> Result<ResolvedDirectAdmission> {
+        anyhow::bail!("unused")
+    }
+
+    async fn authorize_session(
+        &self,
+        _claims: &Claims,
+        _context: &DirectRequestContext,
+        _record: &DirectUploadSessionRecord,
+        _action: DirectLogicalAction,
+        _metadata_phase: Option<DirectPositiveMetadataPhase>,
+        _now: i64,
+    ) -> Result<()> {
+        Ok(())
+    }
+
+    async fn verify_stage(
+        &self,
+        _context: &DirectRequestContext,
+        _record: &DirectUploadSessionRecord,
+        _evidence: &DirectVerifiedStageEvidence,
+        _now: i64,
+    ) -> Result<DirectDependencyPhase> {
+        anyhow::bail!("unused")
+    }
+
+    async fn prepare_baselines(
+        &self,
+        _claims: &Claims,
+        _context: &DirectRequestContext,
+        _record: &DirectUploadSessionRecord,
+        _evidence: &[DirectDestinationBaselineEvidence],
+        _witnesses: &[DirectDestinationBaselineWitness],
+        _settled: &[DirectSettledPlacement],
+        _now: i64,
+    ) -> Result<DirectBaselinePreparation> {
+        anyhow::bail!("unused")
+    }
+
+    async fn retain_baselines(
+        &self,
+        _context: &DirectRequestContext,
+        items: &[(&DirectUploadSessionRecord, &DirectBaselinePreparation)],
+    ) -> Vec<Result<()>> {
+        items
+            .iter()
+            .map(|_| Err(anyhow::anyhow!("unused")))
+            .collect()
+    }
+
+    async fn verify_final(
+        &self,
+        _claims: &Claims,
+        context: &DirectRequestContext,
+        record: &DirectUploadSessionRecord,
+        evidence: &DirectCompletionEvidence,
+        guards: &[DirectFinalGuardRecord],
+        now: i64,
+    ) -> Result<Vec<CheckedStatement>> {
+        let target_stmt = CheckedStatement::exact(
+            "UPDATE direct_upload_sessions SET updated_at = updated_at
+             WHERE deployment_id = ?1 AND session_id = ?2",
+            vec![
+                aos_hub_db::value::Value::Text(context.deployment_id.clone()),
+                aos_hub_db::value::Value::Text(record.admission.session_id.clone()),
+            ],
+            1,
+        );
+        if self.race_commit_once.swap(false, Ordering::SeqCst) {
+            // Simulate a concurrent CompleteBatch winning SQL commit between
+            // `load_owned_for_settlement` and `commit_direct_uploads`.
+            self.db
+                .commit_direct_upload(
+                    &context.deployment_id,
+                    record,
+                    evidence,
+                    guards,
+                    vec![target_stmt.clone()],
+                    now,
+                )
+                .await?;
+        }
+        Ok(vec![target_stmt])
+    }
+
+    async fn verify_abort(
+        &self,
+        _claims: &Claims,
+        _context: &DirectRequestContext,
+        _record: &DirectUploadSessionRecord,
+        _evidence: &DirectAbortEvidence,
+        _now: i64,
+    ) -> Result<Vec<CheckedStatement>> {
+        anyhow::bail!("unused")
+    }
+}
+
+#[tokio::test]
+async fn commit_replay_and_cas_race_return_exact_committed_receipt_while_rejecting_drift() {
+    let db = Arc::new(Database::open_in_memory().await.unwrap());
+    let record = original(&db).await;
+    let user = i64::try_from(record.admission.actor_slot.numeric_id.get()).unwrap();
+    db.grant_membership("user", user, "instance", "owner")
+        .await
+        .unwrap();
+    let (_, secret) = db
+        .create_token(
+            Principal::user(user),
+            "instance",
+            &[Permission::Publish],
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    let token = db.validate_token(&secret).await.unwrap().unwrap();
+    let keys = JwtKeys::from_secret(b"commit-replay-cas-race-key");
+    let mut claims = keys.verify(&keys.mint(&token, 300).unwrap()).unwrap();
+    claims.iat = 10;
+
+    let intent = complete(&record);
+    let record = db
+        .retain_direct_complete("deployment", &record.admission.session_id, &intent, 10)
+        .await
+        .unwrap();
+    let verified_stage = stage(&record, &intent);
+    db.retain_direct_verified_stage(
+        "deployment",
+        &record,
+        &verified_stage,
+        DirectDependencyPhase::Content,
+        10,
+    )
+    .await
+    .unwrap();
+    let record = db
+        .direct_upload_session("deployment", &record.admission.session_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let placement = &record.admission.placements[0];
+    let promotion = direct_destination_promotion_operation_id(
+        &intent.session,
+        placement.placement_id,
+        &intent.operation_id,
+    )
+    .unwrap();
+    let binding = DirectDestinationBaselineBinding {
+        deployment_id: "deployment".into(),
+        session: intent.session.clone(),
+        admission_expires_at: record.admission.expires_at,
+        complete_operation_id: intent.operation_id.clone(),
+        complete_intent_digest: intent.fingerprint().unwrap(),
+        placement: intent.manifests[0].placement.clone(),
+        protected_profile_digest: placement.protected_profile_digest.clone(),
+        final_key_digest: direct_destination_key_digest(&placement.final_key).unwrap(),
+        scope: DirectDestinationReservationScope::Managed {
+            bucket_namespace: "bucket".into(),
+        },
+        reservation_operation_id: promotion.clone(),
+        reservation_nonce: "c".repeat(64),
+        reservation_revision: WireInteger::new(1),
+    };
+    let baseline = DirectDestinationBaselineEvidence {
+        binding: binding.clone(),
+        observation_operation_id: "a".repeat(64),
+        issued_at: WireInteger::new(10),
+        expires_at: WireInteger::new(30),
+        state: DirectDestinationBaselineState::Missing {},
+    };
+    let activation = CheckedStatement::exact(
+        "UPDATE direct_upload_sessions SET updated_at = updated_at
+         WHERE deployment_id = ?1 AND session_id = ?2",
+        vec![
+            aos_hub_db::value::Value::Text("deployment".into()),
+            aos_hub_db::value::Value::Text(record.admission.session_id.clone()),
+        ],
+        1,
+    );
+    db.retain_direct_baselines(
+        "deployment",
+        &record,
+        &[baseline],
+        Vec::new(),
+        vec![activation],
+        10,
+    )
+    .await
+    .unwrap();
+
+    let evidence = DirectCompletionEvidence {
+        session_id: record.admission.session_id.clone(),
+        logical_fingerprint: record.admission.logical_fingerprint.clone(),
+        operation_id: intent.operation_id.clone(),
+        part_count: verified_stage.part_count,
+        sha256: verified_stage.sha256.clone(),
+        byte_size: verified_stage.byte_size,
+        projection: None,
+        placements: vec![DirectPlacementEvidence {
+            placement_id: placement.placement_id,
+            placement_resource_version: placement.placement_resource_version,
+            write_spec_version: placement.write_spec_version,
+            binding_id: placement.binding_id,
+            binding_resource_version: placement.binding_resource_version,
+            binding_write_revision: placement.binding_write_revision,
+            manifest: intent.manifests[0].clone(),
+            promotion_operation_id: promotion,
+            staging_incarnation: verified_stage.placements[0].staging_incarnation.clone(),
+            final_incarnation: DirectObjectIncarnation::ProviderVersion {
+                version: "final-v1".into(),
+            },
+            final_etag: "\"final-etag\"".into(),
+        }],
+    };
+    let guard = DirectFinalGuardRecord {
+        version: 1,
+        reservation: binding,
+        selected: DirectSelectedCompleteCommitment {
+            version: 1,
+            session: intent.session.clone(),
+            operation_id: intent.operation_id.clone(),
+            expected_resource_version: intent.expected_resource_version,
+            complete_intent_digest: intent.fingerprint().unwrap(),
+            manifest: intent.manifests[0].clone(),
+            protected_profile_digest: placement.protected_profile_digest.clone(),
+        },
+        sha256: evidence.sha256.clone(),
+        byte_size: evidence.byte_size,
+        source_incarnation: evidence.placements[0].staging_incarnation.clone(),
+        final_incarnation: evidence.placements[0].final_incarnation.clone(),
+        final_etag: evidence.placements[0].final_etag.clone(),
+    };
+    let guard_ref = DirectFinalGuardRef::from_record(&guard).unwrap();
+
+    let authority = Arc::new(RacingCommitAuthority {
+        db: Arc::clone(&db),
+        latest_time: 11,
+        race_commit_once: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+    });
+    let service = DirectUploadService::new(Arc::clone(&db), authority);
+    let make_envelope = |nonce: &str, ev: DirectCompletionEvidence, rf: DirectFinalGuardRef| {
+        DirectLogicalRequestEnvelope {
+            context: DirectRequestContext {
+                deployment_id: "deployment".into(),
+                executor_public_origin: "https://executor.test".into(),
+                public_authority: "hub.test".into(),
+                foreground: DirectForegroundBudget {
+                    invocation_id: "7".repeat(64),
+                    issued_at: WireInteger::new(10),
+                    expires_at: WireInteger::new(30),
+                },
+                request_nonce: nonce.into(),
+                request_body_sha256: "9".repeat(64),
+                public_method: "POST".into(),
+                public_path: "/aos.hub.v1.DirectUploadService/CompleteBatch".into(),
+                issued_at: WireInteger::new(10),
+                expires_at: WireInteger::new(30),
+            },
+            request: DirectUploadLogicalRequest::Commit {
+                evidence: vec![ev],
+                final_guards: Vec::new(),
+                final_guard_refs: vec![rf],
+            },
+        }
+    };
+
+    // 1. Concurrent CAS race: SQL commit loses CAS to a concurrent winner, but
+    //    `commit_verified` reloads the exact matching committed receipt.
+    let race_reply = service
+        .dispatch(
+            &claims,
+            &make_envelope(&"1".repeat(64), evidence.clone(), guard_ref.clone()),
+            11,
+        )
+        .await
+        .unwrap();
+    assert!(race_reply.errors.is_empty());
+    assert_eq!(race_reply.sessions.len(), 1);
+    assert_eq!(race_reply.sessions[0].state, DirectSessionState::Committed);
+    assert!(race_reply.sessions[0].resource_version.get() > intent.expected_resource_version.get());
+
+    // 2. Pure idempotent replay on an already-committed session returns exact receipt.
+    let replay = service
+        .dispatch(
+            &claims,
+            &make_envelope(&"2".repeat(64), evidence.clone(), guard_ref),
+            11,
+        )
+        .await
+        .unwrap();
+    assert!(replay.errors.is_empty());
+    assert_eq!(replay.sessions, race_reply.sessions);
+
+    // 3. Tampered final ETag on replay MUST still fail closed.
+    let mut tampered_evidence = evidence;
+    tampered_evidence.placements[0].final_etag = "\"tampered-etag\"".into();
+    let mut tampered_guard = guard;
+    tampered_guard.final_etag = "\"tampered-etag\"".into();
+    let tampered_ref = DirectFinalGuardRef::from_record(&tampered_guard).unwrap();
+    let refused = service
+        .dispatch(
+            &claims,
+            &make_envelope(&"3".repeat(64), tampered_evidence, tampered_ref),
+            11,
+        )
+        .await
+        .unwrap();
+    assert!(refused.sessions.is_empty());
+    assert_eq!(refused.errors.len(), 1);
+}

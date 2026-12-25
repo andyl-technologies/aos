@@ -704,3 +704,306 @@ fn up21_guard_closure_records_gate_retirement_and_support_orphan_release() {
     assert!(orphan_released.is_released());
     assert!(allows_legacy(Some(&orphan_released)));
 }
+
+#[test]
+fn read_publication_returns_unsettled_for_other_sessions_and_rejects_same_session_drift() {
+    use super::state::{ReadPublicationOwnerDecision, evaluate_read_publication_owner};
+
+    let owner = fixture::reservation("fixture-deployment", "fixture/final");
+    let committed = owner
+        .acknowledge_publication(fixture::final_record(&owner))
+        .unwrap()
+        .acknowledge_native(&fixture::final_record(&owner))
+        .unwrap();
+    assert!(committed.is_released());
+
+    // No OWNER yet -> Unsettled.
+    assert_eq!(
+        evaluate_read_publication_owner(None, &owner.admission, &owner.complete).unwrap(),
+        ReadPublicationOwnerDecision::Unsettled
+    );
+
+    // Exact same session with matching originals -> RecoverSameSession.
+    assert_eq!(
+        evaluate_read_publication_owner(Some(&owner), &owner.admission, &owner.complete).unwrap(),
+        ReadPublicationOwnerDecision::RecoverSameSession
+    );
+
+    // A new session re-uploading the same key sees Unsettled rather than
+    // failing with originals-changed, whether the previous OWNER is released
+    // (committed/aborted) or still held (reserve() enforces exclusion later).
+    let mut later_admission = owner.admission.clone();
+    later_admission.session_id = "later-session-reupload".into();
+    let mut later_complete = owner.complete.clone();
+    later_complete.session.session_id = "later-session-reupload".into();
+    later_complete.operation_id = "99".repeat(32);
+
+    assert_eq!(
+        evaluate_read_publication_owner(Some(&committed), &later_admission, &later_complete)
+            .unwrap(),
+        ReadPublicationOwnerDecision::Unsettled
+    );
+    assert_eq!(
+        evaluate_read_publication_owner(Some(&owner), &later_admission, &later_complete).unwrap(),
+        ReadPublicationOwnerDecision::Unsettled
+    );
+
+    // Same session with altered Complete or Admission originals still fails closed.
+    let changed = fixture::changed_complete(&owner);
+    assert!(
+        evaluate_read_publication_owner(Some(&owner), &owner.admission, &changed.complete).is_err()
+    );
+    let mut changed_admission = owner.admission.clone();
+    changed_admission.expires_at = WireInteger::new(owner.admission.expires_at.get() + 1);
+    assert!(
+        evaluate_read_publication_owner(Some(&owner), &changed_admission, &owner.complete).is_err()
+    );
+}
+
+#[test]
+fn legacy_final_copy_pending_is_recoverable_while_create_and_close_stay_fenced() {
+    use super::state::{clear_stale_pending_attempt, is_recoverable_legacy_copy_pending};
+    use crate::direct_upload::journal;
+
+    let owner = fixture::reservation("fixture-deployment", "fixture/final");
+    assert!(owner.admission.intent.byte_size.get() > 0);
+    assert_eq!(owner.admission.intent.part_count().unwrap(), 1);
+
+    let step_op = |step: &str| {
+        journal::digest(&(
+            &owner.admission.session_id,
+            &owner.admission.logical_fingerprint,
+            owner.binding.placement.placement_id,
+            &owner.complete.operation_id,
+            step,
+        ))
+        .unwrap()
+    };
+    let make_pending = |op_id: String| {
+        let base = Effect::new(op_id, &(&owner.binding, &owner.source), false).unwrap();
+        let (pending, terminal) = base.begin(&base, &"bb".repeat(32)).unwrap();
+        assert!(terminal.is_none());
+        pending
+    };
+
+    // Uncommitted legacy `final-copy:1` for a non-empty reservation is safely recoverable.
+    let pending_copy = make_pending(step_op("final-copy:1"));
+    assert!(is_recoverable_legacy_copy_pending(&owner, &pending_copy).unwrap());
+
+    // Clearing the stale pending attempt removes `pending_attempt` while preserving attempt history.
+    let cleared = clear_stale_pending_attempt(&pending_copy);
+    assert!(cleared.pending_attempt.is_none());
+    assert!(cleared.dispatched_at.is_none());
+    assert!(cleared.terminal.is_none());
+    assert_eq!(cleared.attempt_count, 1);
+
+    // `final-create` and `final-close` MUST remain strictly fenced.
+    let pending_create = make_pending(step_op("final-create"));
+    let pending_close = make_pending(step_op("final-close"));
+    assert!(!is_recoverable_legacy_copy_pending(&owner, &pending_create).unwrap());
+    assert!(!is_recoverable_legacy_copy_pending(&owner, &pending_close).unwrap());
+
+    // Out-of-range part numbers (0 or > part_count) and foreign step IDs stay fenced.
+    assert!(
+        !is_recoverable_legacy_copy_pending(&owner, &make_pending(step_op("final-copy:0")))
+            .unwrap()
+    );
+    assert!(
+        !is_recoverable_legacy_copy_pending(&owner, &make_pending(step_op("final-copy:2")))
+            .unwrap()
+    );
+    assert!(!is_recoverable_legacy_copy_pending(&owner, &make_pending("aa".repeat(32))).unwrap());
+
+    // Already-published reservation never clears a pending marker via legacy copy recovery.
+    let published = owner
+        .acknowledge_publication(fixture::final_record(&owner))
+        .unwrap();
+    assert!(!is_recoverable_legacy_copy_pending(&published, &pending_copy).unwrap());
+
+    // Zero-byte reservation (EmptyPut) never clears a pending marker.
+    let mut empty_owner = owner.clone();
+    empty_owner.admission.intent.byte_size = WireInteger::new(0);
+    empty_owner.admission.intent.expected_sha256 =
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855".into();
+    assert!(!is_recoverable_legacy_copy_pending(&empty_owner, &pending_copy).unwrap());
+}
+
+#[test]
+fn expired_unpromoted_owner_allows_takeover_while_active_and_published_remain_fenced() {
+    use super::state::{
+        GuardClosureOutcome, GuardClosureRecord, ReserveDecision, StoredClosureRecord,
+        check_closure_compatible, check_expired_takeover_allowed, evaluate_reserve_at,
+        publishing_step_name,
+    };
+
+    let owner = fixture::reservation("fixture-deployment", "fixture/final");
+    let expires_at = owner.admission.expires_at.get();
+    assert!(owner.final_record.is_none());
+    assert!(!owner.is_released());
+    assert_eq!(publishing_step_name(&owner), "final-close");
+
+    let mut zero_byte_owner = owner.clone();
+    zero_byte_owner.source.byte_size = WireInteger::new(0);
+    assert_eq!(publishing_step_name(&zero_byte_owner), "final-create");
+
+    // Conservative lower bound `earliest_now = now.saturating_sub(uncertainty)`
+    // keeps a near-expiry reservation fenced until `now - uncertainty >= expires_at`.
+    let uncertainty = 2u64;
+    for wall_now in [expires_at - 1, expires_at, expires_at + uncertainty - 1] {
+        let earliest_now = wall_now.saturating_sub(uncertainty);
+        assert!(evaluate_reserve_at(Some(&owner), "later-session", false, earliest_now).is_err());
+        assert!(check_expired_takeover_allowed(&owner, earliest_now, false, false).is_err());
+    }
+
+    // Once `earliest_now >= owner.admission.expires_at` with no final publication,
+    // another session may close the expired prior session as aborted and acquire the key.
+    let earliest_at_expiry = (expires_at + uncertainty).saturating_sub(uncertainty);
+    assert_eq!(earliest_at_expiry, expires_at);
+    assert_eq!(
+        evaluate_reserve_at(Some(&owner), "later-session", false, earliest_at_expiry).unwrap(),
+        ReserveDecision::CloseExpiredAndAcquireNew
+    );
+    assert_eq!(
+        evaluate_reserve_at(Some(&owner), "later-session", false, expires_at + 60).unwrap(),
+        ReserveDecision::CloseExpiredAndAcquireNew
+    );
+    check_expired_takeover_allowed(&owner, earliest_at_expiry, false, false).unwrap();
+
+    // Crash window between publishing (`final-close`/`final-create` or `final_key`)
+    // and updating `OWNER.final_record` MUST remain strictly fenced even after expiry.
+    assert!(check_expired_takeover_allowed(&owner, expires_at + 3_600, true, false).is_err());
+    assert!(check_expired_takeover_allowed(&owner, expires_at + 3_600, false, true).is_err());
+    assert!(check_expired_takeover_allowed(&owner, expires_at + 3_600, true, true).is_err());
+
+    // Recording the permanent Aborted closure for the expired prior session
+    // succeeds and permanently bars delayed requests from the prior session.
+    let closure = GuardClosureRecord {
+        session_id: owner.admission.session_id.clone(),
+        logical_fingerprint: owner.admission.logical_fingerprint.clone(),
+        outcome: GuardClosureOutcome::Aborted,
+        closed_at: expires_at,
+        final_etag: None,
+        final_sha256: None,
+        guard_incarnation: Some(1),
+    };
+    check_closure_compatible(None, &closure).unwrap();
+    let stored = StoredClosureRecord::Record(closure.clone());
+    check_closure_compatible(Some(&stored), &closure).unwrap();
+    assert!(
+        evaluate_reserve_at(
+            Some(&owner),
+            &owner.admission.session_id,
+            stored.is_closed(),
+            expires_at + 60,
+        )
+        .is_err()
+    );
+
+    // An expired reservation that ALREADY published (`final_record.is_some()`)
+    // MUST remain strictly fenced until NativeCommit or orphan closure.
+    let published = owner
+        .acknowledge_publication(fixture::final_record(&owner))
+        .unwrap();
+    assert!(published.final_record.is_some());
+    assert!(!published.is_released());
+    assert!(evaluate_reserve_at(Some(&published), "later-session", false, expires_at).is_err());
+    assert!(
+        evaluate_reserve_at(Some(&published), "later-session", false, expires_at + 3_600).is_err()
+    );
+}
+
+#[test]
+fn superseded_native_commit_replay_requires_matching_committed_closure_and_final_record() {
+    use super::state::{
+        GuardClosureOutcome, GuardClosureRecord, StoredClosureRecord,
+        verify_superseded_native_commit_replay,
+    };
+
+    let owner = fixture::reservation("fixture-deployment", "fixture/final");
+    let record = fixture::final_record(&owner);
+    let committed_closure = StoredClosureRecord::Record(GuardClosureRecord {
+        session_id: owner.admission.session_id.clone(),
+        logical_fingerprint: owner.admission.logical_fingerprint.clone(),
+        outcome: GuardClosureOutcome::Committed,
+        closed_at: 200,
+        final_etag: Some(record.final_etag.clone()),
+        final_sha256: Some(record.sha256.clone()),
+        guard_incarnation: Some(1),
+    });
+
+    // Exact committed closure + matching retained final record replays cleanly.
+    verify_superseded_native_commit_replay(
+        Some(&committed_closure),
+        Some(&record),
+        &owner.admission,
+        &record,
+    )
+    .unwrap();
+
+    // Missing closure, legacy bool closure, aborted closure, or missing/tampered
+    // final record all fail closed.
+    assert!(
+        verify_superseded_native_commit_replay(None, Some(&record), &owner.admission, &record)
+            .is_err()
+    );
+    assert!(
+        verify_superseded_native_commit_replay(
+            Some(&StoredClosureRecord::LegacyBool(true)),
+            Some(&record),
+            &owner.admission,
+            &record,
+        )
+        .is_err()
+    );
+    let aborted_closure = StoredClosureRecord::Record(GuardClosureRecord {
+        session_id: owner.admission.session_id.clone(),
+        logical_fingerprint: owner.admission.logical_fingerprint.clone(),
+        outcome: GuardClosureOutcome::Aborted,
+        closed_at: 200,
+        final_etag: None,
+        final_sha256: None,
+        guard_incarnation: Some(1),
+    });
+    assert!(
+        verify_superseded_native_commit_replay(
+            Some(&aborted_closure),
+            Some(&record),
+            &owner.admission,
+            &record,
+        )
+        .is_err()
+    );
+    assert!(
+        verify_superseded_native_commit_replay(
+            Some(&committed_closure),
+            None,
+            &owner.admission,
+            &record,
+        )
+        .is_err()
+    );
+    let mut tampered = record.clone();
+    tampered.final_etag = "\"tampered\"".into();
+    assert!(
+        verify_superseded_native_commit_replay(
+            Some(&committed_closure),
+            Some(&tampered),
+            &owner.admission,
+            &record,
+        )
+        .is_err()
+    );
+
+    // A record bound to a different session fails closed even if retained.
+    let mut wrong_session_record = record.clone();
+    wrong_session_record.reservation.session.session_id = "foreign-session".into();
+    assert!(
+        verify_superseded_native_commit_replay(
+            Some(&committed_closure),
+            Some(&wrong_session_record),
+            &owner.admission,
+            &wrong_session_record,
+        )
+        .is_err()
+    );
+}
