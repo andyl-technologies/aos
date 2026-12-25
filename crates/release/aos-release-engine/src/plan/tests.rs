@@ -295,3 +295,91 @@ fn plan_output_never_replaces_an_existing_file() -> Result<()> {
     assert_eq!(std::fs::read(output)?, b"first");
     Ok(())
 }
+
+#[test]
+fn parallel_platform_derivation_eval_preserves_canonical_order_and_runs_concurrently() -> Result<()>
+{
+    use std::sync::Barrier;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    use aos_release_format::inventory::{DERIVATION_INVENTORY_V1, DerivationInventoryV1};
+    use aos_release_format::platform::Platform;
+
+    let barrier = Barrier::new(Platform::ALL.len());
+    let active = AtomicUsize::new(0);
+    let peak = AtomicUsize::new(0);
+
+    let evaluated = super::evaluate_platform_derivations(&Platform::ALL, 4, |platform| {
+        let now_active = active.fetch_add(1, Ordering::SeqCst) + 1;
+        peak.fetch_max(now_active, Ordering::SeqCst);
+        barrier.wait();
+
+        // Delay earlier platforms so later platforms complete first, proving
+        // the output order stays pinned to Platform::ALL regardless of timing.
+        let delay_ms = match platform {
+            Platform::X86_64Linux => 30,
+            Platform::Aarch64Linux => 20,
+            Platform::X86_64Darwin => 10,
+            Platform::Aarch64Darwin => 0,
+        };
+        if delay_ms > 0 {
+            std::thread::sleep(Duration::from_millis(delay_ms));
+        }
+
+        active.fetch_sub(1, Ordering::SeqCst);
+        Ok(DerivationInventoryV1 {
+            schema_version: DERIVATION_INVENTORY_V1.to_owned(),
+            platform,
+            packages: Vec::new(),
+        })
+    })?;
+
+    assert_eq!(peak.load(Ordering::SeqCst), Platform::ALL.len());
+    let observed_platforms: Vec<Platform> = evaluated.iter().map(|inv| inv.platform).collect();
+    assert_eq!(observed_platforms, Platform::ALL.to_vec());
+    Ok(())
+}
+
+#[test]
+fn parallel_platform_derivation_eval_fails_closed_on_wrong_target_or_error() {
+    use aos_release_format::inventory::{DERIVATION_INVENTORY_V1, DerivationInventoryV1};
+    use aos_release_format::platform::Platform;
+
+    // Wrong target platform must fail closed.
+    let mismatch = super::evaluate_platform_derivations(&Platform::ALL, 4, |_platform| {
+        Ok(DerivationInventoryV1 {
+            schema_version: DERIVATION_INVENTORY_V1.to_owned(),
+            platform: Platform::X86_64Linux,
+            packages: Vec::new(),
+        })
+    });
+    assert!(
+        mismatch
+            .expect_err("wrong target platform must fail")
+            .to_string()
+            .contains("wrong target")
+    );
+
+    // Deterministic earliest-index error propagation when multiple platforms fail.
+    let failed = super::evaluate_platform_derivations(&Platform::ALL, 4, |platform| {
+        if platform == Platform::Aarch64Linux {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            anyhow::bail!("aarch64-linux eval failed");
+        }
+        if platform == Platform::Aarch64Darwin {
+            anyhow::bail!("aarch64-darwin eval failed");
+        }
+        Ok(DerivationInventoryV1 {
+            schema_version: DERIVATION_INVENTORY_V1.to_owned(),
+            platform,
+            packages: Vec::new(),
+        })
+    });
+    assert!(
+        failed
+            .expect_err("failing platform must fail closed")
+            .to_string()
+            .contains("aarch64-linux eval failed")
+    );
+}

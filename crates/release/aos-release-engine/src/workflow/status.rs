@@ -77,11 +77,28 @@ pub(super) fn run(args: &ReleaseWorkArgs, printer: &Printer) -> Result<()> {
         })
         .collect();
 
+    let (stages, emergency_overrides) =
+        if let Some(db) = super::state_db::StateDb::open_read_only(&session.work.state_db())? {
+            let summaries = db.stage_summaries()?;
+            let mut overrides = BTreeMap::new();
+            for destination in ordered(&session.plan.destinations) {
+                let recorded = db.emergency_overrides(&destination.name)?;
+                if !recorded.is_empty() {
+                    overrides.insert(destination.name.clone(), recorded);
+                }
+            }
+            (summaries, overrides)
+        } else {
+            (BTreeMap::new(), BTreeMap::new())
+        };
+
     if printer.json_if_active(&serde_json::json!({
         "schema_version": "aos.release.porcelain-status/v1",
         "release_id": session.plan.release_id,
         "state": global,
         "destinations": destinations.iter().cloned().collect::<std::collections::BTreeMap<_, _>>(),
+        "stages": stages,
+        "emergency_overrides": emergency_overrides,
         "next": next,
         "candidate_diagnostics": candidate_diagnostics,
     })) {

@@ -121,6 +121,14 @@ fn release_commands_reject_missing_conflicting_and_retired_flags() {
         "maintain release explain",
         "maintain release fitness run",
         "maintain release abort",
+        "maintain release halt",
+        "maintain release halt --to production/stable",
+        "maintain release revert",
+        "maintain release revert --bad release-2026.10.0",
+        "maintain release override-emergency",
+        "maintain release override-emergency --to production/stable --reason INC-1",
+        "maintain release run --emergency-override",
+        "maintain release run --emergency-override --emergency-reason INC-1",
         "maintain release discard",
         "maintain release sign collect",
         // Paired/required flag dependencies
@@ -423,5 +431,86 @@ fn release_parsed_field_and_default_contracts_hold() {
                     && args.request == PathBuf::from("signing-request.json")
                     && args.output == PathBuf::from("share-release-1.json")
         )
+    ));
+
+    // Unified 6-stage `run` and operational recovery commands (`halt`, `revert`, `override-emergency`)
+    let run_cli = parse_slice(&[
+        "maintain",
+        "release",
+        "run",
+        "--to",
+        "production/stable",
+        "--no-delta-reuse",
+        "--emergency-override",
+        "--emergency-reason",
+        "INC-2026-1001",
+        "--emergency-justification",
+        "critical kernel fix",
+        "--yes",
+    ])
+    .unwrap();
+    assert!(matches!(
+        release_cmd(run_cli),
+        ReleaseCommand::Run(args)
+            if args.to.as_deref() == Some("production/stable")
+                && args.no_delta_reuse
+                && args.emergency_override
+                && args.emergency_reason.as_deref() == Some("INC-2026-1001")
+                && args.emergency_justification.as_deref() == Some("critical kernel fix")
+                && args.yes
+    ));
+
+    let halt_cli = parse_slice(&[
+        "maintain",
+        "release",
+        "halt",
+        "--to",
+        "production/stable",
+        "--reason",
+        "canary error budget exhausted",
+        "--yes",
+    ])
+    .unwrap();
+    assert!(matches!(
+        release_cmd(halt_cli),
+        ReleaseCommand::Halt(args)
+            if args.to == "production/stable"
+                && args.reason == "canary error budget exhausted"
+                && args.yes
+    ));
+
+    let revert_cli = parse_str(
+        "maintain release revert --bad release-2026.10.0 \
+         --to-commit aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa --prepare-only",
+    )
+    .unwrap();
+    assert!(matches!(
+        release_cmd(revert_cli),
+        ReleaseCommand::Revert(args)
+            if args.bad == "release-2026.10.0"
+                && args.to_commit == "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                && args.prepare_only
+    ));
+
+    let override_cli = parse_slice(&[
+        "maintain",
+        "release",
+        "override-emergency",
+        "--to",
+        "production/stable",
+        "--reason",
+        "INC-2026-1002",
+        "--justification",
+        "urgent security patch",
+        "--yes",
+    ])
+    .unwrap();
+    assert!(matches!(
+        release_cmd(override_cli),
+        ReleaseCommand::OverrideEmergency(args)
+            if args.to == "production/stable"
+                && args.reason == "INC-2026-1002"
+                && args.justification == "urgent security patch"
+                && args.yes
     ));
 }

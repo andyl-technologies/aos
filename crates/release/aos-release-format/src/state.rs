@@ -120,6 +120,18 @@ impl JournalEntry {
         Sha256Digest::of_canonical(&self.schema_version, self)
     }
 
+    /// Returns whether this entry is a non-transitional audited operator event
+    /// (rollout halt or emergency override) bound by non-empty evidence digests.
+    #[must_use]
+    pub fn is_audit_event(&self) -> bool {
+        !self.operation_ids.is_empty()
+            && !self.attachments.is_empty()
+            && self
+                .operation_ids
+                .iter()
+                .all(|id| id.starts_with("rollout-halt:") || id.starts_with("emergency-override:"))
+    }
+
     /// Validates the entry independently of its predecessor.
     ///
     /// # Errors
@@ -216,6 +228,22 @@ impl JournalSummary {
             );
         }
         let current = self.destinations.get(destination).copied();
+        if entry.is_audit_event() {
+            let Some(existing) = current else {
+                bail!(
+                    "audit event cannot target unpublished destination {destination} at sequence {}",
+                    entry.sequence
+                );
+            };
+            if existing != entry.new_state || existing == ReleaseState::Complete {
+                bail!(
+                    "illegal audit event for destination {destination} from {existing} to {} at sequence {}",
+                    entry.new_state,
+                    entry.sequence
+                );
+            }
+            return Ok(());
+        }
         let legal = match (current, entry.new_state) {
             (None, ReleaseState::Published) => {
                 self.require_after_satisfied(destination, entry.sequence)?;
@@ -238,6 +266,17 @@ impl JournalSummary {
     }
 
     fn apply_global(&mut self, entry: &JournalEntry) -> Result<()> {
+        if entry.is_audit_event() {
+            if self.global != entry.new_state || self.global == ReleaseState::Failed {
+                bail!(
+                    "illegal global audit event from {} to {} at sequence {}",
+                    self.global,
+                    entry.new_state,
+                    entry.sequence
+                );
+            }
+            return Ok(());
+        }
         let legal = match (self.global, entry.new_state) {
             (ReleaseState::Planned, ReleaseState::Built)
             | (ReleaseState::Built, ReleaseState::Finalized) => true,

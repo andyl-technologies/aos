@@ -200,7 +200,7 @@ where
         .with_context(|| format!("resolving container output parent {}", parent.display()))?;
 
     let staging = tempfile::Builder::new()
-        .prefix(".aos-container-finalize-stage-")
+        .prefix(".tmp-container-")
         .tempdir_in(&parent_canonical)
         .context("creating container finalization staging directory")?;
     let staged_bundle = staging.path().join("bundle");

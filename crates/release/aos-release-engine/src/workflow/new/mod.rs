@@ -160,6 +160,13 @@ pub(super) async fn run(args: &ReleaseNewArgs, nix: &NixRunner, printer: &Printe
     let plan_bytes = capture::control_file(&work.plan(), "release plan")?;
     let plan: aos_release_format::plan::ReleasePlan =
         canonical::from_slice(&plan_bytes, "release plan")?;
+    let plan_digest_typed = aos_release_format::digest::Sha256Digest::of_bytes(&plan_bytes);
+    let _ = super::state_db::StateDb::open_or_init(
+        &work.state_db(),
+        &plan,
+        plan_digest_typed,
+        &prepared.index.created_at,
+    )?;
     let plan_digest = digest_string(&plan_bytes);
     if printer.json_if_active(&serde_json::json!({
         "schema_version": "aos.release.porcelain-new/v1",

@@ -24,6 +24,9 @@ use super::capture;
 
 pub(super) use git::{BRANCH_PREFIX_ENV, require_planned_source};
 
+/// Maximum number of concurrent read-only Nix evaluations during planning.
+const MAX_CONCURRENT_NIX_EVALS: usize = 4;
+
 /// Evaluates immutable source and package intent and writes one new plan.
 pub(super) fn run(args: &ReleasePlanArgs, nix: &NixRunner, printer: &Printer) -> Result<()> {
     let request_bytes = capture::control_file(&args.request, "release plan request")?;
@@ -49,15 +52,8 @@ pub(super) fn run(args: &ReleasePlanArgs, nix: &NixRunner, printer: &Printer) ->
     }
 
     let release_platforms = Platform::ALL.map(Platform::as_str);
-    let inventory_bytes =
-        nix.eval_release_json_bytes("releasePackageInventory", None, &release_platforms)?;
-    let inventory: PackageInventoryV1 = serde_json::from_slice(&inventory_bytes)
-        .context("decoding Nix release package inventory")?;
-    inventory.validate()?;
-    let qualification: QualificationContract =
-        serde_json::from_value(nix.eval_json("releaseQualification")?)
-            .context("decoding the shared Nix qualification contract")?;
-    qualification.validate()?;
+    let (inventory, qualification, build_platform) =
+        evaluate_plan_metadata(nix, &release_platforms)?;
     if request.public_evidence_policy_digest != qualification.digest()? {
         bail!(
             "reviewed request must bind the complete shared qualification policy; inspect aos maintain release step contract"
@@ -65,24 +61,16 @@ pub(super) fn run(args: &ReleasePlanArgs, nix: &NixRunner, printer: &Printer) ->
     }
     let accepted = apply_overrides(args, &qualification, &mut request)?;
 
-    let build_platform: String =
-        serde_json::from_value(nix.eval_json("stdenv.buildPlatform.system")?)
-            .context("decoding the native Nix build platform")?;
-    let mut derivations = Vec::with_capacity(Platform::ALL.len());
-    for platform in Platform::ALL {
-        // Passing the native platform as crossSystem selects a cross stdenv.
-        // Native cells must retain the repository's ordinary build toolchain.
-        let target = (platform.as_str() != build_platform).then_some(platform.as_str());
-        let value =
-            nix.eval_release_json("releasePackageDerivations", target, &release_platforms)?;
-        let evaluated: DerivationInventoryV1 = serde_json::from_value(value)
-            .with_context(|| format!("decoding {platform} derivation inventory"))?;
-        if evaluated.platform != platform {
-            bail!("Nix derivation inventory returned the wrong target");
-        }
-        evaluated.validate()?;
-        derivations.push(evaluated);
-    }
+    let derivations =
+        evaluate_platform_derivations(&Platform::ALL, MAX_CONCURRENT_NIX_EVALS, |platform| {
+            // Passing the native platform as crossSystem selects a cross stdenv.
+            // Native cells must retain the repository's ordinary build toolchain.
+            let target = (platform.as_str() != build_platform).then_some(platform.as_str());
+            let value =
+                nix.eval_release_json("releasePackageDerivations", target, &release_platforms)?;
+            serde_json::from_value(value)
+                .with_context(|| format!("decoding {platform} derivation inventory"))
+        })?;
     let source = git::derive_source_identity(
         nix.root(),
         !accepted.is_empty(),
@@ -131,6 +119,77 @@ pub(super) fn run(args: &ReleasePlanArgs, nix: &NixRunner, printer: &Printer) ->
         args.output.display()
     ));
     Ok(())
+}
+
+/// Evaluates the three independent read-only plan metadata queries
+/// (`releasePackageInventory`, `releaseQualification`, and
+/// `stdenv.buildPlatform.system`) concurrently with deterministic validation
+/// order.
+fn evaluate_plan_metadata(
+    nix: &NixRunner,
+    release_platforms: &[&str],
+) -> Result<(PackageInventoryV1, QualificationContract, String)> {
+    let (inventory_res, qualification_res, build_platform_res) = std::thread::scope(|scope| {
+        let inv_handle = scope.spawn(move || -> Result<PackageInventoryV1> {
+            let bytes =
+                nix.eval_release_json_bytes("releasePackageInventory", None, release_platforms)?;
+            let inventory: PackageInventoryV1 =
+                serde_json::from_slice(&bytes).context("decoding Nix release package inventory")?;
+            inventory.validate()?;
+            Ok(inventory)
+        });
+        let qual_handle = scope.spawn(move || -> Result<QualificationContract> {
+            let qualification: QualificationContract =
+                serde_json::from_value(nix.eval_json("releaseQualification")?)
+                    .context("decoding the shared Nix qualification contract")?;
+            qualification.validate()?;
+            Ok(qualification)
+        });
+        let plat_handle = scope.spawn(move || -> Result<String> {
+            serde_json::from_value(nix.eval_json("stdenv.buildPlatform.system")?)
+                .context("decoding the native Nix build platform")
+        });
+
+        let inv = inv_handle
+            .join()
+            .map_err(|_| anyhow::anyhow!("package inventory evaluation thread panicked"))
+            .and_then(|outcome| outcome);
+        let qual = qual_handle
+            .join()
+            .map_err(|_| anyhow::anyhow!("qualification contract evaluation thread panicked"))
+            .and_then(|outcome| outcome);
+        let plat = plat_handle
+            .join()
+            .map_err(|_| anyhow::anyhow!("build platform evaluation thread panicked"))
+            .and_then(|outcome| outcome);
+        (inv, qual, plat)
+    });
+
+    Ok((inventory_res?, qualification_res?, build_platform_res?))
+}
+
+/// Evaluates per-platform derivation inventories in parallel with bounded
+/// concurrency while preserving exact deterministic `platforms` ordering.
+///
+/// Every evaluated inventory is checked against its requested target platform
+/// and validated before returning. Any error fails closed and propagates the
+/// lowest-index platform failure deterministically.
+fn evaluate_platform_derivations<F>(
+    platforms: &[Platform],
+    max_concurrency: usize,
+    eval_one: F,
+) -> Result<Vec<DerivationInventoryV1>>
+where
+    F: Fn(Platform) -> Result<DerivationInventoryV1> + Sync,
+{
+    capture::parallel_try_map_with_workers(platforms.to_vec(), max_concurrency.max(1), |platform| {
+        let evaluated = eval_one(platform)?;
+        if evaluated.platform != platform {
+            bail!("Nix derivation inventory returned the wrong target");
+        }
+        evaluated.validate()?;
+        Ok(evaluated)
+    })
 }
 
 /// Materializes the plan with a change scope derived from the plan itself.

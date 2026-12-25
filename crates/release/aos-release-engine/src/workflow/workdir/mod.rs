@@ -12,7 +12,12 @@
 //! ```text
 //! release.toml                     index: registry, version, release_id,
 //!                                  config digest, created_at, latest_journal
+//! state.sqlite                     authoritative 6-stage SQLite state ledger
+//! journal.jsonl                    single canonical exported release journal
 //! request.json, plan.json          derived request and frozen plan
+//! revert.json                      fix-forward revert provenance (when reverted)
+//! overrides/emergency-*.json       audited emergency override records
+//! channels/<slug>/halt-*.json      audited rollout halt records
 //! plan.superseded-<n>.json         plans replaced by an accepted override
 //! contract.json                    exported contract the request binds
 //! contributor-authorization.json   public summary bound by the plan
@@ -80,7 +85,8 @@ use crate::journal::Journal;
 
 pub(super) use discovery::{DiscoveredRelease, ReleaseActivity, SelectionMode, discover_releases};
 pub(super) use io::{
-    digest_string, next_retired_path, rename_noreplace, write_new_file, write_new_json,
+    cleanup_orphaned_staging_in, digest_string, next_retired_path, rename_noreplace,
+    write_new_file, write_new_json,
 };
 pub(super) use phase::{Phase, destination_slug};
 
@@ -90,8 +96,11 @@ pub(super) const WORK_INDEX: &str = "aos.release.work-index/v1";
 /// Name of the index file at the root of every work directory.
 const INDEX_FILE: &str = "release.toml";
 
-/// Name of the convenience link to the latest journal.
-const JOURNAL_LINK: &str = "journal.jsonl";
+/// Name of the single canonical exported release journal at the work root.
+const JOURNAL_FILE: &str = "journal.jsonl";
+
+/// Name of the SQLite 6-stage state ledger at the work root.
+const STATE_DB_FILE: &str = "state.sqlite";
 
 /// Contents of `release.toml`.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -195,6 +204,67 @@ impl WorkDir {
     /// Returns the path of `release.toml`.
     pub(super) fn index_path(&self) -> PathBuf {
         self.join(INDEX_FILE)
+    }
+
+    /// Returns the path of the authoritative SQLite 6-stage state ledger (`state.sqlite`).
+    pub(super) fn state_db(&self) -> PathBuf {
+        self.join(STATE_DB_FILE)
+    }
+
+    /// Returns the path of the single canonical exported release journal (`journal.jsonl`).
+    pub(super) fn journal(&self) -> PathBuf {
+        self.join(JOURNAL_FILE)
+    }
+
+    /// Returns the audited emergency overrides directory (`overrides/`).
+    pub(super) fn overrides_dir(&self) -> PathBuf {
+        self.join("overrides")
+    }
+
+    /// Returns the revert provenance file path (`revert.json`).
+    pub(super) fn revert_record(&self) -> PathBuf {
+        self.join("revert.json")
+    }
+
+    /// Removes orphaned uncommitted `.tmp-*` (and legacy `.aos-release-*` /
+    /// `.aos-container-finalize-stage-*`) staging directories across all local
+    /// staging parents without ever following symlinks or modifying committed
+    /// outputs.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a staging parent cannot be read or an orphaned
+    /// staging directory cannot be removed.
+    pub(super) fn cleanup_orphaned_staging(&self) -> Result<usize> {
+        let mut removed = cleanup_orphaned_staging_in(&self.root)?;
+        for sub in ["images", "containers", "registry", "publish"] {
+            let parent = self.join(sub);
+            if !is_real_dir(&parent) {
+                continue;
+            }
+            removed = removed.saturating_add(cleanup_orphaned_staging_in(&parent)?);
+            // Walk one and two levels down for images/<platform>/ and containers/<repo>/<image>/
+            if let Ok(entries) = std::fs::read_dir(&parent) {
+                for entry in entries.flatten() {
+                    let child = entry.path();
+                    if is_real_dir(&child) {
+                        removed = removed.saturating_add(cleanup_orphaned_staging_in(&child)?);
+                        if sub == "containers"
+                            && let Ok(grand_entries) = std::fs::read_dir(&child)
+                        {
+                            for grand in grand_entries.flatten() {
+                                let grand_path = grand.path();
+                                if is_real_dir(&grand_path) {
+                                    removed = removed
+                                        .saturating_add(cleanup_orphaned_staging_in(&grand_path)?);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok(removed)
     }
 
     /// Returns the derived plan request path.
@@ -532,108 +602,244 @@ impl WorkDir {
         write_new_file(&self.index_path(), toml::to_string(index)?.as_bytes())
     }
 
-    /// Records `journal` as the latest journal in the index and the link.
+    /// Exports `journal` as the single canonical `<work>/journal.jsonl` and
+    /// records it in `release.toml`.
     ///
-    /// The index is the only file the driver replaces; it is rewritten
+    /// When `journal` exists on disk and differs from `<work>/journal.jsonl`,
+    /// its exact canonical bytes are written atomically to `<work>/journal.jsonl`
+    /// as a regular file (replacing any legacy symlink). The index is rewritten
     /// through a synced temporary file and an atomic rename.
     ///
     /// # Errors
-    /// Returns an error when the index cannot be read or rewritten.
+    /// Returns an error when the index cannot be read or rewritten, or when
+    /// exporting `journal.jsonl` fails.
     pub(super) fn record_latest_journal(&self, journal: &Path) -> Result<()> {
+        let canonical_journal = self.journal();
+        let relative = if journal.is_file() {
+            if journal != canonical_journal {
+                let bytes = capture::control_file(journal, "release journal")?;
+                // Replace any legacy symlink with the authoritative regular file.
+                if canonical_journal
+                    .symlink_metadata()
+                    .is_ok_and(|meta| meta.file_type().is_symlink())
+                {
+                    let _ = std::fs::remove_file(&canonical_journal);
+                }
+                io::replace_file(&canonical_journal, &bytes)?;
+            }
+            JOURNAL_FILE.to_owned()
+        } else {
+            self.relative(journal)
+        };
+
         let mut index = self.read_index()?;
-        let relative = self.relative(journal);
         if index.latest_journal.as_deref() == Some(relative.as_str()) {
             return Ok(());
         }
-        index.latest_journal = Some(relative.clone());
-        io::replace_file(&self.index_path(), toml::to_string(&index)?.as_bytes())?;
-        self.refresh_journal_link(&relative)
+        index.latest_journal = Some(relative);
+        io::replace_file(&self.index_path(), toml::to_string(&index)?.as_bytes())
     }
 
-    /// Points `journal.jsonl` at the latest journal.
-    fn refresh_journal_link(&self, relative: &str) -> Result<()> {
-        let link = self.join(JOURNAL_LINK);
-        aos_fs::atomic_symlink(
-            Path::new(relative),
-            &link,
-            aos_fs::OverwritePolicy::Replace,
-            aos_fs::Durability::Full,
-        )
-        .with_context(|| format!("installing {}", link.display()))
-    }
-
-    /// Returns every journal a leaf command or abort operation may have written.
+    /// Ensures `<work>/journal.jsonl` is materialized on disk when a verified
+    /// journal exists in `<work>/state.sqlite` or legacy candidates, returning
+    /// the path to pass to leaf commands.
     ///
-    /// The list covers the build, finalize, and abort journals, plus every
-    /// destination's publication, ring, and completion journals of `plan`.
-    pub(super) fn journal_candidates(&self, plan: &ReleasePlan) -> Vec<PathBuf> {
-        let mut candidates = vec![self.build_journal(), self.finalized_journal()];
+    /// Handles crash recovery where `state.sqlite` committed entries before
+    /// `<work>/journal.jsonl` was exported.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if verifying the journal or exporting `journal.jsonl`
+    /// fails.
+    pub(super) fn ensure_journal_exported(&self, plan: &ReleasePlan) -> Result<Option<PathBuf>> {
+        let Some((path, journal)) = self.latest_journal(plan)? else {
+            return Ok(None);
+        };
+        let canonical_journal = self.journal();
+        let needs_export = match std::fs::symlink_metadata(&canonical_journal) {
+            Ok(meta) => !meta.file_type().is_file() || path != canonical_journal,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
+            Err(error) => {
+                return Err(error)
+                    .with_context(|| format!("inspecting {}", self.relative(&canonical_journal)));
+            }
+        };
+        if needs_export {
+            if canonical_journal
+                .symlink_metadata()
+                .is_ok_and(|meta| meta.file_type().is_symlink())
+            {
+                let _ = std::fs::remove_file(&canonical_journal);
+            }
+            io::replace_file(&canonical_journal, &journal.bytes)?;
+            self.record_latest_journal(&canonical_journal)?;
+        }
+        Ok(Some(canonical_journal))
+    }
+
+    /// Returns the authoritative verified release journal from
+    /// `<work>/state.sqlite` or the single exported `<work>/journal.jsonl`.
+    ///
+    /// When both `state.sqlite` and `<work>/journal.jsonl` exist, verifies
+    /// strict prefix consistency so a tampered or diverging file fails closed.
+    /// Falls back to scanning legacy work-directory journal locations (picking
+    /// the longest verified chain and failing closed on any divergence) only
+    /// for pre-SQLite work directories that have not yet exported
+    /// `<work>/journal.jsonl`.
+    ///
+    /// # Errors
+    /// Returns an error for an unreadable, invalid, symlinked, diverging, or
+    /// foreign journal.
+    pub(super) fn latest_journal(&self, plan: &ReleasePlan) -> Result<Option<(PathBuf, Journal)>> {
+        let db_journal = if let Some(db) =
+            crate::workflow::state_db::StateDb::open_read_only(&self.state_db())?
+        {
+            db.load_journal(plan)?
+        } else {
+            None
+        };
+
+        let exported_path = self.journal();
+        let exported_journal = match std::fs::symlink_metadata(&exported_path) {
+            Ok(meta) if meta.file_type().is_file() => {
+                let journal = Journal::read(&exported_path, "release journal")
+                    .with_context(|| format!("reading {}", self.relative(&exported_path)))?;
+                aos_release_format::verify::verify_journal_for_plan(plan, &journal.entries)
+                    .with_context(|| format!("verifying {}", self.relative(&exported_path)))?;
+                Some(journal)
+            }
+            Ok(meta) if meta.file_type().is_symlink() && db_journal.is_none() => {
+                // Pre-SQLite work directories used a `journal.jsonl` convenience symlink;
+                // ignore it here and scan regular legacy candidate files with divergence checks.
+                None
+            }
+            Ok(_) => {
+                bail!("{} must be a regular file", self.relative(&exported_path));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => {
+                return Err(error)
+                    .with_context(|| format!("inspecting {}", self.relative(&exported_path)));
+            }
+        };
+
+        if let (Some(db_j), Some(file_j)) = (&db_journal, &exported_journal) {
+            if db_j.bytes.len() >= file_j.bytes.len() {
+                if !db_j.bytes.starts_with(&file_j.bytes) {
+                    bail!(
+                        "{} diverges from committed state.sqlite journal",
+                        self.relative(&exported_path)
+                    );
+                }
+            } else if !file_j.bytes.starts_with(&db_j.bytes) {
+                bail!(
+                    "{} diverges from committed state.sqlite journal",
+                    self.relative(&exported_path)
+                );
+            }
+        }
+
+        match (db_journal, exported_journal) {
+            (Some(db_j), Some(file_j)) => {
+                let newest = if file_j.entries.len() > db_j.entries.len() {
+                    file_j
+                } else {
+                    db_j
+                };
+                Ok(Some((exported_path, newest)))
+            }
+            (Some(db_j), None) => Ok(Some((exported_path, db_j))),
+            (None, Some(file_j)) => Ok(Some((exported_path, file_j))),
+            (None, None) => self.latest_legacy_journal(plan),
+        }
+    }
+
+    /// Scans all legacy candidate journal paths, verifies every present
+    /// candidate against `plan`, selects the longest verified chain, and fails
+    /// closed if any shorter or equal-length candidate diverges from it.
+    fn latest_legacy_journal(&self, plan: &ReleasePlan) -> Result<Option<(PathBuf, Journal)>> {
+        let mut candidates = Vec::new();
+        let mut push_unique = |path: PathBuf| {
+            if !candidates.contains(&path) {
+                candidates.push(path);
+            }
+        };
+        if let Ok(index) = self.read_index()
+            && let Some(rel) = index.latest_journal
+        {
+            let indexed = self.join(rel);
+            if indexed != self.journal() {
+                push_unique(indexed);
+            }
+        }
+        push_unique(self.build_journal());
+        push_unique(self.finalized_journal());
         for destination in &plan.destinations {
-            candidates.push(
+            push_unique(
                 self.published(&destination.name)
                     .join("release-journal.jsonl"),
             );
             for ring in 1..=destination.rings.len() {
-                if let Ok(ring) = u16::try_from(ring) {
-                    candidates.push(
-                        self.ring(&destination.name, ring)
-                            .join("release-journal.jsonl"),
-                    );
-                }
+                let Ok(ring_u16) = u16::try_from(ring) else {
+                    break;
+                };
+                push_unique(
+                    self.ring(&destination.name, ring_u16)
+                        .join("release-journal.jsonl"),
+                );
             }
-            candidates.push(
+            push_unique(
                 self.completion(&destination.name)
                     .join("release-journal.jsonl"),
             );
         }
-        candidates.push(self.abort_journal());
-        candidates
-    }
+        push_unique(self.abort_journal());
 
-    /// Finds the newest journal of the release without writing anything.
-    ///
-    /// Every successor journal extends its input by exactly one or two
-    /// entries, so the newest journal is the verified candidate with the
-    /// most entries; every other candidate must be a prefix of it. A
-    /// candidate that fails verification or diverges fails closed.
-    /// [`WorkDir::record_latest_journal`] records the result in the index.
-    ///
-    /// # Errors
-    /// Returns an error for an unreadable, invalid, diverging, or foreign
-    /// journal.
-    pub(super) fn latest_journal(&self, plan: &ReleasePlan) -> Result<Option<(PathBuf, Journal)>> {
-        let mut journals = Vec::new();
-        for path in self.journal_candidates(plan) {
-            if !path.exists() {
-                continue;
+        let mut verified: Vec<(PathBuf, Journal)> = Vec::new();
+        for candidate in candidates {
+            let meta = match std::fs::symlink_metadata(&candidate) {
+                Ok(meta) => meta,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => {
+                    return Err(error)
+                        .with_context(|| format!("inspecting {}", self.relative(&candidate)));
+                }
+            };
+            if !meta.file_type().is_file() {
+                bail!("{} must be a regular file", self.relative(&candidate));
             }
-            let journal = Journal::read(&path, "release journal")
-                .with_context(|| format!("reading {}", self.relative(&path)))?;
+            let rel = self.relative(&candidate);
+            let journal = Journal::read(&candidate, "release journal")
+                .with_context(|| format!("reading {rel}"))?;
             aos_release_format::verify::verify_journal_for_plan(plan, &journal.entries)
-                .with_context(|| format!("verifying {}", self.relative(&path)))?;
-            journals.push((path, journal));
+                .with_context(|| format!("verifying {rel}"))?;
+            verified.push((candidate, journal));
         }
-        let Some(newest) = journals
+
+        let Some((best_index, _)) = verified
             .iter()
-            .map(|(_, journal)| journal.entries.len())
-            .max()
+            .enumerate()
+            .max_by_key(|(_, (_, journal))| (journal.entries.len(), journal.bytes.len()))
         else {
             return Ok(None);
         };
-        let position = journals
-            .iter()
-            .position(|(_, journal)| journal.entries.len() == newest)
-            .context("journal selection lost its newest candidate")?;
-        let (path, journal) = journals.swap_remove(position);
-        for (other, candidate) in &journals {
-            if !journal.bytes.starts_with(&candidate.bytes) {
+
+        let (best_path, best_journal) = &verified[best_index];
+        for (other_path, other_journal) in &verified {
+            if !best_journal.bytes.starts_with(&other_journal.bytes) {
                 bail!(
-                    "{} diverges from the newest journal {}",
-                    self.relative(other),
-                    self.relative(&path)
+                    "release journals {} and {} diverge",
+                    self.relative(other_path),
+                    self.relative(best_path)
                 );
             }
         }
-        Ok(Some((path, journal)))
+
+        Ok(Some(verified.swap_remove(best_index)))
     }
+}
+
+/// Returns whether `path` is a real directory (not a symlink to a directory).
+fn is_real_dir(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_dir())
 }

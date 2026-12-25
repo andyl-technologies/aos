@@ -129,6 +129,7 @@ pub(in crate::workflow) fn ring_receipts(
         .filter(|entry| {
             entry.new_state == ReleaseState::Rolling
                 && entry.destination.as_deref() == Some(destination)
+                && !entry.is_audit_event()
         })
         .count();
     (1..=count)
@@ -196,6 +197,7 @@ pub(super) fn published_at(journal: &Journal, destination: &str) -> Result<Optio
         .find(|entry| {
             entry.new_state == ReleaseState::Published
                 && entry.destination.as_deref() == Some(destination)
+                && !entry.is_audit_event()
         })
         .map(|entry| parse_time(&entry.recorded_at))
         .transpose()

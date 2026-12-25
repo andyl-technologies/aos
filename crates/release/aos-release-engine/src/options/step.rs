@@ -183,6 +183,18 @@ pub struct ReleaseFinalizeImageArgs {
     /// Maximum duration of each external signer operation in seconds
     #[cfg_attr(feature = "clap", arg(long, default_value_t = 300))]
     pub signer_timeout_seconds: u64,
+    /// Optional verified predecessor release bundle directory for unchanged image reuse
+    #[cfg_attr(feature = "clap", arg(long))]
+    pub predecessor_bundle: Option<PathBuf>,
+    /// Trusted release-evidence public key as KEY_ID=PATH for verifying --predecessor-bundle
+    #[cfg_attr(
+        feature = "clap",
+        arg(long = "predecessor-trusted-key", value_name = "KEY_ID=PATH")
+    )]
+    pub predecessor_trusted_keys: Vec<String>,
+    /// Force fresh image finalization even when a matching predecessor image exists
+    #[cfg_attr(feature = "clap", arg(long))]
+    pub no_delta_reuse: bool,
     /// New private finalization work directory containing the final output
     #[cfg_attr(feature = "clap", arg(long))]
     pub work: PathBuf,
@@ -392,9 +404,12 @@ pub struct ReleaseFinalizeCacheArgs {
     /// Maximum parallel NAR compression jobs
     #[cfg_attr(feature = "clap", arg(long))]
     pub jobs: Option<usize>,
-    /// Optional predecessor release bundle or static cache directory for verified NAR reuse
+    /// Optional predecessor release bundle or static cache directory for verified NAR and narinfo reuse
     #[cfg_attr(feature = "clap", arg(long))]
     pub predecessor_cache: Option<PathBuf>,
+    /// Force fresh narinfo signing even when a verified predecessor narinfo matches
+    #[cfg_attr(feature = "clap", arg(long))]
+    pub no_delta_reuse: bool,
     /// New externally signed static-cache directory
     #[cfg_attr(feature = "clap", arg(long))]
     pub output: PathBuf,
@@ -496,6 +511,18 @@ pub struct ReleaseBuildArgs {
     /// RFC 3339 UTC time at which the build operation began
     #[cfg_attr(feature = "clap", arg(long))]
     pub started_at: String,
+    /// Optional verified predecessor release bundle for delta --check attestation reuse
+    #[cfg_attr(feature = "clap", arg(long))]
+    pub predecessor_bundle: Option<PathBuf>,
+    /// Trusted release-evidence public key as KEY_ID=PATH for verifying --predecessor-bundle
+    #[cfg_attr(
+        feature = "clap",
+        arg(long = "predecessor-trusted-key", value_name = "KEY_ID=PATH")
+    )]
+    pub predecessor_trusted_keys: Vec<String>,
+    /// Force a full Nix --check repeat build of every derivation without predecessor delta reuse
+    #[cfg_attr(feature = "clap", arg(long))]
+    pub no_delta_reuse: bool,
 }
 
 /// Options for assembling finalized release inputs into a closed unsigned payload.

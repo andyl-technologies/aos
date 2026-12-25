@@ -50,7 +50,7 @@ pub(in crate::workflow::new) struct UnsignedImageAssembly {
 
 /// Live lookups `new` performs; stubbed in tests.
 #[async_trait(?Send)]
-pub(in crate::workflow::new) trait LiveState {
+pub(in crate::workflow::new) trait LiveState: Sync {
     /// Exports the qualification contract into `output` and returns it.
     async fn contract(&self, registry: &str, output: &Path) -> Result<QualificationContract>;
 
@@ -268,6 +268,30 @@ pub(super) fn derive_images(
     let mut kinds = FinalizedImageKind::ALL;
     kinds.sort_by_key(|kind| kind.artifact_id());
 
+    // Collect every non-deferred (variant, platform) cell in sorted order and
+    // evaluate their Nix unsignedImageAssembly derivations concurrently with
+    // bounded parallelism, preserving deterministic output ordering.
+    let non_deferred: Vec<(String, Platform)> = variants
+        .iter()
+        .flat_map(|variant| {
+            Platform::LINUX
+                .into_iter()
+                .filter(|platform| !contract.is_deferred(*platform))
+                .map(move |platform| (variant.clone(), platform))
+        })
+        .collect();
+    let evaluated_assemblies =
+        capture::parallel_try_map_with_workers(non_deferred, 4, |(variant, platform)| {
+            let assembly = live
+                .unsigned_image_assembly(&variant, platform)
+                .with_context(|| {
+                    format!("deriving unsigned image assembly for {variant} on {platform}")
+                })?;
+            Ok(((variant, platform), assembly))
+        })?
+        .into_iter()
+        .collect::<std::collections::BTreeMap<_, _>>();
+
     let mut plans = Vec::with_capacity(variants.len());
     for variant in variants {
         let mut platforms = Vec::with_capacity(Platform::LINUX.len());
@@ -278,10 +302,10 @@ pub(super) fn derive_images(
                     reason: "Release publication is deferred on this platform".to_owned(),
                 }
             } else {
-                let assembly = live
-                    .unsigned_image_assembly(&variant, platform)
+                let assembly = evaluated_assemblies
+                    .get(&(variant.clone(), platform))
                     .with_context(|| {
-                        format!("deriving unsigned image assembly for {variant} on {platform}")
+                        format!("missing evaluated assembly for {variant} on {platform}")
                     })?;
                 let artifacts = kinds
                     .into_iter()

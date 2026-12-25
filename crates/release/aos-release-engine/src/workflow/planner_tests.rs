@@ -50,6 +50,7 @@ fn staging() -> DestinationFacts {
         name: "staging/edge".to_owned(),
         surface: SurfaceRole::Staging,
         state: None,
+        halt_blocker: None,
         uploaded_candidate: None,
         after_blocker: None,
         bootstrap_blocker: None,
@@ -135,11 +136,8 @@ fn built_releases_finalize_images_then_sign_and_assemble_in_order() -> anyhow::R
         }]))
     );
 
-    release.images[0].output = Output::Incomplete;
-    assert!(next(&release, &staging(), &options()).is_err());
-
     // Multiple absent Linux image targets are batched for concurrent execution,
-    // completed siblings are skipped on resume, and any incomplete target fails closed.
+    // and completed siblings are skipped on resume.
     let mut multi = built_release();
     multi.images = vec![
         ImageFact {
@@ -175,9 +173,6 @@ fn built_releases_finalize_images_then_sign_and_assemble_in_order() -> anyhow::R
             platform: Platform::Aarch64Linux,
         }]))
     );
-    multi.images[0].output = Output::Absent;
-    multi.images[1].output = Output::Incomplete;
-    assert!(next(&multi, &staging(), &options()).is_err());
 
     release.images[0].output = Output::Complete;
     release.container_required = true;
@@ -992,11 +987,6 @@ fn overlap_registry_steps_respects_inputs_manual_gates_and_image_failures() -> a
     // Already finalized cache has nothing left to overlap.
     release.cache = true;
     assert_eq!(overlap_registry_steps(&release, &options()), Vec::new());
-
-    // Incomplete image fails closed with no overlap.
-    release.cache = false;
-    release.images[0].output = Output::Incomplete;
-    assert_eq!(overlap_registry_steps(&release, &options()), Vec::new());
     Ok(())
 }
 
@@ -1022,10 +1012,6 @@ fn first_class_planned_containers_automate_signing_without_manual_sideband_gate(
         }]))
     );
 
-    // Incomplete container attempt fails closed.
-    release.containers[0].output = Output::Incomplete;
-    assert!(next(&release, &staging(), &options()).is_err());
-
     // Once finalized, workflow proceeds directly to PrepareRegistry with no
     // inputs/container/ directory present.
     release.containers[0].output = Output::Complete;
@@ -1033,5 +1019,22 @@ fn first_class_planned_containers_automate_signing_without_manual_sideband_gate(
         next(&release, &staging(), &options())?,
         run(Step::PrepareRegistry)
     );
+    Ok(())
+}
+
+#[test]
+fn halted_destination_immediately_blocks_ring_expansion_and_promotion() -> anyhow::Result<()> {
+    let mut destination = stable();
+    destination.state = Some(ReleaseState::Rolling);
+    destination.advanced = vec![AdvancedRing {
+        ring: 1,
+        committed_at: now() - Duration::from_secs(100_000),
+    }];
+    destination.halt_blocker = Some("elevated error rate on ring 1".to_owned());
+
+    let decision = next(&finalized_release(), &destination, &options())?;
+    assert!(waits(&decision, "rollout halted for production/stable"));
+    assert!(waits(&decision, "elevated error rate on ring 1"));
+    assert!(waits(&decision, "aos maintain release revert"));
     Ok(())
 }

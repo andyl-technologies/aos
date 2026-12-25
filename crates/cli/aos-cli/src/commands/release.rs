@@ -19,7 +19,7 @@ pub fn requires_nix(command: &ReleaseCommand) -> bool {
 ///
 /// Returns an error when the release engine fails or the command requires Nix.
 pub async fn run_offline(command: &ReleaseCommand, printer: &Printer) -> Result<()> {
-    aos_release_engine::run_offline(command, printer).await
+    Box::pin(aos_release_engine::run_offline(command, printer)).await
 }
 
 /// Runs a release command with Nix evaluation support.
@@ -33,5 +33,5 @@ pub async fn run_with_nix(
     nix: &NixRunner,
     printer: &Printer,
 ) -> Result<()> {
-    aos_release_engine::run_with_nix(command, nix, printer).await
+    Box::pin(aos_release_engine::run_with_nix(command, nix, printer)).await
 }

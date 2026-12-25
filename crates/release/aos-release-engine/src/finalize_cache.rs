@@ -7,8 +7,8 @@ use std::time::Duration;
 
 use anyhow::{Context as _, Result, bail};
 use aos_fs::AtomicWriteOptions;
-use aos_nar::cache::NarInfoSigner;
-use aos_nar::info;
+use aos_nar::cache::{NarInfoSigner, canonical_sha256_hex};
+use aos_nar::info::{self, NarInfo};
 use aos_registry_authoring::registry::nixcache::{
     StaticCacheOptions, generate_static_cache_with_roots,
 };
@@ -77,7 +77,7 @@ pub(super) async fn run(
     let parent_for_temp = parent.clone();
     let temporary = tokio::task::spawn_blocking(move || {
         tempfile::Builder::new()
-            .prefix(".aos-release-cache-")
+            .prefix(".tmp-cache-")
             .tempdir_in(&parent_for_temp)
     })
     .await
@@ -103,17 +103,21 @@ pub(super) async fn run(
         printer,
     )
     .await?;
-    let operation_ids = sign_narinfos(
+    let predecessor_narinfos = (!args.no_delta_reuse)
+        .then_some(args.predecessor_cache.as_deref())
+        .flatten();
+    let signed = sign_narinfos(
         &cache,
         &plan,
         plan_digest,
         &trusted_key,
         &args.verification_identity,
         &requirement.provider_revision,
+        predecessor_narinfos,
         &external,
     )
     .await?;
-    if operation_ids.len() != report.narinfos {
+    if signed.reused_count + signed.signed_operations.len() != report.narinfos {
         bail!("cache signer count differs from generated narinfo count");
     }
     let output_path = args.output.clone();
@@ -139,14 +143,19 @@ pub(super) async fn run(
         "narinfos": report.narinfos,
         "nars": report.nars,
         "reused_nars": report.local_reused,
-        "signing_operations": operation_ids,
+        "reused_narinfos": signed.reused_count,
+        "signed_narinfos": signed.signed_operations.len(),
+        "signing_operations": signed.signed_operations,
         "output": args.output,
     })) {
         return Ok(());
     }
     printer.success(&format!(
-        "Generated and externally signed {} narinfos ({} fresh NARs, {} reused) at {}",
+        "Generated {} narinfos ({} freshly signed, {} verified predecessor signatures reused; \
+         {} fresh NARs, {} reused) at {}",
         report.narinfos,
+        signed.signed_operations.len(),
+        signed.reused_count,
         report.nars,
         report.local_reused,
         args.output.display()
@@ -154,6 +163,24 @@ pub(super) async fn run(
     Ok(())
 }
 
+/// Summary of narinfo signature reuse and fresh external batch signing.
+struct SignNarinfosResult {
+    /// External provider operation ids for newly signed narinfos.
+    signed_operations: Vec<String>,
+    /// Number of unchanged narinfos whose predecessor signature verified cleanly.
+    reused_count: usize,
+}
+
+/// Outcome of checking one predecessor `.narinfo` for signature reuse.
+#[derive(Debug, Eq, PartialEq)]
+enum NarinfoReuseOutcome {
+    /// Exact metadata match with a cryptographically verified active-key signature.
+    Reuse(String),
+    /// Missing, changed, or signed under a different key id; must sign freshly.
+    FreshRequired,
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn sign_narinfos(
     cache: &Path,
     plan: &ReleasePlan,
@@ -161,8 +188,9 @@ async fn sign_narinfos(
     key: &TrustedEd25519Key,
     verification_identity: &str,
     provider_revision: &str,
+    predecessor_cache: Option<&Path>,
     external: &ExternalSigner,
-) -> Result<Vec<String>> {
+) -> Result<SignNarinfosResult> {
     let cache_dir = cache.to_path_buf();
     let unsigned_narinfos =
         tokio::task::spawn_blocking(move || -> Result<Vec<(PathBuf, Vec<u8>)>> {
@@ -192,28 +220,31 @@ async fn sign_narinfos(
     }
 
     let mut nonces = BTreeSet::new();
-    let mut pending = Vec::with_capacity(unsigned_narinfos.len());
+    let mut pending = Vec::new();
+    let mut signed_writes = Vec::with_capacity(unsigned_narinfos.len());
+    let mut reused_count: usize = 0;
+
     for (path, body) in unsigned_narinfos {
         let text = std::str::from_utf8(&body).context("narinfo is not UTF-8")?;
         let parsed = info::parse(text)?;
         if !parsed.signatures.is_empty() {
             bail!("generated narinfo unexpectedly contains a signature");
         }
-        let store_dir = Path::new(&parsed.store_path)
-            .parent()
-            .and_then(Path::to_str)
-            .context("narinfo StorePath has no UTF-8 store directory")?;
-        let references = parsed
-            .references
-            .iter()
-            .map(|reference| format!("{store_dir}/{}", info::basename(reference)))
-            .collect::<Vec<_>>();
-        let fingerprint = NarInfoSigner::fingerprint(
-            &parsed.store_path,
-            &parsed.nar_hash,
-            i64::try_from(parsed.nar_size)?,
-            &references,
-        );
+        let fingerprint = narinfo_fingerprint(&parsed)?;
+
+        if let Some(seed_root) = predecessor_cache {
+            match try_reuse_signed_narinfo(seed_root, &parsed, &fingerprint, key)? {
+                NarinfoReuseOutcome::Reuse(sig_value) => {
+                    signed_writes.push((path, append_signature_line(body, &sig_value)));
+                    reused_count = reused_count
+                        .checked_add(1)
+                        .context("reused narinfo count overflow")?;
+                    continue;
+                }
+                NarinfoReuseOutcome::FreshRequired => {}
+            }
+        }
+
         let nonce = fresh_nonce(&mut nonces)?;
         let request = SigningRequest {
             schema_version: SIGNING_REQUEST_DOMAIN.to_string(),
@@ -242,33 +273,29 @@ async fn sign_narinfos(
         });
     }
 
-    let batch_items: Vec<(&SigningRequest, &[u8])> = pending
-        .iter()
-        .map(|item| (&item.request, item.fingerprint.as_bytes()))
-        .collect();
-    let responses = external
-        .sign_ed25519_payload_batch(&batch_items, key, verification_identity)
-        .await?;
-    if responses.len() != pending.len() {
-        bail!("cache signer batch response count differs from narinfo count");
-    }
-
-    let mut signed_writes = Vec::with_capacity(pending.len());
     let mut operations = Vec::with_capacity(pending.len());
-    for (item, response) in pending.into_iter().zip(responses) {
-        let signature = aos_core::encoding::decode_base64_canonical(&response.signature_base64)?;
-        if signature.len() != 64 {
-            bail!("cache provider returned a non-Ed25519 signature length");
+    if !pending.is_empty() {
+        let batch_items: Vec<(&SigningRequest, &[u8])> = pending
+            .iter()
+            .map(|item| (&item.request, item.fingerprint.as_bytes()))
+            .collect();
+        let responses = external
+            .sign_ed25519_payload_batch(&batch_items, key, verification_identity)
+            .await?;
+        if responses.len() != pending.len() {
+            bail!("cache signer batch response count differs from narinfo count");
         }
-        let mut signed = item.body;
-        if !signed.ends_with(b"\n") {
-            signed.push(b'\n');
+
+        for (item, response) in pending.into_iter().zip(responses) {
+            let signature =
+                aos_core::encoding::decode_base64_canonical(&response.signature_base64)?;
+            if signature.len() != 64 {
+                bail!("cache provider returned a non-Ed25519 signature length");
+            }
+            let sig_value = format!("{}:{}", key.key_id, response.signature_base64);
+            signed_writes.push((item.path, append_signature_line(item.body, &sig_value)));
+            operations.push(response.provider_operation_id);
         }
-        signed.extend_from_slice(
-            format!("Sig: {}:{}\n", key.key_id, response.signature_base64).as_bytes(),
-        );
-        signed_writes.push((item.path, signed));
-        operations.push(response.provider_operation_id);
     }
 
     tokio::task::spawn_blocking(move || -> Result<()> {
@@ -281,7 +308,124 @@ async fn sign_narinfos(
     .await
     .context("joining signed narinfo writer worker")??;
 
-    Ok(operations)
+    Ok(SignNarinfosResult {
+        signed_operations: operations,
+        reused_count,
+    })
+}
+
+/// Computes the canonical Nix signing fingerprint of `parsed`.
+fn narinfo_fingerprint(parsed: &NarInfo) -> Result<String> {
+    let references = normalized_references(parsed)?;
+    Ok(NarInfoSigner::fingerprint(
+        &parsed.store_path,
+        &parsed.nar_hash,
+        i64::try_from(parsed.nar_size)?,
+        &references,
+    ))
+}
+
+/// Returns store-directory-qualified references in exact Nix fingerprint order.
+fn normalized_references(parsed: &NarInfo) -> Result<Vec<String>> {
+    let store_dir = Path::new(&parsed.store_path)
+        .parent()
+        .and_then(Path::to_str)
+        .context("narinfo StorePath has no UTF-8 store directory")?;
+    Ok(parsed
+        .references
+        .iter()
+        .map(|reference| format!("{store_dir}/{}", info::basename(reference)))
+        .collect())
+}
+
+/// Appends one `Sig: <key_id>:<base64>\n` line to an unsigned narinfo body.
+fn append_signature_line(mut body: Vec<u8>, sig_value: &str) -> Vec<u8> {
+    if !body.ends_with(b"\n") {
+        body.push(b'\n');
+    }
+    body.extend_from_slice(format!("Sig: {sig_value}\n").as_bytes());
+    body
+}
+
+/// Locates `<hash>.narinfo` inside either a finalized release bundle
+/// (`<seed>/cache/narinfo/<hash>.narinfo`) or a static Nix cache
+/// (`<seed>/<hash>.narinfo`).
+fn predecessor_narinfo_path(seed_root: &Path, store_hash: &str) -> PathBuf {
+    let bundle_dir = seed_root.join("cache").join("narinfo");
+    if fs::symlink_metadata(&bundle_dir).is_ok_and(|meta| meta.file_type().is_dir()) {
+        bundle_dir.join(format!("{store_hash}.narinfo"))
+    } else {
+        seed_root.join(format!("{store_hash}.narinfo"))
+    }
+}
+
+/// Checks whether a predecessor signed `.narinfo` matches `unsigned` on
+/// `(store_path, nar_hash, nar_size, references, compression)` and carries a
+/// cryptographically valid signature under `key`.
+///
+/// Key rotation (a predecessor signature under a different `key_id`) returns
+/// [`NarinfoReuseOutcome::FreshRequired`] so the active key signs freshly. A
+/// corrupted or forged signature claiming `key.key_id` on an otherwise
+/// matching predecessor entry fails closed with an error.
+fn try_reuse_signed_narinfo(
+    seed_root: &Path,
+    unsigned: &NarInfo,
+    fingerprint: &str,
+    key: &TrustedEd25519Key,
+) -> Result<NarinfoReuseOutcome> {
+    let store_hash = info::store_hash(&unsigned.store_path);
+    let candidate_path = predecessor_narinfo_path(seed_root, store_hash);
+    let Ok(meta) = fs::symlink_metadata(&candidate_path) else {
+        return Ok(NarinfoReuseOutcome::FreshRequired);
+    };
+    if !meta.file_type().is_file() {
+        return Ok(NarinfoReuseOutcome::FreshRequired);
+    }
+
+    let candidate_bytes = capture::control_file(&candidate_path, "predecessor signed narinfo")?;
+    let candidate_text =
+        std::str::from_utf8(&candidate_bytes).context("predecessor narinfo is not UTF-8")?;
+    let candidate = info::parse(candidate_text)?;
+
+    let mut expected_refs = normalized_references(unsigned)?;
+    expected_refs.sort();
+    let mut candidate_refs = normalized_references(&candidate)?;
+    candidate_refs.sort();
+
+    if candidate.store_path != unsigned.store_path
+        || canonical_sha256_hex(&candidate.nar_hash)? != canonical_sha256_hex(&unsigned.nar_hash)?
+        || candidate.nar_size != unsigned.nar_size
+        || candidate.compression != unsigned.compression
+        || candidate_refs != expected_refs
+    {
+        return Ok(NarinfoReuseOutcome::FreshRequired);
+    }
+
+    let matching_sig = candidate.signatures.iter().find_map(|value| {
+        let (sig_key_id, encoded) = value.split_once(':')?;
+        (sig_key_id == key.key_id && !encoded.contains(':')).then_some((value.as_str(), encoded))
+    });
+    let Some((sig_value, encoded)) = matching_sig else {
+        return Ok(NarinfoReuseOutcome::FreshRequired);
+    };
+
+    let signature = aos_crypto::ed25519::parse_signature_base64(encoded).with_context(|| {
+        format!(
+            "corrupted predecessor narinfo signature encoding for {}",
+            unsigned.store_path
+        )
+    })?;
+    let verifying_key = aos_crypto::ed25519::parse_verifying_key_bytes(&key.public_key)
+        .context("active cache public key is not a valid Ed25519 key")?;
+    aos_crypto::ed25519::verify_strict(&verifying_key, fingerprint.as_bytes(), &signature)
+        .with_context(|| {
+            format!(
+                "corrupted predecessor narinfo signature failed verification for {}",
+                unsigned.store_path
+            )
+        })?;
+
+    Ok(NarinfoReuseOutcome::Reuse(sig_value.to_owned()))
 }
 
 pub(super) fn load_cache_public_key(key_id: &str, path: &Path) -> Result<TrustedEd25519Key> {
@@ -492,6 +636,119 @@ qualificationArtifact = {{ store_path = "{qual_path}" }}
                 .to_string()
                 .contains("package/example/x86_64-linux/deploymentArtifact"),
             "{error:#}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn narinfo_reuse_verifies_signatures_and_rejects_changes_rotation_and_corruption() -> Result<()>
+    {
+        let seed = [31_u8; 32];
+        let signing_key = ed25519_dalek::SigningKey::from_bytes(&seed);
+        let encoded = base64::engine::general_purpose::STANDARD.encode(seed);
+        let signer = NarInfoSigner::from_key_content(&format!("cache-v1:{encoded}"))?;
+        let active_key =
+            TrustedEd25519Key::from_encoded("cache-v1", &signing_key.verifying_key().to_bytes())?;
+
+        let store_path = "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-example-1.0.0";
+        let unsigned = NarInfo {
+            store_path: store_path.to_owned(),
+            url: "nar/example.nar.zst".to_owned(),
+            compression: "zstd".to_owned(),
+            file_hash: Some(format!("sha256:{}", "11".repeat(32))),
+            file_size: Some(64),
+            nar_hash: format!("sha256:{}", "22".repeat(32)),
+            nar_size: 128,
+            references: vec!["bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-runtime".to_owned()],
+            deriver: None,
+            signatures: Vec::new(),
+        };
+        let fp = narinfo_fingerprint(&unsigned)?;
+        let sig = signer.sign(&fp).context("missing test signature")?;
+
+        let mut signed_candidate = unsigned.clone();
+        signed_candidate.signatures = vec![sig.clone()];
+
+        // 1. Static cache layout: exact match reuses cleanly.
+        let static_seed = tempfile::tempdir()?;
+        fs::write(
+            static_seed
+                .path()
+                .join("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.narinfo"),
+            info::format(&signed_candidate),
+        )?;
+        assert_eq!(
+            try_reuse_signed_narinfo(static_seed.path(), &unsigned, &fp, &active_key)?,
+            NarinfoReuseOutcome::Reuse(sig.clone())
+        );
+
+        // 2. Finalized release bundle layout (`cache/narinfo/<hash>.narinfo`) also reuses cleanly.
+        let bundle_seed = tempfile::tempdir()?;
+        fs::create_dir_all(bundle_seed.path().join("cache/narinfo"))?;
+        fs::write(
+            bundle_seed
+                .path()
+                .join("cache/narinfo/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.narinfo"),
+            info::format(&signed_candidate),
+        )?;
+        assert_eq!(
+            try_reuse_signed_narinfo(bundle_seed.path(), &unsigned, &fp, &active_key)?,
+            NarinfoReuseOutcome::Reuse(sig)
+        );
+
+        // 3. Any single-byte/field change forces fresh signing.
+        let mut changed_size = unsigned.clone();
+        changed_size.nar_size += 1;
+        let changed_fp = narinfo_fingerprint(&changed_size)?;
+        assert_eq!(
+            try_reuse_signed_narinfo(static_seed.path(), &changed_size, &changed_fp, &active_key)?,
+            NarinfoReuseOutcome::FreshRequired
+        );
+
+        let mut changed_compression = unsigned.clone();
+        changed_compression.compression = "none".to_owned();
+        assert_eq!(
+            try_reuse_signed_narinfo(static_seed.path(), &changed_compression, &fp, &active_key)?,
+            NarinfoReuseOutcome::FreshRequired
+        );
+
+        let mut changed_refs = unsigned.clone();
+        changed_refs.references.clear();
+        let changed_refs_fp = narinfo_fingerprint(&changed_refs)?;
+        assert_eq!(
+            try_reuse_signed_narinfo(
+                static_seed.path(),
+                &changed_refs,
+                &changed_refs_fp,
+                &active_key
+            )?,
+            NarinfoReuseOutcome::FreshRequired
+        );
+
+        // 4. Key rotation (different active key_id) forces fresh signing.
+        let rotated_key =
+            TrustedEd25519Key::from_encoded("cache-v2", &signing_key.verifying_key().to_bytes())?;
+        assert_eq!(
+            try_reuse_signed_narinfo(static_seed.path(), &unsigned, &fp, &rotated_key)?,
+            NarinfoReuseOutcome::FreshRequired
+        );
+
+        // 5. Corrupted signature claiming the active key_id fails closed!
+        let mut corrupted = unsigned.clone();
+        let bad_sig = base64::engine::general_purpose::STANDARD.encode([0x5a_u8; 64]);
+        corrupted.signatures = vec![format!("cache-v1:{bad_sig}")];
+        fs::write(
+            static_seed
+                .path()
+                .join("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.narinfo"),
+            info::format(&corrupted),
+        )?;
+        let err = try_reuse_signed_narinfo(static_seed.path(), &unsigned, &fp, &active_key)
+            .expect_err("corrupted predecessor signature must fail closed");
+        assert!(
+            err.to_string()
+                .contains("corrupted predecessor narinfo signature"),
+            "{err:#}"
         );
         Ok(())
     }
