@@ -1,9 +1,9 @@
-//! Qualified external empty refusal before Native target or quota reservation.
+//! External binding placement credential-drift and revocation checks.
 
 use super::*;
 
 #[tokio::test]
-async fn external_admission_checks_current_credentials_and_refuses_empty_before_reservation() {
+async fn external_placement_checks_current_credentials_and_rejects_drift_or_revocation() {
     let db = Arc::new(Database::open_in_memory().await.unwrap());
     let org_id = db.create_org("external-empty", "External").await.unwrap();
     let owner = db.org_by_id(org_id).await.unwrap().unwrap();
@@ -110,156 +110,26 @@ async fn external_admission_checks_current_credentials_and_refuses_empty_before_
     )
     .await
     .unwrap();
-    let user = db
-        .create_user("external-empty@example.test", None)
-        .await
-        .unwrap();
-    db.grant_membership("user", user, &owner.stable_id, "owner")
-        .await
-        .unwrap();
-    let (_, secret) = db
-        .create_token(
-            Principal::user(user),
-            &owner.stable_id,
-            &[Permission::RegistryConfigure],
-            None,
-            None,
-        )
-        .await
-        .unwrap();
-    let jwt = JwtKeys::random();
-    let claims = jwt
-        .verify(
-            &jwt.mint(&db.validate_token(&secret).await.unwrap().unwrap(), 900)
-                .unwrap(),
-        )
-        .unwrap();
 
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let origin = format!("https://localhost:{}", address.port());
-    let now = current_time().unwrap();
     let binding = db.binding(binding_id).await.unwrap().unwrap();
-    let (acceptances, profile) =
-        acceptance::tests::external_fixture(&origin, now, now + 600, &binding);
-    let protected_profiles = vec![profile.clone()];
-    let DirectProtectedProfile::External {
-        profile,
-        runtime_qualification,
-    } = profile
-    else {
-        panic!("external fixture required");
-    };
-    let storage_key = StorageWorkKey::new(&[21; 32]).unwrap();
-    let endpoint_key = storage_key.clone();
-    let endpoint_origin = origin.clone();
-    let calls = Arc::new(AtomicUsize::new(0));
-    let endpoint_calls = calls.clone();
-    let app = Router::new().route(
-        STORAGE_CAPABILITIES_PATH,
-        post(move |headers: HeaderMap, body: Bytes| {
-            let key = endpoint_key.clone();
-            let origin = endpoint_origin.clone();
-            let profile = profile.clone();
-            let runtime = runtime_qualification.clone();
-            let calls = endpoint_calls.clone();
-            async move {
-                let request = verify_direct_storage_capabilities_request(
-                    &key,
-                    headers
-                        .get(STORAGE_WORK_SIGNATURE_HEADER)
-                        .unwrap()
-                        .to_str()
-                        .unwrap(),
-                    &body,
-                    "deployment-1",
-                    &origin,
-                    current_time().unwrap(),
-                )
-                .unwrap();
-                assert!(!request.managed);
-                assert_eq!(request.external_selectors, vec![profile.selector.clone()]);
-                calls.fetch_add(1, Ordering::SeqCst);
-                let signed = sign_direct_storage_capabilities_reply(
-                    &key,
-                    &DirectStorageCapabilitiesReply {
-                        request,
-                        capabilities: DirectStorageCapabilities {
-                            version: 2,
-                            capability: DIRECT_UPLOAD_CAPABILITY.into(),
-                            profile: None,
-                            private_stage_policy: None,
-                            runtime_qualification: None,
-                            external_profiles: vec![
-                                DirectProtectedExternalProfile::new(profile, runtime).unwrap(),
-                            ],
-                        },
-                    },
-                )
-                .unwrap();
-                (
-                    [(STORAGE_WORK_SIGNATURE_HEADER, signed.signature)],
-                    signed.body,
-                )
-            }
-        }),
-    );
-    let fixture = {
-        let runfiles = std::path::PathBuf::from("tests/fixtures");
-        if runfiles.join("hub-hybrid-fleet-server.crt").exists() {
-            runfiles
-        } else {
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../tests/fixtures")
-        }
-    };
-    let tls = crate::native_tls::NativeTlsListener::new(
-        listener,
-        &fixture.join("hub-hybrid-fleet-server.crt"),
-        &fixture.join("hub-hybrid-fleet-server.key"),
-        "localhost".into(),
-    )
-    .unwrap();
-    let server = tokio::spawn(async move {
-        axum::serve(tls, app).await.unwrap();
-    });
-    let ca = reqwest::Certificate::from_pem(
-        &std::fs::read(fixture.join("hub-hybrid-fleet-ca.crt")).unwrap(),
-    )
-    .unwrap();
-    let http = reqwest::Client::builder()
-        .no_proxy()
-        .resolve("localhost", address)
-        .add_root_certificate(ca)
-        .build()
-        .unwrap();
+    let protected_profiles = vec![acceptance::tests::external_profile_fixture(&binding)];
+    let (trust, _) = acceptance::tests::managed_declarative_fixture();
+    let http = reqwest::Client::builder().no_proxy().build().unwrap();
     let authority = Arc::new(NativeDirectUploadAuthority {
         db: db.clone(),
         rpc: rpc(db.clone(), http.clone()).await,
-        worker_origin: origin.clone(),
-        executor_origin: origin.clone(),
+        worker_origin: "https://localhost:8443".into(),
+        executor_origin: "https://localhost:8443".into(),
         deployment: "deployment-1".into(),
-        storage_key,
+        storage_key: StorageWorkKey::new(&[21; 32]).unwrap(),
         guard_key: StorageWorkKey::new(&[22; 32]).unwrap(),
-        trust: NativeDirectUploadTrust::SignedAcceptances(Arc::new(acceptances)),
+        trust: Arc::new(trust),
         http,
         clock_uncertainty_seconds: 2,
         discovery: Arc::new(tokio::sync::OnceCell::new()),
         lookup_slots: Arc::new(tokio::sync::Semaphore::new(8)),
     });
-    let service = DirectUploadService::new(db.clone(), authority.clone());
     let cache = db.binary_cache_by_id(cache).await.unwrap().unwrap();
-    let caps = service
-        .get_capabilities(
-            &claims,
-            &DirectCapabilitiesTarget::Cache {
-                cache_id: cache.stable_id.clone(),
-            },
-            "deployment-1",
-            now as i64,
-        )
-        .await
-        .unwrap();
-    assert_eq!(caps.minimum_object_bytes.get(), 1);
     let intent = DirectUploadIntent {
         version: 1,
         client_operation_id: "ed".repeat(32),
@@ -273,35 +143,6 @@ async fn external_admission_checks_current_credentials_and_refuses_empty_before_
         dependency_phase: DirectDependencyPhase::Content,
         transfer_mode: DirectTransferMode::DirectRequired,
     };
-    let envelope = DirectLogicalRequestEnvelope {
-        context: context(&origin, 5),
-        request: DirectUploadLogicalRequest::Admission {
-            intents: vec![intent.clone()],
-        },
-    };
-    // Dispatch cannot precede the request's issue time when setup crosses a second.
-    let dispatch_now = current_time().unwrap();
-    let reply = service
-        .dispatch(&claims, &envelope, dispatch_now as i64)
-        .await
-        .unwrap();
-    assert!(reply.admissions.is_empty());
-    assert_eq!(reply.errors.len(), 1);
-    assert_eq!(reply.errors[0].code, DirectItemErrorCode::Unsupported);
-    let session = deterministic_business_operation_id(
-        "deployment-1",
-        &caps.principal_id,
-        &intent.client_operation_id,
-    )
-    .unwrap();
-    assert!(
-        db.direct_upload_session("deployment-1", &session)
-            .await
-            .unwrap()
-            .is_none()
-    );
-    assert!(db.cache_write_ticket(&session).await.unwrap().is_none());
-    assert_eq!(calls.load(Ordering::SeqCst), 2);
 
     let placement = db.surface_placement(placement.id).await.unwrap().unwrap();
     authority
@@ -369,6 +210,4 @@ async fn external_admission_checks_current_credentials_and_refuses_empty_before_
         error.to_string(),
         "direct purpose credential generation changed"
     );
-
-    server.abort();
 }

@@ -32,6 +32,7 @@ mod native_deployment_fixture;
 
 mod contract_check;
 mod evidence;
+mod finalize_assembly;
 mod plan;
 mod proxy;
 #[cfg(test)]
@@ -97,6 +98,7 @@ async fn main() -> Result<()> {
         Some("image-assembly-attachments") => {
             initrd_contract_fixture::verify_assembly_attachments(&arguments[1..])
         }
+        Some("finalize-test-assembly") => finalize_assembly::run(&arguments[1..]).await,
         Some("validate-package-inventory") => validate_package_inventory(&arguments[1..]),
         Some("validate-release-contracts") => {
             contract_check::validate_release_contracts(&arguments[1..])

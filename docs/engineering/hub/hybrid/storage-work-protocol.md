@@ -54,7 +54,25 @@ through the per-key `HybridObjectGuard` Durable Object
 ## Direct uploads
 
 `DirectUploadService` keeps large client uploads off Native while enforcing
-every integrity and tenancy check:
+every integrity and tenancy check.
+
+In `hybrid` topology, `HUB_HYBRID_UPLOAD_MODE=direct` (the default) uses a
+single declarative, secret-free configuration contract on Native:
+
+- `HUB_DIRECT_UPLOAD_PROFILE_FILE` (`HybridDirectUploadDeployConfig` JSON) pins
+  every non-secret managed R2 coordinate, private-stage policy commitment, and
+  clock/runtime bound without expiring offline qualification artifacts.
+- `HUB_DIRECT_UPLOAD_GUARD_KEY_FILE` supplies the independent physical-guard
+  HMAC key shared with the Worker's `HUB_DIRECT_UPLOAD_GUARD_KEY` secret and
+  distinct from `HUB_STORAGE_WORK_KEY_FILE`.
+- Startup fails closed whenever `HUB_HYBRID_UPLOAD_MODE=direct` omits either
+  file, provides malformed JSON, reuses the storage-work key as the guard key,
+  or mismatches `HUB_DEPLOYMENT_ID`. Deployments without signed direct uploads
+  must explicitly select `HUB_HYBRID_UPLOAD_MODE=worker_proxy`.
+- Native never holds R2 S3 credentials; on each invocation it queries the
+  Worker's signed storage-capabilities endpoint, checks every declared
+  coordinate and deterministic runtime qualification digest fail-closed, and
+  pins the Worker-derived `credential_fingerprint` into each admitted session.
 
 1. **Admission:** Native authenticates the caller, checks IAM permissions and
    org quota, reserves a session and quota slot in PostgreSQL, and issues a

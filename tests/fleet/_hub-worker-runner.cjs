@@ -153,50 +153,7 @@ function acceptanceRegistryServer(
           }
           return;
         }
-        if (request.version !== 1 || fields !== 'artifactBase64,artifactSha256,key,version') {
-          throw new Error('Invalid acceptance installation request');
-        }
-        if (typeof request.artifactBase64 !== 'string' || typeof request.key !== 'string'
-            || !/^[0-9a-f]{64}$/.test(request.artifactSha256)) {
-          throw new Error('Invalid acceptance installation identity');
-        }
-        const bytes = Buffer.from(request.artifactBase64, 'base64');
-        const digest = createHash('sha256').update(bytes).digest('hex');
-        if (bytes.length > 64 * 1024 || bytes.toString('base64') !== request.artifactBase64
-            || digest !== request.artifactSha256
-            || !Buffer.from(bytes.toString('utf8'), 'utf8').equals(bytes)) {
-          throw new Error('Acceptance installation bytes changed');
-        }
-        const artifact = JSON.parse(bytes.toString('utf8'));
-        const identity = request.key.split('/');
-        if (identity.length !== 4 || identity[0] !== 'aos.direct-upload.acceptance.v1'
-            || identity[1] !== artifact.deploymentId || identity[2] !== artifact.sourceDigest
-            || identity[3] !== artifact.scriptVersion || artifact.version !== 1
-            || artifact.executionKind !== 'emulated_external'
-            || artifact.deploymentId !== bindings.HUB_DEPLOYMENT_ID
-            || artifact.publicOrigin !== bindings.HUB_DIRECT_UPLOAD_PUBLIC_ORIGIN
-            || !/^[0-9a-f]{64}$/.test(artifact.sourceDigest)
-            || artifact.scriptVersion !== `emulated-${artifact.sourceDigest}`
-            || !/^[0-9a-f]{128}$/.test(artifact.signature)) {
-          throw new Error('Acceptance installation differs from emulator audience');
-        }
-        // This writes an independently reviewed artifact through the real KV
-        // API. Worker dispatch still verifies its signature and complete typed
-        // evidence against the installed verifier and exact runtime/profile.
-        const registry = await runtime.getKVNamespace('HUB_DIRECT_UPLOAD_ACCEPTANCE');
-        const existing = await registry.get(request.key);
-        if (existing !== null && existing !== bytes.toString('utf8')) {
-          throw new Error('Acceptance registry already retains a different artifact');
-        }
-        await registry.put(request.key, bytes.toString('utf8'));
-        const retained = await registry.get(request.key);
-        if (retained !== bytes.toString('utf8')) {
-          throw new Error('Acceptance registry readback differs');
-        }
-        socket.end(JSON.stringify({
-          version: 1, status: 'installed', key: request.key,
-          artifactSha256: digest, byteSize: String(bytes.length), runnerPid: process.pid,
-        }) + '\n');
+        throw new Error('Unknown runner control request');
       } catch {
         socket.end(JSON.stringify({ version: 1, status: 'refused' }) + '\n');
       }

@@ -263,7 +263,7 @@ async fn recovery_contract(postgres_url: Option<String>) {
     let address = listener.local_addr().unwrap();
     let origin = format!("https://localhost:{}", address.port());
     let now = current_time().unwrap();
-    let (accepted, profile) = acceptance::tests::managed_fixture(&origin, now, now + 600);
+    let (trust, profile) = acceptance::tests::managed_declarative_fixture();
     let DirectProtectedProfile::Managed {
         profile: managed,
         private_stage_policy,
@@ -278,12 +278,14 @@ async fn recovery_contract(postgres_url: Option<String>) {
     let storage_key = StorageWorkKey::new(&[11; 32]).unwrap();
     let guard_key = StorageWorkKey::new(&[12; 32]).unwrap();
     let positive = Arc::new(AtomicBool::new(true));
+    let capabilities_available = Arc::new(AtomicBool::new(true));
     let stage_calls = Arc::new(AtomicUsize::new(0));
     let final_calls = Arc::new(AtomicUsize::new(0));
     let discovery_calls = Arc::new(AtomicUsize::new(0));
     let discover_key = storage_key.clone();
     let discover_origin = origin.clone();
     let discover_calls = discovery_calls.clone();
+    let discover_available = capabilities_available.clone();
     let stage_key = guard_key.clone();
     let stage_positive = positive.clone();
     let observed_stage = stage_calls.clone();
@@ -301,6 +303,7 @@ async fn recovery_contract(postgres_url: Option<String>) {
                 let policy = private_stage_policy.clone();
                 let runtime = runtime_qualification.clone();
                 let calls = discover_calls.clone();
+                let available = discover_available.clone();
                 async move {
                     let request = verify_direct_storage_capabilities_request(
                         &key,
@@ -312,10 +315,17 @@ async fn recovery_contract(postgres_url: Option<String>) {
                         &body,
                         "deployment-1",
                         &origin,
-                        current_time().unwrap(),
+                        current_time().unwrap() + guard_clock_uncertainty,
                     )
                     .unwrap();
                     calls.fetch_add(1, Ordering::SeqCst);
+                    if !available.load(Ordering::SeqCst) {
+                        return (
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            [(STORAGE_WORK_SIGNATURE_HEADER, String::new())],
+                            Vec::new(),
+                        );
+                    }
                     let signed = sign_direct_storage_capabilities_reply(
                         &key,
                         &DirectStorageCapabilitiesReply {
@@ -332,6 +342,7 @@ async fn recovery_contract(postgres_url: Option<String>) {
                     )
                     .unwrap();
                     (
+                        StatusCode::OK,
                         [(STORAGE_WORK_SIGNATURE_HEADER, signed.signature)],
                         signed.body,
                     )
@@ -541,12 +552,43 @@ async fn recovery_contract(postgres_url: Option<String>) {
         deployment: "deployment-1".into(),
         storage_key,
         guard_key,
-        trust: NativeDirectUploadTrust::SignedAcceptances(Arc::new(accepted)),
+        trust: Arc::new(trust.clone()),
         http: http.clone(),
         clock_uncertainty_seconds: guard_clock_uncertainty,
         discovery: Arc::new(tokio::sync::OnceCell::new()),
         lookup_slots: Arc::new(tokio::sync::Semaphore::new(8)),
     };
+    let actor = authority.current_actor(&claims).await.unwrap();
+    let principal = actor.principal_id("deployment-1").unwrap();
+    let short_session_id = deterministic_business_operation_id(
+        "deployment-1",
+        &principal,
+        &intent.client_operation_id,
+    )
+    .unwrap();
+    let short_expiry = current_time().unwrap() as i64 + 4;
+    db.begin_cache_write_ticket(
+        &short_session_id,
+        cache_id,
+        placement.id,
+        placement.resource_version,
+        1,
+        1,
+        "nar/source.nar",
+        1,
+        "single",
+        None,
+        0,
+        0,
+        short_expiry,
+        current_time().unwrap() as i64,
+        None,
+        None,
+        None,
+        &[],
+    )
+    .await
+    .unwrap();
     let service = DirectUploadService::new(db.clone(), Arc::new(authority.clone()));
     let begin = dispatch(
         &service,
@@ -649,7 +691,7 @@ async fn recovery_contract(postgres_url: Option<String>) {
         binding: baseline_binding.clone(),
         observation_operation_id: "1".repeat(64),
         issued_at: WireInteger::new(now),
-        expires_at: WireInteger::new(now + 30),
+        expires_at: admission.expires_at,
         state: DirectDestinationBaselineState::Missing {},
     };
     let witness = DirectDestinationBaselineWitness {
@@ -657,7 +699,7 @@ async fn recovery_contract(postgres_url: Option<String>) {
         baseline_digest: baseline.fingerprint().unwrap(),
         observation_operation_id: "2".repeat(64),
         issued_at: WireInteger::new(now),
-        expires_at: WireInteger::new(now + 30),
+        expires_at: admission.expires_at,
     };
     let mut promote = authorize(&complete, DirectCompleteStep::Promote);
     if let DirectUploadLogicalRequest::Authorize {
@@ -677,16 +719,15 @@ async fn recovery_contract(postgres_url: Option<String>) {
     drop(authority);
     drop(db);
 
+    // Wait past the original admission deadline before cold recovery so
+    // held-positive recovery must perform fresh stage guard readback while
+    // pre-permit promotion and new admissions fail closed.
+    while current_time().unwrap() < admission.expires_at.get() {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    capabilities_available.store(false, Ordering::SeqCst);
+
     let db = open_recovery_database(&path, postgres_url.as_deref()).await;
-    let expired = acceptance::tests::managed_expired_fixture(&origin, current_time().unwrap());
-    NativeDirectUploadRuntime::new_for_positive_recovery(
-        &origin,
-        "deployment-1",
-        &[11; 32],
-        &[12; 32],
-        expired.clone(),
-    )
-    .unwrap();
     let cold = NativeDirectUploadAuthority {
         db: db.clone(),
         rpc: rpc(db.clone(), http.clone()).await,
@@ -695,14 +736,13 @@ async fn recovery_contract(postgres_url: Option<String>) {
         deployment: "deployment-1".into(),
         storage_key: StorageWorkKey::new(&[11; 32]).unwrap(),
         guard_key: StorageWorkKey::new(&[12; 32]).unwrap(),
-        trust: NativeDirectUploadTrust::SignedAcceptances(Arc::new(expired)),
+        trust: Arc::new(trust),
         http,
         clock_uncertainty_seconds: guard_clock_uncertainty,
         discovery: Arc::new(tokio::sync::OnceCell::new()),
         lookup_slots: Arc::new(tokio::sync::Semaphore::new(8)),
     };
     let service = Arc::new(DirectUploadService::new(db.clone(), Arc::new(cold)));
-    let discovery_before = discovery_calls.load(Ordering::SeqCst);
     let mut expired_context = context(&origin, 23);
     expired_context.public_path = "/aos.hub.v1.DirectUploadService/CompleteBatch".into();
     expired_context.expires_at = expired_context.issued_at;
@@ -746,11 +786,23 @@ async fn recovery_contract(postgres_url: Option<String>) {
     )
     .await;
     assert!(!denied.errors.is_empty());
+    let discovery_after_denied = discovery_calls.load(Ordering::SeqCst);
+    let expired_promote = service
+        .dispatch(
+            &claims,
+            &DirectLogicalRequestEnvelope {
+                context: {
+                    let mut ctx = context(&origin, 15);
+                    ctx.public_path = "/aos.hub.v1.DirectUploadService/CompleteBatch".into();
+                    ctx
+                },
+                request: promote.clone(),
+            },
+            current_time().unwrap() as i64,
+        )
+        .await;
     assert!(
-        !dispatch(&service, &claims, &origin, promote.clone(), 15)
-            .await
-            .errors
-            .is_empty()
+        expired_promote.is_err() || expired_promote.is_ok_and(|reply| !reply.errors.is_empty())
     );
     positive.store(false, Ordering::SeqCst);
     assert!(
@@ -969,6 +1021,9 @@ async fn recovery_contract(postgres_url: Option<String>) {
         ),
         calls
     );
-    assert_eq!(discovery_calls.load(Ordering::SeqCst), discovery_before);
+    assert_eq!(
+        discovery_calls.load(Ordering::SeqCst),
+        discovery_after_denied
+    );
     server.abort();
 }

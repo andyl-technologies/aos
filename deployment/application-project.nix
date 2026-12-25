@@ -4,10 +4,6 @@ let
     inherit environmentVariable;
     required = true;
   };
-  optionalFile = environmentVariable: {
-    inherit environmentVariable;
-    required = false;
-  };
 in {
   apiVersion = "applications.andyl.com/v1alpha1";
   kind = "ApplicationProject";
@@ -46,9 +42,8 @@ in {
       channel-receipt-key = requiredFile "HUB_CHANNEL_RECEIPT_KEY_FILE";
       release-publication-keys = requiredFile "HUB_RELEASE_PUBLICATION_KEYS_FILE";
       qualification-keys = requiredFile "HUB_QUALIFICATION_KEYS_FILE";
-      direct-upload-acceptance = optionalFile "HUB_DIRECT_UPLOAD_ACCEPTANCE_FILE";
-      direct-upload-review-keys = optionalFile "HUB_DIRECT_UPLOAD_REVIEW_KEYS_FILE";
-      direct-upload-guard-key = optionalFile "HUB_DIRECT_UPLOAD_GUARD_KEY_FILE";
+      direct-upload-profile = requiredFile "HUB_DIRECT_UPLOAD_PROFILE_FILE";
+      direct-upload-guard-key = requiredFile "HUB_DIRECT_UPLOAD_GUARD_KEY_FILE";
     };
     environments.staging = {
       target = "gcp-cloud-run";

@@ -110,9 +110,9 @@ fingerprint and whole-profile digest into each session so mid-session secret
 drift fails closed.
 
 In hybrid topology, `HUB_HYBRID_UPLOAD_MODE=direct` fails fast at startup if
-neither `(HUB_DIRECT_UPLOAD_PROFILE_FILE, HUB_DIRECT_UPLOAD_GUARD_KEY_FILE)`
-nor a signed acceptance bundle is configured. Deployments that do not enable
-managed R2 direct uploads must explicitly set
+`HUB_DIRECT_UPLOAD_PROFILE_FILE` or `HUB_DIRECT_UPLOAD_GUARD_KEY_FILE` is
+absent, malformed, or does not match `HUB_DEPLOYMENT_ID`. Deployments that do
+not enable managed R2 direct uploads must explicitly set
 `HUB_HYBRID_UPLOAD_MODE=worker_proxy`.
 
 ## Runtime safeguards

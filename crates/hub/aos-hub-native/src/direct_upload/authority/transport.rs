@@ -33,12 +33,8 @@ impl NativeDirectUploadAuthority {
             "direct discovery cannot cross invocation context"
         );
         context.validate(&self.deployment, &self.executor_origin, self.latest_now()?)?;
-        self.trust.verify_discovered(
-            &snapshot.profiles,
-            &self.deployment,
-            &self.executor_origin,
-            self.latest_now()?,
-        )?;
+        self.trust
+            .verify_discovered(&snapshot.profiles, &self.deployment)?;
         Ok(snapshot.profiles.clone())
     }
 
@@ -47,11 +43,7 @@ impl NativeDirectUploadAuthority {
         context: &DirectRequestContext,
         now: i64,
     ) -> Result<Vec<DirectProtectedProfile>> {
-        let (managed, selectors) = self.trust.discovery_shape(
-            &self.deployment,
-            &self.executor_origin,
-            self.latest_now()?,
-        )?;
+        self.trust.ensure_deployment(&self.deployment)?;
         let request = DirectStorageCapabilitiesRequest {
             version: 2,
             deployment_id: self.deployment.clone(),
@@ -59,8 +51,8 @@ impl NativeDirectUploadAuthority {
             request_nonce: nonce()?,
             issued_at: WireInteger::new(u64::try_from(now)?),
             expires_at: context.expires_at,
-            managed,
-            external_selectors: selectors,
+            managed: true,
+            external_selectors: Vec::new(),
         };
         let signed = sign_direct_storage_capabilities_request(&self.storage_key, &request)?;
         let (signature, body) = self
@@ -95,12 +87,7 @@ impl NativeDirectUploadAuthority {
         ) {
             actual.push(DirectProtectedProfile::managed(profile, policy, runtime)?);
         }
-        self.trust.verify_discovered(
-            &actual,
-            &self.deployment,
-            &self.executor_origin,
-            self.latest_now()?,
-        )?;
+        self.trust.verify_discovered(&actual, &self.deployment)?;
         Ok(actual)
     }
 

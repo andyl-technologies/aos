@@ -677,12 +677,6 @@ pub(crate) struct ServeArgs {
     /// Read secret-free managed R2 direct upload coordinates from JSON.
     #[arg(long, env = "HUB_DIRECT_UPLOAD_PROFILE_FILE")]
     pub(crate) direct_upload_profile_file: Option<PathBuf>,
-    /// Read independently signed direct provider/runtime acceptance entries.
-    #[arg(long, env = "HUB_DIRECT_UPLOAD_ACCEPTANCE_FILE")]
-    pub(crate) direct_upload_acceptance_file: Option<PathBuf>,
-    /// Read the separately trusted direct qualification reviewer public keys.
-    #[arg(long, env = "HUB_DIRECT_UPLOAD_REVIEW_KEYS_FILE")]
-    pub(crate) direct_upload_review_keys_file: Option<PathBuf>,
     /// Read the independent physical guard challenge and reply key.
     #[arg(long, env = "HUB_DIRECT_UPLOAD_GUARD_KEY_FILE")]
     pub(crate) direct_upload_guard_key_file: Option<PathBuf>,

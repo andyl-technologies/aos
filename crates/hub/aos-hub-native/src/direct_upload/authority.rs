@@ -29,24 +29,17 @@ mod reply_budget;
 mod targets;
 mod transport;
 
-pub use acceptance::NativeDirectUploadAcceptances;
-use acceptance::{DeclarativeManagedR2Trust, NativeDirectUploadTrust};
+use acceptance::DeclarativeManagedR2Trust;
 
-/// Configured Native runtime using either a declarative managed R2 profile or
-/// independently accepted protected profiles.
+/// Configured Native runtime pinned to a declarative secret-free managed R2 profile.
 pub struct NativeDirectUploadRuntime {
     worker_origin: String,
     executor_origin: String,
     deployment: String,
     storage_key: StorageWorkKey,
     guard_key: StorageWorkKey,
-    trust: NativeDirectUploadTrust,
+    trust: Arc<DeclarativeManagedR2Trust>,
     clock_uncertainty_seconds: u64,
-}
-
-enum RuntimeFacts {
-    CurrentProducer,
-    PositiveMetadataRecovery,
 }
 
 impl NativeDirectUploadRuntime {
@@ -88,103 +81,7 @@ impl NativeDirectUploadRuntime {
             deployment: deployment.to_owned(),
             storage_key: StorageWorkKey::new(storage_key)?,
             guard_key: StorageWorkKey::new(guard_key)?,
-            trust: NativeDirectUploadTrust::DeclarativeManagedR2(Arc::new(trust)),
-            clock_uncertainty_seconds: uncertainty,
-        })
-    }
-
-    /// Constructs a runtime whose independent guard key differs from the broker key.
-    ///
-    /// # Errors
-    /// Returns an error for invalid origin, deployment, missing current acceptance,
-    /// incompatible clock qualifications or reused authentication keys.
-    pub fn new(
-        origin: &str,
-        deployment: &str,
-        storage_key: &[u8],
-        guard_key: &[u8],
-        acceptances: NativeDirectUploadAcceptances,
-    ) -> Result<Self> {
-        Self::configured(
-            origin,
-            deployment,
-            storage_key,
-            guard_key,
-            acceptances,
-            RuntimeFacts::CurrentProducer,
-        )
-    }
-
-    /// Constructs a runtime retaining reviewed clock and guard facts after expiry.
-    ///
-    /// The acceptance loader must independently authenticate historical facts.
-    /// Provider dispatch still requires current acceptance; recovery authorizes
-    /// only exact held-positive metadata with fresh independent guard readback.
-    ///
-    /// # Errors
-    /// Rejects invalid audience, absent reviewed facts, incompatible clock policies
-    /// or reused broker/guard authentication keys.
-    pub fn new_for_positive_recovery(
-        origin: &str,
-        deployment: &str,
-        storage_key: &[u8],
-        guard_key: &[u8],
-        acceptances: NativeDirectUploadAcceptances,
-    ) -> Result<Self> {
-        Self::configured(
-            origin,
-            deployment,
-            storage_key,
-            guard_key,
-            acceptances,
-            RuntimeFacts::PositiveMetadataRecovery,
-        )
-    }
-
-    fn configured(
-        origin: &str,
-        deployment: &str,
-        storage_key: &[u8],
-        guard_key: &[u8],
-        acceptances: NativeDirectUploadAcceptances,
-        facts: RuntimeFacts,
-    ) -> Result<Self> {
-        let canonical = canonical_https_origin(origin)?;
-        ensure!(
-            valid_direct_identity(deployment) && storage_key != guard_key,
-            "invalid direct Native runtime configuration"
-        );
-        let profiles = match facts {
-            RuntimeFacts::CurrentProducer => {
-                acceptances.profiles(deployment, &canonical, current_time()?)?
-            }
-            RuntimeFacts::PositiveMetadataRecovery => {
-                acceptances.retained_clock_policy(deployment, &canonical)?;
-                acceptances.retained_profiles(deployment, &canonical)?
-            }
-        };
-        let mut uncertainties = profiles.iter().map(|profile| match profile {
-            DirectProtectedProfile::Managed { profile, .. } => {
-                profile.clock_uncertainty_seconds.get()
-            }
-            DirectProtectedProfile::External { profile, .. } => {
-                profile.clock_uncertainty.get() as u64
-            }
-        });
-        let uncertainty = uncertainties
-            .next()
-            .context("direct acceptance has no clock policy")?;
-        ensure!(
-            (1..30).contains(&uncertainty) && uncertainties.all(|item| item == uncertainty),
-            "direct accepted clock policies differ"
-        );
-        Ok(Self {
-            worker_origin: canonical.clone(),
-            executor_origin: canonical,
-            deployment: deployment.to_owned(),
-            storage_key: StorageWorkKey::new(storage_key)?,
-            guard_key: StorageWorkKey::new(guard_key)?,
-            trust: NativeDirectUploadTrust::SignedAcceptances(Arc::new(acceptances)),
+            trust: Arc::new(trust),
             clock_uncertainty_seconds: uncertainty,
         })
     }
@@ -243,7 +140,7 @@ impl super::DirectUploadTransportFactory for NativeDirectUploadRuntime {
 
     fn managed_upload_origin(&self) -> Option<String> {
         self.trust
-            .managed_account_id(&self.deployment, &self.executor_origin)
+            .managed_account_id(&self.deployment)
             .map(|account_id| managed_storage_origin(&account_id))
     }
 }
@@ -257,7 +154,7 @@ struct NativeDirectUploadAuthority {
     deployment: String,
     storage_key: StorageWorkKey,
     guard_key: StorageWorkKey,
-    trust: NativeDirectUploadTrust,
+    trust: Arc<DeclarativeManagedR2Trust>,
     http: reqwest::Client,
     discovery: Arc<tokio::sync::OnceCell<transport::VerifiedDiscovery>>,
     lookup_slots: Arc<tokio::sync::Semaphore>,
@@ -524,11 +421,7 @@ impl DirectUploadAuthority for NativeDirectUploadAuthority {
                 .as_ref()
                 .context("direct held-positive stage absent")?;
             stage.validate_against(&record.admission, &self.deployment)?;
-            let recovering_positive = u64::try_from(now)? >= record.admission.expires_at.get()
-                || self
-                    .trust
-                    .ensure_active(&self.deployment, &self.executor_origin, u64::try_from(now)?)
-                    .is_err();
+            let recovering_positive = u64::try_from(now)? >= record.admission.expires_at.get();
             if recovering_positive {
                 self.lookup_stage(context, record, stage, now).await?;
             }
@@ -651,19 +544,14 @@ impl DirectUploadAuthority for NativeDirectUploadAuthority {
                 &original.protected_profile_digest,
             )?;
             witness.validate_for(baseline, context, self.latest_now()?)?;
+            self.trust.ensure_deployment(&self.deployment)?;
             permissions.push(DirectDestinationBaselinePermission {
                 binding: baseline.binding.clone(),
                 baseline_digest: baseline.fingerprint()?,
                 witness_digest: witness.fingerprint()?,
                 request_nonce: context.request_nonce.clone(),
                 expires_at: WireInteger::new(
-                    context.expires_at.get().min(witness.expires_at.get()).min(
-                        self.trust.valid_until(
-                            &self.deployment,
-                            &self.executor_origin,
-                            self.latest_now()?,
-                        )?,
-                    ),
+                    context.expires_at.get().min(witness.expires_at.get()),
                 ),
             });
         }
@@ -959,8 +847,7 @@ impl NativeDirectUploadAuthority {
     ) -> Result<u64> {
         let now = u64::try_from(mutation_now)?;
         context.validate(&self.deployment, &self.executor_origin, now)?;
-        self.trust
-            .ensure_active(&self.deployment, &self.executor_origin, now)?;
+        self.trust.ensure_deployment(&self.deployment)?;
         for (baseline, witness) in &preparation.witnessed {
             witness.validate_for(baseline, context, now)?;
         }
@@ -1067,13 +954,10 @@ fn target_permission(record: &DirectUploadSessionRecord) -> aos_hub_model::domai
 #[cfg(test)]
 mod tests;
 
-/// Reuses the independently signed External acceptance fixture for Native tests.
+/// Reuses the external protected profile fixture for Native tests.
 #[cfg(test)]
-pub(crate) fn external_acceptance_fixture(
-    origin: &str,
-    now: u64,
-    expires_at: u64,
+pub(crate) fn external_profile_fixture(
     binding: &aos_hub_db::db::BindingRecord,
-) -> (NativeDirectUploadAcceptances, DirectProtectedProfile) {
-    acceptance::tests::external_fixture(origin, now, expires_at, binding)
+) -> DirectProtectedProfile {
+    acceptance::tests::external_profile_fixture(binding)
 }
