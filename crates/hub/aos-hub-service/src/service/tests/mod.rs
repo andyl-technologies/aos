@@ -658,6 +658,7 @@ fn image_http_request(
 }
 
 mod caches;
+mod delta_publication;
 mod documentation;
 mod identity;
 mod index_convergence;

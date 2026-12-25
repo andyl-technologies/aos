@@ -203,6 +203,37 @@ pub async fn prepare_direct_publication(
         }
     }
     journal.retain_publication_header(&header).await?;
+
+    // Fast path: when a committed parent publication exists and the delta fits
+    // within one bounded direct control frame, admit via
+    // `BeginDeltaRegistryPublication` so unchanged rows are cloned server-side
+    // in SQL instead of streaming every object via chunked manifest appends.
+    // Falls back cleanly to full manifest admission on `UNIMPLEMENTED` or when
+    // the delta itself exceeds the single-request control bound.
+    if !header.parent_publication_id.is_empty()
+        && let Some(publication) =
+            try_prepare_delta_direct_publication(&control, &header, &request.objects).await?
+    {
+        let sealed_session = RegistryPublicationManifestSession {
+            publication_id: publication.publication_id.clone(),
+            lease_token: "delta-sealed".into(),
+            manifest_digest: header.manifest_digest.clone(),
+            object_count: header.object_count,
+            admitted_object_count: header.object_count,
+            next_chunk_index: 0,
+            state: "sealed".into(),
+            lease_expires_at: 0,
+        };
+        let _ = journal
+            .retain_publication_admission(&sealed_session)
+            .await?;
+        return Ok(PreparedDirectPublication {
+            publication,
+            deployment_id: control.identity.deployment.clone(),
+            principal_id: control.identity.principal.clone(),
+        });
+    }
+
     let begin = BeginRegistryPublicationManifestRequest {
         registry: header.registry.clone(),
         generation: header.generation.clone(),
@@ -284,6 +315,170 @@ pub async fn prepare_direct_publication(
         deployment_id: control.identity.deployment.clone(),
         principal_id: control.identity.principal.clone(),
     })
+}
+
+/// Attempts O(changed-objects) delta publication admission against a committed
+/// `parent_publication_id`.
+///
+/// Returns `Ok(Some(publication))` when the server accepts the delta and its
+/// reply validates against the exact local target inventory, or `Ok(None)` when
+/// the caller should fall back to the full chunked manifest flow (for example,
+/// when the server does not implement `BeginDeltaRegistryPublication` or when
+/// the delta request exceeds `MAX_DIRECT_CONTROL_BYTES`).
+async fn try_prepare_delta_direct_publication(
+    control: &PublicationControl,
+    header: &DirectPublicationHeader,
+    target_objects: &[RegistryPublicationObjectInput],
+) -> Result<Option<RegistryPublication>, DirectClientError> {
+    let parent: RegistryPublication = control
+        .call(
+            hub_rpc::GetRegistryPublication,
+            &GetRegistryPublicationRequest {
+                publication_id: header.parent_publication_id.clone(),
+            },
+            MAX_INVENTORY_REPLY,
+        )
+        .await?;
+    if parent.publication_id != header.parent_publication_id
+        || parent.registry != header.registry
+        || parent.state != "ready"
+        || parent.objects.is_empty()
+    {
+        return Ok(None);
+    }
+
+    let delta = super::super::compute_publication_delta(&parent.objects, target_objects);
+    let delta_request = BeginDeltaRegistryPublicationRequest {
+        registry: header.registry.clone(),
+        generation: header.generation.clone(),
+        refs_digest: header.refs_digest.clone(),
+        default_commit: header.default_commit.clone(),
+        parent_publication_id: header.parent_publication_id.clone(),
+        idempotency_key: header.generation.clone(),
+        expected_inventory_digest: header.manifest_digest.clone(),
+        added_or_updated_objects: delta.added_or_updated_objects,
+        removed_paths: delta.removed_paths,
+    };
+
+    // If the delta itself does not fit within one bounded direct control frame,
+    // fall back cleanly to the chunked manifest admission path.
+    if encode_direct_control(&delta_request).is_err() {
+        return Ok(None);
+    }
+
+    let Some(reply) = control
+        .call_optional_unimplemented(
+            hub_rpc::BeginDeltaRegistryPublication,
+            &delta_request,
+            MAX_INVENTORY_REPLY,
+        )
+        .await?
+    else {
+        return Ok(None);
+    };
+
+    merge_delta_publication_response(
+        reply,
+        header,
+        &parent.objects,
+        target_objects,
+        delta.reused_object_count,
+    )
+    .map(Some)
+}
+
+/// Validates a `BeginDeltaRegistryPublicationResponse` against the local target
+/// inventory and reconstructs the complete `RegistryPublication` view with
+/// unchanged parent objects marked `verified = true` so upload loops skip them.
+fn merge_delta_publication_response(
+    reply: BeginDeltaRegistryPublicationResponse,
+    header: &DirectPublicationHeader,
+    parent_objects: &[RegistryPublicationObject],
+    target_objects: &[RegistryPublicationObjectInput],
+    expected_reused: usize,
+) -> Result<RegistryPublication, DirectClientError> {
+    let mut publication = reply.publication.ok_or(DirectClientError::Invalid)?;
+    if publication.publication_id.is_empty()
+        || !direct_upload::valid_direct_identity(&publication.publication_id)
+        || publication.manifest_digest != header.manifest_digest
+        || publication.generation != header.generation
+        || publication.registry != header.registry
+        || publication.refs_digest != header.refs_digest
+        || publication.default_commit != header.default_commit
+        || publication.parent_publication_id != header.parent_publication_id
+        || reply.total_object_count as usize != target_objects.len()
+        || reply.reused_object_count as usize != expected_reused
+    {
+        return Err(DirectClientError::Invalid);
+    }
+
+    let target_by_path: std::collections::BTreeMap<&str, &RegistryPublicationObjectInput> =
+        target_objects
+            .iter()
+            .map(|object| (object.path.as_str(), object))
+            .collect();
+    let parent_by_path: std::collections::BTreeMap<&str, &RegistryPublicationObject> =
+        parent_objects
+            .iter()
+            .map(|object| (object.path.as_str(), object))
+            .collect();
+
+    let mut upload_by_path = std::collections::BTreeMap::<String, RegistryPublicationObject>::new();
+    for object in reply.upload_objects {
+        let expected = target_by_path
+            .get(object.path.as_str())
+            .copied()
+            .ok_or(DirectClientError::Invalid)?;
+        if object.object_id <= 0
+            || object.sha256 != expected.sha256
+            || object.byte_size != expected.byte_size
+            || object.kind != expected.kind
+            || object.media_type != expected.media_type
+            || upload_by_path.insert(object.path.clone(), object).is_some()
+        {
+            return Err(DirectClientError::Invalid);
+        }
+    }
+
+    let mut merged = Vec::with_capacity(target_objects.len());
+    let mut seen_ids = std::collections::BTreeSet::new();
+    for target in target_objects {
+        let entry = if let Some(upload_obj) = upload_by_path.remove(target.path.as_str()) {
+            upload_obj
+        } else {
+            let parent_obj = parent_by_path
+                .get(target.path.as_str())
+                .copied()
+                .ok_or(DirectClientError::Invalid)?;
+            if parent_obj.object_id <= 0
+                || parent_obj.sha256 != target.sha256
+                || parent_obj.byte_size != target.byte_size
+                || parent_obj.kind != target.kind
+                || parent_obj.media_type != target.media_type
+            {
+                return Err(DirectClientError::Invalid);
+            }
+            RegistryPublicationObject {
+                object_id: parent_obj.object_id,
+                path: target.path.clone(),
+                sha256: target.sha256.clone(),
+                byte_size: target.byte_size,
+                kind: target.kind.clone(),
+                media_type: target.media_type.clone(),
+                upload_url: String::new(),
+                verified: true,
+            }
+        };
+        if !seen_ids.insert(entry.object_id) {
+            return Err(DirectClientError::Invalid);
+        }
+        merged.push(entry);
+    }
+    if !upload_by_path.is_empty() || merged.len() != target_objects.len() {
+        return Err(DirectClientError::Invalid);
+    }
+    publication.objects = merged;
+    Ok(publication)
 }
 
 /// Commits the original publication only after the caller's staging barrier.

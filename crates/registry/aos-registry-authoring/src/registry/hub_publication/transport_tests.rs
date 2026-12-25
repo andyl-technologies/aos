@@ -325,3 +325,268 @@ async fn staged_reuse_withholds_pointers_and_rejects_foreign_prepared_readback()
         }
     }
 }
+
+#[tokio::test]
+async fn upload_registry_publication_uses_delta_rpc_and_skips_unchanged_blobs() {
+    use std::sync::{Arc, Mutex};
+
+    let root = source();
+    // Write one additional immutable blob that will be treated as newly added.
+    std::fs::write(
+        root.path().join("releases/1.0.0/new-artifact.json"),
+        b"{\"added\":true}",
+    )
+    .unwrap();
+    let pinned = inventory::publication_from_root(root.path(), "example/main").unwrap();
+    let expected_digest = publication_manifest_digest(&pinned.request.objects).unwrap();
+
+    // Parent already has HEAD and releases/1.0.0/release.json unchanged, an old
+    // removed file releases/0.9.0/old.json, and an older info/refs hash.
+    let head = pinned
+        .request
+        .objects
+        .iter()
+        .find(|o| o.path == "HEAD")
+        .unwrap()
+        .clone();
+    let unchanged_release = pinned
+        .request
+        .objects
+        .iter()
+        .find(|o| o.path == "releases/1.0.0/release.json")
+        .unwrap()
+        .clone();
+    let added_artifact = pinned
+        .request
+        .objects
+        .iter()
+        .find(|o| o.path == "releases/1.0.0/new-artifact.json")
+        .unwrap()
+        .clone();
+    let refs_v2 = pinned
+        .request
+        .objects
+        .iter()
+        .find(|o| o.path == "info/refs")
+        .unwrap()
+        .clone();
+
+    let recorded_methods: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+    let methods_ref = Arc::clone(&recorded_methods);
+    let captured_delta_body: Arc<Mutex<Option<serde_json::Value>>> = Arc::new(Mutex::new(None));
+    let delta_ref = Arc::clone(&captured_delta_body);
+
+    let head_c = head.clone();
+    let unchanged_c = unchanged_release.clone();
+    let added_c = added_artifact.clone();
+    let refs_c = refs_v2.clone();
+    let digest_c = expected_digest.clone();
+    let pinned_req = pinned.request.clone();
+
+    let hub_server = TestHttpServer::serve_handler(move |req| {
+        methods_ref
+            .lock()
+            .unwrap()
+            .push((req.method.clone(), req.target.clone()));
+        let host = req
+            .headers
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case("host"))
+            .map(|(_, value)| value.as_str())
+            .unwrap_or("127.0.0.1");
+        let origin = format!("http://{host}");
+
+        if req.method == "PUT"
+            && req
+                .target
+                .starts_with("/aos.hub.v1.PublishService/UploadObject/")
+        {
+            return TestResponse::status(201, "Created", "");
+        }
+
+        let body = if req.target.ends_with("/WhoAmI") {
+            serde_json::to_vec(&hub_types::WhoAmIResponse {
+                transfer_mode: "legacy".into(),
+                ..Default::default()
+            })
+            .unwrap()
+        } else if req.target.ends_with("/ListRegistryPublications") {
+            serde_json::to_vec(&hub_types::ListRegistryPublicationsResponse {
+                publications: vec![hub_types::RegistryPublication {
+                    publication_id: "pub-parent-1".into(),
+                    registry: "example/main".into(),
+                    generation: "gen-old".into(),
+                    state: "ready".into(),
+                    ..Default::default()
+                }],
+                next_page_token: String::new(),
+            })
+            .unwrap()
+        } else if req.target.ends_with("/GetRegistryPublication") {
+            serde_json::to_vec(&hub_types::RegistryPublication {
+                publication_id: "pub-parent-1".into(),
+                registry: "example/main".into(),
+                generation: "gen-old".into(),
+                state: "ready".into(),
+                objects: vec![
+                    hub_types::RegistryPublicationObject {
+                        object_id: 11,
+                        path: head_c.path.clone(),
+                        sha256: head_c.sha256.clone(),
+                        byte_size: head_c.byte_size,
+                        kind: head_c.kind.clone(),
+                        media_type: head_c.media_type.clone(),
+                        verified: true,
+                        ..Default::default()
+                    },
+                    hub_types::RegistryPublicationObject {
+                        object_id: 12,
+                        path: unchanged_c.path.clone(),
+                        sha256: unchanged_c.sha256.clone(),
+                        byte_size: unchanged_c.byte_size,
+                        kind: unchanged_c.kind.clone(),
+                        media_type: unchanged_c.media_type.clone(),
+                        verified: true,
+                        ..Default::default()
+                    },
+                    hub_types::RegistryPublicationObject {
+                        object_id: 13,
+                        path: "info/refs".into(),
+                        sha256: "0".repeat(64),
+                        byte_size: refs_c.byte_size,
+                        kind: "mutable_pointer".into(),
+                        media_type: refs_c.media_type.clone(),
+                        verified: true,
+                        ..Default::default()
+                    },
+                    hub_types::RegistryPublicationObject {
+                        object_id: 14,
+                        path: "releases/0.9.0/old.json".into(),
+                        sha256: "1".repeat(64),
+                        byte_size: 8,
+                        kind: "immutable".into(),
+                        media_type: "application/json".into(),
+                        verified: true,
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            })
+            .unwrap()
+        } else if req.target.ends_with("/BeginDeltaRegistryPublication") {
+            let parsed: serde_json::Value = serde_json::from_str(&req.body_text()).unwrap();
+            *delta_ref.lock().unwrap() = Some(parsed);
+            serde_json::to_vec(&hub_types::BeginDeltaRegistryPublicationResponse {
+                publication: Some(hub_types::RegistryPublication {
+                    publication_id: "pub-delta-2".into(),
+                    registry: pinned_req.registry.clone(),
+                    generation: pinned_req.generation.clone(),
+                    manifest_digest: digest_c.clone(),
+                    refs_digest: pinned_req.refs_digest.clone(),
+                    default_commit: pinned_req.default_commit.clone(),
+                    parent_publication_id: "pub-parent-1".into(),
+                    state: "preparing".into(),
+                    ..Default::default()
+                }),
+                reused_object_count: 2,
+                total_object_count: 4,
+                upload_objects: vec![
+                    hub_types::RegistryPublicationObject {
+                        object_id: 21,
+                        path: added_c.path.clone(),
+                        sha256: added_c.sha256.clone(),
+                        byte_size: added_c.byte_size,
+                        kind: added_c.kind.clone(),
+                        media_type: added_c.media_type.clone(),
+                        upload_url: format!(
+                            "{origin}/aos.hub.v1.PublishService/UploadObject/pub-delta-2/21"
+                        ),
+                        verified: false,
+                    },
+                    hub_types::RegistryPublicationObject {
+                        object_id: 13,
+                        path: refs_c.path.clone(),
+                        sha256: refs_c.sha256.clone(),
+                        byte_size: refs_c.byte_size,
+                        kind: refs_c.kind.clone(),
+                        media_type: refs_c.media_type.clone(),
+                        upload_url: format!(
+                            "{origin}/aos.hub.v1.PublishService/UploadObject/pub-delta-2/13"
+                        ),
+                        verified: false,
+                    },
+                ],
+            })
+            .unwrap()
+        } else if req.target.ends_with("/CommitRegistryPublication") {
+            serde_json::to_vec(&hub_types::RegistryPublication {
+                publication_id: "pub-delta-2".into(),
+                registry: pinned_req.registry.clone(),
+                generation: pinned_req.generation.clone(),
+                manifest_digest: digest_c.clone(),
+                refs_digest: pinned_req.refs_digest.clone(),
+                default_commit: pinned_req.default_commit.clone(),
+                parent_publication_id: "pub-parent-1".into(),
+                state: "ready".into(),
+                ..Default::default()
+            })
+            .unwrap()
+        } else {
+            panic!("unexpected request: {} {}", req.method, req.target);
+        };
+        TestResponse::status(200, "OK", body).with_header("Content-Type", "application/json")
+    })
+    .await
+    .unwrap();
+
+    let access = PublicationAccess {
+        hub: Some(hub_server.base_url()),
+        token: Some("fixture-token".into()),
+    };
+    let committed = upload_registry_publication(
+        &access,
+        "example/main",
+        None,
+        root.path(),
+        &Printer::new(0, true, false),
+    )
+    .await
+    .unwrap();
+    assert_eq!(committed.publication_id, "pub-delta-2");
+    assert_eq!(committed.state, "ready");
+
+    // Verify ONLY the 2 changed objects (21 and 13) were PUT; unchanged objects (11, 12) were skipped!
+    let methods = recorded_methods.lock().unwrap().clone();
+    let put_targets: Vec<&str> = methods
+        .iter()
+        .filter(|(m, _)| m == "PUT")
+        .map(|(_, t)| t.as_str())
+        .collect();
+    assert_eq!(
+        put_targets,
+        vec![
+            "/aos.hub.v1.PublishService/UploadObject/pub-delta-2/21",
+            "/aos.hub.v1.PublishService/UploadObject/pub-delta-2/13",
+        ]
+    );
+    assert!(
+        methods
+            .iter()
+            .all(|(_, t)| !t.ends_with("/BeginRegistryPublicationManifest")),
+        "delta path must not call full manifest RPCs"
+    );
+
+    let sent_delta = captured_delta_body.lock().unwrap().clone().unwrap();
+    assert_eq!(sent_delta["parentPublicationId"], "pub-parent-1");
+    assert_eq!(
+        sent_delta["addedOrUpdatedObjects"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    assert_eq!(
+        sent_delta["removedPaths"],
+        serde_json::json!(["releases/0.9.0/old.json"])
+    );
+}

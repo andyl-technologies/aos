@@ -255,3 +255,254 @@ async fn wait_registry_index_fails_closed_immediately_with_indexer_error() {
     );
     server.await.unwrap();
 }
+
+async fn serve_single_http_response(
+    listener: TcpListener,
+    expected_path: &'static str,
+    status_line: &'static str,
+    body: String,
+) -> tokio::task::JoinHandle<String> {
+    tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut reader = tokio::io::BufReader::new(&mut socket);
+        let mut first = String::new();
+        reader.read_line(&mut first).await.unwrap();
+        assert!(
+            first.starts_with(&format!("POST {expected_path} ")),
+            "unexpected request line: {first}"
+        );
+        let mut content_len = 0usize;
+        loop {
+            let mut line = String::new();
+            reader.read_line(&mut line).await.unwrap();
+            if line == "\r\n" {
+                break;
+            }
+            if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                content_len = value.trim().parse().unwrap();
+            }
+        }
+        let mut req_body = vec![0u8; content_len];
+        reader.read_exact(&mut req_body).await.unwrap();
+        let response = format!(
+            "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        socket.write_all(response.as_bytes()).await.unwrap();
+        String::from_utf8(req_body).unwrap()
+    })
+}
+
+fn sample_delta_request() -> aos_hub_api::BeginDeltaRegistryPublicationRequest {
+    aos_hub_api::BeginDeltaRegistryPublicationRequest {
+        registry: "acme/main".into(),
+        generation: "gen-2".into(),
+        refs_digest: "b".repeat(64),
+        default_commit: "c".repeat(64),
+        parent_publication_id: "pub-1".into(),
+        idempotency_key: "gen-2".into(),
+        expected_inventory_digest: "d".repeat(64),
+        added_or_updated_objects: vec![aos_hub_api::RegistryPublicationObjectInput {
+            path: "HEAD".into(),
+            sha256: "e".repeat(64),
+            byte_size: 24,
+            kind: "mutable_pointer".into(),
+            media_type: "text/plain".into(),
+        }],
+        removed_paths: vec!["objects/aa/old".into()],
+    }
+}
+
+#[tokio::test]
+async fn begin_delta_registry_publication_round_trips_and_classifies_unimplemented_and_precondition()
+ {
+    // 1. Happy path serialization & deserialization.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let server = serve_single_http_response(
+        listener,
+        "/aos.hub.v1.PublishService/BeginDeltaRegistryPublication",
+        "200 OK",
+        serde_json::json!({
+            "publication": {
+                "publicationId": "pub-2",
+                "registry": "acme/main",
+                "generation": "gen-2",
+                "manifestDigest": "d".repeat(64),
+                "refsDigest": "b".repeat(64),
+                "defaultCommit": "c".repeat(64),
+                "parentPublicationId": "pub-1",
+                "state": "preparing"
+            },
+            "reusedObjectCount": 1999,
+            "totalObjectCount": 2000,
+            "uploadObjects": [{
+                "objectId": "42",
+                "path": "HEAD",
+                "sha256": "e".repeat(64),
+                "byteSize": "24",
+                "kind": "mutable_pointer",
+                "mediaType": "text/plain",
+                "uploadUrl": "https://hub.example/aos.hub.v1.PublishService/UploadObject/pub-2/42",
+                "verified": false
+            }]
+        })
+        .to_string(),
+    )
+    .await;
+
+    let client = HubClient::connect_anonymous(&origin).unwrap();
+    let reply = client
+        .begin_delta_registry_publication(&sample_delta_request())
+        .await
+        .unwrap();
+    assert_eq!(reply.reused_object_count, 1999);
+    assert_eq!(reply.total_object_count, 2000);
+    assert_eq!(reply.upload_objects.len(), 1);
+    assert_eq!(reply.upload_objects[0].object_id, 42);
+    let sent_json: serde_json::Value = serde_json::from_str(&server.await.unwrap()).unwrap();
+    assert_eq!(sent_json["parentPublicationId"], "pub-1");
+    assert_eq!(
+        sent_json["removedPaths"],
+        serde_json::json!(["objects/aa/old"])
+    );
+
+    // 2. HTTP 501 / Connect `unimplemented` / bare 404 all classify as Unimplemented.
+    for (status, body) in [
+        (
+            "501 Not Implemented",
+            serde_json::json!({"code": "unimplemented", "message": "not supported"}).to_string(),
+        ),
+        ("404 Not Found", String::new()),
+    ] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let server = serve_single_http_response(
+            listener,
+            "/aos.hub.v1.PublishService/BeginDeltaRegistryPublication",
+            status,
+            body,
+        )
+        .await;
+        let client = HubClient::connect_anonymous(&origin).unwrap();
+        let err = client
+            .begin_delta_registry_publication(&sample_delta_request())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, super::DeltaPublicationError::Unimplemented(_)),
+            "expected Unimplemented for {status}, got {err:?}"
+        );
+        server.await.unwrap();
+    }
+
+    // 3. Connect `not_found` must NOT be misclassified as Unimplemented.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let server = serve_single_http_response(
+        listener,
+        "/aos.hub.v1.PublishService/BeginDeltaRegistryPublication",
+        "404 Not Found",
+        serde_json::json!({"code": "not_found", "message": "registry not found"}).to_string(),
+    )
+    .await;
+    let client = HubClient::connect_anonymous(&origin).unwrap();
+    let err = client
+        .begin_delta_registry_publication(&sample_delta_request())
+        .await
+        .unwrap_err();
+    assert!(matches!(err, super::DeltaPublicationError::Other(_)));
+    server.await.unwrap();
+
+    // 4. Digest mismatch (`failed_precondition`) classifies as Precondition.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let server = serve_single_http_response(
+        listener,
+        "/aos.hub.v1.PublishService/BeginDeltaRegistryPublication",
+        "412 Precondition Failed",
+        serde_json::json!({
+            "code": "failed_precondition",
+            "message": "delta publication inventory digest mismatch"
+        })
+        .to_string(),
+    )
+    .await;
+    let client = HubClient::connect_anonymous(&origin).unwrap();
+    let err = client
+        .begin_delta_registry_publication(&sample_delta_request())
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        super::DeltaPublicationError::Precondition { ref code, .. } if code == "failed_precondition"
+    ));
+    server.await.unwrap();
+}
+
+#[test]
+fn compute_publication_delta_identifies_unchanged_added_updated_and_removed() {
+    let parent = vec![
+        aos_hub_api::RegistryPublicationObject {
+            object_id: 1,
+            path: "objects/aa/keep".into(),
+            sha256: "1".repeat(64),
+            byte_size: 10,
+            kind: "immutable".into(),
+            media_type: "application/octet-stream".into(),
+            upload_url: String::new(),
+            verified: true,
+        },
+        aos_hub_api::RegistryPublicationObject {
+            object_id: 2,
+            path: "objects/bb/delete".into(),
+            sha256: "2".repeat(64),
+            byte_size: 20,
+            kind: "immutable".into(),
+            media_type: "application/octet-stream".into(),
+            upload_url: String::new(),
+            verified: true,
+        },
+        aos_hub_api::RegistryPublicationObject {
+            object_id: 3,
+            path: "HEAD".into(),
+            sha256: "3".repeat(64),
+            byte_size: 23,
+            kind: "mutable_pointer".into(),
+            media_type: "text/plain".into(),
+            upload_url: String::new(),
+            verified: true,
+        },
+    ];
+    let target = vec![
+        aos_hub_api::RegistryPublicationObjectInput {
+            path: "objects/aa/keep".into(),
+            sha256: "1".repeat(64),
+            byte_size: 10,
+            kind: "immutable".into(),
+            media_type: "application/octet-stream".into(),
+        },
+        aos_hub_api::RegistryPublicationObjectInput {
+            path: "objects/cc/new".into(),
+            sha256: "4".repeat(64),
+            byte_size: 30,
+            kind: "immutable".into(),
+            media_type: "application/octet-stream".into(),
+        },
+        aos_hub_api::RegistryPublicationObjectInput {
+            path: "HEAD".into(),
+            sha256: "5".repeat(64),
+            byte_size: 24,
+            kind: "mutable_pointer".into(),
+            media_type: "text/plain".into(),
+        },
+    ];
+
+    let delta = super::compute_publication_delta(&parent, &target);
+    assert_eq!(delta.reused_object_count, 1);
+    assert_eq!(delta.removed_paths, vec!["objects/bb/delete".to_string()]);
+    assert_eq!(delta.added_or_updated_objects.len(), 2);
+    assert_eq!(delta.added_or_updated_objects[0].path, "HEAD");
+    assert_eq!(delta.added_or_updated_objects[1].path, "objects/cc/new");
+}

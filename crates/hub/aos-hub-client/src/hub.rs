@@ -216,6 +216,7 @@ pub mod hub_rpc {
             BeginRegistryPublicationManifest: BeginRegistryPublicationManifestRequest => RegistryPublicationManifestSession;
             AppendRegistryPublicationManifest: AppendRegistryPublicationManifestRequest => RegistryPublicationManifestSession;
             SealRegistryPublicationManifest: SealRegistryPublicationManifestRequest => RegistryPublication;
+            BeginDeltaRegistryPublication: BeginDeltaRegistryPublicationRequest => BeginDeltaRegistryPublicationResponse;
             BeginRegistryPublicationMultipartUpload: BeginRegistryPublicationMultipartUploadRequest => BeginRegistryPublicationMultipartUploadResponse;
             AbortRegistryPublicationMultipartUpload: AbortRegistryPublicationMultipartUploadRequest => RegistryPublicationMultipartUploadResponse;
             ListRegistryPublications: ListRegistryPublicationsRequest => ListRegistryPublicationsResponse;
@@ -1282,6 +1283,111 @@ impl HubClient {
         }
     }
 
+    /// Submits a delta registry publication relative to a committed
+    /// `parent_publication_id`, classifying `UNIMPLEMENTED` responses from
+    /// older Hub servers distinctly from precondition/digest errors.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DeltaPublicationError::Unimplemented`] when the remote Hub
+    /// does not implement `PublishService/BeginDeltaRegistryPublication`,
+    /// [`DeltaPublicationError::Precondition`] for stale parent or inventory
+    /// digest mismatches, and [`DeltaPublicationError::Other`] for framing,
+    /// authorization, validation, or transport failures.
+    pub async fn begin_delta_registry_publication(
+        &self,
+        req: &aos_hub_api::BeginDeltaRegistryPublicationRequest,
+    ) -> std::result::Result<
+        aos_hub_api::BeginDeltaRegistryPublicationResponse,
+        DeltaPublicationError,
+    > {
+        const MAX_FRAME_BYTES: usize = aos_hub_api::limits::MAX_CONNECT_RPC_FRAME_BYTES;
+
+        let encoded = serde_json::to_vec(req)
+            .context("serializing BeginDeltaRegistryPublication request")
+            .map_err(DeltaPublicationError::Other)?;
+        if encoded.len() > MAX_FRAME_BYTES {
+            return Err(DeltaPublicationError::Other(anyhow::anyhow!(
+                "BeginDeltaRegistryPublication request ({} bytes) exceeds the {MAX_FRAME_BYTES}-byte frame limit",
+                encoded.len()
+            )));
+        }
+
+        let url = format!(
+            "{}{}",
+            self.base,
+            <hub_rpc::BeginDeltaRegistryPublication as sealed::Sealed>::method()
+        );
+        let mut request = self
+            .http
+            .post(&url)
+            .header(CONNECT_PROTOCOL_VERSION_HEADER, CONNECT_PROTOCOL_VERSION)
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body(encoded);
+        if let Some(token) = &self.token {
+            request = request.bearer_auth(token);
+        }
+
+        let response = request
+            .send()
+            .await
+            .with_context(|| format!("contacting the hub at {url}"))
+            .map_err(DeltaPublicationError::Other)?;
+        let status = response.status();
+        let body = aos_http::body::read_body_capped(response, MAX_FRAME_BYTES as u64)
+            .await
+            .with_context(|| format!("reading the hub response from {url}"))
+            .map_err(DeltaPublicationError::Other)?;
+
+        if status.is_success() {
+            return serde_json::from_slice(&body)
+                .with_context(|| format!("decoding the hub response from {url}"))
+                .map_err(DeltaPublicationError::Other);
+        }
+
+        if let Ok(envelope) = serde_json::from_slice::<ConnectError>(&body) {
+            if envelope.code == "unimplemented" {
+                return Err(DeltaPublicationError::Unimplemented(envelope.message));
+            }
+            if matches!(
+                envelope.code.as_str(),
+                "failed_precondition" | "aborted" | "already_exists"
+            ) {
+                return Err(DeltaPublicationError::Precondition {
+                    code: envelope.code,
+                    message: envelope.message,
+                });
+            }
+            return Err(DeltaPublicationError::Other(anyhow::anyhow!(
+                "hub error [{}]: {}",
+                envelope.code,
+                envelope.message
+            )));
+        }
+
+        // Older Hub Connect routers return a bare 404 (no Connect JSON
+        // envelope) for unknown RPC methods, while standard Connect proxies
+        // may return 501 Not Implemented.
+        if status == reqwest::StatusCode::NOT_IMPLEMENTED
+            || status == reqwest::StatusCode::NOT_FOUND
+        {
+            return Err(DeltaPublicationError::Unimplemented(format!(
+                "HTTP {status} from {url}"
+            )));
+        }
+
+        let detail = String::from_utf8_lossy(&body);
+        let detail = detail.trim();
+        Err(DeltaPublicationError::Other(anyhow::anyhow!(
+            "hub request to {url} failed ({status}){}",
+            if detail.is_empty() {
+                String::new()
+            } else {
+                format!(": {detail}")
+            }
+        )))
+    }
+
     /// Builds one conforming Connect unary JSON request.
     fn connect_json_request<Req>(&self, url: &str, req: &Req) -> reqwest::RequestBuilder
     where
@@ -1296,6 +1402,121 @@ impl HubClient {
             request = request.bearer_auth(token);
         }
         request
+    }
+}
+
+/// Error classification returned by
+/// [`HubClient::begin_delta_registry_publication`].
+#[derive(Debug)]
+pub enum DeltaPublicationError {
+    /// The Hub server does not implement `BeginDeltaRegistryPublication`
+    /// (`UNIMPLEMENTED` or unknown-route 404); callers may fall back to the
+    /// full chunked manifest admission path.
+    Unimplemented(String),
+    /// The Hub rejected the delta request due to a precondition or inventory
+    /// digest conflict (for example, stale parent or digest mismatch).
+    Precondition {
+        /// Connect error code (`failed_precondition`, `aborted`, `already_exists`).
+        code: String,
+        /// Server diagnostic message.
+        message: String,
+    },
+    /// The request failed validation, authorization, framing, or transport.
+    Other(anyhow::Error),
+}
+
+impl fmt::Display for DeltaPublicationError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Unimplemented(detail) => {
+                write!(
+                    formatter,
+                    "hub does not implement BeginDeltaRegistryPublication: {detail}"
+                )
+            }
+            Self::Precondition { code, message } => {
+                write!(
+                    formatter,
+                    "delta publication precondition failed [{code}]: {message}"
+                )
+            }
+            Self::Other(error) => write!(formatter, "{error:#}"),
+        }
+    }
+}
+
+impl std::error::Error for DeltaPublicationError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Other(error) => Some(error.as_ref()),
+            Self::Unimplemented(_) | Self::Precondition { .. } => None,
+        }
+    }
+}
+
+/// Minimal delta computed between a committed parent publication's inventory
+/// and a new target publication's complete inventory.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PublicationDelta {
+    /// New or modified objects (sorted by `path`).
+    pub added_or_updated_objects: Vec<aos_hub_api::RegistryPublicationObjectInput>,
+    /// Paths present in the parent publication that are absent from the target
+    /// publication (sorted lexicographically).
+    pub removed_paths: Vec<String>,
+    /// Number of unchanged parent objects carried forward without upload.
+    pub reused_object_count: usize,
+}
+
+/// Computes the exact minimal delta from `parent_objects` to `target_objects`.
+///
+/// An object is carried forward unchanged only when its `path`, `sha256`,
+/// `byte_size`, `kind`, and `media_type` match the parent publication entry
+/// identically.
+#[must_use]
+pub fn compute_publication_delta(
+    parent_objects: &[aos_hub_api::RegistryPublicationObject],
+    target_objects: &[aos_hub_api::RegistryPublicationObjectInput],
+) -> PublicationDelta {
+    let parent_by_path: std::collections::BTreeMap<&str, &aos_hub_api::RegistryPublicationObject> =
+        parent_objects
+            .iter()
+            .map(|object| (object.path.as_str(), object))
+            .collect();
+    let target_paths: std::collections::BTreeSet<&str> = target_objects
+        .iter()
+        .map(|object| object.path.as_str())
+        .collect();
+
+    let mut added_or_updated_objects = Vec::new();
+    let mut reused_object_count = 0usize;
+    for target in target_objects {
+        let unchanged = parent_by_path
+            .get(target.path.as_str())
+            .is_some_and(|prev| {
+                prev.sha256 == target.sha256
+                    && prev.byte_size == target.byte_size
+                    && prev.kind == target.kind
+                    && prev.media_type == target.media_type
+            });
+        if unchanged {
+            reused_object_count += 1;
+        } else {
+            added_or_updated_objects.push(target.clone());
+        }
+    }
+    added_or_updated_objects.sort_by(|left, right| left.path.cmp(&right.path));
+
+    let mut removed_paths = parent_by_path
+        .keys()
+        .filter(|path| !target_paths.contains(*path))
+        .map(|path| (*path).to_owned())
+        .collect::<Vec<_>>();
+    removed_paths.sort();
+
+    PublicationDelta {
+        added_or_updated_objects,
+        removed_paths,
+        reused_object_count,
     }
 }
 

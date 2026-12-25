@@ -103,6 +103,10 @@ mod tests {
         ));
         assert!(is_streamed_control_response(
             "POST",
+            "/aos.hub.v1.PublishService/BeginDeltaRegistryPublication"
+        ));
+        assert!(is_streamed_control_response(
+            "POST",
             "/aos.hub.v1.PublishService/CompleteRegistryPublication"
         ));
         assert!(is_streamed_control_response(

@@ -45,14 +45,14 @@ pub fn parse_manifest_session_lease_token(token: &str) -> Option<(i64, &str)> {
     (epoch >= 1).then_some((epoch, owner_tag))
 }
 
-fn manifest_session_owner_tag(publication_id: &str, caller_scope: &str) -> String {
+pub(super) fn manifest_session_owner_tag(publication_id: &str, caller_scope: &str) -> String {
     let digest = Sha256::digest(
         format!("aos-hub/manifest-session-owner/v1\0{publication_id}\0{caller_scope}").as_bytes(),
     );
     hex::encode(&digest[..16])
 }
 
-fn format_manifest_session_lease_token(epoch: i64, owner_tag: &str) -> Result<String> {
+pub(super) fn format_manifest_session_lease_token(epoch: i64, owner_tag: &str) -> Result<String> {
     if epoch < 1
         || owner_tag.len() != 32
         || !owner_tag
@@ -718,7 +718,7 @@ fn validate_manifest_objects(objects: &[RegistryPublicationManifestObject]) -> R
     Ok(())
 }
 
-fn push_manifest_object_statements(
+pub(super) fn push_manifest_object_statements(
     statements: &mut Vec<CheckedStatement>,
     registry_id: i64,
     publication_id: &str,
@@ -1411,4 +1411,3 @@ mod tests {
         assert_eq!(operations, ["query", "checked_batch", "query"]);
     }
 }
-

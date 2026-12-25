@@ -125,6 +125,7 @@ macro_rules! routes {
             ("PublishService", "BeginRegistryPublicationManifest") => begin_registry_publication_manifest,
             ("PublishService", "AppendRegistryPublicationManifest") => append_registry_publication_manifest,
             ("PublishService", "SealRegistryPublicationManifest") => seal_registry_publication_manifest,
+            ("PublishService", "BeginDeltaRegistryPublication") => begin_delta_registry_publication,
             ("PublishService", "BeginRegistryPublicationMultipartUpload") => begin_registry_publication_multipart_upload,
             ("PublishService", "CompleteRegistryPublicationMultipartUpload") => complete_registry_publication_multipart_upload,
             ("PublishService", "AbortRegistryPublicationMultipartUpload") => abort_registry_publication_multipart_upload,

@@ -1,9 +1,15 @@
 //! Parent-publication binding and chunked Hub publication manifest registration.
 
 use anyhow::{Context as _, Result};
-use aos_hub_client::{HubClient, hub_rpc as HubTopologyMethod, hub_types};
+use aos_hub_client::{
+    DeltaPublicationError, HubClient, compute_publication_delta, hub_rpc as HubTopologyMethod,
+    hub_types,
+};
 
 use super::inventory::MAX_PUBLICATION_OBJECTS;
+
+/// Maximum serialized Connect unary request size accepted by Hub servers.
+const MAX_DELTA_REQUEST_BYTES: usize = 8 * 1024 * 1024;
 
 pub(super) async fn bind_publication_parent(
     client: &HubClient,
@@ -33,6 +39,176 @@ pub(super) async fn bind_publication_parent(
         request.parent_publication_id = current.publication_id.clone();
     }
     Ok(())
+}
+
+/// Reserves a Hub publication using O(changed-objects) delta admission when a
+/// committed `parent_publication_id` is present, falling back cleanly to
+/// bounded chunked manifest upload for initial publications, oversized deltas,
+/// or older Hub servers that do not implement `BeginDeltaRegistryPublication`.
+///
+/// # Errors
+///
+/// Returns an error for an empty or oversized manifest, inconsistent object
+/// identities, a server-reported digest or precondition conflict, or a failed
+/// Hub RPC.
+pub async fn begin_registry_publication_delta_or_chunked(
+    client: &HubClient,
+    request: &hub_types::BeginRegistryPublicationRequest,
+) -> Result<hub_types::RegistryPublication> {
+    anyhow::ensure!(
+        !request.objects.is_empty() && request.objects.len() <= MAX_PUBLICATION_OBJECTS,
+        "publication manifest requires 1..={MAX_PUBLICATION_OBJECTS} objects"
+    );
+
+    if !request.parent_publication_id.is_empty()
+        && let Some(publication) = try_begin_registry_publication_delta(client, request).await?
+    {
+        return Ok(publication);
+    }
+
+    begin_registry_publication_chunked(client, request).await
+}
+
+async fn try_begin_registry_publication_delta(
+    client: &HubClient,
+    request: &hub_types::BeginRegistryPublicationRequest,
+) -> Result<Option<hub_types::RegistryPublication>> {
+    let parent: hub_types::RegistryPublication = client
+        .call_topology(
+            HubTopologyMethod::GetRegistryPublication,
+            &hub_types::GetRegistryPublicationRequest {
+                publication_id: request.parent_publication_id.clone(),
+            },
+        )
+        .await?;
+    if parent.publication_id != request.parent_publication_id
+        || parent.registry != request.registry
+        || parent.state != "ready"
+        || parent.objects.is_empty()
+    {
+        return Ok(None);
+    }
+
+    let expected_inventory_digest = publication_manifest_digest(&request.objects)?;
+    let delta = compute_publication_delta(&parent.objects, &request.objects);
+    let delta_request = hub_types::BeginDeltaRegistryPublicationRequest {
+        registry: request.registry.clone(),
+        generation: request.generation.clone(),
+        refs_digest: request.refs_digest.clone(),
+        default_commit: request.default_commit.clone(),
+        parent_publication_id: request.parent_publication_id.clone(),
+        idempotency_key: request.generation.clone(),
+        expected_inventory_digest: expected_inventory_digest.clone(),
+        added_or_updated_objects: delta.added_or_updated_objects,
+        removed_paths: delta.removed_paths,
+    };
+
+    // If the delta request body exceeds the Hub unary request limit, fall back
+    // to bounded 256-object manifest chunks.
+    if serde_json::to_vec(&delta_request)?.len() > MAX_DELTA_REQUEST_BYTES {
+        return Ok(None);
+    }
+
+    let reply = match client
+        .begin_delta_registry_publication(&delta_request)
+        .await
+    {
+        Ok(reply) => reply,
+        Err(DeltaPublicationError::Unimplemented(_)) => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+
+    let mut publication = reply
+        .publication
+        .context("Hub delta publication response omitted publication metadata")?;
+    anyhow::ensure!(
+        !publication.publication_id.is_empty()
+            && publication.registry == request.registry
+            && publication.generation == request.generation
+            && publication.manifest_digest == expected_inventory_digest
+            && publication.refs_digest == request.refs_digest
+            && publication.default_commit == request.default_commit
+            && publication.parent_publication_id == request.parent_publication_id
+            && reply.total_object_count as usize == request.objects.len()
+            && reply.reused_object_count as usize == delta.reused_object_count,
+        "Hub delta publication response changed the declared publication metadata or object counts"
+    );
+
+    let target_by_path: std::collections::BTreeMap<
+        &str,
+        &hub_types::RegistryPublicationObjectInput,
+    > = request
+        .objects
+        .iter()
+        .map(|object| (object.path.as_str(), object))
+        .collect();
+    let parent_by_path: std::collections::BTreeMap<&str, &hub_types::RegistryPublicationObject> =
+        parent
+            .objects
+            .iter()
+            .map(|object| (object.path.as_str(), object))
+            .collect();
+
+    let mut upload_by_path =
+        std::collections::BTreeMap::<String, hub_types::RegistryPublicationObject>::new();
+    for object in reply.upload_objects {
+        let expected = target_by_path
+            .get(object.path.as_str())
+            .copied()
+            .context("Hub delta publication response introduced an undeclared upload object")?;
+        anyhow::ensure!(
+            object.object_id > 0
+                && object.sha256 == expected.sha256
+                && object.byte_size == expected.byte_size
+                && object.kind == expected.kind
+                && object.media_type == expected.media_type
+                && upload_by_path.insert(object.path.clone(), object).is_none(),
+            "Hub delta publication response returned an inconsistent upload object"
+        );
+    }
+
+    let mut merged = Vec::with_capacity(request.objects.len());
+    let mut seen_ids = std::collections::BTreeSet::new();
+    for target in &request.objects {
+        let entry = if let Some(upload_obj) = upload_by_path.remove(target.path.as_str()) {
+            upload_obj
+        } else {
+            let parent_obj = parent_by_path
+                .get(target.path.as_str())
+                .copied()
+                .context("Hub delta publication response omitted an unverified new object")?;
+            anyhow::ensure!(
+                parent_obj.object_id > 0
+                    && parent_obj.sha256 == target.sha256
+                    && parent_obj.byte_size == target.byte_size
+                    && parent_obj.kind == target.kind
+                    && parent_obj.media_type == target.media_type,
+                "parent object mismatch for reused path '{}'",
+                target.path
+            );
+            hub_types::RegistryPublicationObject {
+                object_id: parent_obj.object_id,
+                path: target.path.clone(),
+                sha256: target.sha256.clone(),
+                byte_size: target.byte_size,
+                kind: target.kind.clone(),
+                media_type: target.media_type.clone(),
+                upload_url: String::new(),
+                verified: true,
+            }
+        };
+        anyhow::ensure!(
+            seen_ids.insert(entry.object_id),
+            "Hub delta publication response reused a duplicate object ID"
+        );
+        merged.push(entry);
+    }
+    anyhow::ensure!(
+        upload_by_path.is_empty() && merged.len() == request.objects.len(),
+        "Hub delta publication response inventory reconstruction mismatch"
+    );
+    publication.objects = merged;
+    Ok(Some(publication))
 }
 
 /// Reserves a Hub publication through bounded manifest upload chunks.
@@ -390,5 +566,270 @@ mod tests {
             .await
             .expect("new generation");
         assert_eq!(next_gen.parent_publication_id, "pub-latest");
+    }
+
+    #[tokio::test]
+    async fn begin_delta_or_chunked_sends_only_delta_and_marks_reused_objects_verified() {
+        let keep = sample_object_input("objects/aa/keep", "immutable", 10);
+        let removed = sample_object_input("objects/bb/removed", "immutable", 20);
+        let new_obj = sample_object_input("objects/cc/new", "immutable", 30);
+        let head_v1 = sample_object_input("HEAD", "mutable_pointer", 23);
+        let head_v2 = hub_types::RegistryPublicationObjectInput {
+            sha256: "9".repeat(64),
+            byte_size: 24,
+            ..head_v1.clone()
+        };
+
+        let target_objects = vec![keep.clone(), new_obj.clone(), head_v2.clone()];
+        let expected_digest = publication_manifest_digest(&target_objects).unwrap();
+        let captured_delta: Arc<Mutex<Option<serde_json::Value>>> = Arc::new(Mutex::new(None));
+        let captured_ref = Arc::clone(&captured_delta);
+
+        let keep_clone = keep.clone();
+        let removed_clone = removed.clone();
+        let head_v1_clone = head_v1.clone();
+        let new_obj_clone = new_obj.clone();
+        let head_v2_clone = head_v2.clone();
+        let digest_clone = expected_digest.clone();
+
+        let server = spawn_connect_mock(move |path, body| {
+            if path.ends_with("/GetRegistryPublication") {
+                let resp = serde_json::json!({
+                    "publicationId": "pub-parent",
+                    "registry": "acme/main",
+                    "generation": "gen-1",
+                    "state": "ready",
+                    "objects": [
+                        {
+                            "objectId": "101",
+                            "path": keep_clone.path,
+                            "sha256": keep_clone.sha256,
+                            "byteSize": keep_clone.byte_size.to_string(),
+                            "kind": keep_clone.kind,
+                            "mediaType": keep_clone.media_type,
+                            "verified": true
+                        },
+                        {
+                            "objectId": "102",
+                            "path": removed_clone.path,
+                            "sha256": removed_clone.sha256,
+                            "byteSize": removed_clone.byte_size.to_string(),
+                            "kind": removed_clone.kind,
+                            "mediaType": removed_clone.media_type,
+                            "verified": true
+                        },
+                        {
+                            "objectId": "103",
+                            "path": head_v1_clone.path,
+                            "sha256": head_v1_clone.sha256,
+                            "byteSize": head_v1_clone.byte_size.to_string(),
+                            "kind": head_v1_clone.kind,
+                            "mediaType": head_v1_clone.media_type,
+                            "verified": true
+                        }
+                    ]
+                });
+                (200, resp.to_string())
+            } else if path.ends_with("/BeginDeltaRegistryPublication") {
+                let req_json: serde_json::Value = serde_json::from_str(body).unwrap();
+                *captured_ref.lock().unwrap() = Some(req_json);
+                let resp = serde_json::json!({
+                    "publication": {
+                        "publicationId": "pub-delta-2",
+                        "registry": "acme/main",
+                        "generation": "gen-2",
+                        "manifestDigest": digest_clone,
+                        "refsDigest": "r".repeat(64),
+                        "defaultCommit": "c".repeat(64),
+                        "parentPublicationId": "pub-parent",
+                        "state": "preparing"
+                    },
+                    "reusedObjectCount": 1,
+                    "totalObjectCount": 3,
+                    "uploadObjects": [
+                        {
+                            "objectId": "201",
+                            "path": new_obj_clone.path,
+                            "sha256": new_obj_clone.sha256,
+                            "byteSize": new_obj_clone.byte_size.to_string(),
+                            "kind": new_obj_clone.kind,
+                            "mediaType": new_obj_clone.media_type,
+                            "uploadUrl": "https://hub.example/upload/201",
+                            "verified": false
+                        },
+                        {
+                            "objectId": "103",
+                            "path": head_v2_clone.path,
+                            "sha256": head_v2_clone.sha256,
+                            "byteSize": head_v2_clone.byte_size.to_string(),
+                            "kind": head_v2_clone.kind,
+                            "mediaType": head_v2_clone.media_type,
+                            "uploadUrl": "https://hub.example/upload/103",
+                            "verified": false
+                        }
+                    ]
+                });
+                (200, resp.to_string())
+            } else {
+                panic!("unexpected RPC on delta path: {path}");
+            }
+        })
+        .await;
+
+        let client = HubClient::connect_anonymous(&server.base_url()).unwrap();
+        let req = hub_types::BeginRegistryPublicationRequest {
+            registry: "acme/main".into(),
+            generation: "gen-2".into(),
+            refs_digest: "r".repeat(64),
+            default_commit: "c".repeat(64),
+            parent_publication_id: "pub-parent".into(),
+            objects: target_objects,
+        };
+        let pub_resp = begin_registry_publication_delta_or_chunked(&client, &req)
+            .await
+            .unwrap();
+        assert_eq!(pub_resp.publication_id, "pub-delta-2");
+        assert_eq!(pub_resp.objects.len(), 3);
+
+        // Unchanged object is marked verified (skipped during upload); changed objects are unverified.
+        let by_path: std::collections::BTreeMap<_, _> = pub_resp
+            .objects
+            .iter()
+            .map(|o| (o.path.as_str(), o))
+            .collect();
+        assert!(by_path["objects/aa/keep"].verified);
+        assert!(!by_path["objects/cc/new"].verified);
+        assert!(!by_path["HEAD"].verified);
+
+        let sent = captured_delta.lock().unwrap().clone().unwrap();
+        assert_eq!(sent["addedOrUpdatedObjects"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            sent["removedPaths"],
+            serde_json::json!(["objects/bb/removed"])
+        );
+    }
+
+    #[tokio::test]
+    async fn begin_delta_or_chunked_falls_back_to_chunked_on_unimplemented() {
+        let keep = sample_object_input("objects/aa/keep", "immutable", 10);
+        let head = sample_object_input("HEAD", "mutable_pointer", 23);
+        let methods_called: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let methods_ref = Arc::clone(&methods_called);
+        let keep_clone = keep.clone();
+        let head_clone = head.clone();
+
+        let server = spawn_connect_mock(move |path, _body| {
+            methods_ref
+                .lock()
+                .unwrap()
+                .push(path.rsplit('/').next().unwrap_or(path).to_string());
+            if path.ends_with("/GetRegistryPublication") {
+                let resp = serde_json::json!({
+                    "publicationId": "pub-parent",
+                    "registry": "acme/main",
+                    "generation": "gen-1",
+                    "state": "ready",
+                    "objects": [{
+                        "objectId": "101",
+                        "path": keep_clone.path,
+                        "sha256": keep_clone.sha256,
+                        "byteSize": keep_clone.byte_size.to_string(),
+                        "kind": keep_clone.kind,
+                        "mediaType": keep_clone.media_type,
+                        "verified": true
+                    }]
+                });
+                (200, resp.to_string())
+            } else if path.ends_with("/BeginDeltaRegistryPublication") {
+                (
+                    501,
+                    serde_json::json!({"code": "unimplemented", "message": "not implemented"})
+                        .to_string(),
+                )
+            } else if path.ends_with("/BeginRegistryPublicationManifest") {
+                (
+                    200,
+                    serde_json::json!({
+                        "publicationId": "pub-fallback",
+                        "leaseToken": "lease-fb",
+                        "objectCount": 2,
+                        "admittedObjectCount": 0,
+                        "nextChunkIndex": 0
+                    })
+                    .to_string(),
+                )
+            } else if path.ends_with("/AppendRegistryPublicationManifest") {
+                (
+                    200,
+                    serde_json::json!({
+                        "publicationId": "pub-fallback",
+                        "leaseToken": "lease-fb",
+                        "objectCount": 2,
+                        "admittedObjectCount": 2,
+                        "nextChunkIndex": 1
+                    })
+                    .to_string(),
+                )
+            } else if path.ends_with("/SealRegistryPublicationManifest") {
+                (
+                    200,
+                    serde_json::json!({
+                        "publicationId": "pub-fallback",
+                        "registry": "acme/main",
+                        "generation": "gen-2",
+                        "parentPublicationId": "pub-parent",
+                        "state": "preparing",
+                        "objects": [
+                            {
+                                "objectId": "101",
+                                "path": keep_clone.path,
+                                "sha256": keep_clone.sha256,
+                                "byteSize": keep_clone.byte_size.to_string(),
+                                "kind": keep_clone.kind,
+                                "mediaType": keep_clone.media_type,
+                                "verified": true
+                            },
+                            {
+                                "objectId": "102",
+                                "path": head_clone.path,
+                                "sha256": head_clone.sha256,
+                                "byteSize": head_clone.byte_size.to_string(),
+                                "kind": head_clone.kind,
+                                "mediaType": head_clone.media_type,
+                                "verified": false
+                            }
+                        ]
+                    })
+                    .to_string(),
+                )
+            } else {
+                (404, "{}".to_string())
+            }
+        })
+        .await;
+
+        let client = HubClient::connect_anonymous(&server.base_url()).unwrap();
+        let req = hub_types::BeginRegistryPublicationRequest {
+            registry: "acme/main".into(),
+            generation: "gen-2".into(),
+            refs_digest: "r".repeat(64),
+            default_commit: "c".repeat(64),
+            parent_publication_id: "pub-parent".into(),
+            objects: vec![keep, head],
+        };
+        let pub_resp = begin_registry_publication_delta_or_chunked(&client, &req)
+            .await
+            .unwrap();
+        assert_eq!(pub_resp.publication_id, "pub-fallback");
+        assert_eq!(
+            *methods_called.lock().unwrap(),
+            vec![
+                "GetRegistryPublication",
+                "BeginDeltaRegistryPublication",
+                "BeginRegistryPublicationManifest",
+                "AppendRegistryPublicationManifest",
+                "SealRegistryPublicationManifest",
+            ]
+        );
     }
 }

@@ -475,4 +475,226 @@ impl RpcService {
         self.registry_publication_response(&req.publication_id, true)
             .await
     }
+
+    /// Admits and seals a delta registry publication relative to a committed
+    /// `parent_publication_id` in one atomic server-side transaction.
+    ///
+    /// Unchanged verified rows from `parent_publication_id` are cloned in bulk
+    /// SQL; only `added_or_updated_objects` and `removed_paths` cross the wire.
+    /// The server computes and verifies the resulting full-inventory canonical
+    /// digest against `expected_inventory_digest` before sealing and returns
+    /// only the O(changed-objects) upload inventory.
+    ///
+    /// # Errors
+    ///
+    /// Returns an authentication or authorization error, invalid argument for
+    /// malformed, duplicate, overlapping, or oversized delta declarations,
+    /// failed precondition for a missing/uncommitted/stale parent, digest
+    /// mismatch, or conflicting generation, or internal error on persistence
+    /// failure.
+    pub async fn begin_delta_registry_publication(
+        &self,
+        auth: Option<&str>,
+        req: pb::BeginDeltaRegistryPublicationRequest,
+    ) -> Result<pb::BeginDeltaRegistryPublicationResponse, RpcError> {
+        let claims = self.require_claims(auth)?;
+        let registry = self.registry_or_not_found(&req.registry).await?;
+        let scope = self.registry_scope(&registry).await?;
+        self.require_permission(&claims, Permission::Publish, &scope)
+            .await?;
+
+        if req.parent_publication_id.is_empty() {
+            return Err(RpcError::invalid(
+                "delta publication requires a committed parent_publication_id",
+            ));
+        }
+        if !req.generation.is_empty()
+            && !req.idempotency_key.is_empty()
+            && req.generation != req.idempotency_key
+        {
+            return Err(RpcError::invalid(
+                "generation and idempotency_key must match when both are provided",
+            ));
+        }
+        let generation = if !req.generation.is_empty() {
+            req.generation
+        } else {
+            req.idempotency_key
+        };
+        if generation.is_empty() || req.refs_digest.is_empty() {
+            return Err(RpcError::invalid(
+                "publication generation (or idempotency_key) and refs_digest are required",
+            ));
+        }
+        if req.expected_inventory_digest.len() != 64
+            || !req
+                .expected_inventory_digest
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        {
+            return Err(RpcError::invalid(
+                "expected_inventory_digest must be a 64-character lowercase SHA-256",
+            ));
+        }
+        let total_delta_ops = req
+            .added_or_updated_objects
+            .len()
+            .saturating_add(req.removed_paths.len());
+        if total_delta_ops > MAX_REGISTRY_PUBLICATION_OBJECTS {
+            return Err(RpcError::invalid(format!(
+                "delta publication exceeds the {MAX_REGISTRY_PUBLICATION_OBJECTS} object limit"
+            )));
+        }
+
+        let complete_upload_limit = self.effective_complete_upload_bytes().await as u64;
+        let worker_proxy = self.hybrid_delivery
+            && self.hybrid_upload_mode == aos_hub_db::hybrid_upload::HybridUploadMode::WorkerProxy;
+        let mut added_paths = BTreeSet::new();
+        let mut added_keys = Vec::with_capacity(req.added_or_updated_objects.len());
+        let mut added_objects = Vec::with_capacity(req.added_or_updated_objects.len());
+        for object in req.added_or_updated_objects {
+            validate_registry_publication_manifest_object(&object, complete_upload_limit)?;
+            if worker_proxy {
+                aos_hub_api::limits::validate_worker_proxy_object_bytes(
+                    &object.path,
+                    object.byte_size as u64,
+                )
+                .map_err(RpcError::FailedPrecondition)?;
+            }
+            if !added_paths.insert(object.path.clone()) {
+                return Err(RpcError::invalid(format!(
+                    "duplicate path in added_or_updated_objects: {}",
+                    object.path
+                )));
+            }
+            added_keys.push(object.path.clone());
+            added_objects.push(aos_hub_db::db::RegistryPublicationManifestObject {
+                object_key: object.path,
+                expected_hash: object.sha256,
+                expected_size: object.byte_size,
+                object_kind: object.kind,
+            });
+        }
+
+        let mut removed_seen = BTreeSet::new();
+        for path in &req.removed_paths {
+            if !keymap::is_machine_path(path)
+                || aos_hub_model::url_guard::validate_http_surface_path(path).is_err()
+                || path.len() > MAX_REGISTRY_PUBLICATION_PATH_BYTES
+                || path.split('/').count() > MAX_REGISTRY_PUBLICATION_PATH_COMPONENTS
+            {
+                return Err(RpcError::invalid("delta removed_path is invalid"));
+            }
+            if !removed_seen.insert(path.as_str()) {
+                return Err(RpcError::invalid(format!(
+                    "duplicate path in removed_paths: {path}"
+                )));
+            }
+            if added_paths.contains(path.as_str()) {
+                return Err(RpcError::invalid(format!(
+                    "path appears in both added_or_updated_objects and removed_paths: {path}"
+                )));
+            }
+        }
+
+        let placements = self
+            .db
+            .registry_publication_write_placements(registry.id)
+            .await
+            .map_err(RpcError::internal)?;
+        if placements.is_empty() {
+            return Err(RpcError::FailedPrecondition(
+                "registry has no validated writable publication placement".into(),
+            ));
+        }
+
+        let publication_id = uuid::Uuid::new_v4().simple().to_string();
+        let default_commit = (!req.default_commit.is_empty()).then(|| req.default_commit.clone());
+        let lease_material = serde_json::to_vec(&(
+            &publication_id,
+            registry.id,
+            &req.expected_inventory_digest,
+            &claims.sub,
+            &claims.owner_kind,
+            claims.owner_id,
+            claims.owner_incarnation.as_deref(),
+        ))
+        .map_err(RpcError::internal)?;
+        let caller_scope_token = self
+            .jwt_keys
+            .derive_scoped_lease_token("registry-publication-manifest-lease-v1", &lease_material);
+
+        let result = self
+            .db
+            .begin_delta_registry_publication(&aos_hub_db::db::NewDeltaRegistryPublication {
+                publication_id,
+                registry_id: registry.id,
+                generation,
+                refs_digest: req.refs_digest,
+                default_commit,
+                parent_publication_id: req.parent_publication_id,
+                expected_inventory_digest: req.expected_inventory_digest,
+                caller_scope_token,
+                added_or_updated_objects: added_objects,
+                removed_paths: req.removed_paths,
+                placement_ids: placements.iter().map(|placement| placement.id).collect(),
+                now: clock::now_unix_secs(),
+            })
+            .await
+            .map_err(|error| match error {
+                aos_hub_db::db::DeltaPublicationDbError::InvalidInput(msg) => {
+                    RpcError::invalid(msg)
+                }
+                aos_hub_db::db::DeltaPublicationDbError::ParentMismatch(msg)
+                | aos_hub_db::db::DeltaPublicationDbError::Conflict(msg) => {
+                    RpcError::FailedPrecondition(msg)
+                }
+                aos_hub_db::db::DeltaPublicationDbError::DigestMismatch { expected, computed } => {
+                    RpcError::FailedPrecondition(format!(
+                        "delta publication inventory digest mismatch: expected {expected}, computed {computed}"
+                    ))
+                }
+                aos_hub_db::db::DeltaPublicationDbError::Database(err) => RpcError::internal(err),
+            })?;
+
+        let publication = self
+            .registry_publication_response(&result.publication_id, false)
+            .await?;
+        let max_complete_upload = self.effective_complete_upload_bytes().await as i64;
+        let upload_objects = self
+            .db
+            .registry_publication_delta_upload_objects(&result.publication_id, &added_keys)
+            .await
+            .map_err(RpcError::internal)?
+            .into_iter()
+            .map(|object| pb::RegistryPublicationObject {
+                object_id: object.surface_object_id,
+                path: object.object_key.clone(),
+                sha256: object.expected_hash,
+                byte_size: object.expected_size,
+                kind: object.object_kind,
+                media_type: publication_media_type(&object.object_key).into(),
+                upload_url: if object.expected_size <= max_complete_upload {
+                    format!(
+                        "{}/aos.hub.v1.PublishService/UploadObject/{}/{}",
+                        self.external_url.trim_end_matches('/'),
+                        result.publication_id,
+                        object.surface_object_id
+                    )
+                } else {
+                    Default::default()
+                },
+                verified: object.verified,
+            })
+            .collect();
+
+        Ok(pb::BeginDeltaRegistryPublicationResponse {
+            publication: Some(publication),
+            reused_object_count: u32::try_from(result.reused_object_count)
+                .map_err(RpcError::internal)?,
+            total_object_count: u32::try_from(result.total_object_count)
+                .map_err(RpcError::internal)?,
+            upload_objects,
+        })
+    }
 }

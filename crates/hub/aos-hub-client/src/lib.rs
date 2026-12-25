@@ -20,11 +20,12 @@ pub use aos_hub_api::{
     HashRangeV1, Placement, PlacementObservation, PlacementSpec, PlacementStatus,
 };
 pub use hub::{
-    DirectHubControl, HubClient, HubRpc, HubSurfaceRef, PublicationUploadHttpError, hub_rpc,
+    DeltaPublicationError, DirectHubControl, HubClient, HubRpc, HubSurfaceRef, PublicationDelta,
+    PublicationUploadHttpError, compute_publication_delta, hub_rpc,
 };
 pub use login::{
-    exchange_token, poll_device_token, refresh_token, revoke_refresh_token,
-    start_device_authorization, DeviceAuthorization, DeviceTokenPoll, TokenGrant,
+    DeviceAuthorization, DeviceTokenPoll, TokenGrant, exchange_token, poll_device_token,
+    refresh_token, revoke_refresh_token, start_device_authorization,
 };
 
 /// Preserves the HTTP URL syntax accepted by existing Hub clients.
