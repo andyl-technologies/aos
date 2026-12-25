@@ -60,6 +60,7 @@ impl PostgresSource {
             30 => include_str!("../../../backend/postgres_snapshot/current30.sha256"),
             31 => include_str!("../../../backend/postgres_snapshot/current31.sha256"),
             32 => include_str!("../../../backend/postgres_snapshot/current32.sha256"),
+            33 => include_str!("../../../backend/postgres_snapshot/current33.sha256"),
             _ => return None,
         };
         Some(Self::new(digest.trim().into()))
@@ -85,8 +86,7 @@ impl<'de> Deserialize<'de> for WireScalar {
 // The JSON arrays preserve historical generation-3 through generation-6 bytes.
 // Only these exact closed lengths decode; the authenticated header must match the
 // corresponding compiled generation, identity and digest commitments.
-#[derive(Serialize, Deserialize, PartialEq, Eq)]
-#[serde(untagged)]
+#[derive(PartialEq, Eq)]
 pub(super) enum MigrationDigests {
     Generation3([String; 3]),
     Generation4([String; 4]),
@@ -104,6 +104,44 @@ pub(super) enum MigrationDigests {
     Generation30([String; 30]),
     Generation31([String; 31]),
     Generation32([String; 32]),
+    Generation33([String; 33]),
+}
+
+impl MigrationDigests {
+    fn as_slice(&self) -> &[String] {
+        match self {
+            Self::Generation3(v) => v,
+            Self::Generation4(v) => v,
+            Self::Generation5(v) => v,
+            Self::Generation6(v) => v,
+            Self::Generation7(v) => v,
+            Self::Generation8(v) => v,
+            Self::Generation12(v) => v,
+            Self::Generation13(v) => v,
+            Self::Generation16(v) => v,
+            Self::Generation25(v) => v,
+            Self::Generation27(v) => v,
+            Self::Generation28(v) => v,
+            Self::Generation29(v) => v,
+            Self::Generation30(v) => v,
+            Self::Generation31(v) => v,
+            Self::Generation32(v) => v,
+            Self::Generation33(v) => v,
+        }
+    }
+}
+
+impl Serialize for MigrationDigests {
+    fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        self.as_slice().serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for MigrationDigests {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        let values = Vec::<String>::deserialize(deserializer)?;
+        Self::from_vec(values).map_err(serde::de::Error::custom)
+    }
 }
 
 impl MigrationDigests {
@@ -155,6 +193,9 @@ impl MigrationDigests {
                 anyhow::anyhow!("snapshot migration shape differs")
             })?)),
             32 => Ok(Self::Generation32(values.try_into().map_err(|_| {
+                anyhow::anyhow!("snapshot migration shape differs")
+            })?)),
+            33 => Ok(Self::Generation33(values.try_into().map_err(|_| {
                 anyhow::anyhow!("snapshot migration shape differs")
             })?)),
             _ => anyhow::bail!("snapshot migration generation is unsupported"),

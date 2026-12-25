@@ -87,9 +87,13 @@ static GENERATION31_COVERAGE: LazyLock<Result<String, String>> = LazyLock::new(|
     let base = GENERATION30_COVERAGE.as_ref().map_err(Clone::clone)?;
     Ok([base.as_str(), include_str!("coverage-v31-delta.tsv")].concat())
 });
-static COVERAGE: LazyLock<Result<String, String>> = LazyLock::new(|| {
+static GENERATION32_COVERAGE: LazyLock<Result<String, String>> = LazyLock::new(|| {
     let base = GENERATION31_COVERAGE.as_ref().map_err(Clone::clone)?;
     Ok([base.as_str(), include_str!("coverage-v32-delta.tsv")].concat())
+});
+static COVERAGE: LazyLock<Result<String, String>> = LazyLock::new(|| {
+    let base = GENERATION32_COVERAGE.as_ref().map_err(Clone::clone)?;
+    Ok([base.as_str(), include_str!("coverage-v33-delta.tsv")].concat())
 });
 
 /// Expands a compact coverage contract (`table\t*\tfamily\tdefault_policy` plus
@@ -108,7 +112,10 @@ fn expand_compact_coverage(compact: &str, source: &str) -> Result<String> {
         .filter(|line| !line.is_empty() && !line.starts_with('#'))
     {
         let fields: Vec<_> = line.split('\t').collect();
-        ensure!(fields.len() == 4, "compact object coverage row is malformed");
+        ensure!(
+            fields.len() == 4,
+            "compact object coverage row is malformed"
+        );
         if fields[1] == "*" {
             ensure!(
                 defaults.insert(fields[0], (fields[2], fields[3])).is_none(),
@@ -125,9 +132,9 @@ fn expand_compact_coverage(compact: &str, source: &str) -> Result<String> {
     }
 
     for (&(table, _), &(family, _)) in &overrides {
-        let (default_family, _) = defaults
-            .get(table)
-            .ok_or_else(|| anyhow::anyhow!("compact object coverage override lacks table default"))?;
+        let (default_family, _) = defaults.get(table).ok_or_else(|| {
+            anyhow::anyhow!("compact object coverage override lacks table default")
+        })?;
         ensure!(
             family == *default_family,
             "compact object coverage override family differs from table default"
@@ -385,17 +392,30 @@ impl ObjectRequirementsCoverage {
         )
     }
 
-    /// Admits the current generation-thirty-two coverage, including direct-upload
+    /// Admits the generation-thirty-two coverage, including direct-upload
     /// promotion tracking and durable reaper claim leases.
     ///
     /// # Errors
     /// Refuses changed columns or inconsistent confidentiality policies.
     pub fn current32() -> Result<Self> {
+        Self::from_generation_contract(
+            coverage_document(&GENERATION32_COVERAGE)?,
+            generation_contract_document(32)?,
+            32,
+        )
+    }
+
+    /// Admits the current generation-thirty-three coverage, including durable
+    /// post-publish registry index job tracking.
+    ///
+    /// # Errors
+    /// Refuses changed columns or inconsistent confidentiality policies.
+    pub fn current33() -> Result<Self> {
         Self::from_contract(coverage_document(&COVERAGE)?)
     }
 
     fn from_contract(coverage: &str) -> Result<Self> {
-        Self::from_generation_contract(coverage, generation_contract_document(32)?, 32)
+        Self::from_generation_contract(coverage, generation_contract_document(33)?, 33)
     }
 
     fn from_generation_contract(coverage: &str, source: &str, generation: usize) -> Result<Self> {

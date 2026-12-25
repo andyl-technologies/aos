@@ -53,6 +53,9 @@ pub(crate) mod staging;
 mod staging_cache;
 #[cfg(test)]
 mod tests;
+mod tree_diff;
+#[cfg(test)]
+mod tree_diff_tests;
 
 use anyhow::{Context, Result};
 use sha2::{Digest, Sha256};
@@ -85,6 +88,21 @@ pub const MAX_RELEASE_TAGS: usize = 1024;
 /// avoids making a complete channel cost hundreds of serial object-store round
 /// trips while remaining below Worker subrequest and memory limits.
 const CHANNEL_FETCH_CONCURRENCY: usize = 32;
+
+/// Current index schema generation stored in
+/// `registry_index.documentation_projection_generation`.
+///
+/// Incremental Git-tree diffing is only attempted when the existing
+/// `registry_index` row matches this schema version; any mismatch forces a
+/// full tree walk so new projection columns are always populated completely.
+pub const CURRENT_INDEX_SCHEMA_VERSION: i64 = 1;
+
+/// Execution options controlling one registry index pass.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct IndexOptions {
+    /// Bypass incremental Git-tree diffing and walk the complete target tree.
+    pub force_full_reindex: bool,
+}
 
 /// Outcome of one indexing run.
 #[derive(Debug)]
@@ -209,10 +227,27 @@ pub async fn index_and_record_with_build_owner(
         .index_status(registry.id)
         .await?
         .map_or(0, |status| status.generation);
+    let starting_publication_id = db
+        .registry_publication_state(registry.id)
+        .await?
+        .and_then(|state| state.current_publication_id);
     match index_registry_with_build_owner(db, fetch, registry, indexed_placement_id, build_owner)
         .await
     {
-        Ok(outcome) => Ok(outcome),
+        Ok(outcome) => {
+            if !outcome.pending {
+                let commit = (!outcome.commit.is_empty()).then_some(outcome.commit.as_str());
+                let _ = db
+                    .settle_open_registry_index_jobs_succeeded(
+                        registry.id,
+                        starting_publication_id.as_deref(),
+                        commit,
+                        aos_hub_model::clock::now_unix_secs(),
+                    )
+                    .await;
+            }
+            Ok(outcome)
+        }
         Err(err) => {
             let detail = format!("{err:#}");
             if aos_hub_model::url_guard::is_fetch_error(&err) {
@@ -221,6 +256,14 @@ pub async fn index_and_record_with_build_owner(
                 db.mark_index_failed_if_generation(registry.id, starting_generation, &detail)
                     .await?;
             }
+            let _ = db
+                .settle_open_registry_index_jobs_failed(
+                    registry.id,
+                    starting_publication_id.as_deref(),
+                    &detail,
+                    aos_hub_model::clock::now_unix_secs(),
+                )
+                .await;
             Err(err)
         }
     }
@@ -319,16 +362,49 @@ pub async fn index_registry_with_build_owner(
     indexed_placement_id: Option<i64>,
     build_owner: Option<(&str, &str)>,
 ) -> Result<IndexOutcome> {
+    index_registry_with_options(
+        db,
+        fetch,
+        registry,
+        indexed_placement_id,
+        build_owner,
+        IndexOptions::default(),
+    )
+    .await
+}
+
+/// Indexes one registry with explicit [`IndexOptions`] (for example, forcing a
+/// full tree walk instead of incremental Git-tree diffing).
+///
+/// # Errors
+///
+/// Returns an error if surface reads, signature/tree verification, build-owner
+/// fencing, publication-head pinning, or persistence fail.
+pub async fn index_registry_with_options(
+    db: &Database,
+    fetch: &dyn SurfaceFetch,
+    registry: &RegistryRecord,
+    indexed_placement_id: Option<i64>,
+    build_owner: Option<(&str, &str)>,
+    options: IndexOptions,
+) -> Result<IndexOutcome> {
     let span = tracing::info_span!(
         "registry_index",
         index_run = %uuid::Uuid::new_v4().simple(),
         registry_id = registry.id,
         placement_id = ?indexed_placement_id,
+        force_full_reindex = options.force_full_reindex,
     );
     async {
-        let outcome =
-            index_registry_with_leases(db, fetch, registry, indexed_placement_id, build_owner)
-                .await;
+        let outcome = index_registry_with_leases(
+            db,
+            fetch,
+            registry,
+            indexed_placement_id,
+            build_owner,
+            options,
+        )
+        .await;
         tracing::info!(success = outcome.is_ok(), "registry index run completed");
         outcome
     }
@@ -343,6 +419,7 @@ async fn index_registry_with_leases(
     registry: &RegistryRecord,
     indexed_placement_id: Option<i64>,
     build_owner: Option<(&str, &str)>,
+    options: IndexOptions,
 ) -> Result<IndexOutcome> {
     let mut snapshot_leases = Vec::new();
     let outcome = index_registry_inner(
@@ -351,6 +428,7 @@ async fn index_registry_with_leases(
         registry,
         indexed_placement_id,
         build_owner,
+        options,
         &mut snapshot_leases,
     )
     .await;

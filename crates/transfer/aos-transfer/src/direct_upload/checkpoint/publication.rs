@@ -5,14 +5,14 @@
 //! actor/deployment and registry incarnation. They confer no provider authority.
 //! The later direct object journal reconciles complete target capabilities.
 
-use super::{sqlite, SqliteDirectCheckpoints};
+use super::{SqliteDirectCheckpoints, sqlite};
 use crate::direct_upload::DirectClientError;
-use aos_hub_api::{direct_upload::*, RegistryPublicationManifestSession};
+use aos_hub_api::{RegistryPublicationManifestSession, direct_upload::*};
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
 /// Bounds the number of objects admitted into one direct publication checkpoint.
-pub const MAX_PUBLICATION_OBJECTS: u32 = 250_000;
+pub const MAX_PUBLICATION_OBJECTS: u32 = aos_hub_api::limits::MAX_PUBLICATION_OBJECTS as u32;
 
 /// Exact original bounded manifest request retained before logical admission.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

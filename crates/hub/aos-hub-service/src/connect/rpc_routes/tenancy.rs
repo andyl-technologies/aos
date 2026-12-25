@@ -13,6 +13,7 @@ macro_rules! routes {
         $macro!($($arg,)* {
             ("RegistryService", "ListRegistries") => list_registries,
             ("RegistryService", "GetRegistry") => get_registry,
+            ("RegistryService", "GetRegistryIndexStatus") => get_registry_index_status,
             ("RegistryService", "GetRegistryMetadata") => get_registry_metadata,
             ("RegistryService", "PlanUpdateRegistryMetadata") => plan_update_registry_metadata,
             ("RegistryService", "UpdateRegistryMetadata") => update_registry_metadata,

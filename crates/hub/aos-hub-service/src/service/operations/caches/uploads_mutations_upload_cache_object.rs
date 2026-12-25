@@ -73,6 +73,12 @@ impl RpcService {
         auth: Option<&str>,
         req: pb::BeginCacheMultipartUploadRequest,
     ) -> Result<pb::BeginCacheMultipartUploadResponse, RpcError> {
+        if self.hybrid_delivery
+            && self.hybrid_upload_mode == aos_hub_db::hybrid_upload::HybridUploadMode::WorkerProxy
+        {
+            aos_hub_api::limits::validate_worker_proxy_object_bytes(&req.path, req.byte_size)
+                .map_err(RpcError::FailedPrecondition)?;
+        }
         let cache = self
             .cache_upload_target(&req.cache_id, &req.delivery_url)
             .await?;
@@ -231,6 +237,15 @@ impl RpcService {
         }
         let expected_size = u64::try_from(object.expected_size)
             .map_err(|_| RpcError::invalid("publication object size is out of range"))?;
+        if self.hybrid_delivery
+            && self.hybrid_upload_mode == aos_hub_db::hybrid_upload::HybridUploadMode::WorkerProxy
+        {
+            aos_hub_api::limits::validate_worker_proxy_object_bytes(
+                &object.object_key,
+                expected_size,
+            )
+            .map_err(RpcError::FailedPrecondition)?;
+        }
         if expected_size <= self.effective_complete_upload_bytes().await as u64 {
             return Err(RpcError::FailedPrecondition(
                 "publication object does not require multipart upload".into(),

@@ -1,0 +1,10 @@
+# Generation-thirty-three durable post-publish registry index job tracking.
+registry_index_jobs	retain	id	text	no	1	retain
+registry_index_jobs	retain	registry_id	integer	no	0	retain
+registry_index_jobs	retain	target_publication_id	text	yes	0	retain
+registry_index_jobs	retain	target_commit_oid	text	yes	0	retain
+registry_index_jobs	retain	state	text	no	0	retain
+registry_index_jobs	retain	error_message	text	yes	0	private_cell
+registry_index_jobs	retain	created_at	integer	no	0	retain
+registry_index_jobs	retain	updated_at	integer	no	0	retain
+registry_index_jobs	retain	completed_at	integer	yes	0	retain

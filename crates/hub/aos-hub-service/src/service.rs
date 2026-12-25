@@ -1200,7 +1200,7 @@ pub enum ReadAuthorization<'a> {
 pub const MAX_UPLOAD_BYTES: usize = 20 * 1024 * 1024;
 
 /// Maximum number of objects admitted by one registry publication manifest.
-pub const MAX_REGISTRY_PUBLICATION_OBJECTS: usize = 250_000;
+pub const MAX_REGISTRY_PUBLICATION_OBJECTS: usize = aos_hub_api::limits::MAX_PUBLICATION_OBJECTS;
 
 /// Maximum narinfos accepted by one cache-upload completion request.
 pub const MAX_CACHE_NARINFO_REGISTRATION_BATCH: usize = 256;
@@ -1533,6 +1533,10 @@ pub struct RpcService {
     /// The native hub re-indexes synchronously from the local surface; the Worker
     /// defers to its Cron-trigger indexer (a logged no-op).
     pub reindexer: Arc<dyn Reindexer>,
+    /// Maximum wall-clock duration `CommitRegistryPublication` waits for inline
+    /// post-publish indexing on small/delta publications before returning while
+    /// the durable `registry_index_jobs` task completes asynchronously.
+    pub(crate) inline_index_budget: std::time::Duration,
     /// Durable typed queue for domain, boundary, endpoint, and route probes.
     pub topology_probes: Arc<dyn TopologyProbeScheduler>,
     /// The secret sealer ([`SecretSealer`](aos_hub_model::auth::seal::SecretSealer)) used

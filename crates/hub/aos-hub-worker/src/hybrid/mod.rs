@@ -60,7 +60,7 @@ const MAX_ORIGIN_FETCH_TIMEOUT_SECS: u64 = 120;
 // leases lets 32 concurrent small publication uploads proceed without starving
 // behind large objects, while keeping buffered memory comfortably inside the
 // 128 MiB isolate ceiling.
-const UPLOAD_GATE_MAX_BYTES: usize = 64 * 1024 * 1024;
+const UPLOAD_GATE_MAX_BYTES: usize = aos_hub_api::limits::MAX_WORKER_PROXY_OBJECT_BYTES as usize;
 const UPLOAD_GATE_MAX_ACTIVE: usize = 32;
 const UPLOAD_GATE_MIN_RESERVATION_BYTES: usize = 64 * 1024;
 // Reclaim leaked permits if `workerd` cancels a request at the JS/Wasm boundary

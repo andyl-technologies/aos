@@ -28,14 +28,20 @@ use super::container::{
     validate_container_release,
 };
 use super::images::{current_verified_publication, verify_system_image_objects};
-use super::load::{ObjectReader, load_registry_tree_with_reader, load_release_tree_with_reader};
+use super::load::{
+    LoadedTree, ObjectReader, load_registry_tree_with_reader, load_release_tree_with_reader,
+};
 use super::native_documentation;
 use super::releases::{
     fetch_release_record, indexed_roster_matches, record_commit_provenance,
     release_snapshot_artifacts, reusable_release_snapshots, revalidate_reused_release_images,
     roster_lookup,
 };
-use super::{IndexOutcome, empty_outcome, is_transient_backend_error, pending_outcome};
+use super::tree_diff::load_registry_tree_incremental;
+use super::{
+    CURRENT_INDEX_SCHEMA_VERSION, IndexOptions, IndexOutcome, empty_outcome,
+    is_transient_backend_error, pending_outcome,
+};
 
 /// Maximum release generations verified concurrently during a full index pass.
 ///
@@ -50,12 +56,72 @@ const RELEASE_TREE_FETCH_CONCURRENCY: usize = 8;
 /// and keeps the wider fetch window above.
 const RELEASE_REBUILD_CONCURRENCY: usize = 2;
 
+/// Prior verified commit state eligible as an incremental Git-tree diff base.
+struct IncrementalDiffBase {
+    commit_oid: Oid,
+    packages: Vec<aos_registry_format::manifest::PackageToml>,
+    docs: BTreeMap<(String, String, String), aos_hub_db::db::NativeDocumentationIndex>,
+}
+
+async fn resolve_incremental_diff_base(
+    db: &Database,
+    registry_id: i64,
+    status: Option<&aos_hub_db::db::IndexStatus>,
+    options: IndexOptions,
+) -> Result<Option<IncrementalDiffBase>> {
+    if options.force_full_reindex {
+        return Ok(None);
+    }
+    let Some(status) = status else {
+        return Ok(None);
+    };
+    if status.state != "fresh" {
+        return Ok(None);
+    }
+    if db.registry_index_schema_version(registry_id).await? != Some(CURRENT_INDEX_SCHEMA_VERSION) {
+        return Ok(None);
+    }
+
+    // Prefer `last_indexed_commit`; fall back to the verified public catalog
+    // head commit when `last_indexed_commit` had no direct release browse row.
+    let mut candidates = Vec::new();
+    if let Some(commit) = status.last_indexed_commit.as_deref() {
+        candidates.push(commit.to_owned());
+    }
+    if let Some((Some(public_commit), _)) = db.public_catalog_head(registry_id).await?
+        && !candidates.contains(&public_commit)
+    {
+        candidates.push(public_commit);
+    }
+
+    for candidate in candidates {
+        let Ok(commit_oid) = Oid::from_hex(&candidate) else {
+            continue;
+        };
+        if let Some(packages) = db
+            .release_browse_catalog_by_commit(registry_id, &candidate)
+            .await?
+        {
+            let docs = db
+                .native_documentation_by_commit(registry_id, &candidate)
+                .await?;
+            return Ok(Some(IncrementalDiffBase {
+                commit_oid,
+                packages,
+                docs,
+            }));
+        }
+    }
+    Ok(None)
+}
+
 pub(super) async fn index_registry_inner(
     db: &Database,
     fetch: &dyn SurfaceFetch,
     registry: &RegistryRecord,
     indexed_placement_id: Option<i64>,
     build_owner: Option<(&str, &str)>,
+    options: IndexOptions,
     snapshot_leases: &mut Vec<String>,
 ) -> Result<IndexOutcome> {
     let starting_generation = db
@@ -145,9 +211,10 @@ pub(super) async fn index_registry_inner(
     let default_channel = head.filter(|name| refs.branches.contains_key(name));
     let status = db.index_status(registry.id).await?;
 
-    if let Some(commit_oid) = default_channel
-        .as_ref()
-        .and_then(|name| refs.branches.get(name))
+    if !options.force_full_reindex
+        && let Some(commit_oid) = default_channel
+            .as_ref()
+            .and_then(|name| refs.branches.get(name))
     {
         let advertised_commit = commit_oid.to_hex();
         let has_images = db.has_system_image_catalog(registry.id).await?
@@ -180,8 +247,12 @@ pub(super) async fn index_registry_inner(
         }
     }
 
+    let diff_base =
+        resolve_incremental_diff_base(db, registry.id, status.as_ref(), options).await?;
     let reader = ObjectReader::new(fetch);
-    reader.preload_bundles().await?;
+    if diff_base.is_none() {
+        reader.preload_bundles().await?;
+    }
     let mut trusted: Vec<String> = registry.trust_keys.clone();
     let typed_publication = append_signing_usage_key(
         db,
@@ -241,10 +312,78 @@ pub(super) async fn index_registry_inner(
             .with_context(|| format!("verifying commit {commit_oid}"))?;
     }
 
-    let mut tree = load_registry_tree_with_reader(&reader, commit_oid).await?;
+    let (mut tree, used_incremental_diff) = match diff_base.as_ref() {
+        Some(base) if base.commit_oid != commit_oid => {
+            match load_registry_tree_incremental(
+                &reader,
+                base.commit_oid,
+                &base.packages,
+                commit_oid,
+                true,
+            )
+            .await
+            {
+                Ok((loaded, diff)) => {
+                    tracing::info!(
+                        phase = "head_tree_incremental",
+                        base_commit = %base.commit_oid,
+                        target_commit = %commit_oid,
+                        changed_packages = diff.changed_package_files.len(),
+                        removed_packages = diff.removed_package_files.len(),
+                        unchanged_buckets = diff.unchanged_package_buckets.len(),
+                        store_changed = diff.store_changed,
+                        packages = loaded.packages.len(),
+                        "incremental git tree diff succeeded"
+                    );
+                    (loaded, true)
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        registry = %registry.slug,
+                        base_commit = %base.commit_oid,
+                        target_commit = %commit_oid,
+                        error = %format!("{error:#}"),
+                        "incremental git tree diff failed; falling back to full tree index"
+                    );
+                    reader.preload_bundles().await?;
+                    (
+                        load_registry_tree_with_reader(&reader, commit_oid).await?,
+                        false,
+                    )
+                }
+            }
+        }
+        Some(base) => {
+            // Same commit OID but refs/tags changed (or forced re-walk of refs).
+            match load_registry_tree_incremental(
+                &reader,
+                base.commit_oid,
+                &base.packages,
+                commit_oid,
+                true,
+            )
+            .await
+            {
+                Ok((loaded, _)) => (loaded, true),
+                Err(_) => {
+                    reader.preload_bundles().await?;
+                    (
+                        load_registry_tree_with_reader(&reader, commit_oid).await?,
+                        false,
+                    )
+                }
+            }
+        }
+        None => (
+            load_registry_tree_with_reader(&reader, commit_oid).await?,
+            false,
+        ),
+    };
+    let head_tree_snapshot: LoadedTree = tree.clone();
     let (bundle_fetches, loose_fetches, cached_objects) = reader.stats()?;
     tracing::info!(
         phase = "head_tree",
+        incremental_tree_diff = used_incremental_diff,
         bundle_fetches,
         loose_fetches,
         cached_objects,
@@ -309,6 +448,13 @@ pub(super) async fn index_registry_inner(
     let mut release_images = Vec::new();
     let mut image_presence = Vec::new();
     let mut image_release_tag_oids = std::collections::BTreeSet::new();
+    let mut loaded_release_trees: BTreeMap<String, LoadedTree> = BTreeMap::new();
+    let mut retained_catalog_commits = std::collections::BTreeSet::new();
+    let empty_docs = BTreeMap::new();
+    let reusable_docs = diff_base
+        .as_ref()
+        .map(|base| &base.docs)
+        .unwrap_or(&empty_docs);
     // Each tree projection expands into SQL parameters and a serialized remote
     // request. Keep only one such write in flight: overlapping eight complete
     // projection buffers can exceed the Worker's memory limit. Signed trees
@@ -323,6 +469,8 @@ pub(super) async fn index_registry_inner(
             let advertised_commit = advertised_commit.as_str();
             let refs_digest = refs_digest.as_str();
             let browse_projection_gate = &browse_projection_gate;
+            let head_tree_snapshot = &head_tree_snapshot;
+            let diff_base = diff_base.as_ref();
             let span = tracing::info_span!(
                 "registry_release",
                 release = %tag_name,
@@ -379,6 +527,7 @@ pub(super) async fn index_registry_inner(
                         release_presence,
                         release_leases,
                         image_tag_oid,
+                        None,
                     ));
                 }
 
@@ -389,12 +538,40 @@ pub(super) async fn index_registry_inner(
                     bail!("release tag '{tag_name}' does not target a commit");
                 }
                 let source_commit = lenient.tag.object.clone();
-                let release_tree = load_release_tree_with_reader(
-                    reader,
-                    aos_registry_format::object::Oid::from_hex(&source_commit)?,
-                )
-                .await
-                .with_context(|| format!("loading release artifact snapshot for '{tag_name}'"))?;
+                let source_commit_oid = aos_registry_format::object::Oid::from_hex(&source_commit)?;
+                let release_tree = if source_commit == advertised_commit {
+                    head_tree_snapshot.clone()
+                } else if let Some(base) = diff_base {
+                    match load_registry_tree_incremental(
+                        reader,
+                        base.commit_oid,
+                        &base.packages,
+                        source_commit_oid,
+                        false,
+                    )
+                    .await
+                    {
+                        Ok((loaded, _)) => loaded,
+                        Err(error) => {
+                            tracing::warn!(
+                                release = %tag_name,
+                                error = %format!("{error:#}"),
+                                "incremental release tree diff failed; falling back to full release tree load"
+                            );
+                            load_release_tree_with_reader(reader, source_commit_oid)
+                                .await
+                                .with_context(|| {
+                                    format!("loading release artifact snapshot for '{tag_name}'")
+                                })?
+                        }
+                    }
+                } else {
+                    load_release_tree_with_reader(reader, source_commit_oid)
+                        .await
+                        .with_context(|| {
+                            format!("loading release artifact snapshot for '{tag_name}'")
+                        })?
+                };
                 let has_image_catalog = release_tree.packages.iter().any(|package| {
                     package.package.sysroot
                         && package.versions.iter().any(|version| {
@@ -512,9 +689,11 @@ pub(super) async fn index_registry_inner(
                 }
 
                 let artifacts = release_snapshot_artifacts(&release_tree.packages);
-                let native_documents = native_documentation::verify_native_documentation(
+                let native_documents = native_documentation::verify_native_documentation_incremental(
                     fetch,
                     &release_tree.packages,
+                    diff_base.map(|base| base.packages.as_slice()),
+                    reusable_docs,
                 )
                 .await?;
                 {
@@ -553,7 +732,7 @@ pub(super) async fn index_registry_inner(
                 let release = ReleaseRow {
                     semver: tag_name.clone(),
                     tag_oid: tag_oid.to_hex(),
-                    commit_oid: source_commit,
+                    commit_oid: source_commit.clone(),
                     signer,
                     tagged_at: signed.tag.tagger_when,
                     pack_present: probe_pack_presence(fetch, tag_name).await?,
@@ -566,18 +745,23 @@ pub(super) async fn index_registry_inner(
                     release_presence,
                     release_leases,
                     image_tag_oid,
+                    Some((source_commit, release_tree)),
                 ))
             }
             .instrument(span)
         }))
         .await?;
-        for (release, artifacts, image, presence, leases, image_tag_oid) in verified {
+        for (release, artifacts, image, presence, leases, image_tag_oid, loaded_tree) in verified {
             releases.push(release);
             release_artifact_snapshots.push(artifacts);
             release_images.extend(image);
             image_presence.extend(presence);
             snapshot_leases.extend(leases);
             image_release_tag_oids.extend(image_tag_oid);
+            if let Some((commit_hex, release_tree)) = loaded_tree {
+                retained_catalog_commits.insert(commit_hex.clone());
+                loaded_release_trees.insert(commit_hex, release_tree);
+            }
         }
     }
     let (bundle_fetches, loose_fetches, cached_objects) = reader.stats()?;
@@ -621,11 +805,40 @@ pub(super) async fn index_registry_inner(
     let public_catalog_commit = selected_release.map(|release| release.commit_oid.clone());
     let public_catalog_release = selected_release.map(|release| release.semver.clone());
     if let Some(release) = selected_release {
-        tree = load_release_tree_with_reader(&reader, Oid::from_hex(&release.commit_oid)?).await?;
+        if release.commit_oid == advertised_commit {
+            tree = head_tree_snapshot;
+        } else if let Some(loaded) = loaded_release_trees.remove(&release.commit_oid) {
+            tree = loaded;
+        } else {
+            let release_oid = Oid::from_hex(&release.commit_oid)?;
+            tree = match diff_base.as_ref() {
+                Some(base) => {
+                    match load_registry_tree_incremental(
+                        &reader,
+                        base.commit_oid,
+                        &base.packages,
+                        release_oid,
+                        false,
+                    )
+                    .await
+                    {
+                        Ok((loaded, _)) => loaded,
+                        Err(_) => load_release_tree_with_reader(&reader, release_oid).await?,
+                    }
+                }
+                None => load_release_tree_with_reader(&reader, release_oid).await?,
+            };
+        }
     } else {
         if let Some(release) = releases.first() {
-            tree =
-                load_release_tree_with_reader(&reader, Oid::from_hex(&release.commit_oid)?).await?;
+            if release.commit_oid == advertised_commit {
+                tree = head_tree_snapshot;
+            } else if let Some(loaded) = loaded_release_trees.remove(&release.commit_oid) {
+                tree = loaded;
+            } else {
+                tree = load_release_tree_with_reader(&reader, Oid::from_hex(&release.commit_oid)?)
+                    .await?;
+            }
         }
         tree.packages.clear();
     }
@@ -662,9 +875,16 @@ pub(super) async fn index_registry_inner(
     }
     let image_presence = deduplicated_presence;
 
-    if let Some(catalog_commit) = public_catalog_commit.as_deref() {
-        let native_documents =
-            native_documentation::verify_native_documentation(fetch, &tree.packages).await?;
+    if let Some(catalog_commit) = public_catalog_commit.as_deref()
+        && !retained_catalog_commits.contains(catalog_commit)
+    {
+        let native_documents = native_documentation::verify_native_documentation_incremental(
+            fetch,
+            &tree.packages,
+            diff_base.as_ref().map(|base| base.packages.as_slice()),
+            reusable_docs,
+        )
+        .await?;
         db.retain_release_browse_catalog(
             registry.id,
             catalog_commit,

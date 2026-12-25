@@ -17,8 +17,18 @@ use futures_util::{Stream, StreamExt as _};
 pub(crate) const MAX_CONTROL_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
 
 /// Maximum streamed body accepted for `POST` Connect RPC control responses,
-/// matching `aos-hub-client`'s `MAX_HUB_RPC_RESPONSE_BYTES`.
-pub(crate) const MAX_RPC_CONTROL_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
+/// matching `aos_hub_api::limits::MAX_CONNECT_RPC_FRAME_BYTES`.
+pub(crate) const MAX_RPC_CONTROL_RESPONSE_BYTES: usize =
+    aos_hub_api::limits::MAX_CONNECT_RPC_FRAME_BYTES;
+
+/// Validates that a `worker_proxy` upload's cumulative object size stays within
+/// [`aos_hub_api::limits::MAX_WORKER_PROXY_OBJECT_BYTES`] (64 MiB).
+pub(crate) fn validate_worker_proxy_upload_size(
+    object_label: &str,
+    cumulative_bytes: u64,
+) -> std::result::Result<(), String> {
+    aos_hub_api::limits::validate_worker_proxy_object_bytes(object_label, cumulative_bytes)
+}
 
 /// Returns whether a hybrid origin control response should stream under
 /// [`MAX_RPC_CONTROL_RESPONSE_BYTES`] instead of buffering under
@@ -174,5 +184,13 @@ mod tests {
             .try_collect::<Vec<_>>()
             .await;
         assert_eq!(collected, Ok(Vec::new()));
+    }
+
+    #[test]
+    fn worker_proxy_upload_ceiling_accepts_64_mib_and_rejects_64_mib_plus_one() {
+        let limit = aos_hub_api::limits::MAX_WORKER_PROXY_OBJECT_BYTES;
+        assert!(validate_worker_proxy_upload_size("upload-1", limit).is_ok());
+        let err = validate_worker_proxy_upload_size("upload-1", limit + 1).unwrap_err();
+        assert!(err.contains("HUB_HYBRID_UPLOAD_MODE=direct"), "{err}");
     }
 }

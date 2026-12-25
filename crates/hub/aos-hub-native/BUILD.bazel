@@ -40,6 +40,7 @@ COMMON_DEPS = [
     "//crates/core/aos-fs:aos_fs_sqlite",
     "//crates/core/aos-http:aos_http",
     "//crates/core/aos-proc:aos_proc_tokio",
+    "//crates/hub/aos-hub-api:aos_hub_api",
     "//crates/registry/aos-registry-format:aos_registry_format",
     "//crates/release/aos-assessment:aos_assessment",
     "@aos_crates//:anyhow",
@@ -265,7 +266,6 @@ rust_test(
     proc_macro_deps = ["@aos_crates//:async-trait"],
     deps = COMMON_DEPS + [
         "//crates/artifacts/aos-oci:aos_oci",
-        "//crates/hub/aos-hub-api:aos_hub_api",
         "//crates/hub/aos-hub-client:aos_hub_client",
         "//crates/hub/aos-hub-db:aos_hub_db_test_fixtures",
         "//crates/hub/aos-hub-model:aos_hub_model_test_fixtures",

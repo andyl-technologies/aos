@@ -147,10 +147,17 @@ static GENERATION31_CONTRACT: LazyLock<String> = LazyLock::new(|| {
     ]
     .concat()
 });
-static CONTRACT: LazyLock<String> = LazyLock::new(|| {
+static GENERATION32_CONTRACT: LazyLock<String> = LazyLock::new(|| {
     [
         GENERATION31_CONTRACT.as_str(),
         include_str!("schema-v32-delta.tsv"),
+    ]
+    .concat()
+});
+static CONTRACT: LazyLock<String> = LazyLock::new(|| {
+    [
+        GENERATION32_CONTRACT.as_str(),
+        include_str!("schema-v33-delta.tsv"),
     ]
     .concat()
 });
@@ -335,9 +342,15 @@ static GENERATION31_MIGRATION_DIGESTS: LazyLock<Vec<&'static str>> = LazyLock::n
     digests
 });
 
-static CONTRACT_MIGRATION_DIGESTS: LazyLock<Vec<&'static str>> = LazyLock::new(|| {
+static GENERATION32_MIGRATION_DIGESTS: LazyLock<Vec<&'static str>> = LazyLock::new(|| {
     let mut digests = GENERATION31_MIGRATION_DIGESTS.clone();
     digests.push("df8b569b9a21b0a0d3f129bf6968128d06531141290424460a13cf021d722eb8");
+    digests
+});
+
+static CONTRACT_MIGRATION_DIGESTS: LazyLock<Vec<&'static str>> = LazyLock::new(|| {
+    let mut digests = GENERATION32_MIGRATION_DIGESTS.clone();
+    digests.push("e9feb134deae2e4e78dd6144e81323542cd93d7b99ba4211f2f4d1eed755cb61");
     digests
 });
 
@@ -711,26 +724,11 @@ pub(crate) fn generation_contract_document(version: usize) -> Result<&'static st
 fn generation_contract(version: usize) -> Result<(&'static str, &'static [&'static str])> {
     match version {
         3 => Ok((LEGACY_CONTRACT, LEGACY_CONTRACT_MIGRATION_DIGESTS)),
-        4 => Ok((
-            GENERATION4_CONTRACT.as_str(),
-            GENERATION4_MIGRATION_DIGESTS,
-        )),
-        5 => Ok((
-            GENERATION5_CONTRACT.as_str(),
-            GENERATION5_MIGRATION_DIGESTS,
-        )),
-        6 => Ok((
-            GENERATION6_CONTRACT.as_str(),
-            GENERATION6_MIGRATION_DIGESTS,
-        )),
-        7 => Ok((
-            GENERATION7_CONTRACT.as_str(),
-            GENERATION7_MIGRATION_DIGESTS,
-        )),
-        8 => Ok((
-            GENERATION8_CONTRACT.as_str(),
-            GENERATION8_MIGRATION_DIGESTS,
-        )),
+        4 => Ok((GENERATION4_CONTRACT.as_str(), GENERATION4_MIGRATION_DIGESTS)),
+        5 => Ok((GENERATION5_CONTRACT.as_str(), GENERATION5_MIGRATION_DIGESTS)),
+        6 => Ok((GENERATION6_CONTRACT.as_str(), GENERATION6_MIGRATION_DIGESTS)),
+        7 => Ok((GENERATION7_CONTRACT.as_str(), GENERATION7_MIGRATION_DIGESTS)),
+        8 => Ok((GENERATION8_CONTRACT.as_str(), GENERATION8_MIGRATION_DIGESTS)),
         12 => Ok((
             GENERATION12_CONTRACT.as_str(),
             GENERATION12_MIGRATION_DIGESTS,
@@ -767,7 +765,11 @@ fn generation_contract(version: usize) -> Result<(&'static str, &'static [&'stat
             GENERATION31_CONTRACT.as_str(),
             GENERATION31_MIGRATION_DIGESTS.as_slice(),
         )),
-        32 => Ok((CONTRACT.as_str(), CONTRACT_MIGRATION_DIGESTS.as_slice())),
+        32 => Ok((
+            GENERATION32_CONTRACT.as_str(),
+            GENERATION32_MIGRATION_DIGESTS.as_slice(),
+        )),
+        33 => Ok((CONTRACT.as_str(), CONTRACT_MIGRATION_DIGESTS.as_slice())),
         _ => anyhow::bail!("snapshot generation is unsupported"),
     }
 }

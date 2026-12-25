@@ -396,8 +396,19 @@ impl RpcService {
         upload_id: &str,
         part_number: u32,
     ) -> Result<HybridCachePartPreflight, RpcError> {
-        self.hybrid_cache_multipart_context(auth, upload_id, part_number)
+        let (path, ticket, _placement) = self
+            .hybrid_cache_multipart_context(auth, upload_id, part_number)
             .await?;
+        let declared_object_bytes = u64::try_from(ticket.declared_size).unwrap_or(0);
+        let prior_uploaded_bytes = u64::try_from(ticket.uploaded_size).unwrap_or(0);
+        if self.hybrid_delivery
+            && self.hybrid_upload_mode == aos_hub_db::hybrid_upload::HybridUploadMode::WorkerProxy
+        {
+            aos_hub_api::limits::validate_worker_proxy_object_bytes(&path, declared_object_bytes)
+                .map_err(RpcError::FailedPrecondition)?;
+            aos_hub_api::limits::validate_worker_proxy_object_bytes(&path, prior_uploaded_bytes)
+                .map_err(RpcError::FailedPrecondition)?;
+        }
         let maximum_part_bytes = self
             .effective_max_upload_bytes()
             .await
@@ -409,6 +420,8 @@ impl RpcService {
         }
         Ok(HybridCachePartPreflight {
             maximum_part_bytes: maximum_part_bytes as u64,
+            declared_object_bytes,
+            prior_uploaded_bytes,
         })
     }
 
@@ -435,6 +448,19 @@ impl RpcService {
         let (path, ticket, placement) = self
             .hybrid_cache_multipart_context(auth, upload_id, part_number)
             .await?;
+        if self.hybrid_delivery
+            && self.hybrid_upload_mode == aos_hub_db::hybrid_upload::HybridUploadMode::WorkerProxy
+        {
+            let declared_object_bytes = u64::try_from(ticket.declared_size).unwrap_or(0);
+            let prior_uploaded_bytes = u64::try_from(ticket.uploaded_size).unwrap_or(0);
+            aos_hub_api::limits::validate_worker_proxy_object_bytes(&path, declared_object_bytes)
+                .map_err(RpcError::FailedPrecondition)?;
+            aos_hub_api::limits::validate_worker_proxy_object_bytes(
+                &path,
+                prior_uploaded_bytes.saturating_add(request.size),
+            )
+            .map_err(RpcError::FailedPrecondition)?;
+        }
         let admitted = self
             .db
             .admit_cache_write_part(

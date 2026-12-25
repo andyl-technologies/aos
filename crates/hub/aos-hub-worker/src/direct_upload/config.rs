@@ -5,14 +5,14 @@
 //! working without an offline KV re-signing ritual, while preserving every
 //! runtime integrity, quota, digest, and tenancy safeguard.
 
-use anyhow::{ensure, Result};
+use anyhow::{Result, ensure};
 use aos_hub_db::direct_upload::*;
 use worker::Env;
 
 const DEFAULT_CLOCK_UNCERTAINTY_SECONDS: u64 = 2;
 const DEFAULT_MAX_PARALLEL_OBJECTS: u64 = 4;
 const DEFAULT_MAX_PARALLEL_PROVIDER_REQUESTS: u64 = 8;
-const DEFAULT_MAX_OBJECT_BYTES: u64 = 5 * 1024 * 1024 * 1024;
+const DEFAULT_MAX_OBJECT_BYTES: u64 = aos_hub_api::limits::MAX_SINGLE_DIRECT_OBJECT_BYTES;
 const DEFAULT_MAX_VERIFICATION_SECONDS: u64 = 15;
 const DEFAULT_SETTLEMENT_RESERVE_SECONDS: u64 = 5;
 

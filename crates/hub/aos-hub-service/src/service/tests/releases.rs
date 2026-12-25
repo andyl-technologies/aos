@@ -43,7 +43,9 @@ async fn hybrid_publication_commit_does_not_wait_for_derived_index() {
         completed: Arc::clone(&completed),
     });
     let (service, db, _lease, _auth) = injected_service_with_reindexer(reindexer).await;
-    let service = service.with_hybrid_delivery();
+    let service = service
+        .with_hybrid_delivery()
+        .with_inline_index_budget(std::time::Duration::from_millis(50));
     let org_id = db.create_org("hybrid-index", "Hybrid index").await.unwrap();
     db.create_managed_registry(org_id, "", "packages", "public", &[], true)
         .await

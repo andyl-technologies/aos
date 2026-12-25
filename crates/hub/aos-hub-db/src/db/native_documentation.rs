@@ -3,7 +3,7 @@
 //! Search rows are generated from the shared runtime reader during admission.
 //! They cannot authenticate or replace the canonical immutable document.
 
-use anyhow::{ensure, Context, Result};
+use anyhow::{Context, Result, ensure};
 use aos_module_docs::SearchDocument;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -12,7 +12,7 @@ use super::Database;
 use crate::backend::Statement;
 
 /// Describes one native reference's generated search projection.
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NativeDocumentationIndex {
     /// Identifies the owning package.
     pub package: String,
@@ -487,10 +487,11 @@ source_nar_hash = ""
         db.retain_native_documentation(registry, "native-commit", &documents)
             .await
             .unwrap();
-        assert!(db
-            .native_documentation_at_release(registry, "1.0.0")
-            .await
-            .is_err());
+        assert!(
+            db.native_documentation_at_release(registry, "1.0.0")
+                .await
+                .is_err()
+        );
 
         let artifacts = vec![crate::db::ReleaseSnapshotArtifact {
             package_name: "sample".into(),
@@ -542,11 +543,12 @@ source_nar_hash = ""
         assert_eq!(locator.commit, "native-commit");
 
         queries.store(0, Ordering::Relaxed);
-        assert!(db
-            .native_documentation_locator_by_digest(registry, "sha256:missing")
-            .await
-            .unwrap()
-            .is_none());
+        assert!(
+            db.native_documentation_locator_by_digest(registry, "sha256:missing")
+                .await
+                .unwrap()
+                .is_none()
+        );
         assert_eq!(queries.load(Ordering::Relaxed), 1);
 
         queries.store(0, Ordering::Relaxed);
@@ -558,20 +560,23 @@ source_nar_hash = ""
         assert_eq!(queries.load(Ordering::Relaxed), 2);
         assert_eq!(bounded.len(), 1);
         assert_eq!(bounded[0].release, "1.0.0");
-        assert!(db
-            .bounded_native_documentation_search(registry, 0)
-            .await
-            .unwrap()
-            .is_none());
+        assert!(
+            db.bounded_native_documentation_search(registry, 0)
+                .await
+                .unwrap()
+                .is_none()
+        );
 
         db.backend.execute("UPDATE release_native_documentation SET document_sha256 = 'wrong' WHERE registry_id = ?1",&vals![registry]).await.unwrap();
-        assert!(db
-            .native_documentation_at_release(registry, "1.0.0")
-            .await
-            .is_err());
-        assert!(db
-            .bounded_native_documentation_search(registry, 1)
-            .await
-            .is_err());
+        assert!(
+            db.native_documentation_at_release(registry, "1.0.0")
+                .await
+                .is_err()
+        );
+        assert!(
+            db.bounded_native_documentation_search(registry, 1)
+                .await
+                .is_err()
+        );
     }
 }

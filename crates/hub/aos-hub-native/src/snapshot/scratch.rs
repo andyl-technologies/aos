@@ -373,6 +373,11 @@ where
         .map_err(|_| budget.error_or(ScratchVerificationError::Schema))?;
     budget.check()?;
 
+    let generation33 = CompiledSqliteSnapshotCatalogue::load_generation(33)
+        .await
+        .map_err(|_| budget.error_or(ScratchVerificationError::Schema))?;
+    budget.check()?;
+
     tokio::task::spawn_blocking(move || {
         replay::verify(
             inputs,
@@ -393,6 +398,7 @@ where
                 generation30,
                 generation31,
                 generation32,
+                generation33,
             ],
             limits,
             budget,

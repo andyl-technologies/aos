@@ -16,7 +16,7 @@ use crate::value::Value;
 use super::*;
 
 fn current_source() -> &'static str {
-    generation_contract_document(32).unwrap()
+    generation_contract_document(33).unwrap()
 }
 
 fn current_coverage() -> &'static str {
@@ -259,7 +259,7 @@ fn paired_encrypted_requirements_bind_exact_source_and_reject_changed_original()
         Default::default(),
     )
     .unwrap();
-    let schema = SnapshotClassifier::for_supported_generation(32).unwrap();
+    let schema = SnapshotClassifier::for_supported_generation(33).unwrap();
     writer.require_schema(schema.manifest()).unwrap();
     let original = row("surface_objects");
     writer.row("surface_objects", 0, &original).unwrap();

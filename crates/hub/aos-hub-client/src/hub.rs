@@ -535,6 +535,7 @@ pub mod hub_rpc {
         service RegistryService {
             ListRegistries: ListRegistriesRequest => ListRegistriesResponse;
             GetRegistry: GetRegistryRequest => GetRegistryResponse;
+            GetRegistryIndexStatus: GetRegistryIndexStatusRequest => GetRegistryIndexStatusResponse;
             ListReleases: ListReleasesRequest => ListReleasesResponse;
             PlanCreateRegistry: PlanCreateRegistryRequest => TopologyPlanResponse;
             CreateRegistry: ApplyRegistryMutationRequest => RegistryResponse;
@@ -949,6 +950,8 @@ impl HubClient {
             .await
             .with_context(|| format!("reading publication object metadata {label}"))?
             .len();
+        aos_hub_api::limits::validate_worker_proxy_object_bytes(label, size)
+            .map_err(anyhow::Error::msg)?;
         let body = reqwest::Body::wrap_stream(tokio_util::io::ReaderStream::new(file));
         let mut request = self
             .upload_http
@@ -1117,7 +1120,8 @@ impl HubClient {
         Resp: DeserializeOwned,
     {
         /// Maximum Connect-JSON unary RPC response body accepted from the hub (64 MiB).
-        const MAX_HUB_RPC_RESPONSE_BYTES: u64 = 64 * 1024 * 1024;
+        const MAX_HUB_RPC_RESPONSE_BYTES: u64 =
+            aos_hub_api::limits::MAX_CONNECT_RPC_FRAME_BYTES as u64;
 
         let url = format!("{}{full_method}", self.base);
         let request = self.connect_json_request(&url, req);
@@ -1162,7 +1166,8 @@ impl HubClient {
         Req: Serialize + ?Sized,
         Resp: DeserializeOwned,
     {
-        const MAX_HUB_RPC_RESPONSE_BYTES: u64 = 64 * 1024 * 1024;
+        const MAX_HUB_RPC_RESPONSE_BYTES: u64 =
+            aos_hub_api::limits::MAX_CONNECT_RPC_FRAME_BYTES as u64;
 
         let url = format!("{}{full_method}", self.base);
         let response = self
@@ -1176,6 +1181,105 @@ impl HubClient {
             .await
             .with_context(|| format!("reading the hub response from {url}"))?;
         decode_optional_response(status, &body, &url)
+    }
+
+    /// Returns the current index state and latest durable index job for
+    /// `registry`, optionally filtered to one `publication_id`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the hub is unreachable, authorization fails, or the
+    /// response cannot be decoded.
+    pub async fn get_registry_index_status(
+        &self,
+        registry: &str,
+        publication_id: Option<&str>,
+    ) -> Result<aos_hub_api::GetRegistryIndexStatusResponse> {
+        self.call_topology(
+            hub_rpc::GetRegistryIndexStatus,
+            &aos_hub_api::GetRegistryIndexStatusRequest {
+                registry: registry.to_owned(),
+                publication_id: publication_id.unwrap_or_default().to_owned(),
+            },
+        )
+        .await
+    }
+
+    /// Polls `RegistryService/GetRegistryIndexStatus` until the registry index
+    /// converges for `publication_id` (or the registry generally), failing
+    /// closed immediately with the indexer's error message on failure.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the durable index job (or registry index) enters
+    /// the `failed` state, when the RPC fails, or when `timeout` expires before
+    /// convergence.
+    pub async fn wait_registry_index(
+        &self,
+        registry: &str,
+        publication_id: Option<&str>,
+        timeout: std::time::Duration,
+    ) -> Result<aos_hub_api::GetRegistryIndexStatusResponse> {
+        let deadline = tokio::time::Instant::now() + timeout;
+        let mut backoff = std::time::Duration::from_millis(100);
+        let max_backoff = std::time::Duration::from_secs(1);
+
+        loop {
+            let status = self
+                .get_registry_index_status(registry, publication_id)
+                .await?;
+            if let Some(job) = status.latest_job.as_ref() {
+                match job.state.as_str() {
+                    "succeeded" => return Ok(status),
+                    "failed" => {
+                        let detail = if job.error_message.is_empty() {
+                            if status.index_error.is_empty() {
+                                "unknown indexing failure"
+                            } else {
+                                status.index_error.as_str()
+                            }
+                        } else {
+                            job.error_message.as_str()
+                        };
+                        anyhow::bail!(
+                            "registry '{registry}' index job '{}' failed: {detail}",
+                            job.id
+                        );
+                    }
+                    _ => {}
+                }
+            } else if publication_id.is_none() {
+                if status.index_state == "fresh" || status.index_state == "empty" {
+                    return Ok(status);
+                }
+                if status.index_state == "failed" {
+                    let detail = if status.index_error.is_empty() {
+                        "unknown indexing failure"
+                    } else {
+                        status.index_error.as_str()
+                    };
+                    anyhow::bail!("registry '{registry}' indexing failed: {detail}");
+                }
+            }
+
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                let job_state = status
+                    .latest_job
+                    .as_ref()
+                    .map(|job| job.state.as_str())
+                    .unwrap_or("none");
+                anyhow::bail!(
+                    "timed out waiting for registry '{registry}' index convergence \
+                     (publication_id={}, index_state={}, job_state={job_state})",
+                    publication_id.unwrap_or("latest"),
+                    status.index_state,
+                );
+            }
+            let sleep_for = backoff.min(deadline.saturating_duration_since(now));
+            tokio::time::sleep(sleep_for).await;
+            backoff = (backoff * 2).min(max_backoff);
+        }
     }
 
     /// Builds one conforming Connect unary JSON request.

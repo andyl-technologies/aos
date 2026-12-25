@@ -21,7 +21,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::{bail, Context as _, Result};
+use anyhow::{Context as _, Result, bail};
 use aos_http::ssrf::ValidatingResolver;
 use async_trait::async_trait;
 
@@ -31,7 +31,7 @@ use async_trait::async_trait;
 // existing `crate::fetch::…` paths (used across the hub) are unchanged.
 use aos_hub_model::url_guard::{self, fetch_err};
 pub use aos_hub_model::url_guard::{
-    is_fetch_error, safe_join, validate_http_surface_path, FetchError,
+    FetchError, is_fetch_error, safe_join, validate_http_surface_path,
 };
 
 /// Maximum response body size accepted from a surface fetch (64 MiB).
@@ -40,7 +40,7 @@ pub use aos_hub_model::url_guard::{
 /// before the body is read, and chunked/streamed bodies are accumulated
 /// with the same cap (and additionally bounded by the client's 30-second
 /// total-request timeout).
-pub const MAX_FETCH_BYTES: u64 = 64 * 1024 * 1024;
+pub const MAX_FETCH_BYTES: u64 = aos_hub_api::limits::MAX_CONNECT_RPC_FRAME_BYTES as u64;
 
 /// Maximum NAR body size accepted by deep-validation and repair reads
 /// (2 GiB).
@@ -121,7 +121,9 @@ pub async fn read_body_capped(
             aos_http::body::BodyReadError::Oversized {
                 limit,
                 declared: Some(declared),
-            } => fetch_err(format!("{what}: response is {declared} bytes (cap {limit})")),
+            } => fetch_err(format!(
+                "{what}: response is {declared} bytes (cap {limit})"
+            )),
             aos_http::body::BodyReadError::Oversized {
                 limit,
                 declared: None,
@@ -716,8 +718,10 @@ impl HttpFetch {
 
     fn validate_mirror_metadata(&self, path: &str) -> Result<()> {
         if self.mirror_metadata_only {
-            anyhow::ensure!(!path.starts_with("nar/") && !path.ends_with(".pack") && !path.ends_with(".idx"),
-                "hybrid mirror requires a qualified storage-side projection for NAR and Git pack bodies");
+            anyhow::ensure!(
+                !path.starts_with("nar/") && !path.ends_with(".pack") && !path.ends_with(".idx"),
+                "hybrid mirror requires a qualified storage-side projection for NAR and Git pack bodies"
+            );
         }
         Ok(())
     }
@@ -1223,9 +1227,11 @@ mod tests {
     async fn fetch_mirror_upstream_dispatches_schemes() {
         assert!(fetch_mirror_upstream("file:///srv/reg").await.is_ok());
         assert!(fetch_mirror_upstream("/srv/reg").await.is_ok());
-        assert!(fetch_mirror_upstream("https://cdn.example.com/reg")
-            .await
-            .is_ok());
+        assert!(
+            fetch_mirror_upstream("https://cdn.example.com/reg")
+                .await
+                .is_ok()
+        );
         assert!(fetch_mirror_upstream("s3://bucket/prefix").await.is_err());
     }
 
@@ -1286,7 +1292,7 @@ mod tests {
 
     #[tokio::test]
     async fn hardened_client_does_not_follow_redirects() {
-        use axum::http::{header, StatusCode};
+        use axum::http::{StatusCode, header};
         use axum::routing::get;
 
         // A server whose only route 302-redirects to the cloud metadata

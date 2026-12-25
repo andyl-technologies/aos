@@ -37,6 +37,15 @@ impl RpcService {
             .await?;
         let expected_size = u64::try_from(object.expected_size)
             .map_err(|_| RpcError::invalid("publication object size is out of range"))?;
+        if self.hybrid_delivery
+            && self.hybrid_upload_mode == aos_hub_db::hybrid_upload::HybridUploadMode::WorkerProxy
+        {
+            aos_hub_api::limits::validate_worker_proxy_object_bytes(
+                &object.object_key,
+                expected_size,
+            )
+            .map_err(RpcError::FailedPrecondition)?;
+        }
         if expected_size > self.effective_complete_upload_bytes().await as u64 {
             return Err(RpcError::FailedPrecondition(
                 "publication object requires bounded multipart upload".into(),
@@ -182,6 +191,17 @@ impl RpcService {
         let (upload, object, _) = self
             .registry_publication_multipart_context(auth, upload_id)
             .await?;
+        if self.hybrid_delivery
+            && self.hybrid_upload_mode == aos_hub_db::hybrid_upload::HybridUploadMode::WorkerProxy
+        {
+            let expected_size = u64::try_from(object.expected_size)
+                .map_err(|_| RpcError::invalid("publication object size is out of range"))?;
+            aos_hub_api::limits::validate_worker_proxy_object_bytes(
+                &object.object_key,
+                expected_size,
+            )
+            .map_err(RpcError::FailedPrecondition)?;
+        }
         self.db
             .verified_registry_object_accounting_eligibility(object.surface_object_id)
             .await
