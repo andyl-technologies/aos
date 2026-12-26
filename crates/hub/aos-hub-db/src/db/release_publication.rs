@@ -864,7 +864,9 @@ impl Database {
         // and channel creation serialize inside the transaction.
         // Once a registry has ever been indexed (or its index is stale,
         // pending, or failed), fail closed unless a fresh signed index
-        // attests the release at `bundle.registry_base_commit`.
+        // attests the release either directly at `bundle.registry_base_commit`
+        // or at its finalized release commit while `last_indexed_commit`
+        // matches `bundle.registry_base_commit`.
         let new_generation = input.prior_generation + 1;
         let mut statements = vec![
             CheckedStatement::row_lock(
@@ -902,7 +904,8 @@ impl Database {
                                           SELECT 1 FROM releases r
                                            WHERE r.registry_id = ?1
                                              AND (r.semver = bundle.release_id OR r.semver = ?15)
-                                             AND r.commit_oid = bundle.registry_base_commit)
+                                             AND (r.commit_oid = bundle.registry_base_commit
+                                               OR idx.last_indexed_commit = bundle.registry_base_commit))
                                         OR (idx.last_indexed_commit = bundle.registry_base_commit
                                             AND NOT EXISTS (
                                               SELECT 1 FROM releases r
@@ -1018,9 +1021,11 @@ impl Database {
         bundle_release_id: &str,
         bundle_base_commit: &str,
     ) -> Result<Vec<VerifiedReleaseOciRoot>> {
+        let normalized_bundle_release_id =
+            super::queries::normalize_release_semver(bundle_release_id);
         let oci_version_tag = ReleaseId::parse(bundle_release_id)
             .map(|id| id.version().oci_tag().to_string())
-            .unwrap_or_else(|_| bundle_release_id.to_owned());
+            .unwrap_or_else(|_| normalized_bundle_release_id.to_owned());
         let rows = self
             .backend
             .query(
@@ -1034,16 +1039,22 @@ impl Database {
                     AND repo.registry_id = root.registry_id
                   WHERE root.registry_id = ?1
                     AND repo.lifecycle_state = 'active'
-                    AND rel.semver = ?2
-                    AND rel.commit_oid = ?3
+                    AND (rel.semver = ?2 OR rel.semver = ?4)
+                    AND (rel.commit_oid = ?3
+                      OR EXISTS (
+                        SELECT 1 FROM registry_index idx
+                         WHERE idx.registry_id = root.registry_id
+                           AND idx.state = 'fresh'
+                           AND idx.last_indexed_commit = ?3))
                     AND root.source_commit = rel.commit_oid
                     AND root.verified_tag_oid = rel.tag_oid
-                    AND (root.release_tag = ?2 OR root.release_tag = ?4)
+                    AND (root.release_tag = ?2 OR root.release_tag = ?4 OR root.release_tag = ?5)
                   ORDER BY root.repository_id ASC, root.container_name ASC",
                 &vals![
                     registry_id,
                     bundle_release_id,
                     bundle_base_commit,
+                    normalized_bundle_release_id,
                     oci_version_tag
                 ],
             )
@@ -1075,6 +1086,8 @@ impl Database {
             return Ok(Vec::new());
         }
 
+        let normalized_bundle_release_id =
+            super::queries::normalize_release_semver(bundle_release_id);
         let canonical_version_tag = ReleaseId::parse(bundle_release_id)
             .map(|id| id.version().oci_tag().to_string())
             .ok();
@@ -1158,8 +1171,13 @@ impl Database {
                              AND root.release_tag = ?7
                              AND root.container_name = ?10
                              AND root.index_digest = ?9
-                             AND rel.semver = ?11
-                             AND rel.commit_oid = ?12
+                             AND (rel.semver = ?11 OR rel.semver = ?13)
+                             AND (rel.commit_oid = ?12
+                               OR EXISTS (
+                                 SELECT 1 FROM registry_index idx
+                                  WHERE idx.registry_id = root.registry_id
+                                    AND idx.state = 'fresh'
+                                    AND idx.last_indexed_commit = ?12))
                              AND root.source_commit = rel.commit_oid
                              AND root.verified_tag_oid = rel.tag_oid)
                          AND EXISTS (SELECT 1 FROM oci_repository_objects obj
@@ -1181,7 +1199,8 @@ impl Database {
                         root.index_digest,
                         root.container_name,
                         bundle_release_id,
-                        bundle_base_commit
+                        bundle_base_commit,
+                        normalized_bundle_release_id
                     ],
                     1,
                 ));
@@ -4337,5 +4356,367 @@ mod tests {
             .get(0)
             .unwrap();
         assert_eq!(mutation_epoch, 1);
+    }
+
+    #[tokio::test]
+    async fn advance_release_channel_accepts_finalized_release_commit_with_fresh_base_index_and_promotes_oci_tags()
+     {
+        let db = Database::open_in_memory().await.unwrap();
+        let registry_id = db
+            .register_registry("finalized-release-commit-oci", &[], false)
+            .await
+            .unwrap();
+        let base_commit = "a".repeat(40);
+        let release_commit = "b".repeat(40);
+        let tag_oid = "c".repeat(40);
+        let index_digest = format!("sha256:{}", "d".repeat(64));
+
+        // Real finalized releases pin `registry_base_commit` on the bundle
+        // while the signed Git tag and `releases.commit_oid` /
+        // `oci_release_roots.source_commit` point to the finalized release commit.
+        ready_publication(&db, registry_id, "pub-1", "gen-1", '1', &base_commit).await;
+        let bundle = NewReleaseBundle {
+            bundle_digest: "1".repeat(64),
+            registry_id,
+            release_id: "release-2026.12.0-dev.1".into(),
+            manifest_digest: "2".repeat(64),
+            registry_base_commit: base_commit.clone(),
+            staging_deployment_id: "staging-deployment".into(),
+            production_deployment_id: "production-deployment".into(),
+        };
+        db.admit_release_bundle(&bundle, "pub-1", 10).await.unwrap();
+        db.record_release_bundle_publication(
+            &NewReleaseBundlePublication {
+                bundle_digest: bundle.bundle_digest.clone(),
+                registry_id,
+                environment: "staging".into(),
+                publication_id: "pub-1".into(),
+                deployment_id: "staging-deployment".into(),
+                receipt_digest: "3".repeat(64),
+                receipt_json: "{}".into(),
+                staging_receipt_digest: None,
+            },
+            11,
+        )
+        .await
+        .unwrap();
+
+        let snapshot = crate::db::IndexSnapshot {
+            commit: base_commit.clone(),
+            name: "finalized-release-commit-oci".into(),
+            releases: vec![crate::db::ReleaseRow {
+                semver: "2026.12.0-dev.1".into(),
+                tag_oid: tag_oid.clone(),
+                commit_oid: release_commit.clone(),
+                signer: Some("maint".into()),
+                tagged_at: Some(10),
+                pack_present: true,
+            }],
+            ..Default::default()
+        };
+        db.apply_snapshot(registry_id, &snapshot).await.unwrap();
+
+        let repo_id = seed_verified_oci_release_root(
+            &db,
+            registry_id,
+            "2026.12.0-dev.1",
+            &release_commit,
+            &tag_oid,
+            "aos",
+            &index_digest,
+        )
+        .await;
+        // Seed a second OCI root whose `source_commit` points at `base_commit`
+        // rather than `releases.commit_oid` (`release_commit`); it must remain
+        // excluded because `root.source_commit = rel.commit_oid` still binds
+        // every promoted root to the verified signed release tag.
+        let mismatched_repo_id = seed_verified_oci_release_root(
+            &db,
+            registry_id,
+            "2026.12.0-dev.1",
+            &base_commit,
+            &tag_oid,
+            "aos-unverified-commit",
+            &index_digest,
+        )
+        .await;
+
+        // 1. Advancing `edge` succeeds, updates channel/partitions/floors, and
+        // promotes `:2026.12.0-dev.1` and `:edge` (without touching `:latest`).
+        let edge_op = NewReleaseChannelOperation {
+            registry_id,
+            deployment_id: "staging-deployment".into(),
+            channel: "edge".into(),
+            prior_generation: 0,
+            first_partition: 0,
+            last_partition: 255,
+            manifest_digest: bundle.manifest_digest.clone(),
+            publication_receipt_digest: "3".repeat(64),
+            operation_digest: "4".repeat(64),
+            receipt_json: "{}".into(),
+        };
+        db.advance_release_channel(&edge_op, 12).await.unwrap();
+        db.advance_release_channel(&edge_op, 12).await.unwrap();
+
+        let channels = db.list_channels(registry_id).await.unwrap();
+        let edge = channels.iter().find(|c| c.name == "edge").unwrap();
+        assert_eq!(edge.frontier.as_deref(), Some("release-2026.12.0-dev.1"));
+        assert!(
+            edge.partitions
+                .iter()
+                .all(|slot| slot.as_deref() == Some("release-2026.12.0-dev.1"))
+        );
+        assert_eq!(
+            db.channel_floor(registry_id, "edge")
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("release-2026.12.0-dev.1")
+        );
+        assert_eq!(
+            read_oci_tag(&db, repo_id, "2026.12.0-dev.1").await,
+            Some((index_digest.clone(), "release".to_owned()))
+        );
+        assert_eq!(
+            read_oci_tag(&db, repo_id, "edge").await,
+            Some((index_digest.clone(), "channel".to_owned()))
+        );
+        assert!(read_oci_tag(&db, repo_id, "latest").await.is_none());
+
+        // 2. Advancing `stable` succeeds, updates channel/partitions/floors,
+        // and atomically updates `:2026.12.0-dev.1`, `:stable`, and `:latest`.
+        let stable_op = NewReleaseChannelOperation {
+            registry_id,
+            deployment_id: "staging-deployment".into(),
+            channel: "stable".into(),
+            prior_generation: 0,
+            first_partition: 0,
+            last_partition: 255,
+            manifest_digest: bundle.manifest_digest.clone(),
+            publication_receipt_digest: "3".repeat(64),
+            operation_digest: "5".repeat(64),
+            receipt_json: "{}".into(),
+        };
+        db.advance_release_channel(&stable_op, 13).await.unwrap();
+        db.advance_release_channel(&stable_op, 13).await.unwrap();
+
+        let channels = db.list_channels(registry_id).await.unwrap();
+        let stable = channels.iter().find(|c| c.name == "stable").unwrap();
+        assert_eq!(stable.frontier.as_deref(), Some("release-2026.12.0-dev.1"));
+        assert_eq!(
+            db.channel_floor(registry_id, "stable")
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("release-2026.12.0-dev.1")
+        );
+        assert_eq!(
+            read_oci_tag(&db, repo_id, "2026.12.0-dev.1").await,
+            Some((index_digest.clone(), "release".to_owned()))
+        );
+        assert_eq!(
+            read_oci_tag(&db, repo_id, "stable").await,
+            Some((index_digest.clone(), "channel".to_owned()))
+        );
+        assert_eq!(
+            read_oci_tag(&db, repo_id, "latest").await,
+            Some((index_digest, "channel".to_owned()))
+        );
+        for tag in ["2026.12.0-dev.1", "edge", "stable", "latest"] {
+            assert!(
+                read_oci_tag(&db, mismatched_repo_id, tag).await.is_none(),
+                "unverified OCI root with mismatched source_commit must not receive tag '{tag}'"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn advance_release_channel_fails_closed_for_unverified_finalized_release_index_states() {
+        let db = Database::open_in_memory().await.unwrap();
+        let registry_id = db
+            .register_registry("finalized-release-fail-closed", &[], false)
+            .await
+            .unwrap();
+        let base_commit = "a".repeat(40);
+        let release_commit = "b".repeat(40);
+        let unrelated_commit = "e".repeat(40);
+        let tag_oid = "c".repeat(40);
+        let index_digest = format!("sha256:{}", "d".repeat(64));
+
+        ready_publication(&db, registry_id, "pub-1", "gen-1", '1', &base_commit).await;
+        let bundle = NewReleaseBundle {
+            bundle_digest: "1".repeat(64),
+            registry_id,
+            release_id: "release-2026.12.0-dev.1".into(),
+            manifest_digest: "2".repeat(64),
+            registry_base_commit: base_commit.clone(),
+            staging_deployment_id: "staging-deployment".into(),
+            production_deployment_id: "production-deployment".into(),
+        };
+        db.admit_release_bundle(&bundle, "pub-1", 10).await.unwrap();
+        db.record_release_bundle_publication(
+            &NewReleaseBundlePublication {
+                bundle_digest: bundle.bundle_digest.clone(),
+                registry_id,
+                environment: "staging".into(),
+                publication_id: "pub-1".into(),
+                deployment_id: "staging-deployment".into(),
+                receipt_digest: "3".repeat(64),
+                receipt_json: "{}".into(),
+                staging_receipt_digest: None,
+            },
+            11,
+        )
+        .await
+        .unwrap();
+
+        let op = NewReleaseChannelOperation {
+            registry_id,
+            deployment_id: "staging-deployment".into(),
+            channel: "stable".into(),
+            prior_generation: 0,
+            first_partition: 0,
+            last_partition: 255,
+            manifest_digest: bundle.manifest_digest.clone(),
+            publication_receipt_digest: "3".repeat(64),
+            operation_digest: "4".repeat(64),
+            receipt_json: "{}".into(),
+        };
+
+        // 1. Fresh index at `base_commit` whose `releases` table contains a
+        // different release (missing the target release) must reject.
+        let missing_release_snapshot = crate::db::IndexSnapshot {
+            commit: base_commit.clone(),
+            name: "finalized-release-fail-closed".into(),
+            releases: vec![crate::db::ReleaseRow {
+                semver: "2026.12.0-dev.9".into(),
+                tag_oid: "9".repeat(40),
+                commit_oid: release_commit.clone(),
+                signer: Some("maint".into()),
+                tagged_at: Some(10),
+                pack_present: true,
+            }],
+            ..Default::default()
+        };
+        db.apply_snapshot(registry_id, &missing_release_snapshot)
+            .await
+            .unwrap();
+        assert!(
+            db.advance_release_channel(&op, 12).await.is_err(),
+            "fresh index at base_commit without the target release row must reject"
+        );
+        assert!(
+            db.release_channel_operation(registry_id, "stable", 1)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            db.channel_floor(registry_id, "stable")
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        // 2. Fresh index where NEITHER `idx.last_indexed_commit` NOR
+        // `releases.commit_oid` matches `bundle.registry_base_commit` must reject.
+        let drifted_snapshot = crate::db::IndexSnapshot {
+            commit: unrelated_commit,
+            name: "finalized-release-fail-closed".into(),
+            releases: vec![crate::db::ReleaseRow {
+                semver: "2026.12.0-dev.1".into(),
+                tag_oid: tag_oid.clone(),
+                commit_oid: release_commit.clone(),
+                signer: Some("maint".into()),
+                tagged_at: Some(10),
+                pack_present: true,
+            }],
+            ..Default::default()
+        };
+        db.apply_snapshot(registry_id, &drifted_snapshot)
+            .await
+            .unwrap();
+        let repo_id = seed_verified_oci_release_root(
+            &db,
+            registry_id,
+            "2026.12.0-dev.1",
+            &release_commit,
+            &tag_oid,
+            "aos",
+            &index_digest,
+        )
+        .await;
+        assert!(
+            db.advance_release_channel(&op, 13).await.is_err(),
+            "fresh index at unrelated commit must reject when release commit also differs from base_commit"
+        );
+        assert!(
+            read_oci_tag(&db, repo_id, "2026.12.0-dev.1")
+                .await
+                .is_none()
+        );
+        assert!(read_oci_tag(&db, repo_id, "stable").await.is_none());
+        assert!(read_oci_tag(&db, repo_id, "latest").await.is_none());
+
+        // 3. Non-fresh `registry_index.state` must reject even when
+        // `last_indexed_commit == base_commit` and `releases` has the row.
+        let base_snapshot = crate::db::IndexSnapshot {
+            commit: base_commit,
+            name: "finalized-release-fail-closed".into(),
+            releases: vec![crate::db::ReleaseRow {
+                semver: "2026.12.0-dev.1".into(),
+                tag_oid: tag_oid.clone(),
+                commit_oid: release_commit.clone(),
+                signer: Some("maint".into()),
+                tagged_at: Some(10),
+                pack_present: true,
+            }],
+            ..Default::default()
+        };
+        db.apply_snapshot(registry_id, &base_snapshot)
+            .await
+            .unwrap();
+        let repo_id = seed_verified_oci_release_root(
+            &db,
+            registry_id,
+            "2026.12.0-dev.1",
+            &release_commit,
+            &tag_oid,
+            "aos",
+            &index_digest,
+        )
+        .await;
+        for state in ["stale", "pending", "failed"] {
+            db.backend
+                .execute(
+                    "UPDATE registry_index SET state = ?2 WHERE registry_id = ?1",
+                    &vals![registry_id, state],
+                )
+                .await
+                .unwrap();
+            assert!(
+                db.advance_release_channel(&op, 14).await.is_err(),
+                "finalized release advance must reject when registry_index.state = '{state}'"
+            );
+            assert!(
+                read_oci_tag(&db, repo_id, "2026.12.0-dev.1")
+                    .await
+                    .is_none()
+            );
+            assert!(read_oci_tag(&db, repo_id, "stable").await.is_none());
+            assert!(read_oci_tag(&db, repo_id, "latest").await.is_none());
+        }
+        assert!(
+            db.release_channel_operation(registry_id, "stable", 1)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            db.channel_floor(registry_id, "stable")
+                .await
+                .unwrap()
+                .is_none()
+        );
     }
 }
