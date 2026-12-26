@@ -36,8 +36,9 @@ impl HybridSurfaceFetch {
             return Ok(None);
         }
 
-        // A lost reply can consume the original dispatch window. A fresh read
-        // needs the current SQL fences; the original signed plan stays intact.
+        // A lost reply can consume the original dispatch window. Invalidate any
+        // cached read fence and verify current SQL fences live before reissuing.
+        *self.read_fence_cache.lock().await = None;
         let placement = self
             .db
             .surface_placement(self.placement.id)

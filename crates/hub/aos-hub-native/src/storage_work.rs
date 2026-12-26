@@ -6,6 +6,7 @@
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
@@ -17,6 +18,7 @@ use aos_hub_db::db::Database;
 use aos_hub_db::db::OciUploadChunkRecord;
 use aos_hub_db::db::SurfacePlacementRecord;
 use aos_hub_db::storage_work::MAX_BINDING_CONTROL_BYTES;
+use aos_hub_db::storage_work::MAX_DOCUMENTATION_INSPECTION_BATCH;
 use aos_hub_db::storage_work::MAX_DOCUMENTATION_ROWS;
 use aos_hub_db::storage_work::MAX_GIT_INSPECTION_BATCH;
 use aos_hub_db::storage_work::MAX_GIT_INSPECTION_CONTENT_BYTES;
@@ -38,6 +40,8 @@ use aos_hub_db::storage_work::StorageBindingSnapshot;
 use aos_hub_db::storage_work::StorageCapabilities;
 use aos_hub_db::storage_work::StorageCredentialMaterial;
 use aos_hub_db::storage_work::StorageCredentialSelector;
+use aos_hub_db::storage_work::StorageDocumentationBatchCursor;
+use aos_hub_db::storage_work::StorageDocumentationItem;
 use aos_hub_db::storage_work::StorageGitObjectProjection;
 use aos_hub_db::storage_work::StorageOciChunkSource;
 use aos_hub_db::storage_work::StorageWorkKey;
@@ -52,6 +56,7 @@ use aos_hub_model::storage::FrozenSurfaceAccess;
 use aos_hub_model::storage::MultipartAbortOutcome;
 use aos_hub_model::storage::PartTag;
 use aos_hub_model::storage::StorageCredentialProbeResult;
+use aos_hub_service::fetch::DocumentationInspectionRequest;
 use aos_hub_service::fetch::StreamedRead;
 use aos_hub_service::fetch::SurfaceDeliveryHead;
 use aos_hub_service::fetch::SurfaceFetch;
@@ -91,6 +96,13 @@ mod tree_projection;
 
 // Limit each index walk's simultaneous cross-cloud inspection requests.
 const MAX_PARALLEL_GIT_INSPECTION_BATCHES: usize = 8;
+// Limit simultaneous cross-cloud batched documentation inspection requests.
+const MAX_PARALLEL_DOCUMENTATION_INSPECTION_BATCHES: usize = 8;
+// Reuse a verified placement/binding fence across read-only storage-work bursts
+// within one fetcher lifetime so an index walk does not issue 2N SQL queries.
+// Mutating operations, retries, and version changes always recheck SQL live,
+// and snapshot installation independently enforces `registry_index_mutation_guard`.
+const READ_FENCE_CACHE_TTL: Duration = Duration::from_secs(5);
 // Background indexing, inventory, cleanup, and mirror passes share a bounded
 // controller pool so they never starve interactive user traffic.
 const MAX_BACKGROUND_IN_FLIGHT_STORAGE_PLANS: usize = 4;
@@ -166,8 +178,8 @@ impl StorageWorkClientConfig {
         F: Fn(&str) -> Option<String>,
     {
         let mut config = Self::default();
-        if let Some(raw) = lookup("HUB_STORAGE_WORK_TIMEOUT_SECS")
-            .filter(|value| !value.trim().is_empty())
+        if let Some(raw) =
+            lookup("HUB_STORAGE_WORK_TIMEOUT_SECS").filter(|value| !value.trim().is_empty())
         {
             let secs = raw
                 .trim()
@@ -179,8 +191,8 @@ impl StorageWorkClientConfig {
             );
             config.request_timeout = Duration::from_secs(secs);
         }
-        if let Some(raw) = lookup("HUB_STORAGE_WORK_LONG_TIMEOUT_SECS")
-            .filter(|value| !value.trim().is_empty())
+        if let Some(raw) =
+            lookup("HUB_STORAGE_WORK_LONG_TIMEOUT_SECS").filter(|value| !value.trim().is_empty())
         {
             let secs = raw
                 .trim()
@@ -240,6 +252,7 @@ pub(crate) fn is_background_storage_operation(operation: &StorageWorkOperation) 
                 | StorageWorkOperation::InspectMetadata { .. }
                 | StorageWorkOperation::InspectMetadataObjects { .. }
                 | StorageWorkOperation::InspectDocumentation { .. }
+                | StorageWorkOperation::InspectDocumentationObjects { .. }
                 | StorageWorkOperation::InspectDocumentationContent { .. }
                 | StorageWorkOperation::VerifyPreparedGitIndex { .. }
                 | StorageWorkOperation::PutPreparedControl { .. }
@@ -259,10 +272,27 @@ fn retryable_read_operation(operation: &StorageWorkOperation) -> bool {
             | StorageWorkOperation::InspectMetadata { .. }
             | StorageWorkOperation::InspectMetadataObjects { .. }
             | StorageWorkOperation::InspectDocumentation { .. }
+            | StorageWorkOperation::InspectDocumentationObjects { .. }
             | StorageWorkOperation::InspectDocumentationContent { .. }
             | StorageWorkOperation::InspectOciRange { .. }
             | StorageWorkOperation::HashOciRange { .. }
     )
+}
+
+fn cacheable_read_fence_operation(plan: &StorageWorkPlan) -> bool {
+    plan.binding_snapshot_revision.is_none()
+        && plan.binding_kind == "deployment_r2"
+        && matches!(
+            plan.operation,
+            StorageWorkOperation::InspectGitObject { .. }
+                | StorageWorkOperation::InspectGitObjects { .. }
+                | StorageWorkOperation::FilterGitTreeEntries { .. }
+                | StorageWorkOperation::InspectMetadata { .. }
+                | StorageWorkOperation::InspectMetadataObjects { .. }
+                | StorageWorkOperation::InspectDocumentation { .. }
+                | StorageWorkOperation::InspectDocumentationObjects { .. }
+                | StorageWorkOperation::InspectDocumentationContent { .. }
+        )
 }
 
 fn retryable_worker_status(status: reqwest::StatusCode) -> bool {
@@ -294,6 +324,9 @@ pub struct RemoteStorageWorkClient {
     binding_publication_gate: Mutex<()>,
     binding_custody_cohorts: binding_cohorts::BindingCustodyCohorts,
     published_bindings: RwLock<BTreeMap<i64, StorageBindingSnapshot>>,
+    /// Tracks whether the paired Worker advertises `inspect_documentation_objects`.
+    /// Defaults to `true` and disables cleanly on older Workers during rolling deploys.
+    supports_documentation_batch: AtomicBool,
 }
 
 impl RemoteStorageWorkClient {
@@ -382,6 +415,7 @@ impl RemoteStorageWorkClient {
             binding_publication_gate: Mutex::new(()),
             binding_custody_cohorts: binding_cohorts::BindingCustodyCohorts::default(),
             published_bindings: RwLock::new(BTreeMap::new()),
+            supports_documentation_batch: AtomicBool::new(true),
         })
     }
 
@@ -481,6 +515,12 @@ impl RemoteStorageWorkClient {
         let capabilities: StorageCapabilities =
             serde_json::from_slice(&body).context("decoding storage Worker capabilities")?;
         validate_capabilities(&self.deployment_id, &capabilities)?;
+        let has_doc_batch = capabilities
+            .operations
+            .iter()
+            .any(|op| op == "inspect_documentation_objects");
+        self.supports_documentation_batch
+            .store(has_doc_batch, AtomicOrdering::Relaxed);
         Ok(capabilities)
     }
 
@@ -1732,6 +1772,12 @@ fn validate_result(plan: &StorageWorkPlan, result: &StorageWorkResult) -> Result
             );
         }
         (
+            StorageWorkOperation::InspectDocumentationObjects { .. },
+            StorageWorkOutcome::DocumentationObjects { page },
+        ) => {
+            page.validate(plan, result.source_bytes)?;
+        }
+        (
             StorageWorkOperation::InspectDocumentationContent {
                 package_name,
                 package_version,
@@ -1946,6 +1992,7 @@ impl SurfaceProvider for HybridSurfaceProvider {
             placement: placement.clone(),
             binding,
             work: Arc::clone(&self.work),
+            read_fence_cache: Mutex::new(None),
         }))
     }
 
@@ -1985,11 +2032,21 @@ impl SurfaceProvider for HybridSurfaceProvider {
     }
 }
 
+#[derive(Clone)]
+struct VerifiedReadFence {
+    verified_at: Instant,
+    placement_resource_version: i64,
+    binding_resource_version: i64,
+    binding_snapshot_revision: Option<String>,
+    binding: BindingRecord,
+}
+
 struct HybridSurfaceFetch {
     db: Arc<Database>,
     placement: SurfacePlacementRecord,
     binding: BindingRecord,
     work: Arc<RemoteStorageWorkClient>,
+    read_fence_cache: Mutex<Option<VerifiedReadFence>>,
 }
 
 impl HybridSurfaceFetch {
@@ -2051,20 +2108,65 @@ impl HybridSurfaceFetch {
         control: Option<&[u8]>,
     ) -> Result<StorageWorkResult> {
         let mut current_plan = Cow::Borrowed(plan);
+        let mut reissued = false;
         let attempt = self.work.execute_with_control(plan, control).await;
         let result = match attempt {
             Ok(result) => result,
             Err(error) => {
-                let Some(reissued) = self.reissue_expired_managed_read(plan, &error).await? else {
+                let Some(fresh_plan) = self.reissue_expired_managed_read(plan, &error).await?
+                else {
                     return Err(error);
                 };
-                current_plan = Cow::Owned(reissued);
+                reissued = true;
+                current_plan = Cow::Owned(fresh_plan);
                 self.work
                     .execute_with_control(current_plan.as_ref(), control)
                     .await?
             }
         };
         let plan = current_plan.as_ref();
+        let binding = self
+            .verify_post_execution_fence(plan, cacheable_read_fence_operation(plan) && !reissued)
+            .await?;
+        protected_inspection::validate_current(self, plan, &result, &binding).await?;
+        Ok(result)
+    }
+
+    async fn verify_post_execution_fence(
+        &self,
+        plan: &StorageWorkPlan,
+        allow_read_cache: bool,
+    ) -> Result<BindingRecord> {
+        if allow_read_cache {
+            let mut guard = self.read_fence_cache.lock().await;
+            if let Some(cached) = guard.as_ref()
+                && cached.verified_at.elapsed() < READ_FENCE_CACHE_TTL
+                && cached.placement_resource_version == plan.placement_resource_version
+                && cached.binding_resource_version == plan.binding_resource_version
+                && cached.binding_snapshot_revision == plan.binding_snapshot_revision
+            {
+                return Ok(cached.binding.clone());
+            }
+            let binding = self.verify_post_execution_fence_live(plan).await?;
+            *guard = Some(VerifiedReadFence {
+                verified_at: Instant::now(),
+                placement_resource_version: plan.placement_resource_version,
+                binding_resource_version: plan.binding_resource_version,
+                binding_snapshot_revision: plan.binding_snapshot_revision.clone(),
+                binding: binding.clone(),
+            });
+            return Ok(binding);
+        }
+
+        let mut guard = self.read_fence_cache.lock().await;
+        *guard = None;
+        self.verify_post_execution_fence_live(plan).await
+    }
+
+    async fn verify_post_execution_fence_live(
+        &self,
+        plan: &StorageWorkPlan,
+    ) -> Result<BindingRecord> {
         let placement = self
             .db
             .surface_placement(self.placement.id)
@@ -2091,8 +2193,118 @@ impl HybridSurfaceFetch {
                 expected_revision,
             )?;
         }
-        protected_inspection::validate_current(self, plan, &result, &binding).await?;
-        Ok(result)
+        Ok(binding)
+    }
+
+    async fn inspect_documentation_chunk(
+        &self,
+        items: Vec<StorageDocumentationItem>,
+    ) -> Result<Vec<DocumentationInspection>> {
+        if !self
+            .work
+            .supports_documentation_batch
+            .load(AtomicOrdering::Relaxed)
+        {
+            return self.inspect_documentation_chunk_fallback(&items).await;
+        }
+
+        let mut cursor = StorageDocumentationBatchCursor::default();
+        let mut assembled: Vec<Option<DocumentationInspection>> = vec![None; items.len()];
+        let mut expected_totals: Vec<Option<usize>> = vec![None; items.len()];
+
+        for _ in 0..1024 {
+            let plan = self.work.plan_for_placement(
+                &self.placement,
+                &self.binding,
+                StorageWorkOperation::InspectDocumentationObjects {
+                    items: items.clone(),
+                    cursor,
+                },
+                aos_hub_model::clock::now_unix_secs(),
+            )?;
+            let result = match self.execute(&plan).await {
+                Ok(result) => result,
+                Err(error) if cursor.item_index == 0 && cursor.row_cursor == 0 => {
+                    let message = format!("{error:#}");
+                    if message.contains("HTTP 400")
+                        || message.contains("HTTP 401")
+                        || message.contains("HTTP 501")
+                    {
+                        tracing::info!(
+                            error = %message,
+                            "storage Worker does not support batched documentation inspection; falling back"
+                        );
+                        self.work
+                            .supports_documentation_batch
+                            .store(false, AtomicOrdering::Relaxed);
+                        return self.inspect_documentation_chunk_fallback(&items).await;
+                    }
+                    return Err(error);
+                }
+                Err(error) => return Err(error),
+            };
+            let StorageWorkOutcome::DocumentationObjects { page } = result.outcome else {
+                bail!("storage Worker returned an unexpected documentation batch result");
+            };
+            for entry in page.entries {
+                anyhow::ensure!(
+                    expected_totals[entry.item_index]
+                        .is_none_or(|expected| expected == entry.total_rows),
+                    "documentation batch pages disagree on total row count"
+                );
+                expected_totals[entry.item_index] = Some(entry.total_rows);
+                let slot =
+                    assembled[entry.item_index].get_or_insert_with(|| DocumentationInspection {
+                        document_sha256: entry.document_sha256.clone(),
+                        search: Vec::new(),
+                    });
+                anyhow::ensure!(
+                    slot.document_sha256 == entry.document_sha256
+                        && slot.search.len() == entry.row_cursor,
+                    "documentation batch pages returned non-contiguous rows"
+                );
+                slot.search.extend(entry.search);
+            }
+            if let Some(next_cursor) = page.next_cursor {
+                cursor = next_cursor;
+                continue;
+            }
+            return assembled
+                .into_iter()
+                .zip(expected_totals)
+                .map(|(inspection, total)| {
+                    let inspection =
+                        inspection.context("documentation batch omitted a requested item")?;
+                    let total = total.context("documentation batch omitted row count")?;
+                    anyhow::ensure!(
+                        inspection.search.len() == total,
+                        "documentation batch omitted index rows"
+                    );
+                    Ok(inspection)
+                })
+                .collect();
+        }
+        bail!("documentation batch inspection exceeded its page limit")
+    }
+
+    async fn inspect_documentation_chunk_fallback(
+        &self,
+        items: &[StorageDocumentationItem],
+    ) -> Result<Vec<DocumentationInspection>> {
+        let mut results = Vec::with_capacity(items.len());
+        for group in items.chunks(MAX_PARALLEL_DOCUMENTATION_INSPECTION_BATCHES) {
+            let group_results = futures_util::future::try_join_all(group.iter().map(|item| {
+                self.inspect_package_documentation(
+                    &item.package_name,
+                    &item.package_version,
+                    &item.platform,
+                    &item.artifact,
+                )
+            }))
+            .await?;
+            results.extend(group_results);
+        }
+        Ok(results)
     }
 
     async fn head(
@@ -2325,6 +2537,35 @@ impl SurfaceFetch for HybridSurfaceFetch {
             return complete.context("documentation inspection returned no pages");
         }
         bail!("documentation inspection exceeded its page limit")
+    }
+
+    async fn inspect_package_documentation_batch(
+        &self,
+        requests: &[DocumentationInspectionRequest<'_>],
+    ) -> Result<Vec<DocumentationInspection>> {
+        if requests.is_empty() {
+            return Ok(Vec::new());
+        }
+        let chunks: Vec<Vec<StorageDocumentationItem>> = requests
+            .chunks(MAX_DOCUMENTATION_INSPECTION_BATCH)
+            .map(|chunk| {
+                chunk
+                    .iter()
+                    .map(|request| StorageDocumentationItem {
+                        package_name: request.package_name.to_owned(),
+                        package_version: request.package_version.to_owned(),
+                        platform: request.platform.to_owned(),
+                        artifact: request.artifact.clone(),
+                    })
+                    .collect()
+            })
+            .collect();
+        let groups: Vec<Vec<DocumentationInspection>> = futures_util::stream::iter(chunks)
+            .map(|chunk| self.inspect_documentation_chunk(chunk))
+            .buffered(MAX_PARALLEL_DOCUMENTATION_INSPECTION_BATCHES)
+            .try_collect()
+            .await?;
+        Ok(groups.into_iter().flatten().collect())
     }
 
     async fn package_documentation_content(
@@ -4472,16 +4713,20 @@ mod tests {
         assert_eq!(custom.request_timeout, Duration::from_secs(90));
         assert_eq!(custom.long_request_timeout, Duration::from_secs(900));
 
-        assert!(StorageWorkClientConfig::from_lookup(|name| {
-            (name == "HUB_STORAGE_WORK_TIMEOUT_SECS").then(|| "1".into())
-        })
-        .is_err());
+        assert!(
+            StorageWorkClientConfig::from_lookup(|name| {
+                (name == "HUB_STORAGE_WORK_TIMEOUT_SECS").then(|| "1".into())
+            })
+            .is_err()
+        );
 
         // Interactive head/small-hash stay on the interactive pool while
         // background listing/GC/large-compose stay on the background pool.
-        assert!(!is_background_storage_operation(&StorageWorkOperation::Head {
-            path: "nar/a.nar".into(),
-        }));
+        assert!(!is_background_storage_operation(
+            &StorageWorkOperation::Head {
+                path: "nar/a.nar".into(),
+            }
+        ));
         assert!(!is_background_storage_operation(
             &StorageWorkOperation::InspectSha256 {
                 path: "nar/a.nar".into(),
@@ -4626,5 +4871,343 @@ mod tests {
                 "rolling-deploy/{name}: storageWorkAllowed mismatch"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn documentation_batch_falls_back_to_single_op_and_caches_read_fence() {
+        use aos_hub_db::db::{NewSurfacePlacementSpec, SurfaceTarget};
+        use axum::body::Bytes;
+        use axum::http::{HeaderMap, StatusCode};
+        use std::sync::atomic::AtomicUsize;
+
+        let (counted_db, read_queries) =
+            aos_hub_db::db::fixtures::count_queries(Database::open_in_memory().await.unwrap());
+        let counted_db = Arc::new(counted_db);
+        let registry_id = counted_db
+            .register_registry("doc-fallback-counted", &[], false)
+            .await
+            .unwrap();
+        let binding = counted_db
+            .ensure_instance_default_binding("deployment_r2", None, Some("fallback-bucket"))
+            .await
+            .unwrap();
+        let placement = counted_db
+            .create_surface_placement(&NewSurfacePlacementSpec {
+                surface: SurfaceTarget::Registry(registry_id),
+                name: "primary".into(),
+                binding_id: binding.id,
+                prefix: "reg".into(),
+                kind: "complete".into(),
+                desired_state: "active".into(),
+                hash_range: None,
+                desired_read_enabled: true,
+                read_order: 0,
+                requires_conditional_writes: false,
+            })
+            .await
+            .unwrap();
+        let placement = counted_db
+            .observe_surface_placement(
+                placement.id,
+                "ready",
+                "complete",
+                placement.resource_version,
+            )
+            .await
+            .unwrap();
+
+        let key_bytes = b"fallback-test-key-with-thirty-two-bytes!";
+        let batch_attempts = Arc::new(AtomicUsize::new(0));
+        let single_attempts = Arc::new(AtomicUsize::new(0));
+        let server_batch = Arc::clone(&batch_attempts);
+        let server_single = Arc::clone(&single_attempts);
+        let app = axum::Router::new().route(
+            "/",
+            axum::routing::post(move |headers: HeaderMap, body: Bytes| {
+                let batch_attempts = Arc::clone(&server_batch);
+                let single_attempts = Arc::clone(&server_single);
+                async move {
+                    let key = StorageWorkKey::new(key_bytes).unwrap();
+                    let plan = key
+                        .verify_plan(
+                            headers
+                                .get(STORAGE_WORK_SIGNATURE_HEADER)
+                                .unwrap()
+                                .to_str()
+                                .unwrap(),
+                            &body,
+                            "deploy-fallback",
+                            aos_hub_model::clock::now_unix_secs(),
+                        )
+                        .unwrap();
+                    match &plan.operation {
+                        StorageWorkOperation::InspectDocumentationObjects { .. } => {
+                            batch_attempts.fetch_add(1, AtomicOrdering::SeqCst);
+                            (StatusCode::BAD_REQUEST, axum::Json(serde_json::json!({})))
+                        }
+                        StorageWorkOperation::InspectDocumentation { artifact, .. } => {
+                            single_attempts.fetch_add(1, AtomicOrdering::SeqCst);
+                            let result = StorageWorkResult {
+                                versioned_sources: Vec::new(),
+                                plan_id: plan.plan_id,
+                                placement_id: plan.placement_id,
+                                placement_resource_version: plan.placement_resource_version,
+                                binding_id: plan.binding_id,
+                                binding_resource_version: plan.binding_resource_version,
+                                source_bytes: artifact.nar_size,
+                                outcome: StorageWorkOutcome::Documentation {
+                                    page: aos_hub_db::storage_work::StorageDocumentationPage {
+                                        document_sha256: artifact.document_sha256.clone(),
+                                        search: Vec::new(),
+                                        total_rows: 0,
+                                        next_cursor: None,
+                                    },
+                                },
+                            };
+                            (
+                                StatusCode::OK,
+                                axum::Json(serde_json::to_value(result).unwrap()),
+                            )
+                        }
+                        StorageWorkOperation::Head { path } => {
+                            let object_key = plan.object_key(path).unwrap();
+                            let result = StorageWorkResult {
+                                versioned_sources: Vec::new(),
+                                plan_id: plan.plan_id,
+                                placement_id: plan.placement_id,
+                                placement_resource_version: plan.placement_resource_version,
+                                binding_id: plan.binding_id,
+                                binding_resource_version: plan.binding_resource_version,
+                                source_bytes: 0,
+                                outcome: StorageWorkOutcome::Head {
+                                    object: aos_hub_db::storage_work::StorageObjectIdentity {
+                                        key: object_key,
+                                        size: 16,
+                                        etag: "\"etag-1\"".into(),
+                                        provider_version: None,
+                                    },
+                                    guarded_source: None,
+                                    guard_incarnation: None,
+                                },
+                            };
+                            (
+                                StatusCode::OK,
+                                axum::Json(serde_json::to_value(result).unwrap()),
+                            )
+                        }
+                        other => panic!("unexpected op {}", other.kind()),
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let mut work = RemoteStorageWorkClient::new(
+            "https://worker.example",
+            "deploy-fallback".into(),
+            key_bytes,
+        )
+        .unwrap()
+        .with_controlled_http(reqwest::Client::builder().no_proxy().build().unwrap());
+        work.endpoint = format!("http://{address}/");
+        let work = Arc::new(work);
+        let provider = HybridSurfaceProvider::new(Arc::clone(&counted_db), Arc::clone(&work));
+
+        read_queries.store(0, AtomicOrdering::SeqCst);
+        let fetch = provider.placement_fetcher(&placement).await.unwrap();
+        let queries_after_open = read_queries.load(AtomicOrdering::SeqCst);
+
+        let artifacts: Vec<_> = (0..4)
+            .map(|idx| {
+                let c = char::from(b'1' + idx as u8).to_string();
+                aos_registry_format::manifest::NativeArtifactMeta {
+                    store_path: format!("/nix/store/{}-doc", c.repeat(32)),
+                    nar_hash: format!("sha256:{}", "a".repeat(64)),
+                    nar_size: 256,
+                    document_sha256: format!("sha256:{}", c.repeat(64)),
+                    document_size: 128,
+                    references: Vec::new(),
+                }
+            })
+            .collect();
+        let requests: Vec<_> = artifacts
+            .iter()
+            .enumerate()
+            .map(|(idx, artifact)| DocumentationInspectionRequest {
+                package_name: if idx % 2 == 0 { "pkg-a" } else { "pkg-b" },
+                package_version: "1.0.0",
+                platform: "x86_64-linux",
+                artifact,
+            })
+            .collect();
+
+        let results = fetch
+            .inspect_package_documentation_batch(&requests)
+            .await
+            .unwrap();
+        assert_eq!(results.len(), 4);
+        assert_eq!(batch_attempts.load(AtomicOrdering::SeqCst), 1);
+        assert_eq!(single_attempts.load(AtomicOrdering::SeqCst), 4);
+        assert!(
+            !work
+                .supports_documentation_batch
+                .load(AtomicOrdering::Relaxed)
+        );
+
+        // First post-execution read verifies SQL live (2 queries: placement + binding);
+        // the remaining 3 calls in the burst reuse the verified fence.
+        let queries_after_first_burst = read_queries.load(AtomicOrdering::SeqCst);
+        assert_eq!(
+            queries_after_first_burst,
+            queries_after_open + 2,
+            "first post-execution inspection must verify SQL live, then reuse within TTL"
+        );
+
+        // Second call uses fallback directly without probing the batch route again
+        // and reuses the still-valid fence (0 additional SQL queries).
+        let results2 = fetch
+            .inspect_package_documentation_batch(&requests)
+            .await
+            .unwrap();
+        assert_eq!(results2.len(), 4);
+        assert_eq!(batch_attempts.load(AtomicOrdering::SeqCst), 1);
+        assert_eq!(single_attempts.load(AtomicOrdering::SeqCst), 8);
+        assert_eq!(
+            read_queries.load(AtomicOrdering::SeqCst),
+            queries_after_first_burst,
+            "second content-verified read burst within TTL should reuse the verified fence"
+        );
+
+        // Evidence-producing `Head` must bypass and clear the cache, checking SQL live.
+        let head = fetch.delivery_head("info/refs").await.unwrap();
+        assert!(head.is_some());
+        let queries_after_head = read_queries.load(AtomicOrdering::SeqCst);
+        assert_eq!(
+            queries_after_head,
+            queries_after_first_burst + 2,
+            "evidence-producing Head must verify SQL live and invalidate cached fence"
+        );
+
+        // A placement mutation after cache invalidation / TTL expiry fails closed.
+        counted_db
+            .update_surface_placement(
+                placement.id,
+                &aos_hub_db::db::UpdateSurfacePlacementSpec {
+                    expected_version: placement.resource_version,
+                    desired_state: "active".into(),
+                    desired_read_enabled: true,
+                    read_order: 1,
+                },
+            )
+            .await
+            .unwrap();
+        let err = fetch
+            .inspect_package_documentation_batch(&requests[..1])
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("storage placement or binding changed"),
+            "unexpected error after placement mutation: {err:#}"
+        );
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn read_fence_cache_rechecks_live_after_ttl_expiry() {
+        use aos_hub_db::db::{NewSurfacePlacementSpec, SurfaceTarget};
+
+        let (counted_db, read_queries) =
+            aos_hub_db::db::fixtures::count_queries(Database::open_in_memory().await.unwrap());
+        let db = Arc::new(counted_db);
+        let registry_id = db.register_registry("fence-ttl", &[], false).await.unwrap();
+        let binding = db
+            .ensure_instance_default_binding("deployment_r2", None, Some("ttl-bucket"))
+            .await
+            .unwrap();
+        let placement = db
+            .create_surface_placement(&NewSurfacePlacementSpec {
+                surface: SurfaceTarget::Registry(registry_id),
+                name: "primary".into(),
+                binding_id: binding.id,
+                prefix: "reg".into(),
+                kind: "complete".into(),
+                desired_state: "active".into(),
+                hash_range: None,
+                desired_read_enabled: true,
+                read_order: 0,
+                requires_conditional_writes: false,
+            })
+            .await
+            .unwrap();
+        let work = Arc::new(
+            RemoteStorageWorkClient::new(
+                "https://worker.example",
+                "deploy-ttl".into(),
+                b"ttl-test-key-with-thirty-two-bytes-123",
+            )
+            .unwrap(),
+        );
+        let fetch = HybridSurfaceFetch {
+            db: Arc::clone(&db),
+            placement: placement.clone(),
+            binding: binding.clone(),
+            work: Arc::clone(&work),
+            read_fence_cache: Mutex::new(None),
+        };
+        let plan = work
+            .plan_for_placement(
+                &placement,
+                &binding,
+                StorageWorkOperation::InspectMetadata {
+                    path: "info/refs".into(),
+                },
+                aos_hub_model::clock::now_unix_secs(),
+            )
+            .unwrap();
+
+        read_queries.store(0, AtomicOrdering::SeqCst);
+        fetch
+            .verify_post_execution_fence(&plan, true)
+            .await
+            .unwrap();
+        assert_eq!(read_queries.load(AtomicOrdering::SeqCst), 2);
+
+        // Within TTL: 0 additional queries.
+        fetch
+            .verify_post_execution_fence(&plan, true)
+            .await
+            .unwrap();
+        assert_eq!(read_queries.load(AtomicOrdering::SeqCst), 2);
+
+        // Age the cached entry beyond `READ_FENCE_CACHE_TTL` and mutate placement.
+        {
+            let mut guard = fetch.read_fence_cache.lock().await;
+            let entry = guard.as_mut().unwrap();
+            entry.verified_at = Instant::now() - READ_FENCE_CACHE_TTL - Duration::from_secs(1);
+        }
+        db.update_surface_placement(
+            placement.id,
+            &aos_hub_db::db::UpdateSurfacePlacementSpec {
+                expected_version: placement.resource_version,
+                desired_state: "active".into(),
+                desired_read_enabled: true,
+                read_order: 1,
+            },
+        )
+        .await
+        .unwrap();
+        let err = fetch
+            .verify_post_execution_fence(&plan, true)
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("storage placement or binding changed"),
+            "expired fence must recheck SQL live and reject mutated placement: {err:#}"
+        );
     }
 }

@@ -47,6 +47,8 @@ pub const MAX_OCI_COMPOSE_CHUNKS: usize = 4096;
 pub const MAX_OCI_COMPOSE_BYTES: u64 = 16 * 1024 * 1024 * 1024;
 /// Maximum documentation index fields returned in one storage work page.
 pub const MAX_DOCUMENTATION_PAGE_BYTES: usize = 128 * 1024;
+/// Maximum documentation artifacts admitted in one storage-local batch plan.
+pub const MAX_DOCUMENTATION_INSPECTION_BATCH: usize = 16;
 /// Maximum rows admitted from one canonical package document.
 pub const MAX_DOCUMENTATION_ROWS: usize = 100_000;
 
@@ -79,10 +81,16 @@ pub struct StorageCapabilities {
 
 pub mod binding_custody;
 mod binding_snapshot;
+mod documentation_batch;
 mod frozen_cleanup;
 mod metadata_batch;
 pub mod prepared_control;
 pub mod protected_inspection;
+
+pub use documentation_batch::{
+    StorageDocumentationBatchCursor, StorageDocumentationBatchEntry, StorageDocumentationBatchPage,
+    StorageDocumentationItem, paged_documentation_result,
+};
 
 pub use frozen_cleanup::{
     MAX_FROZEN_CLEANUP_BYTES, STORAGE_FROZEN_CLEANUP_PATH, StorageFrozenCleanupAccess,
@@ -194,6 +202,14 @@ pub enum StorageWorkOperation {
         artifact: aos_registry_format::manifest::NativeArtifactMeta,
         /// Zero-based position in the deterministic search-then-option rows.
         cursor: usize,
+    },
+    /// Verifies a bounded ordered batch of signed documentation NARs and returns
+    /// a paginated slice of index fields across items.
+    InspectDocumentationObjects {
+        /// Ordered signed documentation artifacts to inspect beside storage.
+        items: Vec<StorageDocumentationItem>,
+        /// Zero-based `(item_index, row_cursor)` starting position for this page.
+        cursor: StorageDocumentationBatchCursor,
     },
     /// Parses one signed documentation NAR and returns its canonical document.
     InspectDocumentationContent {
@@ -509,6 +525,7 @@ impl StorageWorkOperation {
             | Self::InspectGitObjects { .. }
             | Self::FilterGitTreeEntries { .. }
             | Self::InspectDocumentation { .. }
+            | Self::InspectDocumentationObjects { .. }
             | Self::InspectDocumentationContent { .. }
             | Self::InspectOciRange { .. }
             | Self::HashOciRange { .. }
@@ -540,6 +557,7 @@ impl StorageWorkOperation {
             | Self::InspectMetadata { .. }
             | Self::InspectMetadataObjects { .. }
             | Self::InspectDocumentation { .. }
+            | Self::InspectDocumentationObjects { .. }
             | Self::InspectDocumentationContent { .. }
             | Self::InspectOciRange { .. }
             | Self::HashOciRange { .. } => &["read"],
@@ -578,6 +596,7 @@ impl StorageWorkOperation {
             Self::InspectMetadata { .. } => "inspect_metadata",
             Self::InspectMetadataObjects { .. } => "inspect_metadata_objects",
             Self::InspectDocumentation { .. } => "inspect_documentation",
+            Self::InspectDocumentationObjects { .. } => "inspect_documentation_objects",
             Self::InspectDocumentationContent { .. } => "inspect_documentation_content",
             Self::InspectOciRange { .. } => "inspect_oci_range",
             Self::HashOciRange { .. } => "hash_oci_range",
@@ -810,6 +829,11 @@ pub enum StorageWorkOutcome {
     Documentation {
         /// Fields parsed beside the selected storage placement.
         page: StorageDocumentationPage,
+    },
+    /// Verified documentation projections for a bounded batch plan.
+    DocumentationObjects {
+        /// Contiguous page of item projections parsed beside storage.
+        page: StorageDocumentationBatchPage,
     },
     /// Canonical documentation query output, excluding its source NAR wrapper.
     DocumentationContent {
@@ -1084,8 +1108,8 @@ impl StorageWorkKey {
         }
         let signature = hex::decode(signature).map_err(|_| StorageWorkError::InvalidSignature)?;
         let mut last_error = StorageWorkError::InvalidSignature;
-        for candidate in std::iter::once(self.bytes.as_slice())
-            .chain(self.previous.iter().map(Vec::as_slice))
+        for candidate in
+            std::iter::once(self.bytes.as_slice()).chain(self.previous.iter().map(Vec::as_slice))
         {
             match aos_crypto::envelope::verify_hmac_sha256_parts(
                 candidate,
@@ -1269,32 +1293,47 @@ impl StorageWorkPlan {
                 package_version,
                 platform,
                 artifact,
-                ..
+                cursor,
+            } => {
+                if !documentation_batch::validate_documentation_selection(
+                    package_name,
+                    package_version,
+                    platform,
+                    artifact,
+                ) || *cursor > MAX_DOCUMENTATION_ROWS
+                {
+                    return Err(StorageWorkError::InvalidPlan);
+                }
             }
-            | StorageWorkOperation::InspectDocumentationContent {
+            StorageWorkOperation::InspectDocumentationObjects { items, cursor } => {
+                if items.is_empty()
+                    || items.len() > MAX_DOCUMENTATION_INSPECTION_BATCH
+                    || cursor.item_index >= items.len()
+                    || cursor.row_cursor > MAX_DOCUMENTATION_ROWS
+                    || items.iter().any(|item| {
+                        !documentation_batch::validate_documentation_selection(
+                            &item.package_name,
+                            &item.package_version,
+                            &item.platform,
+                            &item.artifact,
+                        )
+                    })
+                {
+                    return Err(StorageWorkError::InvalidPlan);
+                }
+            }
+            StorageWorkOperation::InspectDocumentationContent {
                 package_name,
                 package_version,
                 platform,
                 artifact,
             } => {
-                let valid_selection =
-                    [package_name, package_version, platform]
-                        .iter()
-                        .all(|value| {
-                            !value.is_empty()
-                                && value.len() <= 255
-                                && !value.chars().any(char::is_control)
-                        });
-                let valid_artifact = artifact.validate().is_ok()
-                    && artifact.nar_size <= 32 * 1024 * 1024
-                    && artifact.document_size <= aos_module_docs::MAX_DOCUMENT_BYTES as u64;
-                let valid_cursor = match &self.operation {
-                    StorageWorkOperation::InspectDocumentation { cursor, .. } => {
-                        *cursor <= MAX_DOCUMENTATION_ROWS
-                    }
-                    _ => true,
-                };
-                if !valid_selection || !valid_artifact || !valid_cursor {
+                if !documentation_batch::validate_documentation_selection(
+                    package_name,
+                    package_version,
+                    platform,
+                    artifact,
+                ) {
                     return Err(StorageWorkError::InvalidPlan);
                 }
             }

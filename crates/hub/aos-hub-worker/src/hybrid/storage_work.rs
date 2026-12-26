@@ -56,6 +56,7 @@ pub(super) async fn storage_capabilities(mut request: Request, env: &Env) -> Res
             "inspect_metadata".into(),
             "inspect_metadata_objects".into(),
             "inspect_documentation".into(),
+            "inspect_documentation_objects".into(),
             "inspect_documentation_content".into(),
             "inspect_oci_range".into(),
             "hash_oci_range".into(),

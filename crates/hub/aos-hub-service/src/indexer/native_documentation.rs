@@ -3,7 +3,7 @@
 //! Catalog metadata originates in a verified release tree. Every object read
 //! rechecks the signed directory NAR and the exact `options.json` byte identity.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{Context, Result, ensure};
 use aos_module_docs::runtime::RuntimeDocument;
@@ -78,7 +78,7 @@ pub(super) fn parse_documentation_narinfo(text: &str) -> Result<DocumentationNar
     })
 }
 
-use crate::fetch::SurfaceFetch;
+use crate::fetch::{DocumentationInspectionRequest, SurfaceFetch};
 
 /// Projects a standard narinfo reference onto the signed store-hash identity.
 ///
@@ -224,12 +224,114 @@ pub async fn fetch_native_documentation(
     )
 }
 
+/// Maximum concurrent local documentation archive fetches when storage-local
+/// batched inspection is not used.
+#[cfg(feature = "full-service")]
+const LOCAL_DOCUMENTATION_FETCH_CONCURRENCY: usize = 8;
+
+/// Exact authenticated cache key covering package coordinates and the full
+/// signed [`NativeArtifactMeta`] contract.
+#[cfg(feature = "full-service")]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct VerifiedDocCacheKey {
+    package: String,
+    version: String,
+    platform: String,
+    store_path: String,
+    nar_hash: String,
+    nar_size: u64,
+    document_sha256: String,
+    document_size: u64,
+    references: Vec<String>,
+}
+
+#[cfg(feature = "full-service")]
+impl VerifiedDocCacheKey {
+    fn new(package: &str, version: &str, platform: &str, artifact: &NativeArtifactMeta) -> Self {
+        Self {
+            package: package.to_owned(),
+            version: version.to_owned(),
+            platform: platform.to_owned(),
+            store_path: artifact.store_path.clone(),
+            nar_hash: artifact.nar_hash.clone(),
+            nar_size: artifact.nar_size,
+            document_sha256: artifact.document_sha256.clone(),
+            document_size: artifact.document_size,
+            references: artifact.references.clone(),
+        }
+    }
+}
+
+/// Maximum documentation artifacts cached across releases within one index pass.
+#[cfg(feature = "full-service")]
+const MAX_RUN_DOCUMENTATION_CACHE_ENTRIES: usize = 4_096;
+
+/// Approximate memory ceiling for [`RunDocumentationCache`] across one index pass.
+#[cfg(feature = "full-service")]
+const MAX_RUN_DOCUMENTATION_CACHE_BYTES: usize = 32 * 1024 * 1024;
+
+#[cfg(feature = "full-service")]
+fn estimate_search_documents_bytes(docs: &[aos_module_docs::SearchDocument]) -> usize {
+    docs.iter()
+        .map(|doc| {
+            std::mem::size_of::<aos_module_docs::SearchDocument>()
+                + doc.kind.len()
+                + doc.key.len()
+                + doc.title.len()
+                + doc.summary.len()
+                + doc.terms.len()
+        })
+        .sum()
+}
+
+#[cfg(feature = "full-service")]
+#[derive(Default)]
+struct RunDocumentationCacheState {
+    entries: BTreeMap<VerifiedDocCacheKey, Vec<aos_module_docs::SearchDocument>>,
+    approx_bytes: usize,
+}
+
+#[cfg(feature = "full-service")]
+impl RunDocumentationCacheState {
+    fn get(&self, key: &VerifiedDocCacheKey) -> Option<&Vec<aos_module_docs::SearchDocument>> {
+        self.entries.get(key)
+    }
+
+    fn insert_bounded(
+        &mut self,
+        key: VerifiedDocCacheKey,
+        search: Vec<aos_module_docs::SearchDocument>,
+    ) {
+        if self.entries.contains_key(&key) {
+            return;
+        }
+        let added = estimate_search_documents_bytes(&search)
+            .saturating_add(std::mem::size_of::<VerifiedDocCacheKey>());
+        if self.entries.len() >= MAX_RUN_DOCUMENTATION_CACHE_ENTRIES
+            || self.approx_bytes.saturating_add(added) > MAX_RUN_DOCUMENTATION_CACHE_BYTES
+        {
+            return;
+        }
+        self.approx_bytes = self.approx_bytes.saturating_add(added);
+        self.entries.insert(key, search);
+    }
+}
+
+/// Verified documentation projections memoized across releases within one index
+/// pass, keyed by exact package coordinates and full [`NativeArtifactMeta`].
+#[cfg(feature = "full-service")]
+#[derive(Default)]
+pub(super) struct RunDocumentationCache {
+    gate: futures_util::lock::Mutex<RunDocumentationCacheState>,
+}
+
 #[cfg(feature = "full-service")]
 pub(super) async fn verify_native_documentation_incremental(
     fetch: &dyn SurfaceFetch,
     packages: &[PackageToml],
     base_packages: Option<&[PackageToml]>,
     reusable: &BTreeMap<(String, String, String), aos_hub_db::db::NativeDocumentationIndex>,
+    run_cache: &RunDocumentationCache,
 ) -> Result<Vec<aos_hub_db::db::NativeDocumentationIndex>> {
     let mut base_artifacts: BTreeMap<(String, String, String), &NativeArtifactMeta> =
         BTreeMap::new();
@@ -252,65 +354,173 @@ pub(super) async fn verify_native_documentation_incremental(
         }
     }
 
-    let mut documents = Vec::new();
+    // Hold the within-run documentation cache gate while planning and fetching
+    // uncached documents: each pass already fans out batches concurrently across
+    // the storage boundary, so serializing releases here prevents overlapping
+    // releases from inspecting identical unchanged artifacts twice.
+    let mut cached = run_cache.gate.lock().await;
+
+    struct PendingDoc<'a> {
+        output_index: usize,
+        cache_key: VerifiedDocCacheKey,
+        request: DocumentationInspectionRequest<'a>,
+    }
+
+    let mut documents: Vec<Option<aos_hub_db::db::NativeDocumentationIndex>> = Vec::new();
+    let mut pending: Vec<PendingDoc<'_>> = Vec::new();
+    let mut seen_pending: BTreeSet<VerifiedDocCacheKey> = BTreeSet::new();
+    let mut unique_requests: Vec<PendingDoc<'_>> = Vec::new();
+
     for package in packages {
         for version in &package.versions {
             for (platform, entry) in &version.platforms {
-                if let Some(artifact) = &entry.module_documentation {
-                    // Always validate the full NativeArtifactMeta contract
-                    // before considering any incremental cache reuse.
-                    artifact.validate()?;
-                    let key = (
-                        package.package.name.clone(),
-                        version.version.clone(),
-                        platform.clone(),
-                    );
-                    if base_artifacts.get(&key) == Some(&artifact)
-                        && let Some(prior) = reusable.get(&key)
-                        && prior.document_sha256 == artifact.document_sha256
-                        && prior.store_path == artifact.store_path
-                    {
-                        documents.push(prior.clone());
-                        continue;
-                    }
-                    let search = if fetch.storage_local_documentation_inspection() {
-                        let projection = fetch
-                            .inspect_package_documentation(
-                                &package.package.name,
-                                &version.version,
-                                platform,
-                                artifact,
-                            )
-                            .await?;
-                        ensure!(
-                            projection.document_sha256 == artifact.document_sha256,
-                            "native documentation projection digest differs"
-                        );
-                        projection.search
-                    } else {
-                        fetch_native_documentation(
-                            fetch,
-                            &package.package.name,
-                            &version.version,
-                            platform,
-                            artifact,
-                        )
-                        .await?
-                        .search_documents()
-                    };
-                    documents.push(aos_hub_db::db::NativeDocumentationIndex {
+                let Some(artifact) = &entry.module_documentation else {
+                    continue;
+                };
+                // Always validate the full NativeArtifactMeta contract
+                // before considering any incremental cache reuse.
+                artifact.validate()?;
+                let key = (
+                    package.package.name.clone(),
+                    version.version.clone(),
+                    platform.clone(),
+                );
+                let cache_key = VerifiedDocCacheKey::new(
+                    &package.package.name,
+                    &version.version,
+                    platform,
+                    artifact,
+                );
+
+                if let Some(search) = cached.get(&cache_key) {
+                    documents.push(Some(aos_hub_db::db::NativeDocumentationIndex {
                         package: package.package.name.clone(),
                         version: version.version.clone(),
                         platform: platform.clone(),
                         document_sha256: artifact.document_sha256.clone(),
                         store_path: artifact.store_path.clone(),
-                        search,
-                    });
+                        search: search.clone(),
+                    }));
+                    continue;
+                }
+                if base_artifacts.get(&key) == Some(&artifact)
+                    && let Some(prior) = reusable.get(&key)
+                    && prior.document_sha256 == artifact.document_sha256
+                    && prior.store_path == artifact.store_path
+                {
+                    cached.insert_bounded(cache_key, prior.search.clone());
+                    documents.push(Some(prior.clone()));
+                    continue;
+                }
+
+                let output_index = documents.len();
+                documents.push(None);
+                let item = PendingDoc {
+                    output_index,
+                    cache_key: cache_key.clone(),
+                    request: DocumentationInspectionRequest {
+                        package_name: &package.package.name,
+                        package_version: &version.version,
+                        platform,
+                        artifact,
+                    },
+                };
+                if seen_pending.insert(cache_key) {
+                    unique_requests.push(item);
+                } else {
+                    pending.push(item);
                 }
             }
         }
     }
-    Ok(documents)
+
+    if !unique_requests.is_empty() {
+        let inspected: Vec<Vec<aos_module_docs::SearchDocument>> =
+            if fetch.storage_local_documentation_inspection() {
+                let requests: Vec<DocumentationInspectionRequest<'_>> =
+                    unique_requests.iter().map(|item| item.request).collect();
+                let projections = fetch.inspect_package_documentation_batch(&requests).await?;
+                ensure!(
+                    projections.len() == unique_requests.len(),
+                    "batched native documentation inspection returned an incomplete result"
+                );
+                unique_requests
+                    .iter()
+                    .zip(projections)
+                    .map(|(item, projection)| {
+                        ensure!(
+                            projection.document_sha256 == item.request.artifact.document_sha256,
+                            "native documentation projection digest differs"
+                        );
+                        Ok(projection.search)
+                    })
+                    .collect::<Result<Vec<_>>>()?
+            } else {
+                let mut local_results = Vec::with_capacity(unique_requests.len());
+                for chunk in unique_requests.chunks(LOCAL_DOCUMENTATION_FETCH_CONCURRENCY) {
+                    let chunk_results =
+                        futures_util::future::try_join_all(chunk.iter().map(|item| async move {
+                            Ok::<_, anyhow::Error>(
+                                fetch_native_documentation(
+                                    fetch,
+                                    item.request.package_name,
+                                    item.request.package_version,
+                                    item.request.platform,
+                                    item.request.artifact,
+                                )
+                                .await?
+                                .search_documents(),
+                            )
+                        }))
+                        .await?;
+                    local_results.extend(chunk_results);
+                }
+                local_results
+            };
+
+        let mut freshly_inspected: BTreeMap<VerifiedDocCacheKey, usize> = BTreeMap::new();
+        for (item, search) in unique_requests.into_iter().zip(inspected) {
+            cached.insert_bounded(item.cache_key.clone(), search.clone());
+            if !pending.is_empty() {
+                freshly_inspected.insert(item.cache_key, item.output_index);
+            }
+            documents[item.output_index] = Some(aos_hub_db::db::NativeDocumentationIndex {
+                package: item.request.package_name.to_owned(),
+                version: item.request.package_version.to_owned(),
+                platform: item.request.platform.to_owned(),
+                document_sha256: item.request.artifact.document_sha256.clone(),
+                store_path: item.request.artifact.store_path.clone(),
+                search,
+            });
+        }
+        for item in pending {
+            let search = if let Some(search) = cached.get(&item.cache_key) {
+                search.clone()
+            } else {
+                let first_index = *freshly_inspected
+                    .get(&item.cache_key)
+                    .context("deduplicated native documentation projection disappeared")?;
+                documents[first_index]
+                    .as_ref()
+                    .context("deduplicated native documentation entry disappeared")?
+                    .search
+                    .clone()
+            };
+            documents[item.output_index] = Some(aos_hub_db::db::NativeDocumentationIndex {
+                package: item.request.package_name.to_owned(),
+                version: item.request.package_version.to_owned(),
+                platform: item.request.platform.to_owned(),
+                document_sha256: item.request.artifact.document_sha256.clone(),
+                store_path: item.request.artifact.store_path.clone(),
+                search,
+            });
+        }
+    }
+
+    documents
+        .into_iter()
+        .map(|entry| entry.context("missing native documentation projection"))
+        .collect()
 }
 
 #[cfg(test)]
@@ -437,5 +647,148 @@ mod tests {
         ] {
             assert!(narinfo_reference_hash(&reference).is_err());
         }
+    }
+
+    #[cfg(feature = "full-service")]
+    #[tokio::test]
+    async fn run_documentation_cache_deduplicates_within_and_across_releases_and_checks_digests() {
+        use aos_hub_model::storage::DocumentationInspection;
+        use std::sync::Mutex;
+
+        struct BatchDocFetch {
+            calls: Mutex<Vec<Vec<String>>>,
+            tamper_digest: bool,
+        }
+
+        #[async_trait::async_trait]
+        impl SurfaceFetch for BatchDocFetch {
+            async fn fetch(&self, path: &str) -> Result<Option<Vec<u8>>> {
+                panic!("unexpected raw fetch for {path}")
+            }
+
+            fn storage_local_documentation_inspection(&self) -> bool {
+                true
+            }
+
+            async fn inspect_package_documentation_batch(
+                &self,
+                requests: &[DocumentationInspectionRequest<'_>],
+            ) -> Result<Vec<DocumentationInspection>> {
+                self.calls.lock().unwrap().push(
+                    requests
+                        .iter()
+                        .map(|req| req.package_name.to_owned())
+                        .collect(),
+                );
+                Ok(requests
+                    .iter()
+                    .map(|req| DocumentationInspection {
+                        document_sha256: if self.tamper_digest {
+                            format!("sha256:{}", "f".repeat(64))
+                        } else {
+                            req.artifact.document_sha256.clone()
+                        },
+                        search: Vec::new(),
+                    })
+                    .collect())
+            }
+
+            fn describe(&self) -> String {
+                "batch-doc-test".into()
+            }
+        }
+
+        let make_pkg = |name: &str, hash_char: char| -> PackageToml {
+            let hash: String = std::iter::repeat_n(hash_char, 32).collect();
+            let mut pkg: PackageToml = toml::from_str(&format!(
+                r#"
+[package]
+name = "{name}"
+description = "Doc test"
+license = "MIT"
+maintainer = "m"
+[[versions]]
+version = "1.0.0"
+[versions.platforms.x86_64-linux]
+store_path = "/nix/store/{hash}-{name}"
+nar_hash = "sha256:aa"
+nar_size = 10
+closure_size = 10
+source_drv = ""
+source_nar_hash = ""
+"#
+            ))
+            .unwrap();
+            pkg.versions[0]
+                .platforms
+                .get_mut("x86_64-linux")
+                .unwrap()
+                .module_documentation = Some(NativeArtifactMeta {
+                store_path: format!("/nix/store/{hash}-{name}-options"),
+                nar_hash: format!("sha256:{}", "a".repeat(64)),
+                nar_size: 128,
+                references: Vec::new(),
+                document_sha256: format!("sha256:{}", hash_char.to_string().repeat(64)),
+                document_size: 64,
+            });
+            pkg
+        };
+
+        // Include a duplicate entry inside the same release plus a second distinct package.
+        let release_one = vec![
+            make_pkg("alpha", '1'),
+            make_pkg("alpha", '1'),
+            make_pkg("beta", '2'),
+        ];
+        let fetch = BatchDocFetch {
+            calls: Mutex::new(Vec::new()),
+            tamper_digest: false,
+        };
+        let run_cache = RunDocumentationCache::default();
+        let empty = BTreeMap::new();
+
+        let docs1 =
+            verify_native_documentation_incremental(&fetch, &release_one, None, &empty, &run_cache)
+                .await
+                .unwrap();
+        assert_eq!(docs1.len(), 3);
+        assert_eq!(
+            *fetch.calls.lock().unwrap(),
+            vec![vec!["alpha".to_string(), "beta".to_string()]],
+            "duplicate artifact within one release must be inspected only once"
+        );
+
+        // Second release in the same index run shares `alpha` and adds `gamma`.
+        let release_two = vec![make_pkg("alpha", '1'), make_pkg("gamma", '3')];
+        let docs2 =
+            verify_native_documentation_incremental(&fetch, &release_two, None, &empty, &run_cache)
+                .await
+                .unwrap();
+        assert_eq!(docs2.len(), 2);
+        assert_eq!(
+            *fetch.calls.lock().unwrap(),
+            vec![
+                vec!["alpha".to_string(), "beta".to_string()],
+                vec!["gamma".to_string()],
+            ],
+            "cross-release RunDocumentationCache must reuse verified alpha without re-inspecting"
+        );
+
+        // Tampered digest from storage-local batch inspection must fail closed.
+        let tampered_fetch = BatchDocFetch {
+            calls: Mutex::new(Vec::new()),
+            tamper_digest: true,
+        };
+        let fresh_cache = RunDocumentationCache::default();
+        let err = verify_native_documentation_incremental(
+            &tampered_fetch,
+            &[make_pkg("alpha", '1')],
+            None,
+            &empty,
+            &fresh_cache,
+        )
+        .await
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("digest differs"));
     }
 }

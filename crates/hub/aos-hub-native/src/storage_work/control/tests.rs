@@ -229,6 +229,7 @@ async fn surface_with_binding(
             placement,
             binding,
             work: Arc::new(work),
+            read_fence_cache: tokio::sync::Mutex::new(None),
         },
         requests,
         server,

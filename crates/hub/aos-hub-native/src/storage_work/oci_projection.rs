@@ -364,6 +364,7 @@ mod tests {
             placement: placement.clone(),
             binding: binding.clone(),
             work: Arc::new(work),
+            read_fence_cache: tokio::sync::Mutex::new(None),
         };
         (db, placement, binding, fetch)
     }
