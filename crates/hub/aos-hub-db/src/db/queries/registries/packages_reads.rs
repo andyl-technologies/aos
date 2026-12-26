@@ -5,9 +5,10 @@ use super::*;
 impl Database {
     /// List every package in a registry with its newest indexed version.
     ///
-    /// Used by the registry home, the indexer's package count, and the
-    /// `ListPackages` RPC. For the anonymous browse UI — whose request cost an
-    /// attacker controls by indexing an arbitrarily large registry — prefer
+    /// Used by the registry home and the `ListPackages` RPC. Callers that only
+    /// need the package count should use [`Database::count_packages`]. For the
+    /// anonymous browse UI — whose request cost an attacker controls by
+    /// indexing an arbitrarily large registry — prefer
     /// [`Database::list_packages_capped`], which bounds the rows loaded.
     ///
     /// # Errors
@@ -16,6 +17,23 @@ impl Database {
     pub async fn list_packages(&self, registry_id: i64) -> Result<Vec<PackageRow>> {
         let (rows, _truncated) = self.query_package_rows(registry_id, None).await?;
         Ok(rows)
+    }
+
+    /// Counts indexed packages in a registry without loading version or platform rows.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error on database failure or a negative count value.
+    pub async fn count_packages(&self, registry_id: i64) -> Result<usize> {
+        let row = self
+            .backend
+            .query_opt(
+                "SELECT COUNT(*) FROM packages WHERE registry_id = ?1",
+                &vals![registry_id],
+            )
+            .await?
+            .context("package count query returned no row")?;
+        usize::try_from(row.get::<i64>(0)?).context("package count exceeds usize")
     }
 
     /// List a registry's packages for the browse UI, capped at `limit` rows.

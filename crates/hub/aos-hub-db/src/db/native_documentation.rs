@@ -8,7 +8,7 @@ use aos_module_docs::SearchDocument;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use super::{Database, extend_multirow_insert};
+use super::{Database, extend_multirow_insert_owned};
 use crate::backend::Statement;
 
 /// Describes one native reference's generated search projection.
@@ -332,12 +332,12 @@ impl Database {
                 content_digest
             ]);
         }
-        extend_multirow_insert(
+        extend_multirow_insert_owned(
             &mut statements,
             "INSERT INTO release_native_documentation
              (registry_id, source_commit, package_name, package_version, platform,
               document_sha256, store_path, search_json, content_digest)",
-            &rows,
+            rows,
             "",
         )?;
         self.backend.batch(&statements).await?;

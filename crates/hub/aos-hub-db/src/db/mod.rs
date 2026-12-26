@@ -316,46 +316,67 @@ macro_rules! vals {
 // every statement honors that limit while collapsing the hot path.
 const SNAPSHOT_MAX_BOUND_PARAMETERS: usize = 100;
 
+#[cfg(test)]
 pub(in crate::db) fn extend_multirow_insert(
     statements: &mut Vec<Statement>,
     insert: &str,
     rows: &[Vec<Value>],
     suffix: &str,
 ) -> Result<()> {
+    extend_multirow_insert_owned(statements, insert, rows.to_vec(), suffix)
+}
+
+pub(in crate::db) fn extend_multirow_insert_owned(
+    statements: &mut Vec<Statement>,
+    insert: &str,
+    rows: Vec<Vec<Value>>,
+    suffix: &str,
+) -> Result<()> {
+    use std::fmt::Write as _;
+
     let Some(first) = rows.first() else {
         return Ok(());
     };
-    anyhow::ensure!(!first.is_empty(), "multi-row insert has no columns");
+    let width = first.len();
+    anyhow::ensure!(width > 0, "multi-row insert has no columns");
     anyhow::ensure!(
-        rows.iter().all(|row| row.len() == first.len()),
+        rows.iter().all(|row| row.len() == width),
         "multi-row insert has inconsistent row widths"
     );
     anyhow::ensure!(
-        first.len() <= SNAPSHOT_MAX_BOUND_PARAMETERS,
+        width <= SNAPSHOT_MAX_BOUND_PARAMETERS,
         "multi-row insert exceeds the SQL binding limit"
     );
-    let rows_per_insert = SNAPSHOT_MAX_BOUND_PARAMETERS / first.len();
-
-    for chunk in rows.chunks(rows_per_insert) {
-        let mut parameter = 1;
-        let mut tuples = Vec::with_capacity(chunk.len());
-        let mut params = Vec::with_capacity(chunk.len() * first.len());
-        for row in chunk {
-            let placeholders = (0..row.len())
-                .map(|_| {
-                    let placeholder = format!("?{parameter}");
-                    parameter += 1;
-                    placeholder
-                })
-                .collect::<Vec<_>>()
-                .join(", ");
-            tuples.push(format!("({placeholders})"));
-            params.extend(row.iter().cloned());
+    let rows_per_insert = SNAPSHOT_MAX_BOUND_PARAMETERS / width;
+    let mut iter = rows.into_iter().peekable();
+    while iter.peek().is_some() {
+        let mut parameter = 1_usize;
+        let mut sql = String::with_capacity(
+            insert.len() + 8 + rows_per_insert * (width * 5 + 4) + suffix.len(),
+        );
+        sql.push_str(insert);
+        sql.push_str(" VALUES ");
+        let mut params = Vec::with_capacity(rows_per_insert * width);
+        for row_index in 0..rows_per_insert {
+            let Some(row) = iter.next() else {
+                break;
+            };
+            if row_index > 0 {
+                sql.push_str(", ");
+            }
+            sql.push('(');
+            for col in 0..width {
+                if col > 0 {
+                    sql.push_str(", ");
+                }
+                let _ = write!(sql, "?{parameter}");
+                parameter += 1;
+            }
+            sql.push(')');
+            params.extend(row);
         }
-        statements.push(Statement::new(
-            format!("{insert} VALUES {}{suffix}", tuples.join(", ")),
-            params,
-        ));
+        sql.push_str(suffix);
+        statements.push(Statement::new(sql, params));
     }
     Ok(())
 }
@@ -363,47 +384,58 @@ pub(in crate::db) fn extend_multirow_insert(
 fn extend_release_artifact_inserts(
     statements: &mut Vec<Statement>,
     snapshot_id: &str,
-    rows: &[Vec<Value>],
+    rows: Vec<Vec<Value>>,
 ) -> Result<()> {
+    use std::fmt::Write as _;
+
+    const WIDTH: usize = 7;
     anyhow::ensure!(
-        rows.iter().all(|row| row.len() == 7),
+        rows.iter().all(|row| row.len() == WIDTH),
         "release artifact insert has an inconsistent row width"
     );
-    let rows_per_insert = (SNAPSHOT_MAX_BOUND_PARAMETERS - 1) / 7;
-    for chunk in rows.chunks(rows_per_insert) {
-        let mut parameter = 2;
-        let mut tuples = Vec::with_capacity(chunk.len());
-        let mut params = vals![snapshot_id];
-        for row in chunk {
-            let placeholders = (0..row.len())
-                .map(|_| {
-                    let placeholder = format!("?{parameter}");
-                    parameter += 1;
-                    placeholder
-                })
-                .collect::<Vec<_>>()
-                .join(", ");
-            tuples.push(format!("({placeholders})"));
-            params.extend(row.iter().cloned());
+    let rows_per_insert = (SNAPSHOT_MAX_BOUND_PARAMETERS - 1) / WIDTH;
+    let mut iter = rows.into_iter().peekable();
+    while iter.peek().is_some() {
+        let mut parameter = 2_usize;
+        let mut sql = String::with_capacity(512 + rows_per_insert * (WIDTH * 5 + 4));
+        sql.push_str(
+            "WITH input(package_name, package_version, platform, artifact_kind,
+                        store_path, store_hash, metadata_digest) AS
+               (VALUES ",
+        );
+        let mut params = Vec::with_capacity(1 + rows_per_insert * WIDTH);
+        params.push(Value::Text(snapshot_id.to_owned()));
+        for row_index in 0..rows_per_insert {
+            let Some(row) = iter.next() else {
+                break;
+            };
+            if row_index > 0 {
+                sql.push_str(", ");
+            }
+            sql.push('(');
+            for col in 0..WIDTH {
+                if col > 0 {
+                    sql.push_str(", ");
+                }
+                let _ = write!(sql, "?{parameter}");
+                parameter += 1;
+            }
+            sql.push(')');
+            params.extend(row);
         }
-        statements.push(Statement::new(
-            format!(
-                "WITH input(package_name, package_version, platform, artifact_kind,
-                            store_path, store_hash, metadata_digest) AS
-                   (VALUES {})
-                 INSERT INTO release_artifacts
-                   (snapshot_id, release_id, registry_id, package_name,
-                    package_version, platform, artifact_kind, store_path,
-                    store_hash, metadata_digest)
-                 SELECT ?1, ras.release_id, ras.registry_id, input.package_name,
-                        input.package_version, input.platform, input.artifact_kind,
-                        input.store_path, input.store_hash, input.metadata_digest
-                   FROM release_artifact_snapshots ras CROSS JOIN input
-                  WHERE ras.snapshot_id = ?1 AND ras.state = 'building'",
-                tuples.join(", ")
-            ),
-            params,
-        ));
+        sql.push_str(
+            ")
+             INSERT INTO release_artifacts
+               (snapshot_id, release_id, registry_id, package_name,
+                package_version, platform, artifact_kind, store_path,
+                store_hash, metadata_digest)
+             SELECT ?1, ras.release_id, ras.registry_id, input.package_name,
+                    input.package_version, input.platform, input.artifact_kind,
+                    input.store_path, input.store_hash, input.metadata_digest
+               FROM release_artifact_snapshots ras CROSS JOIN input
+              WHERE ras.snapshot_id = ?1 AND ras.state = 'building'",
+        );
+        statements.push(Statement::new(sql, params));
     }
     Ok(())
 }
@@ -435,7 +467,7 @@ mod snapshot_insert_tests {
         let rows = vec![vec![Value::Int(1); 7]; 100];
         let mut statements = Vec::<Statement>::new();
 
-        extend_release_artifact_inserts(&mut statements, "snapshot", &rows).unwrap();
+        extend_release_artifact_inserts(&mut statements, "snapshot", rows).unwrap();
 
         assert_eq!(statements.len(), 8);
         assert!(
@@ -1771,135 +1803,271 @@ fn oci_release_descriptor_placement_guard(
     .expecting(1))
 }
 
+struct Sha256Writer(sha2::Sha256);
+
+impl std::io::Write for Sha256Writer {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.update(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Streams canonical JSON serialization directly into SHA-256 without
+/// allocating an intermediate JSON byte buffer.
+pub(in crate::db) fn json_sha256_hex<T: serde::Serialize + ?Sized>(value: &T) -> Result<String> {
+    let mut writer = Sha256Writer(sha2::Sha256::new());
+    serde_json::to_writer(&mut writer, value)?;
+    Ok(hex::encode(writer.0.finalize()))
+}
+
+// All digest structs below declare fields in strict ASCII alphabetical order
+// so streaming `serde_json::to_writer` emits bytes identical to
+// `serde_json::json!({...})` (`Value::Object(BTreeMap)`).
+#[derive(serde::Serialize)]
+struct ReleaseDigestEntry<'a> {
+    commit_oid: &'a str,
+    pack_present: bool,
+    semver: &'a str,
+    signer: Option<&'a str>,
+    tag_oid: &'a str,
+    tagged_at: Option<i64>,
+}
+
+#[derive(serde::Serialize)]
+struct ArtifactDigestEntry<'a> {
+    artifact_kind: &'a str,
+    package_name: &'a str,
+    package_version: &'a str,
+    platform: &'a str,
+    store_hash: &'a str,
+    store_path: &'a str,
+}
+
+#[derive(serde::Serialize)]
+struct RequiredDescriptorDigestEntry<'a> {
+    byte_size: u64,
+    digest: &'a str,
+    media_type: &'a str,
+    object_resource_version: i64,
+    observed_at: i64,
+    observed_inventory_generation: i64,
+    placement_id: i64,
+    placement_observation_version: i64,
+    placement_resource_version: i64,
+    role: &'a str,
+    strong_etag: &'a str,
+    surface_object_id: i64,
+}
+
+#[derive(serde::Serialize)]
+struct ContainerReleaseDigestEntry<'a> {
+    catalog_digest: &'a str,
+    closure_members: serde_json::Value,
+    container_name: &'a str,
+    evidence: serde_json::Value,
+    index_digest: &'a str,
+    index_media_type: &'a str,
+    index_size: u64,
+    layers: serde_json::Value,
+    package_name: &'a str,
+    repository: &'a str,
+    required_descriptors: Vec<RequiredDescriptorDigestEntry<'a>>,
+}
+
+#[derive(serde::Serialize)]
+struct ReleaseArtifactsDigestEntry<'a> {
+    artifacts: Vec<ArtifactDigestEntry<'a>>,
+    container_release: Option<ContainerReleaseDigestEntry<'a>>,
+    manifest_digest: &'a str,
+    release_tag: &'a str,
+    source_commit: &'a str,
+    verified_tag_oid: &'a str,
+}
+
+#[derive(serde::Serialize)]
+struct ReleaseImageDigestEntry<'a> {
+    delivery: serde_json::Value,
+    format: &'a str,
+    package: &'a str,
+    platform: &'a str,
+    release: &'a str,
+}
+
+#[derive(serde::Serialize)]
+struct ReleaseImageCatalogDigestEntry<'a> {
+    catalog_digest: &'a str,
+    images: Vec<ReleaseImageDigestEntry<'a>>,
+    release_tag: &'a str,
+    source_commit: &'a str,
+    verified_tag_oid: &'a str,
+}
+
+#[derive(serde::Serialize)]
+struct ChannelDigestEntry<'a> {
+    frontier: Option<&'a str>,
+    name: &'a str,
+    partitions: &'a [Option<String>],
+}
+
+#[derive(serde::Serialize)]
+struct SnapshotDigestDocument<'a> {
+    cache_stack: Option<&'a str>,
+    caches: &'a [(String, u32)],
+    channels: Vec<ChannelDigestEntry<'a>>,
+    commit: &'a str,
+    description: Option<&'a str>,
+    name: &'a str,
+    packages: String,
+    public_catalog_commit: Option<&'a str>,
+    public_catalog_release: Option<&'a str>,
+    readme: Option<&'a str>,
+    refs_digest: Option<&'a str>,
+    release_artifacts: Vec<ReleaseArtifactsDigestEntry<'a>>,
+    release_images: Vec<ReleaseImageCatalogDigestEntry<'a>>,
+    releases: Vec<ReleaseDigestEntry<'a>>,
+    roster: &'a [(String, String, String)],
+}
+
 /// Computes the immutable identity of every retention-relevant index row.
 fn index_snapshot_digest(snapshot: &IndexSnapshot) -> Result<String> {
     let releases = snapshot
         .releases
         .iter()
-        .map(|release| {
-            serde_json::json!({
-                "semver": release.semver,
-                "tag_oid": release.tag_oid,
-                "commit_oid": release.commit_oid,
-                "signer": release.signer,
-                "tagged_at": release.tagged_at,
-                "pack_present": release.pack_present,
-            })
+        .map(|release| ReleaseDigestEntry {
+            commit_oid: &release.commit_oid,
+            pack_present: release.pack_present,
+            semver: &release.semver,
+            signer: release.signer.as_deref(),
+            tag_oid: &release.tag_oid,
+            tagged_at: release.tagged_at,
         })
         .collect::<Vec<_>>();
-    let release_artifacts = snapshot
-        .release_artifact_snapshots
-        .iter()
-        .map(|release| {
-            serde_json::json!({
-                "release_tag": release.release_tag,
-                "source_commit": release.source_commit,
-                "verified_tag_oid": release.verified_tag_oid,
-                "manifest_digest": release.manifest_digest,
-                "artifacts": release.artifacts,
-                "container_release": release.container_release.as_ref().map(|root| serde_json::json!({
-                    "repository": root.repository,
-                    "container_name": root.container_name,
-                    "index_digest": root.index_digest,
-                    "index_media_type": root.index_media_type,
-                    "index_size": root.index_size,
-                    "catalog_digest": root.catalog_digest,
-                    "package_name": root.package_name,
-                    "closure_members": root.closure_members,
-                    "layers": root.layers,
-                    "evidence": root.evidence,
-                    "required_descriptors": root.required_descriptors.iter().map(|descriptor| serde_json::json!({
-                        "role": descriptor.role.as_str(),
-                        "digest": descriptor.digest,
-                        "media_type": descriptor.media_type,
-                        "byte_size": descriptor.byte_size,
-                        "surface_object_id": descriptor.surface_object_id,
-                        "object_resource_version": descriptor.object_resource_version,
-                        "placement_id": descriptor.placement_id,
-                        "placement_resource_version": descriptor.placement_resource_version,
-                        "placement_observation_version": descriptor.placement_observation_version,
-                        "observed_inventory_generation": descriptor.observed_inventory_generation,
-                        "observed_at": descriptor.observed_at,
-                        "strong_etag": descriptor.strong_etag,
-                    })).collect::<Vec<_>>(),
-                })),
+    let mut release_artifacts = Vec::with_capacity(snapshot.release_artifact_snapshots.len());
+    for release in &snapshot.release_artifact_snapshots {
+        let artifacts = release
+            .artifacts
+            .iter()
+            .map(|artifact| ArtifactDigestEntry {
+                artifact_kind: &artifact.artifact_kind,
+                package_name: &artifact.package_name,
+                package_version: &artifact.package_version,
+                platform: &artifact.platform,
+                store_hash: &artifact.store_hash,
+                store_path: &artifact.store_path,
             })
-        })
-        .collect::<Vec<_>>();
-    let release_images = snapshot
-        .release_images
-        .iter()
-        .map(|catalog| {
-            let images = catalog
-                .images
-                .iter()
-                .map(|image| {
-                    serde_json::json!({
-                        "package": image.package,
-                        "release": image.release,
-                        "platform": image.platform,
-                        "format": image.format,
-                        "delivery": image.delivery,
+            .collect::<Vec<_>>();
+        let container_release = match &release.container_release {
+            Some(root) => Some(ContainerReleaseDigestEntry {
+                catalog_digest: &root.catalog_digest,
+                closure_members: serde_json::to_value(&root.closure_members)?,
+                container_name: &root.container_name,
+                evidence: serde_json::to_value(&root.evidence)?,
+                index_digest: &root.index_digest,
+                index_media_type: &root.index_media_type,
+                index_size: root.index_size,
+                layers: serde_json::to_value(&root.layers)?,
+                package_name: &root.package_name,
+                repository: &root.repository,
+                required_descriptors: root
+                    .required_descriptors
+                    .iter()
+                    .map(|descriptor| RequiredDescriptorDigestEntry {
+                        byte_size: descriptor.byte_size,
+                        digest: &descriptor.digest,
+                        media_type: &descriptor.media_type,
+                        object_resource_version: descriptor.object_resource_version,
+                        observed_at: descriptor.observed_at,
+                        observed_inventory_generation: descriptor.observed_inventory_generation,
+                        placement_id: descriptor.placement_id,
+                        placement_observation_version: descriptor.placement_observation_version,
+                        placement_resource_version: descriptor.placement_resource_version,
+                        role: descriptor.role.as_str(),
+                        strong_etag: &descriptor.strong_etag,
+                        surface_object_id: descriptor.surface_object_id,
                     })
-                })
-                .collect::<Vec<_>>();
-            serde_json::json!({
-                "release_tag": catalog.release_tag,
-                "source_commit": catalog.source_commit,
-                "verified_tag_oid": catalog.verified_tag_oid,
-                "catalog_digest": catalog.catalog_digest,
-                "images": images,
-            })
-        })
-        .collect::<Vec<_>>();
+                    .collect(),
+            }),
+            None => None,
+        };
+        release_artifacts.push(ReleaseArtifactsDigestEntry {
+            artifacts,
+            container_release,
+            manifest_digest: &release.manifest_digest,
+            release_tag: &release.release_tag,
+            source_commit: &release.source_commit,
+            verified_tag_oid: &release.verified_tag_oid,
+        });
+    }
+    let mut release_images = Vec::with_capacity(snapshot.release_images.len());
+    for catalog in &snapshot.release_images {
+        let mut images = Vec::with_capacity(catalog.images.len());
+        for image in &catalog.images {
+            images.push(ReleaseImageDigestEntry {
+                delivery: serde_json::to_value(&image.delivery)?,
+                format: &image.format,
+                package: &image.package,
+                platform: &image.platform,
+                release: &image.release,
+            });
+        }
+        release_images.push(ReleaseImageCatalogDigestEntry {
+            catalog_digest: &catalog.catalog_digest,
+            images,
+            release_tag: &catalog.release_tag,
+            source_commit: &catalog.source_commit,
+            verified_tag_oid: &catalog.verified_tag_oid,
+        });
+    }
     let channels = snapshot
         .channels
         .iter()
-        .map(|channel| {
-            serde_json::json!({
-                "name": channel.name,
-                "frontier": channel.frontier,
-                "partitions": channel.partitions,
-            })
+        .map(|channel| ChannelDigestEntry {
+            frontier: channel.frontier.as_deref(),
+            name: &channel.name,
+            partitions: &channel.partitions,
         })
         .collect::<Vec<_>>();
-    let document = serde_json::json!({
-        "public_catalog_commit": snapshot.public_catalog_commit,
-        "public_catalog_release": snapshot.public_catalog_release,
-        "commit": snapshot.commit,
-        "name": snapshot.name,
-        "description": snapshot.description,
-        "readme": snapshot.readme,
-        "caches": snapshot.caches,
-        "cache_stack": snapshot.cache_stack,
-        "roster": snapshot.roster,
-        "packages": format!("{:?}", snapshot.packages),
-        "releases": releases,
-        "release_artifacts": release_artifacts,
-        "release_images": release_images,
-        "channels": channels,
-        "refs_digest": snapshot.refs_digest,
-    });
-    Ok(hex::encode(sha2::Sha256::digest(serde_json::to_vec(
-        &document,
-    )?)))
+    let document = SnapshotDigestDocument {
+        cache_stack: snapshot.cache_stack.as_deref(),
+        caches: &snapshot.caches,
+        channels,
+        commit: &snapshot.commit,
+        description: snapshot.description.as_deref(),
+        name: &snapshot.name,
+        packages: format!("{:?}", snapshot.packages),
+        public_catalog_commit: snapshot.public_catalog_commit.as_deref(),
+        public_catalog_release: snapshot.public_catalog_release.as_deref(),
+        readme: snapshot.readme.as_deref(),
+        refs_digest: snapshot.refs_digest.as_deref(),
+        release_artifacts,
+        release_images,
+        releases,
+        roster: &snapshot.roster,
+    };
+    json_sha256_hex(&document)
+}
+
+#[derive(serde::Serialize)]
+struct IncrementalDigestDocument<'a> {
+    channels: Vec<ChannelDigestEntry<'a>>,
+    previous: &'a str,
 }
 
 /// Extends an index identity with one complete incremental channel snapshot.
 fn incremental_index_digest(previous: &str, channels: &[ChannelSummary]) -> Result<String> {
     let channels = channels
         .iter()
-        .map(|channel| {
-            serde_json::json!({
-                "name": channel.name,
-                "frontier": channel.frontier,
-                "partitions": channel.partitions,
-            })
+        .map(|channel| ChannelDigestEntry {
+            frontier: channel.frontier.as_deref(),
+            name: &channel.name,
+            partitions: &channel.partitions,
         })
         .collect::<Vec<_>>();
-    Ok(hex::encode(sha2::Sha256::digest(serde_json::to_vec(
-        &serde_json::json!({"previous": previous, "channels": channels}),
-    )?)))
+    json_sha256_hex(&IncrementalDigestDocument { channels, previous })
 }
 
 /// Strip C0 control characters (except tab) from a string destined for the

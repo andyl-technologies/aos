@@ -25,6 +25,393 @@ fn snapshot_rows_are_bounded_into_multirow_statements() {
     assert!(statements[0].sql.ends_with("ON CONFLICT(id) DO NOTHING"));
 }
 
+#[test]
+fn streaming_snapshot_and_incremental_digests_match_value_serialization() {
+    let package: aos_registry_format::manifest::PackageToml = toml::from_str(
+        r#"
+            [package]
+            name = "curl"
+            description = "URL transfers"
+            license = "MIT"
+            maintainer = "aos"
+            [[versions]]
+            version = "8.5.0"
+            [versions.platforms.x86_64-linux]
+            store_path = "/nix/store/0123456789abcdef-curl-8.5.0"
+            nar_hash = "sha256:aa"
+            nar_size = 10
+            closure_size = 20
+            source_drv = "/nix/store/0123456789abcdef.drv"
+            source_nar_hash = "sha256:bb"
+        "#,
+    )
+    .unwrap();
+    let artifact = ReleaseSnapshotArtifact {
+        package_name: "curl".into(),
+        package_version: "8.5.0".into(),
+        platform: "x86_64-linux".into(),
+        artifact_kind: "output".into(),
+        store_path: "/nix/store/0123456789abcdef-curl-8.5.0".into(),
+        store_hash: "0123456789abcdef".into(),
+    };
+    let manifest_digest = json_sha256_hex(&[&artifact]).unwrap();
+    let image_delivery = aos_registry_format::manifest::ImageDelivery {
+        schema_version: 2,
+        release: "1.0.0".into(),
+        platform: "x86_64-linux".into(),
+        architecture: "x86_64".into(),
+        logical_image_id: "server-1.0.0-x86_64".into(),
+        logical_disk_sha256: "0".repeat(64),
+        filename: "server.qcow2".into(),
+        object_key: format!("images/sha256/{}", "1".repeat(64)),
+        media_type: "application/x-qemu-disk".into(),
+        compression: aos_registry_format::manifest::ImageCompression::None,
+        byte_size: 4096,
+        sha256: "1".repeat(64),
+        compatible_targets: vec![aos_registry_format::manifest::ImageTarget::QemuKvm],
+        artifact_contract: aos_registry_format::manifest::ImageArtifactContractReference {
+            schema: "aos.image.contract.v1".into(),
+            document: aos_registry_format::manifest::ImageArtifactContractDocumentReference {
+                filename: "image-info.json".into(),
+                object_key: format!("images/sha256/{}", "2".repeat(64)),
+                store_path: "/nix/store/0123456789abcdef0123456789abcdef-image-info.json".into(),
+                nar_hash: "sha256:cc".into(),
+                nar_size: 256,
+                media_type: "application/json".into(),
+                byte_size: 256,
+                sha256: "2".repeat(64),
+            },
+            artifacts: None,
+        },
+    };
+    let container_release = ContainerReleaseRootSnapshot {
+        repository: "app".into(),
+        container_name: "aos-server".into(),
+        index_digest: format!("sha256:{}", "3".repeat(64)),
+        index_media_type: "application/vnd.oci.image.index.v1+json".into(),
+        index_size: 512,
+        catalog_digest: "4".repeat(64),
+        package_name: "curl".into(),
+        closure_members: vec![ContainerReleaseClosureMemberSnapshot {
+            store_path: "/nix/store/0123456789abcdef0123456789abcdef-curl-8.5.0".into(),
+            nar_hash: "sha256:aa".into(),
+            nar_size: 10,
+            layer_digest: format!("sha256:{}", "5".repeat(64)),
+            direct: true,
+        }],
+        layers: vec![ContainerReleaseLayerSnapshot {
+            name: "runtime".into(),
+            digest: format!("sha256:{}", "5".repeat(64)),
+            diff_id: format!("sha256:{}", "6".repeat(64)),
+            compressed_size: 100,
+            uncompressed_size: 200,
+        }],
+        evidence: vec![ContainerReleaseEvidenceSnapshot {
+            kind: "sbom".into(),
+            digest: format!("sha256:{}", "7".repeat(64)),
+            media_type: "application/spdx+json".into(),
+            referrer_digest: format!("sha256:{}", "8".repeat(64)),
+        }],
+        required_descriptors: vec![VerifiedContainerReleaseDescriptor {
+            role: ContainerReleaseDescriptorRole::Index,
+            digest: format!("sha256:{}", "3".repeat(64)),
+            media_type: "application/vnd.oci.image.index.v1+json".into(),
+            byte_size: 512,
+            surface_object_id: 11,
+            object_resource_version: 2,
+            placement_id: 3,
+            placement_resource_version: 4,
+            placement_observation_version: 5,
+            observed_inventory_generation: 6,
+            observed_at: 1_700_000_001,
+            strong_etag: "\"etag-index\"".into(),
+        }],
+    };
+    let snapshot = IndexSnapshot {
+        commit: "c".repeat(64),
+        public_catalog_commit: Some("c".repeat(64)),
+        public_catalog_release: Some("1.0.0".into()),
+        name: "demo".into(),
+        description: Some("desc".into()),
+        readme: Some("readme".into()),
+        caches: vec![("https://cache.example".into(), 100)],
+        cache_stack: Some("{\"url\":\"https://cache.example\"}".into()),
+        roster: vec![("alice".into(), "key".into(), "active".into())],
+        packages: vec![package],
+        releases: vec![ReleaseRow {
+            semver: "1.0.0".into(),
+            tag_oid: "a".repeat(64),
+            commit_oid: "c".repeat(64),
+            signer: Some("alice".into()),
+            tagged_at: Some(1_700_000_000),
+            pack_present: true,
+        }],
+        release_artifact_snapshots: vec![ReleaseArtifactSnapshot {
+            release_tag: "1.0.0".into(),
+            source_commit: "c".repeat(64),
+            verified_tag_oid: "a".repeat(64),
+            manifest_digest,
+            artifacts: vec![artifact],
+            container_release: Some(container_release),
+        }],
+        release_images: vec![ReleaseImageSnapshot {
+            release_tag: "1.0.0".into(),
+            source_commit: "c".repeat(64),
+            verified_tag_oid: "a".repeat(64),
+            catalog_digest: "9".repeat(64),
+            images: vec![IndexedSystemImage {
+                package: "server".into(),
+                release: "1.0.0".into(),
+                platform: "x86_64-linux".into(),
+                format: "qcow2".into(),
+                store_path: "/nix/store/0123456789abcdef0123456789abcdef-server.qcow2".into(),
+                nar_hash: "sha256:bb".into(),
+                nar_size: 4096,
+                delivery: image_delivery,
+            }],
+        }],
+        channels: vec![ChannelSummary {
+            name: "stable".into(),
+            frontier: Some("1.0.0".into()),
+            partitions: vec![Some("1.0.0".into()), None],
+        }],
+        refs_digest: Some("d".repeat(64)),
+        ..IndexSnapshot::default()
+    };
+
+    let expected_releases = snapshot
+        .releases
+        .iter()
+        .map(|r| {
+            serde_json::json!({
+                "semver": r.semver,
+                "tag_oid": r.tag_oid,
+                "commit_oid": r.commit_oid,
+                "signer": r.signer,
+                "tagged_at": r.tagged_at,
+                "pack_present": r.pack_present,
+            })
+        })
+        .collect::<Vec<_>>();
+    let expected_release_artifacts = snapshot
+        .release_artifact_snapshots
+        .iter()
+        .map(|r| {
+            let container_release_json = r.container_release.as_ref().map(|root| {
+                let required_descriptors_json = root
+                    .required_descriptors
+                    .iter()
+                    .map(|descriptor| {
+                        serde_json::json!({
+                            "role": descriptor.role.as_str(),
+                            "digest": descriptor.digest,
+                            "media_type": descriptor.media_type,
+                            "byte_size": descriptor.byte_size,
+                            "surface_object_id": descriptor.surface_object_id,
+                            "object_resource_version": descriptor.object_resource_version,
+                            "placement_id": descriptor.placement_id,
+                            "placement_resource_version": descriptor.placement_resource_version,
+                            "placement_observation_version": descriptor.placement_observation_version,
+                            "observed_inventory_generation": descriptor.observed_inventory_generation,
+                            "observed_at": descriptor.observed_at,
+                            "strong_etag": descriptor.strong_etag,
+                        })
+                    })
+                    .collect::<Vec<_>>();
+                serde_json::json!({
+                    "repository": root.repository,
+                    "container_name": root.container_name,
+                    "index_digest": root.index_digest,
+                    "index_media_type": root.index_media_type,
+                    "index_size": root.index_size,
+                    "catalog_digest": root.catalog_digest,
+                    "package_name": root.package_name,
+                    "closure_members": root.closure_members,
+                    "layers": root.layers,
+                    "evidence": root.evidence,
+                    "required_descriptors": required_descriptors_json,
+                })
+            });
+            serde_json::json!({
+                "release_tag": r.release_tag,
+                "source_commit": r.source_commit,
+                "verified_tag_oid": r.verified_tag_oid,
+                "manifest_digest": r.manifest_digest,
+                "artifacts": r.artifacts,
+                "container_release": container_release_json,
+            })
+        })
+        .collect::<Vec<_>>();
+    let expected_release_images = snapshot
+        .release_images
+        .iter()
+        .map(|catalog| {
+            let images_json = catalog
+                .images
+                .iter()
+                .map(|image| {
+                    serde_json::json!({
+                        "package": image.package,
+                        "release": image.release,
+                        "platform": image.platform,
+                        "format": image.format,
+                        "delivery": image.delivery,
+                    })
+                })
+                .collect::<Vec<_>>();
+            serde_json::json!({
+                "release_tag": catalog.release_tag,
+                "source_commit": catalog.source_commit,
+                "verified_tag_oid": catalog.verified_tag_oid,
+                "catalog_digest": catalog.catalog_digest,
+                "images": images_json,
+            })
+        })
+        .collect::<Vec<_>>();
+    let expected_channels = snapshot
+        .channels
+        .iter()
+        .map(|c| {
+            serde_json::json!({
+                "name": c.name,
+                "frontier": c.frontier,
+                "partitions": c.partitions,
+            })
+        })
+        .collect::<Vec<_>>();
+
+    let expected_snapshot_digest = hex::encode(sha2::Sha256::digest(
+        serde_json::to_vec(&serde_json::json!({
+            "public_catalog_commit": snapshot.public_catalog_commit,
+            "public_catalog_release": snapshot.public_catalog_release,
+            "commit": snapshot.commit,
+            "name": snapshot.name,
+            "description": snapshot.description,
+            "readme": snapshot.readme,
+            "caches": snapshot.caches,
+            "cache_stack": snapshot.cache_stack,
+            "roster": snapshot.roster,
+            "packages": format!("{:?}", snapshot.packages),
+            "releases": expected_releases,
+            "release_artifacts": expected_release_artifacts,
+            "release_images": expected_release_images,
+            "channels": expected_channels,
+            "refs_digest": snapshot.refs_digest,
+        }))
+        .unwrap(),
+    ));
+    assert_eq!(
+        index_snapshot_digest(&snapshot).unwrap(),
+        expected_snapshot_digest
+    );
+
+    let expected_incremental = hex::encode(sha2::Sha256::digest(
+        serde_json::to_vec(&serde_json::json!({
+            "previous": "prev-digest",
+            "channels": snapshot.channels.iter().map(|c| serde_json::json!({
+                "name": c.name,
+                "frontier": c.frontier,
+                "partitions": c.partitions,
+            })).collect::<Vec<_>>(),
+        }))
+        .unwrap(),
+    ));
+    assert_eq!(
+        incremental_index_digest("prev-digest", &snapshot.channels).unwrap(),
+        expected_incremental
+    );
+}
+
+#[tokio::test]
+async fn count_packages_tracks_empty_multi_version_and_isolated_registries() {
+    let db = Database::open_in_memory().await.unwrap();
+    let reg_a = db.register_registry("count-a", &[], false).await.unwrap();
+    let reg_b = db.register_registry("count-b", &[], false).await.unwrap();
+
+    assert_eq!(db.count_packages(reg_a).await.unwrap(), 0);
+    assert_eq!(db.count_packages(reg_b).await.unwrap(), 0);
+
+    let pkg_multi: aos_registry_format::manifest::PackageToml = toml::from_str(
+        r#"
+            [package]
+            name = "curl"
+            description = "URL transfers"
+            license = "MIT"
+            maintainer = "aos"
+            [[versions]]
+            version = "8.4.0"
+            [versions.platforms.x86_64-linux]
+            store_path = "/nix/store/00000000000000000000000000000001-curl-8.4.0"
+            nar_hash = "sha256:aa"
+            nar_size = 10
+            closure_size = 20
+            source_drv = ""
+            source_nar_hash = ""
+            [[versions]]
+            version = "8.5.0"
+            [versions.platforms.x86_64-linux]
+            store_path = "/nix/store/00000000000000000000000000000002-curl-8.5.0"
+            nar_hash = "sha256:bb"
+            nar_size = 10
+            closure_size = 20
+            source_drv = ""
+            source_nar_hash = ""
+            [versions.platforms.aarch64-linux]
+            store_path = "/nix/store/00000000000000000000000000000003-curl-8.5.0"
+            nar_hash = "sha256:cc"
+            nar_size = 10
+            closure_size = 20
+            source_drv = ""
+            source_nar_hash = ""
+        "#,
+    )
+    .unwrap();
+    let pkg_second: aos_registry_format::manifest::PackageToml = toml::from_str(
+        r#"
+            [package]
+            name = "zlib"
+            description = "Compression"
+            license = "Zlib"
+            maintainer = "aos"
+            [[versions]]
+            version = "1.3.1"
+            [versions.platforms.x86_64-linux]
+            store_path = "/nix/store/00000000000000000000000000000004-zlib-1.3.1"
+            nar_hash = "sha256:dd"
+            nar_size = 10
+            closure_size = 20
+            source_drv = ""
+            source_nar_hash = ""
+        "#,
+    )
+    .unwrap();
+    let snapshot_a = IndexSnapshot {
+        commit: "a".repeat(64),
+        name: "Count A".into(),
+        packages: vec![pkg_multi, pkg_second.clone()],
+        ..IndexSnapshot::default()
+    };
+    let snapshot_b = IndexSnapshot {
+        commit: "b".repeat(64),
+        name: "Count B".into(),
+        packages: vec![pkg_second],
+        ..IndexSnapshot::default()
+    };
+    db.apply_snapshot(reg_a, &snapshot_a).await.unwrap();
+    db.apply_snapshot(reg_b, &snapshot_b).await.unwrap();
+
+    assert_eq!(db.count_packages(reg_a).await.unwrap(), 2);
+    assert_eq!(
+        db.count_packages(reg_a).await.unwrap(),
+        db.list_packages(reg_a).await.unwrap().len()
+    );
+    assert_eq!(db.count_packages(reg_b).await.unwrap(), 1);
+    assert_eq!(
+        db.count_packages(reg_b).await.unwrap(),
+        db.list_packages(reg_b).await.unwrap().len()
+    );
+}
+
 #[tokio::test]
 async fn instance_registry_slugs_cannot_collide_with_stable_ids() {
     let db = Database::open_in_memory().await.unwrap();

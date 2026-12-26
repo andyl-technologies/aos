@@ -84,7 +84,7 @@ pub(super) async fn index_incremental(
         .unwrap_or_default();
     Ok(Some(IndexOutcome {
         commit,
-        packages: db.list_packages(registry.id).await?.len(),
+        packages: db.count_packages(registry.id).await?,
         releases: releases.len(),
         channels: channels.len(),
         incremental: true,
@@ -212,11 +212,21 @@ pub(super) async fn resolve_channels(
         );
 
         let mut resolved = Vec::with_capacity(buckets.len());
+        // Within one channel, `channel_name`, the trusted key sets, and
+        // `tag_to_semver` are invariant across all 256 partitions. Steady-state
+        // channels carry byte-identical signed tag payloads in every partition
+        // (and at most two during a rollout), so memoizing verified payloads
+        // eliminates redundant Ed25519 verifications without relaxing checks.
+        let mut verified_payloads: BTreeMap<Vec<u8>, String> = BTreeMap::new();
         for ((bucket, path), payload) in buckets.into_iter().zip(paths).zip(payloads) {
             let Some(payload) = payload else {
                 resolved.push((bucket, None));
                 continue;
             };
+            if let Some(semver_str) = verified_payloads.get(&payload) {
+                resolved.push((bucket, Some(semver_str.clone())));
+                continue;
+            }
             let lenient = lenient_tag(&payload, channel_name)?;
             let signed = if registry.require_signatures
                 || require_publication_signatures
@@ -244,6 +254,7 @@ pub(super) async fn resolve_channels(
                     signed.tag.object
                 )
             })?;
+            verified_payloads.insert(payload, semver_str.clone());
             resolved.push((bucket, Some(semver_str.clone())));
         }
 
@@ -357,4 +368,229 @@ pub(super) fn sshsig_signer(armored: &str) -> Option<String> {
     sshsig::parse_armored(armored)
         .ok()
         .map(|s| s.public_key_base64())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use aos_registry_format::tag::render_tag_payload;
+    use ed25519_dalek::SigningKey;
+
+    struct PartitionFetch {
+        partitions: BTreeMap<String, Vec<u8>>,
+    }
+
+    #[async_trait::async_trait]
+    impl SurfaceFetch for PartitionFetch {
+        async fn fetch(&self, path: &str) -> Result<Option<Vec<u8>>> {
+            Ok(self.partitions.get(path).cloned())
+        }
+
+        fn describe(&self) -> String {
+            "partition-dedup-test".into()
+        }
+    }
+
+    #[tokio::test]
+    async fn resolve_channels_deduplicates_identical_signed_partitions_and_rejects_tampering() {
+        let key = SigningKey::from_bytes(&[7; 32]);
+        let trusted = vec![sshsig::trusted_key_line("test", &key.verifying_key())];
+        let db = Database::open_in_memory().await.unwrap();
+        let reg_id = db
+            .register_registry("chan-dedup", &trusted, true)
+            .await
+            .unwrap();
+        let registry = db.registry_by_id(reg_id).await.unwrap().unwrap();
+
+        let tag_oid = "a".repeat(64);
+        let body = render_tag_payload("stable", &tag_oid, "tag", "Test", 100).unwrap();
+        let armor = sshsig::sign_armored(body.as_bytes(), &key);
+        let payload = format!("{body}{armor}").into_bytes();
+        let mut partitions = BTreeMap::new();
+        for bucket in 0_u16..=255 {
+            partitions.insert(format!("channels/stable/{bucket:02x}"), payload.clone());
+        }
+        let mut tag_to_semver = BTreeMap::new();
+        tag_to_semver.insert(tag_oid.clone(), "1.0.0".to_string());
+
+        let fetch = PartitionFetch {
+            partitions: partitions.clone(),
+        };
+        let resolved = resolve_channels(
+            &db,
+            &fetch,
+            &registry,
+            &["stable".to_string()],
+            &trusted,
+            false,
+            &tag_to_semver,
+            &std::collections::BTreeSet::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(resolved.len(), 1);
+        assert_eq!(resolved[0].frontier.as_deref(), Some("1.0.0"));
+        assert!(
+            resolved[0]
+                .partitions
+                .iter()
+                .all(|p| p.as_deref() == Some("1.0.0"))
+        );
+
+        // Corrupting a single partition with a different signing key must fail closed.
+        let other_key = SigningKey::from_bytes(&[8; 32]);
+        let forged_armor = sshsig::sign_armored(body.as_bytes(), &other_key);
+        let forged = format!("{body}{forged_armor}").into_bytes();
+        let mut bad_key_partitions = partitions.clone();
+        bad_key_partitions.insert("channels/stable/7f".to_string(), forged);
+        assert!(
+            resolve_channels(
+                &db,
+                &PartitionFetch {
+                    partitions: bad_key_partitions,
+                },
+                &registry,
+                &["stable".to_string()],
+                &trusted,
+                false,
+                &tag_to_semver,
+                &std::collections::BTreeSet::new(),
+            )
+            .await
+            .is_err()
+        );
+
+        // Tampering with signature bytes on one partition must fail closed.
+        let mut tampered_sig = payload.clone();
+        let sig_marker = b"-----BEGIN SSH SIGNATURE-----\n";
+        let sig_pos = tampered_sig
+            .windows(sig_marker.len())
+            .position(|w| w == sig_marker)
+            .unwrap()
+            + sig_marker.len()
+            + 12;
+        tampered_sig[sig_pos] = if tampered_sig[sig_pos] == b'A' {
+            b'B'
+        } else {
+            b'A'
+        };
+        let mut bad_sig_partitions = partitions.clone();
+        bad_sig_partitions.insert("channels/stable/80".to_string(), tampered_sig);
+        assert!(
+            resolve_channels(
+                &db,
+                &PartitionFetch {
+                    partitions: bad_sig_partitions,
+                },
+                &registry,
+                &["stable".to_string()],
+                &trusted,
+                false,
+                &tag_to_semver,
+                &std::collections::BTreeSet::new(),
+            )
+            .await
+            .is_err()
+        );
+
+        // Tampering with payload body bytes while keeping the signature must fail closed.
+        let tampered_body = format!("{body}tampered\n{armor}").into_bytes();
+        let mut bad_body_partitions = partitions.clone();
+        bad_body_partitions.insert("channels/stable/81".to_string(), tampered_body);
+        assert!(
+            resolve_channels(
+                &db,
+                &PartitionFetch {
+                    partitions: bad_body_partitions,
+                },
+                &registry,
+                &["stable".to_string()],
+                &trusted,
+                false,
+                &tag_to_semver,
+                &std::collections::BTreeSet::new(),
+            )
+            .await
+            .is_err()
+        );
+
+        // Multi-version rollout across partitions + cross-channel isolation in one call:
+        // `stable` mixes 1.0.0 and 1.1.0 (frontier must pick 1.1.0), while `nightly`
+        // carries its own `nightly`-bound tag targeting 2.0.0 (and replaying `stable`'s
+        // payload under `nightly` must be rejected by name binding).
+        let tag_oid_v2 = "b".repeat(64);
+        let tag_oid_nightly = "c".repeat(64);
+        tag_to_semver.insert(tag_oid_v2.clone(), "1.1.0".to_string());
+        tag_to_semver.insert(tag_oid_nightly.clone(), "2.0.0".to_string());
+
+        let stable_v2_body = render_tag_payload("stable", &tag_oid_v2, "tag", "Test", 101).unwrap();
+        let stable_v2_payload = format!(
+            "{stable_v2_body}{}",
+            sshsig::sign_armored(stable_v2_body.as_bytes(), &key)
+        )
+        .into_bytes();
+        let nightly_body =
+            render_tag_payload("nightly", &tag_oid_nightly, "tag", "Test", 102).unwrap();
+        let nightly_payload = format!(
+            "{nightly_body}{}",
+            sshsig::sign_armored(nightly_body.as_bytes(), &key)
+        )
+        .into_bytes();
+
+        let mut rollout = BTreeMap::new();
+        for bucket in 0_u16..=255 {
+            let p = if bucket < 128 {
+                payload.clone()
+            } else {
+                stable_v2_payload.clone()
+            };
+            rollout.insert(format!("channels/stable/{bucket:02x}"), p);
+            rollout.insert(
+                format!("channels/nightly/{bucket:02x}"),
+                nightly_payload.clone(),
+            );
+        }
+
+        let multi = resolve_channels(
+            &db,
+            &PartitionFetch {
+                partitions: rollout.clone(),
+            },
+            &registry,
+            &["stable".to_string(), "nightly".to_string()],
+            &trusted,
+            false,
+            &tag_to_semver,
+            &std::collections::BTreeSet::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(multi.len(), 2);
+        assert_eq!(multi[0].name, "stable");
+        assert_eq!(multi[0].frontier.as_deref(), Some("1.1.0"));
+        assert_eq!(multi[0].partitions[0].as_deref(), Some("1.0.0"));
+        assert_eq!(multi[0].partitions[128].as_deref(), Some("1.1.0"));
+        assert_eq!(multi[1].name, "nightly");
+        assert_eq!(multi[1].frontier.as_deref(), Some("2.0.0"));
+
+        // Replaying `stable`'s valid signed payload into `nightly` must not hit
+        // `stable`'s memoized cache and must fail closed on name binding.
+        rollout.insert("channels/nightly/00".to_string(), payload);
+        assert!(
+            resolve_channels(
+                &db,
+                &PartitionFetch {
+                    partitions: rollout,
+                },
+                &registry,
+                &["stable".to_string(), "nightly".to_string()],
+                &trusted,
+                false,
+                &tag_to_semver,
+                &std::collections::BTreeSet::new(),
+            )
+            .await
+            .is_err()
+        );
+    }
 }

@@ -15,8 +15,8 @@ use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 
 use super::{
-    StorageObjectIdentity, StorageWorkOperation, StorageWorkOutcome, StorageWorkPlan,
-    StorageWorkResult, MAX_METADATA_BYTES, MAX_METADATA_INSPECTION_BATCH, MAX_RESULT_BYTES,
+    MAX_METADATA_BYTES, MAX_METADATA_INSPECTION_BATCH, MAX_RESULT_BYTES, StorageObjectIdentity,
+    StorageWorkOperation, StorageWorkOutcome, StorageWorkPlan, StorageWorkResult,
 };
 
 /// One exact metadata body and its provider snapshot identity.
@@ -122,6 +122,11 @@ pub fn paged_metadata_result(
         objects: Vec::new(),
         next_cursor: Some(cursor),
     };
+    let empty_envelope_bytes =
+        serde_json::to_vec(&result_for_page(plan, &page, source_bytes))?.len();
+    let initial_cursor_bytes = serde_json::to_vec(&page.next_cursor)?.len();
+    let envelope_without_cursor_bytes = empty_envelope_bytes.saturating_sub(initial_cursor_bytes);
+    let mut objects_json_bytes = 0_usize;
     let mut decoded_bytes = 0_u64;
     for object in objects {
         let next_bytes = decoded_bytes
@@ -135,20 +140,39 @@ pub fn paged_metadata_result(
         if next_bytes > MAX_METADATA_BYTES as u64 {
             break;
         }
-        page.objects.push(object);
-        let end = cursor + page.objects.len();
-        page.next_cursor = (end < paths.len()).then_some(end);
-        let candidate = result_for_page(plan, &page, source_bytes);
-        if serde_json::to_vec(&candidate)?.len() > MAX_RESULT_BYTES {
-            page.objects.pop();
-            let end = cursor + page.objects.len();
-            page.next_cursor = (end < paths.len()).then_some(end);
+        let object_json_bytes = serde_json::to_vec(&object)?.len();
+        let next_objects_bytes = objects_json_bytes
+            .checked_add(usize::from(!page.objects.is_empty()))
+            .and_then(|total| total.checked_add(object_json_bytes))
+            .context("metadata page serialized byte count overflowed")?;
+        let next_end = cursor + page.objects.len() + 1;
+        let next_cursor_bytes = if next_end < paths.len() {
+            (next_end.ilog10() as usize) + 1
+        } else {
+            4 // JSON "null"
+        };
+        let next_result_bytes = envelope_without_cursor_bytes
+            .checked_add(next_cursor_bytes)
+            .and_then(|total| total.checked_add(next_objects_bytes))
+            .context("metadata page total serialized byte count overflowed")?;
+        if next_result_bytes > MAX_RESULT_BYTES {
             break;
         }
+        page.objects.push(object);
         decoded_bytes = next_bytes;
+        objects_json_bytes = next_objects_bytes;
+    }
+    let end = cursor + page.objects.len();
+    page.next_cursor = (end < paths.len()).then_some(end);
+    let mut result = result_for_page(plan, &page, source_bytes);
+    while serde_json::to_vec(&result)?.len() > MAX_RESULT_BYTES && !page.objects.is_empty() {
+        page.objects.pop();
+        let end = cursor + page.objects.len();
+        page.next_cursor = (end < paths.len()).then_some(end);
+        result = result_for_page(plan, &page, source_bytes);
     }
     page.validate(plan, source_bytes)?;
-    Ok(result_for_page(plan, &page, source_bytes))
+    Ok(result)
 }
 
 fn batch_selector(plan: &StorageWorkPlan) -> Result<(&[String], usize)> {
@@ -374,8 +398,84 @@ mod tests {
         }
         let paths = vec!["HEAD"; MAX_METADATA_INSPECTION_BATCH + 1];
         assert!(plan(&paths, 0).validate("metadata-test", 101).is_err());
-        assert!(plan(&["HEAD", "info/refs"], 0)
-            .validate("metadata-test", 101)
-            .is_ok());
+        assert!(
+            plan(&["HEAD", "info/refs"], 0)
+                .validate("metadata-test", 101)
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn exact_max_result_bytes_single_object_and_multi_object_boundaries_succeed() {
+        // 1. Single-object page whose exact serialized JSON length equals `MAX_RESULT_BYTES`.
+        let single_plan = plan(&["HEAD"], 0);
+        let probe = observation(&single_plan, "HEAD", Some(vec![b'a'; 120 * 1024]));
+        let base_result = result_for_page(
+            &single_plan,
+            &StorageMetadataPage {
+                objects: vec![probe.clone()],
+                next_cursor: None,
+            },
+            120 * 1024,
+        );
+        let base_len = serde_json::to_vec(&base_result).unwrap().len();
+        let extra_etag_bytes = MAX_RESULT_BYTES - base_len;
+        let mut exact_single = probe;
+        exact_single.document.as_mut().unwrap().source.etag =
+            format!("\"snapshot{}\"", "z".repeat(extra_etag_bytes));
+        let single_result = paged_metadata_result(&single_plan, vec![exact_single]).unwrap();
+        assert_eq!(
+            serde_json::to_vec(&single_result).unwrap().len(),
+            MAX_RESULT_BYTES
+        );
+        assert_eq!(page(&single_result).objects.len(), 1);
+        assert_eq!(page(&single_result).next_cursor, None);
+
+        // 2. Multi-object page across the multi-digit cursor transition (9 -> 10)
+        //    and final page (`next_cursor == None`), matching exact full serialization.
+        let paths = (0..12)
+            .map(|index| format!("channels/{}/{index:02x}", "p".repeat(1600)))
+            .collect::<Vec<_>>();
+        let requested = paths.iter().map(String::as_str).collect::<Vec<_>>();
+        let multi_plan = plan(&requested, 0);
+        let objects = paths
+            .iter()
+            .map(|path| {
+                let mut obj = observation(&multi_plan, path, Some(vec![b'm'; 1024]));
+                obj.document.as_mut().unwrap().source.etag = format!("\"{}\"", "e".repeat(20_000));
+                obj
+            })
+            .collect::<Vec<_>>();
+
+        // Reference greedy packing using full serialization.
+        let total_source_bytes = (objects.len() * 1024) as u64;
+        let mut ref_count = 0;
+        for count in 1..=objects.len() {
+            let candidate = result_for_page(
+                &multi_plan,
+                &StorageMetadataPage {
+                    objects: objects[..count].to_vec(),
+                    next_cursor: (count < objects.len()).then_some(count),
+                },
+                total_source_bytes,
+            );
+            if serde_json::to_vec(&candidate).unwrap().len() <= MAX_RESULT_BYTES {
+                ref_count = count;
+            } else {
+                break;
+            }
+        }
+        assert!(ref_count >= 9 && ref_count < objects.len());
+
+        let first = paged_metadata_result(&multi_plan, objects.clone()).unwrap();
+        assert_eq!(page(&first).objects.len(), ref_count);
+        assert_eq!(page(&first).next_cursor, Some(ref_count));
+        assert!(serde_json::to_vec(&first).unwrap().len() <= MAX_RESULT_BYTES);
+
+        let second_plan = plan(&requested, ref_count);
+        let second = paged_metadata_result(&second_plan, objects[ref_count..].to_vec()).unwrap();
+        assert_eq!(page(&second).objects.len(), objects.len() - ref_count);
+        assert_eq!(page(&second).next_cursor, None);
+        assert!(serde_json::to_vec(&second).unwrap().len() <= MAX_RESULT_BYTES);
     }
 }

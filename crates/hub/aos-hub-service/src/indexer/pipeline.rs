@@ -1,6 +1,7 @@
 //! Full registry index pass pipeline (`index_registry_inner`).
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
 use aos_hub_db::db::{
@@ -312,7 +313,7 @@ pub(super) async fn index_registry_inner(
             .with_context(|| format!("verifying commit {commit_oid}"))?;
     }
 
-    let (mut tree, used_incremental_diff) = match diff_base.as_ref() {
+    let (head_tree_loaded, used_incremental_diff) = match diff_base.as_ref() {
         Some(base) if base.commit_oid != commit_oid => {
             match load_registry_tree_incremental(
                 &reader,
@@ -379,7 +380,7 @@ pub(super) async fn index_registry_inner(
             false,
         ),
     };
-    let head_tree_snapshot: LoadedTree = tree.clone();
+    let head_tree = Arc::new(head_tree_loaded);
     let (bundle_fetches, loose_fetches, cached_objects) = reader.stats()?;
     tracing::info!(
         phase = "head_tree",
@@ -387,15 +388,15 @@ pub(super) async fn index_registry_inner(
         bundle_fetches,
         loose_fetches,
         cached_objects,
-        packages = tree.packages.len(),
+        packages = head_tree.packages.len(),
         "registry index phase completed"
     );
 
     // In-band rotation: the roster committed by a verified commit extends
     // the trusted set for tag verification (apm pins these on sync).
     let mut roster_rows = Vec::new();
-    let roster_version = tree.keys.as_ref().and_then(|keys| keys.version);
-    if let Some(keys) = &tree.keys {
+    let roster_version = head_tree.keys.as_ref().and_then(|keys| keys.version);
+    if let Some(keys) = &head_tree.keys {
         for key in &keys.active {
             roster_rows.push((key.id.clone(), key.key.clone(), "active".to_string()));
             if !trusted.contains(&key.key) {
@@ -448,7 +449,7 @@ pub(super) async fn index_registry_inner(
     let mut release_images = Vec::new();
     let mut image_presence = Vec::new();
     let mut image_release_tag_oids = std::collections::BTreeSet::new();
-    let mut loaded_release_trees: BTreeMap<String, LoadedTree> = BTreeMap::new();
+    let mut loaded_release_trees: BTreeMap<String, Arc<LoadedTree>> = BTreeMap::new();
     let mut retained_catalog_commits = std::collections::BTreeSet::new();
     let empty_docs = BTreeMap::new();
     let reusable_docs = diff_base
@@ -470,7 +471,7 @@ pub(super) async fn index_registry_inner(
             let advertised_commit = advertised_commit.as_str();
             let refs_digest = refs_digest.as_str();
             let browse_projection_gate = &browse_projection_gate;
-            let head_tree_snapshot = &head_tree_snapshot;
+            let head_tree = Arc::clone(&head_tree);
             let diff_base = diff_base.as_ref();
             let run_doc_cache = &run_doc_cache;
             let span = tracing::info_span!(
@@ -542,7 +543,7 @@ pub(super) async fn index_registry_inner(
                 let source_commit = lenient.tag.object.clone();
                 let source_commit_oid = aos_registry_format::object::Oid::from_hex(&source_commit)?;
                 let release_tree = if source_commit == advertised_commit {
-                    head_tree_snapshot.clone()
+                    Arc::clone(&head_tree)
                 } else if let Some(base) = diff_base {
                     match load_registry_tree_incremental(
                         reader,
@@ -553,26 +554,30 @@ pub(super) async fn index_registry_inner(
                     )
                     .await
                     {
-                        Ok((loaded, _)) => loaded,
+                        Ok((loaded, _)) => Arc::new(loaded),
                         Err(error) => {
                             tracing::warn!(
                                 release = %tag_name,
                                 error = %format!("{error:#}"),
                                 "incremental release tree diff failed; falling back to full release tree load"
                             );
-                            load_release_tree_with_reader(reader, source_commit_oid)
-                                .await
-                                .with_context(|| {
-                                    format!("loading release artifact snapshot for '{tag_name}'")
-                                })?
+                            Arc::new(
+                                load_release_tree_with_reader(reader, source_commit_oid)
+                                    .await
+                                    .with_context(|| {
+                                        format!("loading release artifact snapshot for '{tag_name}'")
+                                    })?,
+                            )
                         }
                     }
                 } else {
-                    load_release_tree_with_reader(reader, source_commit_oid)
-                        .await
-                        .with_context(|| {
-                            format!("loading release artifact snapshot for '{tag_name}'")
-                        })?
+                    Arc::new(
+                        load_release_tree_with_reader(reader, source_commit_oid)
+                            .await
+                            .with_context(|| {
+                                format!("loading release artifact snapshot for '{tag_name}'")
+                            })?,
+                    )
                 };
                 let has_image_catalog = release_tree.packages.iter().any(|package| {
                     package.package.sysroot
@@ -764,7 +769,9 @@ pub(super) async fn index_registry_inner(
             image_release_tag_oids.extend(image_tag_oid);
             if let Some((commit_hex, release_tree)) = loaded_tree {
                 retained_catalog_commits.insert(commit_hex.clone());
-                loaded_release_trees.insert(commit_hex, release_tree);
+                if commit_hex != advertised_commit {
+                    loaded_release_trees.insert(commit_hex, release_tree);
+                }
             }
         }
     }
@@ -808,14 +815,19 @@ pub(super) async fn index_registry_inner(
         default_catalog_release(default_channel.as_deref(), &channels, &releases);
     let public_catalog_commit = selected_release.map(|release| release.commit_oid.clone());
     let public_catalog_release = selected_release.map(|release| release.semver.clone());
-    if let Some(release) = selected_release {
+    let tree = if let Some(release) = selected_release {
         if release.commit_oid == advertised_commit {
-            tree = head_tree_snapshot;
+            drop(loaded_release_trees);
+            Arc::try_unwrap(head_tree).unwrap_or_else(|arc| (*arc).clone())
         } else if let Some(loaded) = loaded_release_trees.remove(&release.commit_oid) {
-            tree = loaded;
+            drop(loaded_release_trees);
+            drop(head_tree);
+            Arc::try_unwrap(loaded).unwrap_or_else(|arc| (*arc).clone())
         } else {
+            drop(loaded_release_trees);
+            drop(head_tree);
             let release_oid = Oid::from_hex(&release.commit_oid)?;
-            tree = match diff_base.as_ref() {
+            match diff_base.as_ref() {
                 Some(base) => {
                     match load_registry_tree_incremental(
                         &reader,
@@ -831,21 +843,29 @@ pub(super) async fn index_registry_inner(
                     }
                 }
                 None => load_release_tree_with_reader(&reader, release_oid).await?,
-            };
-        }
-    } else {
-        if let Some(release) = releases.first() {
-            if release.commit_oid == advertised_commit {
-                tree = head_tree_snapshot;
-            } else if let Some(loaded) = loaded_release_trees.remove(&release.commit_oid) {
-                tree = loaded;
-            } else {
-                tree = load_release_tree_with_reader(&reader, Oid::from_hex(&release.commit_oid)?)
-                    .await?;
             }
         }
+    } else {
+        let mut tree = if let Some(release) = releases.first() {
+            if release.commit_oid == advertised_commit {
+                drop(loaded_release_trees);
+                Arc::try_unwrap(head_tree).unwrap_or_else(|arc| (*arc).clone())
+            } else if let Some(loaded) = loaded_release_trees.remove(&release.commit_oid) {
+                drop(loaded_release_trees);
+                drop(head_tree);
+                Arc::try_unwrap(loaded).unwrap_or_else(|arc| (*arc).clone())
+            } else {
+                drop(loaded_release_trees);
+                drop(head_tree);
+                load_release_tree_with_reader(&reader, Oid::from_hex(&release.commit_oid)?).await?
+            }
+        } else {
+            drop(loaded_release_trees);
+            Arc::try_unwrap(head_tree).unwrap_or_else(|arc| (*arc).clone())
+        };
         tree.packages.clear();
-    }
+        tree
+    };
 
     // The verified trees own their parsed data. Release the Git caches before
     // documentation and SQL projections expand the selected public catalog.
