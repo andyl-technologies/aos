@@ -73,9 +73,10 @@ type SelectedTreeEntries = BTreeMap<String, object::TreeEntry>;
 pub struct ObjectReader<'a> {
     fetch: &'a dyn SurfaceFetch,
     // Release generations normally share most tree and blob objects. Keep the
-    // verified decoded form for this index pass so concurrent retained-release
-    // walks do not repeatedly pay object-store and inflate latency.
-    cache: Mutex<BTreeMap<Oid, (ObjectKind, Vec<u8>)>>,
+    // verified decoded form behind `Arc<[u8]>` for this index pass so
+    // concurrent retained-release walks avoid both repeated object-store I/O
+    // and redundant byte-buffer clones.
+    cache: Mutex<BTreeMap<Oid, (ObjectKind, Arc<[u8]>)>>,
     // Parsing large package manifests and store records dominates retained
     // release walks after object I/O is bundled. Their Git OIDs are immutable,
     // and successive release commits normally share nearly every blob, so the
@@ -124,25 +125,33 @@ impl<'a> ObjectReader<'a> {
     /// guarantees loose presence, so absence is surface corruption), fails
     /// to inflate, or hashes to a different oid.
     pub async fn read(&self, oid: Oid) -> Result<(ObjectKind, Vec<u8>)> {
+        let (kind, bytes) = self.read_shared(oid).await?;
+        Ok((kind, bytes.to_vec()))
+    }
+
+    /// Reads and verifies one loose object, returning a shared reference to the
+    /// cached decoded bytes without cloning the buffer.
+    pub(super) async fn read_shared(&self, oid: Oid) -> Result<(ObjectKind, Arc<[u8]>)> {
         if let Some(decoded) = self.cached(oid)? {
             return Ok(decoded);
         }
 
         if self.fetch.storage_local_git_inspection() {
-            let decoded = self
+            let (kind, bytes) = self
                 .fetch
                 .inspect_git_object(oid)
                 .await?
                 .with_context(|| format!("Git object {oid} is missing from the surface"))?;
             anyhow::ensure!(
-                object::hash_object(decoded.0, &decoded.1) == oid,
+                object::hash_object(kind, &bytes) == oid,
                 "storage-local Git projection does not match {oid}"
             );
+            let shared: Arc<[u8]> = Arc::from(bytes);
             self.cache
                 .lock()
                 .map_err(|_| anyhow::anyhow!("registry object cache lock is poisoned"))?
-                .insert(oid, decoded.clone());
-            return Ok(decoded);
+                .insert(oid, (kind, Arc::clone(&shared)));
+            return Ok((kind, shared));
         }
 
         if self.bundled(oid)?.is_none() {
@@ -153,12 +162,13 @@ impl<'a> ObjectReader<'a> {
         }
         if let Some(loose) = self.bundled(oid)? {
             match object::decode_loose(&loose, Some(oid)) {
-                Ok(decoded) => {
+                Ok((kind, bytes)) => {
+                    let shared: Arc<[u8]> = Arc::from(bytes);
                     self.cache
                         .lock()
                         .map_err(|_| anyhow::anyhow!("registry object cache lock is poisoned"))?
-                        .insert(oid, decoded.clone());
-                    return Ok(decoded);
+                        .insert(oid, (kind, Arc::clone(&shared)));
+                    return Ok((kind, shared));
                 }
                 Err(error) => {
                     tracing::warn!(%oid, error = %format!("{error:#}"), "ignoring invalid bundled object");
@@ -176,18 +186,21 @@ impl<'a> ObjectReader<'a> {
             )
             .await?
             .with_context(|| format!("loose object {path} is missing from the surface"))?;
-        let decoded = object::decode_loose(&bytes, Some(oid))?;
+        let (kind, decoded) = object::decode_loose(&bytes, Some(oid))?;
+        let shared: Arc<[u8]> = Arc::from(decoded);
         self.cache
             .lock()
             .map_err(|_| anyhow::anyhow!("registry object cache lock is poisoned"))?
-            .insert(oid, decoded.clone());
-        Ok(decoded)
+            .insert(oid, (kind, Arc::clone(&shared)));
+        Ok((kind, shared))
     }
 
     /// Loads known Git objects in bounded storage-local batches.
     ///
     /// Local runtimes retain their existing bundle preload and read path.
     /// Every remote projection is rehashed before it enters the object cache.
+    /// Callers should pass the full stage's OID set in one call so remote
+    /// batching sorts OIDs together and coalesces reads by 2-hex bundle shard.
     ///
     /// # Errors
     ///
@@ -197,12 +210,16 @@ impl<'a> ObjectReader<'a> {
         if !self.fetch.storage_local_git_inspection() {
             return Ok(());
         }
-        let mut missing = Vec::new();
-        for oid in oids {
-            if self.cached(*oid)?.is_none() {
-                missing.push(*oid);
-            }
-        }
+        let mut missing = {
+            let cache = self
+                .cache
+                .lock()
+                .map_err(|_| anyhow::anyhow!("registry object cache lock is poisoned"))?;
+            oids.iter()
+                .copied()
+                .filter(|oid| !cache.contains_key(oid))
+                .collect::<Vec<_>>()
+        };
         missing.sort_unstable();
         missing.dedup();
         if missing.is_empty() {
@@ -216,12 +233,13 @@ impl<'a> ObjectReader<'a> {
         );
         let mut verified = Vec::with_capacity(missing.len());
         for (oid, projection) in missing.into_iter().zip(projections) {
-            let decoded = projection.with_context(|| format!("Git object {oid} is missing"))?;
+            let (kind, bytes) =
+                projection.with_context(|| format!("Git object {oid} is missing"))?;
             anyhow::ensure!(
-                object::hash_object(decoded.0, &decoded.1) == oid,
+                object::hash_object(kind, &bytes) == oid,
                 "storage-local Git projection does not match {oid}"
             );
-            verified.push((oid, decoded));
+            verified.push((oid, (kind, Arc::from(bytes))));
         }
         self.cache
             .lock()
@@ -230,7 +248,68 @@ impl<'a> ObjectReader<'a> {
         Ok(())
     }
 
-    fn cached(&self, oid: Oid) -> Result<Option<(ObjectKind, Vec<u8>)>> {
+    /// Loads known Git tree objects in globally sorted chunks of 8.
+    ///
+    /// Bucket trees under `packages/` can hold hundreds of entries (10–30 KiB
+    /// each), so sending 32 trees in a single remote `InspectGitObjects` plan
+    /// can overflow the 256 KiB response limit and force a 413 bisection round
+    /// trip. Sorting globally before chunking preserves 2-hex bundle-shard
+    /// locality while executing chunks in bounded parallel waves.
+    pub(super) async fn preload_trees(&self, oids: &[Oid]) -> Result<()> {
+        const TREE_PRELOAD_BATCH: usize = 8;
+        const TREE_PRELOAD_PARALLEL_BATCHES: usize = 8;
+
+        if !self.fetch.storage_local_git_inspection() {
+            return Ok(());
+        }
+        let mut missing = {
+            let cache = self
+                .cache
+                .lock()
+                .map_err(|_| anyhow::anyhow!("registry object cache lock is poisoned"))?;
+            oids.iter()
+                .copied()
+                .filter(|oid| !cache.contains_key(oid))
+                .collect::<Vec<_>>()
+        };
+        missing.sort_unstable();
+        missing.dedup();
+        if missing.is_empty() {
+            return Ok(());
+        }
+
+        for wave in missing.chunks(TREE_PRELOAD_BATCH * TREE_PRELOAD_PARALLEL_BATCHES) {
+            let groups = try_join_all(wave.chunks(TREE_PRELOAD_BATCH).map(|chunk| async move {
+                let projections = self.fetch.inspect_git_objects(chunk).await?;
+                anyhow::ensure!(
+                    projections.len() == chunk.len(),
+                    "storage-local Git inspection returned an incomplete batch"
+                );
+                let mut verified = Vec::with_capacity(chunk.len());
+                for (&oid, projection) in chunk.iter().zip(projections) {
+                    let (kind, bytes) =
+                        projection.with_context(|| format!("Git object {oid} is missing"))?;
+                    anyhow::ensure!(
+                        object::hash_object(kind, &bytes) == oid,
+                        "storage-local Git projection does not match {oid}"
+                    );
+                    verified.push((oid, (kind, Arc::from(bytes))));
+                }
+                Ok::<_, anyhow::Error>(verified)
+            }))
+            .await?;
+            let mut cache = self
+                .cache
+                .lock()
+                .map_err(|_| anyhow::anyhow!("registry object cache lock is poisoned"))?;
+            for verified in groups {
+                cache.extend(verified);
+            }
+        }
+        Ok(())
+    }
+
+    fn cached(&self, oid: Oid) -> Result<Option<(ObjectKind, Arc<[u8]>)>> {
         Ok(self
             .cache
             .lock()
@@ -248,6 +327,40 @@ impl<'a> ObjectReader<'a> {
             .cloned())
     }
 
+    pub(super) async fn preload_packages(&self, oids: &[Oid]) -> Result<()> {
+        if !self.fetch.storage_local_git_inspection() {
+            return Ok(());
+        }
+        let unparsed = {
+            let cache = self
+                .package_cache
+                .lock()
+                .map_err(|_| anyhow::anyhow!("registry package cache lock is poisoned"))?;
+            oids.iter()
+                .copied()
+                .filter(|oid| !cache.contains_key(oid))
+                .collect::<Vec<_>>()
+        };
+        self.preload_objects(&unparsed).await
+    }
+
+    async fn preload_store_entries(&self, oids: &[Oid]) -> Result<()> {
+        if !self.fetch.storage_local_git_inspection() {
+            return Ok(());
+        }
+        let unparsed = {
+            let cache = self
+                .store_entry_cache
+                .lock()
+                .map_err(|_| anyhow::anyhow!("registry store-entry cache lock is poisoned"))?;
+            oids.iter()
+                .copied()
+                .filter(|oid| !cache.contains_key(oid))
+                .collect::<Vec<_>>()
+        };
+        self.preload_objects(&unparsed).await
+    }
+
     pub(super) async fn read_package(&self, oid: Oid, name: &str) -> Result<PackageToml> {
         if let Some(package) = self
             .package_cache
@@ -259,8 +372,10 @@ impl<'a> ObjectReader<'a> {
             return Ok(package);
         }
 
-        let content = read_utf8_blob(self, oid, name).await?;
-        let package = parse_committed_package(name, &content)?;
+        let bytes = self.read_kind_shared(oid, ObjectKind::Blob).await?;
+        let content = std::str::from_utf8(&bytes)
+            .with_context(|| format!("committed file {name} is not UTF-8"))?;
+        let package = parse_committed_package(name, content)?;
         self.package_cache
             .lock()
             .map_err(|_| anyhow::anyhow!("registry package cache lock is poisoned"))?
@@ -279,8 +394,10 @@ impl<'a> ObjectReader<'a> {
             return Ok(entry);
         }
 
-        let content = read_utf8_blob(self, oid, name).await?;
-        let entry = store::parse_entry(&content)
+        let bytes = self.read_kind_shared(oid, ObjectKind::Blob).await?;
+        let content = std::str::from_utf8(&bytes)
+            .with_context(|| format!("committed file {name} is not UTF-8"))?;
+        let entry = store::parse_entry(content)
             .with_context(|| format!("parsing committed store record '{name}'"))?;
         self.store_entry_cache
             .lock()
@@ -451,7 +568,12 @@ impl<'a> ObjectReader<'a> {
     ///
     /// Returns an error on read failure or kind mismatch.
     pub async fn read_kind(&self, oid: Oid, want: ObjectKind) -> Result<Vec<u8>> {
-        let (kind, content) = self.read(oid).await?;
+        Ok(self.read_kind_shared(oid, want).await?.to_vec())
+    }
+
+    /// Reads one loose object of a required kind without cloning cached bytes.
+    pub(super) async fn read_kind_shared(&self, oid: Oid, want: ObjectKind) -> Result<Arc<[u8]>> {
+        let (kind, content) = self.read_shared(oid).await?;
         if kind != want {
             bail!(
                 "object {oid} is a {}, expected {}",
@@ -468,7 +590,7 @@ impl<'a> ObjectReader<'a> {
     ///
     /// Returns an error on read failure or malformed commit.
     pub async fn read_commit(&self, oid: Oid) -> Result<Commit> {
-        let content = self.read_kind(oid, ObjectKind::Commit).await?;
+        let content = self.read_kind_shared(oid, ObjectKind::Commit).await?;
         object::parse_commit(&content)
     }
 
@@ -498,7 +620,7 @@ impl<'a> ObjectReader<'a> {
         let local = if self.fetch.storage_local_tree_projection() {
             None
         } else {
-            let content = self.read_kind(oid, ObjectKind::Tree).await?;
+            let content = self.read_kind_shared(oid, ObjectKind::Tree).await?;
             let source = hex::encode(sha2::Sha256::digest(&content));
             Some((content, source))
         };
@@ -650,20 +772,27 @@ async fn load_registry_tree_inner(
     if let Some(packages_entry) = root_tree.get("packages") {
         let buckets = object::tree_map(
             &reader
-                .read_kind(packages_entry.oid, ObjectKind::Tree)
+                .read_kind_shared(packages_entry.oid, ObjectKind::Tree)
                 .await?,
         )?;
         let bucket_entries = buckets
             .values()
             .filter(|entry| entry.is_tree())
             .collect::<Vec<_>>();
+        let all_bucket_oids = bucket_entries
+            .iter()
+            .map(|bucket| bucket.oid)
+            .collect::<Vec<_>>();
+        reader.preload_trees(&all_bucket_oids).await?;
         let mut bucket_files = Vec::with_capacity(bucket_entries.len());
         for batch in bucket_entries.chunks(OBJECT_FETCH_CONCURRENCY) {
-            let oids = batch.iter().map(|bucket| bucket.oid).collect::<Vec<_>>();
-            reader.preload_objects(&oids).await?;
             bucket_files.extend(
                 try_join_all(batch.iter().map(|bucket| async {
-                    object::tree_map(&reader.read_kind(bucket.oid, ObjectKind::Tree).await?)
+                    object::tree_map(
+                        &reader
+                            .read_kind_shared(bucket.oid, ObjectKind::Tree)
+                            .await?,
+                    )
                 }))
                 .await?,
             );
@@ -677,10 +806,12 @@ async fn load_registry_tree_inner(
             files.len() <= MAX_PACKAGES,
             "registry tree exceeds the {MAX_PACKAGES}-package index cap; aborting index"
         );
+        // Preload every unparsed package blob in one call so remote Git
+        // inspection sorts OIDs globally and coalesces reads per 2-hex bundle shard.
+        let all_file_oids = files.iter().map(|file| file.oid).collect::<Vec<_>>();
+        reader.preload_packages(&all_file_oids).await?;
         packages.reserve(files.len());
         for batch in files.chunks(OBJECT_FETCH_CONCURRENCY) {
-            let oids = batch.iter().map(|file| file.oid).collect::<Vec<_>>();
-            reader.preload_objects(&oids).await?;
             packages.extend(
                 try_join_all(
                     batch
@@ -696,18 +827,23 @@ async fn load_registry_tree_inner(
     if let Some(closures_entry) = root_tree.get("closures").filter(|_| include_governance) {
         let files = object::tree_map(
             &reader
-                .read_kind(closures_entry.oid, ObjectKind::Tree)
+                .read_kind_shared(closures_entry.oid, ObjectKind::Tree)
                 .await?,
         )?;
         let closure_files = files
             .values()
             .filter(|entry| !entry.is_tree())
             .collect::<Vec<_>>();
+        let all_closure_oids = closure_files
+            .iter()
+            .map(|file| file.oid)
+            .collect::<Vec<_>>();
+        reader.preload_objects(&all_closure_oids).await?;
         for batch in closure_files.chunks(OBJECT_FETCH_CONCURRENCY) {
-            let oids = batch.iter().map(|file| file.oid).collect::<Vec<_>>();
-            reader.preload_objects(&oids).await?;
             for file in batch {
-                let content = read_utf8_blob(reader, file.oid, &file.name).await?;
+                let bytes = reader.read_kind_shared(file.oid, ObjectKind::Blob).await?;
+                let content = std::str::from_utf8(&bytes)
+                    .with_context(|| format!("committed file {} is not UTF-8", file.name))?;
                 // Adjacency list: every line is "<hash> [<dep-hash>…]"; the file
                 // is named after its root hash but carries the whole closure.
                 for line in content.lines().filter(|l| !l.trim().is_empty()) {
@@ -785,7 +921,7 @@ pub(super) async fn load_container_release(
     }
 
     let bytes = reader
-        .read_kind(index_entry.oid, ObjectKind::Blob)
+        .read_kind_shared(index_entry.oid, ObjectKind::Blob)
         .await
         .with_context(|| format!("loading committed {CONTAINER_RELEASE_SIDECAR_PATH}"))?;
     let parsed = parse_optional_container_release(Some(&bytes))?;
@@ -1043,7 +1179,11 @@ pub(super) async fn load_package_store_records(
     };
     anyhow::ensure!(store_entry.is_tree(), "committed store entry is not a tree");
 
-    let shards = object::tree_map(&reader.read_kind(store_entry.oid, ObjectKind::Tree).await?)?;
+    let shards = object::tree_map(
+        &reader
+            .read_kind_shared(store_entry.oid, ObjectKind::Tree)
+            .await?,
+    )?;
     let required = required_package_store_hashes(packages);
     anyhow::ensure!(
         required.len() <= MAX_STORE_ENTRIES,
@@ -1060,19 +1200,20 @@ pub(super) async fn load_package_store_records(
     }
 
     let required_shards = required_shards.into_iter().collect::<Vec<_>>();
+    let all_shard_oids = required_shards
+        .iter()
+        .map(|name| {
+            let entry = shards
+                .get(name)
+                .with_context(|| format!("signed store graph has no shard '{name}'"))?;
+            anyhow::ensure!(entry.is_tree(), "signed store shard '{name}' is not a tree");
+            Ok::<_, anyhow::Error>(entry.oid)
+        })
+        .collect::<Result<Vec<_>>>()?;
+    reader.preload_objects(&all_shard_oids).await?;
+
     let mut shard_files = BTreeMap::new();
     for batch in required_shards.chunks(OBJECT_FETCH_CONCURRENCY) {
-        let shard_oids = batch
-            .iter()
-            .map(|name| {
-                let entry = shards
-                    .get(name)
-                    .with_context(|| format!("signed store graph has no shard '{name}'"))?;
-                anyhow::ensure!(entry.is_tree(), "signed store shard '{name}' is not a tree");
-                Ok::<_, anyhow::Error>(entry.oid)
-            })
-            .collect::<Result<Vec<_>>>()?;
-        reader.preload_objects(&shard_oids).await?;
         let shards = &shards;
         shard_files.extend(
             try_join_all(batch.iter().cloned().map(|shard_name| async move {
@@ -1084,54 +1225,47 @@ pub(super) async fn load_package_store_records(
                     "committed store shard '{}' is not a tree",
                     shard_entry.name
                 );
-                let files =
-                    object::tree_map(&reader.read_kind(shard_entry.oid, ObjectKind::Tree).await?)?;
-                Ok::<_, anyhow::Error>((shard_name.clone(), files))
+                let files = object::tree_map(
+                    &reader
+                        .read_kind_shared(shard_entry.oid, ObjectKind::Tree)
+                        .await?,
+                )?;
+                Ok::<_, anyhow::Error>((shard_name, files))
             }))
             .await?,
         );
     }
 
-    let required = required.into_iter().collect::<Vec<_>>();
+    let resolved_records = required
+        .into_iter()
+        .map(|hash| {
+            let shard_name = store::shard(&hash)
+                .with_context(|| format!("invalid package store-path hash '{hash}'"))?;
+            let files = shard_files
+                .get(shard_name)
+                .context("loaded store shard disappeared")?;
+            let file = files
+                .get(&hash)
+                .with_context(|| format!("signed store graph has no record for '{hash}'"))?;
+            anyhow::ensure!(
+                !file.is_tree(),
+                "committed store record '{}' is unexpectedly a tree",
+                file.name
+            );
+            Ok::<_, anyhow::Error>((hash, file.name.clone(), file.oid))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let all_record_oids = resolved_records
+        .iter()
+        .map(|(_, _, oid)| *oid)
+        .collect::<Vec<_>>();
+    reader.preload_store_entries(&all_record_oids).await?;
+
     let mut entries = BTreeMap::new();
-    for batch in required.chunks(OBJECT_FETCH_CONCURRENCY) {
-        let shard_files = &shard_files;
-        let record_oids = batch
-            .iter()
-            .map(|hash| {
-                let shard_name = store::shard(hash)
-                    .with_context(|| format!("invalid package store-path hash '{hash}'"))?;
-                let files = shard_files
-                    .get(shard_name)
-                    .context("loaded store shard disappeared")?;
-                let file = files
-                    .get(hash)
-                    .with_context(|| format!("signed store graph has no record for '{hash}'"))?;
-                anyhow::ensure!(
-                    !file.is_tree(),
-                    "committed store record '{}' is unexpectedly a tree",
-                    file.name
-                );
-                Ok::<_, anyhow::Error>(file.oid)
-            })
-            .collect::<Result<Vec<_>>>()?;
-        reader.preload_objects(&record_oids).await?;
+    for batch in resolved_records.chunks(OBJECT_FETCH_CONCURRENCY) {
         entries.extend(
-            try_join_all(batch.iter().cloned().map(|hash| async move {
-                let shard_name = store::shard(&hash)
-                    .with_context(|| format!("invalid package store-path hash '{hash}'"))?;
-                let files = shard_files
-                    .get(shard_name)
-                    .context("loaded store shard disappeared")?;
-                let file = files
-                    .get(&hash)
-                    .with_context(|| format!("signed store graph has no record for '{hash}'"))?;
-                anyhow::ensure!(
-                    !file.is_tree(),
-                    "committed store record '{}' is unexpectedly a tree",
-                    file.name
-                );
-                let parsed = reader.read_store_entry(file.oid, &file.name).await?;
+            try_join_all(batch.iter().map(|(hash, file_name, oid)| async move {
+                let parsed = reader.read_store_entry(*oid, file_name).await?;
                 Ok::<_, anyhow::Error>((hash.clone(), parsed))
             }))
             .await?,
@@ -1682,5 +1816,124 @@ mod bundle_tests {
         assert_eq!(decoded, content);
         assert_eq!(fetch.loose_reads.load(Ordering::SeqCst), 1);
         assert_eq!(reader.stats().unwrap(), (1, 1, 1));
+    }
+
+    #[tokio::test]
+    async fn remote_package_walk_coalesces_all_package_oids_into_one_sorted_preload() {
+        struct RecordingRemoteFetch {
+            objects: BTreeMap<Oid, (ObjectKind, Vec<u8>)>,
+            batch_sizes: Mutex<Vec<usize>>,
+        }
+
+        #[async_trait::async_trait]
+        impl SurfaceFetch for RecordingRemoteFetch {
+            async fn fetch(&self, path: &str) -> Result<Option<Vec<u8>>> {
+                panic!("unexpected raw fetch for {path}")
+            }
+
+            fn storage_local_git_inspection(&self) -> bool {
+                true
+            }
+
+            async fn inspect_git_object(&self, oid: Oid) -> Result<Option<(ObjectKind, Vec<u8>)>> {
+                Ok(self.objects.get(&oid).cloned())
+            }
+
+            async fn inspect_git_objects(
+                &self,
+                oids: &[Oid],
+            ) -> Result<Vec<Option<(ObjectKind, Vec<u8>)>>> {
+                assert!(
+                    oids.windows(2).all(|pair| pair[0] < pair[1]),
+                    "preloaded OIDs must be strictly sorted for shard coalescing"
+                );
+                self.batch_sizes.lock().unwrap().push(oids.len());
+                Ok(oids
+                    .iter()
+                    .map(|oid| self.objects.get(oid).cloned())
+                    .collect())
+            }
+
+            fn describe(&self) -> String {
+                "recording-remote-git".into()
+            }
+        }
+
+        let mut objects = BTreeMap::new();
+        let mut put = |kind: ObjectKind, bytes: Vec<u8>| -> Oid {
+            let oid = object::hash_object(kind, &bytes);
+            objects.insert(oid, (kind, bytes));
+            oid
+        };
+
+        let reg_oid = put(
+            ObjectKind::Blob,
+            b"[registry]\nname = \"Coalesce\"\n".to_vec(),
+        );
+        let mut buckets: BTreeMap<String, Vec<object::TreeEntry>> = BTreeMap::new();
+        for idx in 0..40 {
+            let name = format!("{}pkg-{idx:02}", (b'a' + (idx % 4) as u8) as char);
+            let body = format!(
+                "[package]\nname = \"{name}\"\ndescription = \"d\"\nlicense = \"MIT\"\nmaintainer = \"m\"\n[[versions]]\nversion = \"1.0.0\"\n"
+            );
+            let oid = put(ObjectKind::Blob, body.into_bytes());
+            buckets
+                .entry(name[..1].to_string())
+                .or_default()
+                .push(object::TreeEntry {
+                    mode: "100644".into(),
+                    name: format!("{name}.toml"),
+                    oid,
+                });
+        }
+        let mut pkg_root_entries = Vec::new();
+        for (bucket, mut entries) in buckets {
+            entries.sort_by(|a, b| a.name.cmp(&b.name));
+            let bucket_oid = put(ObjectKind::Tree, object::encode_tree(&entries));
+            pkg_root_entries.push(object::TreeEntry {
+                mode: "40000".into(),
+                name: bucket,
+                oid: bucket_oid,
+            });
+        }
+        pkg_root_entries.sort_by(|a, b| a.name.cmp(&b.name));
+        let packages_oid = put(ObjectKind::Tree, object::encode_tree(&pkg_root_entries));
+        let mut root_entries = vec![
+            object::TreeEntry {
+                mode: "40000".into(),
+                name: "packages".into(),
+                oid: packages_oid,
+            },
+            object::TreeEntry {
+                mode: "100644".into(),
+                name: "registry.toml".into(),
+                oid: reg_oid,
+            },
+        ];
+        root_entries.sort_by(|a, b| a.name.cmp(&b.name));
+        let root_oid = put(ObjectKind::Tree, object::encode_tree(&root_entries));
+        let commit_oid = put(
+            ObjectKind::Commit,
+            format!("tree {root_oid}\nauthor A <a@example.org> 0 +0000\ncommitter A <a@example.org> 0 +0000\n\nc\n")
+                .into_bytes(),
+        );
+
+        let fetch = RecordingRemoteFetch {
+            objects,
+            batch_sizes: Mutex::new(Vec::new()),
+        };
+        let reader = ObjectReader::new(&fetch);
+        let loaded = load_registry_tree_with_reader(&reader, commit_oid)
+            .await
+            .unwrap();
+        assert_eq!(loaded.packages.len(), 40);
+
+        let batch_sizes = fetch.batch_sizes.lock().unwrap().clone();
+        // 4 bucket trees in one preload + all 40 package blobs in ONE coalesced preload
+        // (instead of 32 + 8 fragmented chunks).
+        assert!(
+            batch_sizes.contains(&40),
+            "expected all 40 package blobs in one sorted preload call, got {batch_sizes:?}"
+        );
     }
 }

@@ -31,8 +31,11 @@ pub const MAX_DOCUMENTATION_CONTENT_RESULT_BYTES: usize =
 pub const MAX_VERIFY_SOURCE_BYTES: u64 = 16 * 1024 * 1024 * 1024;
 /// Maximum decoded Git object content returned by one storage-local inspection.
 pub const MAX_GIT_INSPECTION_CONTENT_BYTES: usize = 128 * 1024;
+/// Legacy Git object batch limit retained for rolling-deploy fallback against
+/// older Workers before the 32-object batch size rolled out.
+pub const LEGACY_MAX_GIT_INSPECTION_BATCH: usize = 8;
 /// Maximum Git objects admitted in one storage-local inspection plan.
-pub const MAX_GIT_INSPECTION_BATCH: usize = 8;
+pub const MAX_GIT_INSPECTION_BATCH: usize = 32;
 /// Maximum signed registry metadata returned across the cloud boundary.
 pub const MAX_METADATA_BYTES: usize = 128 * 1024;
 /// Maximum metadata paths admitted in one storage-local inspection batch.

@@ -8,7 +8,7 @@ use aos_module_docs::SearchDocument;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use super::Database;
+use super::{Database, extend_multirow_insert};
 use crate::backend::Statement;
 
 /// Describes one native reference's generated search projection.
@@ -164,7 +164,13 @@ impl Database {
             return Ok(None);
         }
 
-        let mut catalogs = std::collections::BTreeMap::new();
+        let mut catalogs: std::collections::BTreeMap<
+            String,
+            (
+                Vec<aos_registry_format::manifest::PackageToml>,
+                std::collections::BTreeMap<String, usize>,
+            ),
+        > = std::collections::BTreeMap::new();
         let mut documents = Vec::with_capacity(rows.len());
         for row in rows {
             let release: String = row.get(0)?;
@@ -173,7 +179,12 @@ impl Database {
                     .release_browse_packages(registry_id, &release)
                     .await?
                     .context("native documentation release catalog is unavailable")?;
-                catalogs.insert(release.clone(), catalog);
+                let by_name = catalog
+                    .iter()
+                    .enumerate()
+                    .map(|(index, entry)| (entry.package.name.clone(), index))
+                    .collect();
+                catalogs.insert(release.clone(), (catalog, by_name));
             }
             let package: String = row.get(2)?;
             let version: String = row.get(3)?;
@@ -186,15 +197,16 @@ impl Database {
                 hex::encode(Sha256::digest(search_json.as_bytes())) == content_digest,
                 "native search projection digest differs"
             );
-            let artifact = native_documentation_artifact(
-                catalogs
-                    .get(&release)
-                    .context("release catalog disappeared")?,
-                &package,
-                &version,
-                &platform,
-            )
-            .context("native search projection has no authenticated catalog locator")?;
+            let (catalog, by_name) = catalogs
+                .get(&release)
+                .context("release catalog disappeared")?;
+            let artifact = by_name
+                .get(&package)
+                .and_then(|&index| catalog.get(index))
+                .and_then(|entry| entry.versions.iter().find(|entry| entry.version == version))
+                .and_then(|entry| entry.platforms.get(&platform))
+                .and_then(|entry| entry.module_documentation.as_ref())
+                .context("native search projection has no authenticated catalog locator")?;
             ensure!(
                 artifact.document_sha256 == document_sha256 && artifact.store_path == store_path,
                 "native search projection document identity differs"
@@ -304,28 +316,30 @@ impl Database {
             "DELETE FROM release_native_documentation WHERE registry_id = ?1 AND source_commit = ?2",
             vals![registry_id, source_commit].to_vec(),
         )];
+        let mut rows = Vec::with_capacity(documents.len());
         for document in documents {
             let search_json = serde_json::to_string(&document.search)?;
             let content_digest = hex::encode(Sha256::digest(search_json.as_bytes()));
-            statements.push(Statement::new(
-                "INSERT INTO release_native_documentation
-                    (registry_id, source_commit, package_name, package_version, platform,
-                     document_sha256, store_path, search_json, content_digest)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-                vals![
-                    registry_id,
-                    source_commit,
-                    document.package,
-                    document.version,
-                    document.platform,
-                    document.document_sha256,
-                    document.store_path,
-                    search_json,
-                    content_digest
-                ]
-                .to_vec(),
-            ));
+            rows.push(vals![
+                registry_id,
+                source_commit,
+                document.package,
+                document.version,
+                document.platform,
+                document.document_sha256,
+                document.store_path,
+                search_json,
+                content_digest
+            ]);
         }
+        extend_multirow_insert(
+            &mut statements,
+            "INSERT INTO release_native_documentation
+             (registry_id, source_commit, package_name, package_version, platform,
+              document_sha256, store_path, search_json, content_digest)",
+            &rows,
+            "",
+        )?;
         self.backend.batch(&statements).await?;
         Ok(())
     }
@@ -365,7 +379,14 @@ impl Database {
              ORDER BY docs.package_name, docs.package_version, docs.platform",
             &vals![registry_id, release],
         ).await?;
-        let mut documents = Vec::new();
+        let catalog_by_name: std::collections::BTreeMap<
+            &str,
+            &aos_registry_format::manifest::PackageToml,
+        > = catalog
+            .iter()
+            .map(|entry| (entry.package.name.as_str(), entry))
+            .collect();
+        let mut documents = Vec::with_capacity(rows.len());
         for row in rows {
             let package: String = row.get(0)?;
             let version: String = row.get(1)?;
@@ -378,9 +399,8 @@ impl Database {
                 hex::encode(Sha256::digest(search_json.as_bytes())) == digest,
                 "native search projection digest differs"
             );
-            let artifact = catalog
-                .iter()
-                .find(|entry| entry.package.name == package)
+            let artifact = catalog_by_name
+                .get(package.as_str())
                 .and_then(|entry| entry.versions.iter().find(|entry| entry.version == version))
                 .and_then(|entry| entry.platforms.get(&platform))
                 .and_then(|entry| entry.module_documentation.as_ref())
@@ -577,6 +597,160 @@ source_nar_hash = ""
             db.bounded_native_documentation_search(registry, 1)
                 .await
                 .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn retain_native_documentation_batches_multirow_inserts_and_completeness_check() {
+        let db = Database::open_in_memory().await.unwrap();
+        let registry = db
+            .register_registry("native-batch-docs", &[], false)
+            .await
+            .unwrap();
+
+        let mut packages = Vec::with_capacity(25);
+        let mut documents = Vec::with_capacity(25);
+        let mut artifacts = Vec::with_capacity(25);
+        for index in 0..25 {
+            let pkg_name = format!("pkg-{index:02}");
+            let store_hash = format!("{index:032x}");
+            let store_path = format!("/nix/store/{store_hash}-{pkg_name}-options");
+            let doc_sha = format!("sha256:{index:064x}");
+            let mut package: aos_registry_format::manifest::PackageToml = toml::from_str(&format!(
+                r#"
+[package]
+name = "{pkg_name}"
+description = "Doc package {index}"
+license = "MIT"
+maintainer = "maintainer"
+[[versions]]
+version = "1.0.0"
+[versions.platforms.x86_64-linux]
+store_path = "/nix/store/00000000000000000000000000000000-{pkg_name}"
+nar_hash = "sha256:aa"
+nar_size = 10
+closure_size = 10
+source_drv = ""
+source_nar_hash = ""
+"#
+            ))
+            .unwrap();
+            package.versions[0]
+                .platforms
+                .get_mut("x86_64-linux")
+                .unwrap()
+                .module_documentation = Some(aos_registry_format::manifest::NativeArtifactMeta {
+                store_path: store_path.clone(),
+                nar_hash: format!("sha256:{}", "0".repeat(64)),
+                nar_size: 256,
+                references: Vec::new(),
+                document_sha256: doc_sha.clone(),
+                document_size: 64,
+            });
+            packages.push(package);
+            documents.push(NativeDocumentationIndex {
+                package: pkg_name.clone(),
+                version: "1.0.0".into(),
+                platform: "x86_64-linux".into(),
+                document_sha256: doc_sha,
+                store_path: store_path.clone(),
+                search: Vec::new(),
+            });
+            artifacts.push(crate::db::ReleaseSnapshotArtifact {
+                package_name: pkg_name,
+                package_version: "1.0.0".into(),
+                platform: "x86_64-linux".into(),
+                artifact_kind: "output".into(),
+                store_path,
+                store_hash,
+            });
+        }
+        artifacts.sort_by(|l, r| {
+            (
+                &l.package_name,
+                &l.package_version,
+                &l.platform,
+                &l.artifact_kind,
+                &l.store_path,
+                &l.store_hash,
+            )
+                .cmp(&(
+                    &r.package_name,
+                    &r.package_version,
+                    &r.platform,
+                    &r.artifact_kind,
+                    &r.store_path,
+                    &r.store_hash,
+                ))
+        });
+
+        db.retain_release_browse_catalog(registry, "batch-commit", &packages, None)
+            .await
+            .unwrap();
+        db.retain_release_notes(registry, "batch-tag", "Notes")
+            .await
+            .unwrap();
+        db.retain_native_documentation(registry, "batch-commit", &documents)
+            .await
+            .unwrap();
+
+        let manifest_digest = hex::encode(Sha256::digest(serde_json::to_vec(&artifacts).unwrap()));
+        let snapshot = IndexSnapshot {
+            commit: "batch-commit".into(),
+            public_catalog_commit: Some("batch-commit".into()),
+            public_catalog_release: Some("1.0.0".into()),
+            name: "Batch docs".into(),
+            releases: vec![ReleaseRow {
+                semver: "1.0.0".into(),
+                tag_oid: "batch-tag".into(),
+                commit_oid: "batch-commit".into(),
+                signer: Some("maintainer".into()),
+                tagged_at: Some(1),
+                pack_present: true,
+            }],
+            release_artifact_snapshots: vec![ReleaseArtifactSnapshot {
+                release_tag: "1.0.0".into(),
+                source_commit: "batch-commit".into(),
+                verified_tag_oid: "batch-tag".into(),
+                manifest_digest,
+                artifacts,
+                container_release: None,
+            }],
+            ..IndexSnapshot::default()
+        };
+        db.apply_snapshot(registry, &snapshot).await.unwrap();
+
+        let (db, queries) = count_queries(db);
+        assert!(
+            db.release_browse_projection_complete(registry)
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            queries.load(Ordering::Relaxed),
+            1,
+            "completeness check must execute in one SQL query without deserializing catalogs"
+        );
+
+        let loaded = db
+            .native_documentation_at_release(registry, "1.0.0")
+            .await
+            .unwrap();
+        assert_eq!(loaded.len(), 25);
+
+        // Removing one documentation row makes the projection incomplete.
+        db.backend
+            .execute(
+                "DELETE FROM release_native_documentation
+                 WHERE registry_id = ?1 AND package_name = 'pkg-00'",
+                &vals![registry],
+            )
+            .await
+            .unwrap();
+        assert!(
+            !db.release_browse_projection_complete(registry)
+                .await
+                .unwrap()
         );
     }
 }

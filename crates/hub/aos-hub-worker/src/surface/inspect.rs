@@ -13,19 +13,32 @@ use aos_hub_model::storage::DocumentationInspection;
 use aos_hub_service::fetch::SurfaceFetch;
 use aos_registry_format::{object, object_bundle};
 
+/// Maximum bundle shards read concurrently inside one Worker Git batch plan.
+const WORKER_GIT_SHARD_CONCURRENCY: usize = 8;
+
+/// Maximum loose Git fallback reads issued concurrently for one bundle shard.
+const WORKER_GIT_LOOSE_CONCURRENCY: usize = 8;
+
 pub(crate) async fn inspect_git_objects(
     fetcher: &dyn SurfaceFetch,
     plan: &StorageWorkPlan,
     oids: &[String],
 ) -> Result<(StorageWorkOutcome, u64)> {
+    use futures_util::{StreamExt as _, TryStreamExt as _};
+
     let mut shards = std::collections::BTreeMap::<&str, Vec<&str>>::new();
     for oid in oids {
         shards.entry(&oid[..2]).or_default().push(oid);
     }
-    let reads = shards
-        .into_iter()
-        .map(|(shard, oids)| inspect_git_shard(fetcher, plan, shard, oids));
-    let inspections = futures_util::future::try_join_all(reads).await?;
+    let inspections: Vec<(Vec<Option<StorageGitObjectProjection>>, u64)> =
+        futures_util::stream::iter(
+            shards
+                .into_iter()
+                .map(|(shard, oids)| inspect_git_shard(fetcher, plan, shard, oids)),
+        )
+        .buffered(WORKER_GIT_SHARD_CONCURRENCY)
+        .try_collect()
+        .await?;
     let mut objects = Vec::with_capacity(oids.len());
     let mut source_bytes = 0_u64;
     let mut missing = false;
@@ -110,45 +123,65 @@ async fn inspect_git_shard(
     shard: &str,
     oids: Vec<&str>,
 ) -> Result<(Vec<Option<StorageGitObjectProjection>>, u64)> {
+    use futures_util::{StreamExt as _, TryStreamExt as _};
+
+    let parsed_oids = oids
+        .into_iter()
+        .map(|oid| Ok::<_, anyhow::Error>((oid, object::Oid::from_hex(oid)?)))
+        .collect::<Result<Vec<_>>>()?;
+    let wanted: std::collections::BTreeSet<object::Oid> =
+        parsed_oids.iter().map(|(_, oid)| *oid).collect();
+
     let shard_path = object_bundle::shard_path(shard)?;
     let bundled =
         read_bounded_source(fetcher, plan, &shard_path, object_bundle::MAX_BUNDLE_BYTES).await?;
-    let bundle_bytes = bundled.as_ref().map_or(0, |(_, source)| source.size);
-    let entries = match bundled.as_ref() {
-        Some((bytes, _)) => match object_bundle::decode(shard, bytes) {
-            Ok(entries) => entries
-                .into_iter()
-                .collect::<std::collections::BTreeMap<_, _>>(),
-            Err(error) => {
-                tracing::warn!(%shard_path, error = %format!("{error:#}"), "ignoring invalid Git bundle shard");
-                std::collections::BTreeMap::new()
-            }
-        },
-        None => std::collections::BTreeMap::new(),
-    };
-    let reads = oids.into_iter().map(|oid| async {
-        let oid_value = object::Oid::from_hex(oid)?;
-        if let (Some(loose), Some((_, source))) = (entries.get(&oid_value), bundled.as_ref()) {
-            return Ok::<_, anyhow::Error>((
-                Some(project_git_loose(oid, loose, source.clone())?),
-                0_u64,
-            ));
+    let (bundle_bytes, bundle_source, entries) = match bundled {
+        Some((bytes, source)) => {
+            let size = source.size;
+            let decoded = match object_bundle::decode(shard, &bytes) {
+                Ok(entries) => entries
+                    .into_iter()
+                    .filter(|(oid, _)| wanted.contains(oid))
+                    .collect::<std::collections::BTreeMap<_, _>>(),
+                Err(error) => {
+                    tracing::warn!(%shard_path, error = %format!("{error:#}"), "ignoring invalid Git bundle shard");
+                    std::collections::BTreeMap::new()
+                }
+            };
+            // Drop raw compressed shard bytes before projecting/fetching loose fallbacks.
+            (size, Some(source), decoded)
         }
-        let path = oid_value.loose_path();
-        let Some((loose, source)) = read_bounded_source(
-            fetcher,
-            plan,
-            &path,
-            object::MAX_PUBLISHED_LOOSE_OBJECT_BYTES as usize,
-        )
-        .await?
-        else {
-            return Ok((None, 0));
-        };
-        let source_bytes = source.size;
-        Ok((Some(project_git_loose(oid, &loose, source)?), source_bytes))
-    });
-    let inspections = futures_util::future::try_join_all(reads).await?;
+        None => (0, None, std::collections::BTreeMap::new()),
+    };
+    let entries_ref = &entries;
+    let bundle_source_ref = &bundle_source;
+    let inspections: Vec<(Option<StorageGitObjectProjection>, u64)> =
+        futures_util::stream::iter(parsed_oids.into_iter().map(|(oid, oid_value)| async move {
+            if let (Some(loose), Some(source)) =
+                (entries_ref.get(&oid_value), bundle_source_ref.as_ref())
+            {
+                return Ok::<_, anyhow::Error>((
+                    Some(project_git_loose(oid, loose, source.clone())?),
+                    0_u64,
+                ));
+            }
+            let path = oid_value.loose_path();
+            let Some((loose, source)) = read_bounded_source(
+                fetcher,
+                plan,
+                &path,
+                object::MAX_PUBLISHED_LOOSE_OBJECT_BYTES as usize,
+            )
+            .await?
+            else {
+                return Ok((None, 0));
+            };
+            let source_bytes = source.size;
+            Ok((Some(project_git_loose(oid, &loose, source)?), source_bytes))
+        }))
+        .buffered(WORKER_GIT_LOOSE_CONCURRENCY)
+        .try_collect()
+        .await?;
     let mut projections = Vec::with_capacity(inspections.len());
     let mut source_bytes = bundle_bytes;
     for (projection, loose_bytes) in inspections {
