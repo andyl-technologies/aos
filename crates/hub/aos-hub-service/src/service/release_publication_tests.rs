@@ -378,3 +378,124 @@ async fn advance_release_channel_rpc_atomically_updates_oci_release_channel_and_
         assert_eq!(entry.1, expected_kind);
     }
 }
+
+#[tokio::test]
+async fn advance_release_channel_rpc_updates_oci_tags_for_canonical_release_at_finalized_commit() {
+    let (service, db, auth) = super::cache_upload_tests::release_test_service().await;
+    let service = service.with_release_evidence(authority(STAGING));
+    let org_id = db.create_org("andyl", "Andyl").await.unwrap();
+    db.create_managed_registry(org_id, "", "experimental", "public", &[], true)
+        .await
+        .unwrap();
+    let registry = db.registry_by_slug(REGISTRY).await.unwrap().unwrap();
+    ready_publication(&db, registry.id, "release-base", '1').await;
+    ready_publication(&db, registry.id, "release-staging", '2').await;
+
+    let bundle_digest = Sha256Digest::of_bytes(b"finalized-bundle").to_string();
+    let manifest_digest = Sha256Digest::of_bytes(b"finalized-manifest").to_string();
+    service
+        .begin_release_publication(
+            Some(&auth),
+            pb::BeginReleasePublicationRequest {
+                registry: REGISTRY.into(),
+                bundle_digest: bundle_digest.clone(),
+                release_id: "release-2026.12.0-dev.1".into(),
+                manifest_digest: manifest_digest.clone(),
+                registry_base_commit: BASE_COMMIT.into(),
+                staging_deployment_id: STAGING.into(),
+                production_deployment_id: PRODUCTION.into(),
+                backing_publication_id: "release-base".into(),
+            },
+        )
+        .await
+        .unwrap();
+
+    let staging = service
+        .commit_release_publication(
+            Some(&auth),
+            pb::CommitReleasePublicationRequest {
+                registry: REGISTRY.into(),
+                bundle_digest,
+                environment: "staging".into(),
+                publication_id: "release-staging".into(),
+                expected_deployment_id: STAGING.into(),
+                staging_receipt_digest: String::new(),
+                destination: "staging/stable".into(),
+            },
+        )
+        .await
+        .unwrap();
+
+    // Real finalized releases have `registry_index.last_indexed_commit == BASE_COMMIT`
+    // while `releases.semver` is bare `<version>` pointing at the finalized release commit.
+    let release_commit = "finalized-release-commit".to_owned();
+    let tag_oid = "b".repeat(64);
+    let index_digest = format!("sha256:{}", "c".repeat(64));
+    let snapshot = aos_hub_db::db::IndexSnapshot {
+        commit: BASE_COMMIT.into(),
+        name: REGISTRY.into(),
+        releases: vec![aos_hub_db::db::ReleaseRow {
+            semver: "2026.12.0-dev.1".into(),
+            tag_oid: tag_oid.clone(),
+            commit_oid: release_commit.clone(),
+            signer: Some("maint".into()),
+            tagged_at: Some(10),
+            pack_present: true,
+        }],
+        ..Default::default()
+    };
+    service
+        .db
+        .apply_snapshot(registry.id, &snapshot)
+        .await
+        .unwrap();
+
+    let repo_id = service
+        .db
+        .seed_verified_oci_release_root_for_test(
+            registry.id,
+            "2026.12.0-dev.1",
+            &release_commit,
+            &tag_oid,
+            "aos",
+            &index_digest,
+        )
+        .await
+        .expect("seed verified OCI release root");
+
+    let request = pb::AdvanceReleaseChannelRequest {
+        registry: REGISTRY.into(),
+        channel: "stable".into(),
+        prior_generation: 0,
+        first_partition: 0,
+        last_partition: 255,
+        manifest_digest,
+        publication_receipt_digest: staging.receipt_digest,
+        destination: "staging/stable".into(),
+        ring: 1,
+    };
+    let receipt = service
+        .advance_release_channel(Some(&auth), request.clone())
+        .await
+        .expect("advance stable channel");
+    let retried = service
+        .advance_release_channel(Some(&auth), request)
+        .await
+        .expect("idempotent retry");
+    assert_eq!(retried, receipt);
+
+    for (tag_name, expected_kind) in [
+        ("2026.12.0-dev.1", "release"),
+        ("stable", "channel"),
+        ("latest", "channel"),
+    ] {
+        let entry = service
+            .db
+            .oci_tag_digest_and_source_for_test(repo_id, tag_name)
+            .await
+            .unwrap()
+            .unwrap_or_else(|| panic!("expected OCI tag '{tag_name}' to be created"));
+        assert_eq!(entry.0, index_digest);
+        assert_eq!(entry.1, expected_kind);
+    }
+}
