@@ -28,18 +28,16 @@ impl RpcService {
             .await
             .map_err(RpcError::internal)?
             .ok_or_else(|| RpcError::not_found("native package documentation"))?;
-        let fetch =
-            self.topology_surface_fetcher(aos_hub_db::db::SurfaceTarget::Registry(registry_id));
-        let document = crate::indexer::native_documentation::fetch_native_documentation(
-            fetch.as_ref(),
-            &locator.package,
-            &locator.version,
-            &locator.platform,
-            &locator.artifact,
-        )
-        .await
-        .map_err(RpcError::internal)?;
-        Ok((locator, document))
+        let cached = self
+            .fetch_native_documentation_content_cached(
+                registry_id,
+                &locator.package,
+                &locator.version,
+                &locator.platform,
+                &locator.artifact,
+            )
+            .await?;
+        Ok((locator, cached.document.clone()))
     }
 
     /// Compares two exact package documentation versions on one platform.

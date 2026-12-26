@@ -1019,7 +1019,20 @@ async fn anonymous_public_browse_html_is_cached_for_10s_while_private_and_bytes_
         })
     );
     assert!(response_age(200, &html_headers, 128).is_none());
-    assert!(front_response_policy(200, &html_headers, policy::MAX_CACHE_BODY_BYTES + 1).is_none());
+    assert_eq!(
+        front_response_policy(200, &html_headers, 450 * 1024),
+        Some(FrontCachePolicy::BrowseHtml {
+            age_secs: policy::BROWSE_HTML_CACHE_AGE_SECS,
+        })
+    );
+    assert!(
+        front_response_policy(
+            200,
+            &html_headers,
+            policy::MAX_BROWSE_HTML_CACHE_BODY_BYTES + 1
+        )
+        .is_none()
+    );
 
     let mut vary_cookie = html_headers.clone();
     vary_cookie.insert("vary", "Cookie".parse().unwrap());
@@ -1212,6 +1225,105 @@ async fn oci_head_blob_preserves_direct_upload_readiness_headers_and_bypasses_ca
 
     assert!(direct_upload_readiness_headers(&HeaderMap::new()).is_empty());
     server.abort();
+}
+
+#[test]
+fn pinned_docs_and_abilities_browse_queries_are_edge_cacheable_and_canonicalized() {
+    let headers = HeaderMap::new();
+    let rev1 = BrowseCacheRevision {
+        publication: Some("pub-1"),
+        visibility: Some("vis-1"),
+    };
+    let rev2 = BrowseCacheRevision {
+        publication: Some("pub-1"),
+        visibility: Some("vis-2"),
+    };
+    let digest = format!("sha256:{}", "a".repeat(64));
+
+    // Eligible pinned browse routes receive deterministic cache keys.
+    for eligible in [
+        "https://public.invalid/acme/main/-/docs?release=2026.9.0".to_string(),
+        "https://public.invalid/acme/main/-/docs?release=2026.9.0&kind=operation".to_string(),
+        format!(
+            "https://public.invalid/acme/main/-/docs/nginx/1.30.4/x86_64-linux?release=2026.9.0&digest={digest}"
+        ),
+        "https://public.invalid/acme/main/-/abilities?release=2026.9.0".to_string(),
+        "https://public.invalid/acme/main/-/abilities?release=2026.9.0&platform=x86_64-linux"
+            .to_string(),
+        "https://public.invalid/acme/main/-/packages?release=2026.9.0".to_string(),
+        "https://public.invalid/acme/main/-/packages/nginx?release=2026.9.0".to_string(),
+        "https://public.invalid/acme/main/-/images?release=2026.9.0".to_string(),
+        "https://public.invalid/acme/main/-/containers?release=2026.9.0".to_string(),
+    ] {
+        let url = url::Url::parse(&eligible).unwrap();
+        assert!(
+            browse_query_cacheable(&url),
+            "expected cacheable: {eligible}"
+        );
+        let k1 = request_key("dep", "assets", rev1, &Method::GET, &url, &headers);
+        let k2 = request_key("dep", "assets", rev2, &Method::GET, &url, &headers);
+        assert!(k1.is_some(), "expected request_key for {eligible}");
+        assert_ne!(
+            k1, k2,
+            "visibility revision bump must invalidate {eligible}"
+        );
+    }
+
+    // Reordered query parameters produce the exact same canonical cache key.
+    let order_a = url::Url::parse(&format!(
+        "https://public.invalid/acme/main/-/docs/nginx/1.30.4/x86_64-linux?release=2026.9.0&digest={digest}"
+    ))
+    .unwrap();
+    let order_b = url::Url::parse(&format!(
+        "https://public.invalid/acme/main/-/docs/nginx/1.30.4/x86_64-linux?digest={digest}&release=2026.9.0"
+    ))
+    .unwrap();
+    assert_eq!(
+        canonical_browse_url(&order_a),
+        canonical_browse_url(&order_b),
+        "canonical_browse_url must sort query pairs deterministically"
+    );
+    assert_eq!(
+        request_key("dep", "assets", rev1, &Method::GET, &order_a, &headers),
+        request_key("dep", "assets", rev1, &Method::GET, &order_b, &headers),
+        "equivalent query parameter orders must share one cache key"
+    );
+
+    // Authenticated requests to pinned docs/abilities remain strictly uncached.
+    let mut authed = HeaderMap::new();
+    authed.insert("cookie", "__Host-aos_session=secret".parse().unwrap());
+    assert!(request_key("dep", "assets", rev1, &Method::GET, &order_a, &authed).is_none());
+    let mut bearer = HeaderMap::new();
+    bearer.insert("authorization", "Bearer secret".parse().unwrap());
+    assert!(request_key("dep", "assets", rev1, &Method::GET, &order_a, &bearer).is_none());
+
+    // Arbitrary search, filter, pagination, container-detail, malformed, and
+    // duplicate-parameter queries stay uncached.
+    for rejected in [
+        "https://public.invalid/?q=nginx",
+        "https://public.invalid/acme/main/-/docs?release=2026.9.0&q=nginx",
+        "https://public.invalid/acme/main/-/docs?release=2026.9.0&kind=secret",
+        "https://public.invalid/acme/main/-/docs?kind=option",
+        "https://public.invalid/acme/main/-/docs/nginx/1.30.4/x86_64-linux?digest=sha256:nothex",
+        "https://public.invalid/acme/main/-/docs/nginx/1.30.4?release=2026.9.0",
+        "https://public.invalid/acme/main/-/abilities?platform=x86_64-linux",
+        "https://public.invalid/acme/main/-/abilities?release=2026.9.0&release=2026.8.0",
+        "https://public.invalid/acme/main/-/packages?release=2026.9.0&filter=name:nginx",
+        "https://public.invalid/acme/main/-/packages?release=2026.9.0&page=2",
+        "https://public.invalid/acme/main/-/containers/repository?repository=app",
+        "https://public.invalid/acme/main/-/containers/manifest?repository=app&digest=sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "https://public.invalid/acme/main/-/channels/stable?bucket=42",
+    ] {
+        let url = url::Url::parse(rejected).unwrap();
+        assert!(
+            !browse_query_cacheable(&url),
+            "query must not be edge-cached: {rejected}"
+        );
+        assert!(
+            request_key("dep", "assets", rev1, &Method::GET, &url, &headers).is_none(),
+            "request_key must reject {rejected}"
+        );
+    }
 }
 
 struct HeadFixtureTransport {

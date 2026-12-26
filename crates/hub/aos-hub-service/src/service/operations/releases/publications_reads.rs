@@ -65,13 +65,13 @@ impl RpcService {
         } else {
             req.release
         };
-        let graph = self
-            .native_release_graph_for_registry(registry.id, &release, &req.platform)
+        let bundle = self
+            .native_release_graph_bundle_for_registry(registry.id, &release, &req.platform)
             .await?;
-        let registry_commit = graph.registry_commit.clone();
-        let platform = graph.platform.clone();
-        let canonical_json = graph.canonical_bytes().map_err(RpcError::internal)?;
-        let etag = aos_core::Sha256Digest::of_bytes(&canonical_json).to_string();
+        let registry_commit = bundle.graph.registry_commit.clone();
+        let platform = bundle.graph.platform.clone();
+        let canonical_json = bundle.canonical_json.clone();
+        let etag = bundle.etag.clone();
         Ok(pb::GetReleaseAbilityGraphResponse {
             identity: Some(pb::ReleaseAbilityGraphIdentity {
                 registry_commit,

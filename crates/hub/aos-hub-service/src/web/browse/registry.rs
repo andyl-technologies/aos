@@ -228,15 +228,18 @@ pub async fn abilities(
     let Some((registry, status)) = load_visible(svc, headers, slug).await else {
         return Rendered::NotFound;
     };
-    let context =
-        match ReleaseContext::load(&svc.db, registry.id, query.release.as_deref(), false).await {
-            Ok(context) => context,
-            Err(response) => return response,
-        };
+    let (context, session) = futures_util::future::join(
+        ReleaseContext::load(&svc.db, registry.id, query.release.as_deref(), false),
+        session_indicator(svc, headers),
+    )
+    .await;
+    let context = match context {
+        Ok(context) => context,
+        Err(response) => return response,
+    };
     if let Some(redirect) = query.pin_release(&format!("/{slug}/-/abilities"), &context) {
         return redirect;
     }
-    let session = session_indicator(svc, headers).await;
     let Some(release) = context.selected() else {
         return Rendered::Html(ability_graph_page::empty_page(
             &registry,
@@ -252,11 +255,15 @@ pub async fn abilities(
         .as_deref()
         .map(str::trim)
         .filter(|value| !value.is_empty());
-    let graph = match svc
-        .native_release_graph_for_registry(registry.id, release, requested_platform.unwrap_or(""))
+    let bundle = match svc
+        .native_release_graph_bundle_for_registry(
+            registry.id,
+            release,
+            requested_platform.unwrap_or(""),
+        )
         .await
     {
-        Ok(graph) => graph,
+        Ok(bundle) => bundle,
         Err(crate::service::RpcError::NotFound(_)) if requested_platform.is_none() => {
             return Rendered::Html(ability_graph_page::empty_page(
                 &registry,
@@ -270,30 +277,13 @@ pub async fn abilities(
         Err(crate::service::RpcError::NotFound(_)) => return Rendered::NotFound,
         Err(_) => return Rendered::ServiceUnavailable,
     };
-    let platforms = match svc
-        .db
-        .native_documentation_at_release(registry.id, release)
-        .await
-    {
-        Ok(documents) => documents
-            .into_iter()
-            .map(|document| document.platform)
-            .collect::<std::collections::BTreeSet<_>>()
-            .into_iter()
-            .collect::<Vec<_>>(),
-        Err(_) => return Rendered::ServiceUnavailable,
-    };
-    let digest = match graph.canonical_bytes() {
-        Ok(bytes) => aos_core::Sha256Digest::of_bytes(bytes).to_string(),
-        Err(_) => return Rendered::ServiceUnavailable,
-    };
     match ability_graph_page::page(
         &registry,
         status.as_ref(),
         &context,
-        &graph,
-        &platforms,
-        &digest,
+        &bundle.graph,
+        &bundle.platforms,
+        &bundle.etag,
         started,
         &session,
     ) {

@@ -99,6 +99,7 @@ impl RpcService {
             assessment_provider: None,
             release_evidence: None,
             pack_admission: pack_admission(),
+            native_doc_caches: Arc::new(native_doc_cache::NativeDocumentationCaches::new()),
         }
     }
 

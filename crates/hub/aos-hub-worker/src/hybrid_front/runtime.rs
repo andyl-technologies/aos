@@ -6,7 +6,10 @@ use http::{HeaderMap, HeaderName, HeaderValue, Method};
 use sha2::{Digest as _, Sha256};
 use worker::{Cache, Env, Request, Response, ResponseBody, Result};
 
-use super::policy::{BROWSE_HTML_CACHE_AGE_SECS, MAX_CACHE_AGE_SECS, MAX_CACHE_BODY_BYTES};
+use super::policy::{
+    BROWSE_HTML_CACHE_AGE_SECS, MAX_BROWSE_HTML_CACHE_BODY_BYTES, MAX_CACHE_AGE_SECS,
+    MAX_CACHE_BODY_BYTES,
+};
 use super::{FrontCachePolicy, FrontTransport, OriginShield, Refusal, ShieldLimits};
 
 const CACHE_EXPIRY_HEADER: &str = "x-aos-front-cache-expires";
@@ -288,13 +291,18 @@ async fn read_front_cache(key: &str) -> Result<Option<Response>> {
     if expiry.is_none_or(|expiry| expiry <= now || expiry > now.saturating_add(max_horizon)) {
         return Ok(None);
     }
+    let max_body_bytes = if is_browse_entry {
+        MAX_BROWSE_HTML_CACHE_BODY_BYTES
+    } else {
+        MAX_CACHE_BODY_BYTES
+    };
     let status = response.status_code();
     // Validate the cached representation's size from Content-Length so hits
     // stream straight from the Cache API without buffering into Wasm memory.
     let Some(content_length) = headers
         .get("content-length")?
         .and_then(|value| value.parse::<usize>().ok())
-        .filter(|length| *length <= MAX_CACHE_BODY_BYTES)
+        .filter(|length| *length <= max_body_bytes)
     else {
         return Ok(None);
     };

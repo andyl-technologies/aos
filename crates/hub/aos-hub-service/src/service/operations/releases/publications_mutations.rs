@@ -2,92 +2,263 @@
 
 use super::*;
 
+/// Maximum concurrent documentation artifact fetches when assembling a cold
+/// release ability graph.
+const NATIVE_DOCUMENTATION_FETCH_CONCURRENCY: usize = 16;
+
 impl RpcService {
-    /// Loads native desired declarations after the caller authorizes registry visibility.
+    /// Fetches and verifies one immutable native documentation artifact through
+    /// the bounded content-addressed LRU cache.
+    ///
+    /// Cache keys bind `(registry_id, store_path, nar_hash, document_sha256)`.
+    /// Every cache hit still checks locator validity, exact document byte size,
+    /// and package/version/platform identity.
     ///
     /// # Errors
-    /// Returns an error for incomplete releases, unavailable artifacts, or invalid native identities.
-    pub(crate) async fn native_release_graph_for_registry(
+    /// Returns an error for invalid locators, missing objects, hash mismatches,
+    /// malformed declarations, or coordinate drift.
+    pub(crate) async fn fetch_native_documentation_content_cached(
+        &self,
+        registry_id: i64,
+        package: &str,
+        version: &str,
+        platform: &str,
+        artifact: &aos_registry_format::manifest::NativeArtifactMeta,
+    ) -> Result<Arc<native_doc_cache::CachedNativeDocumentation>, RpcError> {
+        artifact.validate().map_err(RpcError::internal)?;
+        let cache_key = native_doc_cache::NativeDocCacheKey {
+            registry_id,
+            store_path: artifact.store_path.clone(),
+            nar_hash: artifact.nar_hash.clone(),
+            document_sha256: artifact.document_sha256.clone(),
+        };
+        if let Some(cached) = self.native_doc_caches.documents.get(&cache_key) {
+            let size_ok = cached.bytes.len() as u64 == artifact.document_size;
+            if size_ok
+                && cached
+                    .document
+                    .verify_package_identity(package, version, platform)
+                    .is_ok()
+            {
+                return Ok(cached);
+            }
+        }
+
+        let fetch =
+            self.topology_surface_fetcher(aos_hub_db::db::SurfaceTarget::Registry(registry_id));
+        let (bytes, document) =
+            crate::indexer::native_documentation::fetch_native_documentation_content(
+                fetch.as_ref(),
+                package,
+                version,
+                platform,
+                artifact,
+            )
+            .await
+            .map_err(RpcError::internal)?;
+        let estimated_bytes = bytes.len().saturating_mul(2).max(1);
+        let entry = Arc::new(native_doc_cache::CachedNativeDocumentation { bytes, document });
+        self.native_doc_caches
+            .documents
+            .insert(cache_key, Arc::clone(&entry), estimated_bytes);
+        Ok(entry)
+    }
+
+    /// Loads one completed release's verified native documentation search index
+    /// through the bounded in-memory LRU cache, validated against the live
+    /// database catalog identity on every call.
+    ///
+    /// # Errors
+    /// Returns an error for missing catalogs, projection corruption, or
+    /// database failures.
+    pub(crate) async fn native_documentation_at_release_cached(
+        &self,
+        registry_id: i64,
+        release: &str,
+    ) -> Result<Arc<Vec<aos_hub_db::db::NativeDocumentationIndex>>, RpcError> {
+        let Some(catalog_identity) = self
+            .db
+            .native_release_catalog_identity(registry_id, release)
+            .await
+            .map_err(RpcError::internal)?
+        else {
+            return Err(RpcError::internal(anyhow::anyhow!(
+                "native documentation release catalog is unavailable"
+            )));
+        };
+        let cache_key = native_doc_cache::ReleaseDocIndexCacheKey {
+            registry_id,
+            release: release.to_owned(),
+            catalog_identity,
+        };
+        if let Some(cached) = self.native_doc_caches.release_doc_indexes.get(&cache_key) {
+            return Ok(cached);
+        }
+
+        let (returned_identity, documents) = self
+            .db
+            .native_documentation_at_release_with_identity(registry_id, release)
+            .await
+            .map_err(RpcError::internal)?;
+        let insert_key = native_doc_cache::ReleaseDocIndexCacheKey {
+            registry_id,
+            release: release.to_owned(),
+            catalog_identity: returned_identity,
+        };
+        let estimated_bytes = native_doc_cache::estimate_doc_index_bytes(&documents);
+        let entry = Arc::new(documents);
+        self.native_doc_caches.release_doc_indexes.insert(
+            insert_key,
+            Arc::clone(&entry),
+            estimated_bytes,
+        );
+        Ok(entry)
+    }
+
+    /// Loads one release platform's checked native ability graph, distinct
+    /// platform list, canonical JSON bytes, and ETag through the bounded LRU
+    /// cache, using batch SQL and bounded-concurrency artifact fetches on a
+    /// cold miss.
+    ///
+    /// # Errors
+    /// Returns `NotFound` when the release or platform has no complete
+    /// documentation catalog, and `Internal` for corrupted artifacts or
+    /// database failures.
+    pub(crate) async fn native_release_graph_bundle_for_registry(
         &self,
         registry_id: i64,
         release: &str,
         selected_platform: &str,
-    ) -> Result<aos_module_docs::runtime::deployment::NativeReleaseGraph, RpcError> {
+    ) -> Result<Arc<native_doc_cache::CachedNativeReleaseGraph>, RpcError> {
         use aos_module_docs::runtime::deployment::{
             NativePackageIdentity, NativeReleaseGraph, ReleasedReference,
         };
-        let documents = self
+
+        let Some(catalog_identity) = self
             .db
-            .native_documentation_at_release(registry_id, release)
+            .native_release_catalog_identity(registry_id, release)
             .await
-            .map_err(RpcError::internal)?;
-        let platform = if selected_platform.is_empty() {
-            documents
-                .iter()
-                .map(|document| document.platform.clone())
-                .min()
-                .ok_or_else(|| RpcError::not_found("native release references"))?
-        } else {
-            selected_platform.to_owned()
+            .map_err(RpcError::internal)?
+        else {
+            return Err(RpcError::not_found("native release references"));
         };
-        let fetch =
-            self.topology_surface_fetcher(aos_hub_db::db::SurfaceTarget::Registry(registry_id));
-        let mut references = Vec::new();
-        let mut commit = None;
-        for document in documents
-            .iter()
-            .filter(|document| document.platform == platform)
-        {
-            let locator = self
-                .db
-                .native_documentation_locator(
-                    registry_id,
-                    &document.package,
-                    &document.version,
-                    &platform,
-                    Some(release),
-                )
-                .await
-                .map_err(RpcError::internal)?
-                .ok_or_else(|| RpcError::not_found("native release reference"))?;
-            let (bytes, _) =
-                crate::indexer::native_documentation::fetch_native_documentation_content(
-                    fetch.as_ref(),
-                    &locator.package,
-                    &locator.version,
-                    &platform,
-                    &locator.artifact,
-                )
-                .await
-                .map_err(RpcError::internal)?;
-            commit = Some(locator.commit.clone());
-            references.push(ReleasedReference {
-                identity: NativePackageIdentity {
-                    registry_commit: locator.commit,
-                    package: locator.package,
-                    version: locator.version,
-                    platform: platform.clone(),
-                    document_sha256: aos_core::Sha256Digest::parse(
-                        &locator.artifact.document_sha256,
-                    )
-                    .map_err(RpcError::internal)?,
-                },
-                reference_json: String::from_utf8(bytes).map_err(RpcError::internal)?,
-            });
+
+        let lookup_key = native_doc_cache::ReleaseGraphCacheKey {
+            registry_id,
+            release: release.to_owned(),
+            platform: selected_platform.to_owned(),
+            catalog_identity: catalog_identity.clone(),
+        };
+        if let Some(cached) = self.native_doc_caches.release_graphs.get(&lookup_key) {
+            return Ok(cached);
         }
+
+        let Some(batch) = self
+            .db
+            .native_release_ability_locators(registry_id, release, selected_platform)
+            .await
+            .map_err(RpcError::internal)?
+        else {
+            return Err(RpcError::not_found("native release references"));
+        };
+
+        let resolved_key = native_doc_cache::ReleaseGraphCacheKey {
+            registry_id,
+            release: release.to_owned(),
+            platform: batch.platform.clone(),
+            catalog_identity: batch.catalog_identity.clone(),
+        };
+        let default_platform_key =
+            selected_platform
+                .is_empty()
+                .then(|| native_doc_cache::ReleaseGraphCacheKey {
+                    registry_id,
+                    release: release.to_owned(),
+                    platform: String::new(),
+                    catalog_identity: batch.catalog_identity.clone(),
+                });
+        if let Some(default_key) = default_platform_key.as_ref()
+            && let Some(cached) = self.native_doc_caches.release_graphs.get(&resolved_key)
+        {
+            let estimated_bytes = cached.canonical_json.len().saturating_mul(2).max(1);
+            self.native_doc_caches.release_graphs.insert(
+                default_key.clone(),
+                Arc::clone(&cached),
+                estimated_bytes,
+            );
+            return Ok(cached);
+        }
+
+        let platform = batch.platform;
+        let mut references: Vec<ReleasedReference> = futures_util::stream::iter(batch.locators)
+            .map(|locator| {
+                let platform = platform.clone();
+                async move {
+                    let cached = self
+                        .fetch_native_documentation_content_cached(
+                            registry_id,
+                            &locator.package,
+                            &locator.version,
+                            &platform,
+                            &locator.artifact,
+                        )
+                        .await?;
+                    let reference_json =
+                        String::from_utf8(cached.bytes.clone()).map_err(RpcError::internal)?;
+                    let document_sha256 =
+                        aos_core::Sha256Digest::parse(&locator.artifact.document_sha256)
+                            .map_err(RpcError::internal)?;
+                    Ok::<ReleasedReference, RpcError>(ReleasedReference {
+                        identity: NativePackageIdentity {
+                            registry_commit: locator.commit,
+                            package: locator.package,
+                            version: locator.version,
+                            platform,
+                            document_sha256,
+                        },
+                        reference_json,
+                    })
+                }
+            })
+            .buffer_unordered(NATIVE_DOCUMENTATION_FETCH_CONCURRENCY)
+            .try_collect()
+            .await?;
+
         references.sort_by(|left, right| {
             (&left.identity.package, &left.identity.version)
                 .cmp(&(&right.identity.package, &right.identity.version))
         });
-        let registry_commit =
-            commit.ok_or_else(|| RpcError::not_found("native release references"))?;
-        Ok(NativeReleaseGraph {
+
+        let graph = NativeReleaseGraph {
             schema: "aos.module.release-graph".into(),
             release: release.to_owned(),
-            registry_commit: registry_commit.clone(),
+            registry_commit: batch.catalog_identity.commit,
             platform: platform.clone(),
             references,
-        })
+        };
+        let canonical_json = graph.canonical_bytes().map_err(RpcError::internal)?;
+        let etag = aos_core::Sha256Digest::of_bytes(&canonical_json).to_string();
+        let estimated_bytes = canonical_json.len().saturating_mul(2).max(1);
+        let bundle = Arc::new(native_doc_cache::CachedNativeReleaseGraph {
+            graph,
+            platforms: batch.platforms,
+            canonical_json,
+            etag,
+        });
+
+        self.native_doc_caches.release_graphs.insert(
+            resolved_key,
+            Arc::clone(&bundle),
+            estimated_bytes,
+        );
+        if let Some(default_key) = default_platform_key {
+            self.native_doc_caches.release_graphs.insert(
+                default_key,
+                Arc::clone(&bundle),
+                estimated_bytes,
+            );
+        }
+        Ok(bundle)
     }
 
     /// Applies one reviewed organization-domain release exactly once.

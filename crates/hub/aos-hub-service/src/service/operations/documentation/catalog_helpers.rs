@@ -41,18 +41,15 @@ impl RpcService {
             else {
                 continue;
             };
-            let fetch =
-                self.topology_surface_fetcher(aos_hub_db::db::SurfaceTarget::Registry(registry_id));
-            let (bytes, _) =
-                crate::indexer::native_documentation::fetch_native_documentation_content(
-                    fetch.as_ref(),
+            let cached = self
+                .fetch_native_documentation_content_cached(
+                    registry_id,
                     package,
                     version,
                     platform,
                     &locator.artifact,
                 )
-                .await
-                .map_err(RpcError::internal)?;
+                .await?;
             let reference = ReleasedReference {
                 identity: NativePackageIdentity {
                     registry_commit: locator.commit.clone(),
@@ -64,7 +61,8 @@ impl RpcService {
                     )
                     .map_err(RpcError::internal)?,
                 },
-                reference_json: String::from_utf8(bytes).map_err(RpcError::internal)?,
+                reference_json: String::from_utf8(cached.bytes.clone())
+                    .map_err(RpcError::internal)?,
             };
             return Ok((locator, reference));
         }
