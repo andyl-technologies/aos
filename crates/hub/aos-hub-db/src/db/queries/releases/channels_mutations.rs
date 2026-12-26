@@ -157,10 +157,10 @@ impl Database {
                 })
                 .collect::<Vec<_>>();
             let mut partition_stmts = Vec::new();
-            extend_multirow_insert(
+            extend_multirow_insert_owned(
                 &mut partition_stmts,
                 "INSERT INTO channel_partitions (channel_id, bucket, release)",
-                &partition_rows,
+                partition_rows,
                 "",
             )?;
             stmts.extend(partition_stmts.into_iter().map(Statement::unchecked));
@@ -184,7 +184,7 @@ impl Database {
                 commit: status
                     .last_indexed_commit
                     .context("incremental index has no indexed commit")?,
-                packages: self.list_packages(registry_id).await?.len(),
+                packages: self.count_packages(registry_id).await?,
                 releases: self.list_releases(registry_id).await?.len(),
                 channels: channels.len(),
                 incremental: true,

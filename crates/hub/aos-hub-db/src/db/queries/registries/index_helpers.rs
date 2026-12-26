@@ -2,9 +2,10 @@
 
 use super::*;
 
-// Field declaration order is strictly alphabetical so `serde_json::to_vec`
-// emits bytes identical to `serde_json::json!({...})` without allocating a
-// `serde_json::Value` map per catalog artifact.
+// Field declaration order is strictly alphabetical so streaming serialization
+// via `json_sha256_hex` (`serde_json::to_writer`) emits bytes identical to
+// `serde_json::json!({...})` without allocating a `serde_json::Value` map per
+// catalog artifact.
 #[derive(serde::Serialize)]
 struct CatalogArtifactDigestInput<'a> {
     artifact_kind: &'a str,
@@ -226,19 +227,24 @@ impl Database {
                     version.previous
                 ]);
                 for (platform, entry) in &version.platforms {
-                    let images = entry
-                        .images
-                        .iter()
-                        .map(|i| {
-                            serde_json::json!({
-                                "format": i.format,
-                                "store_path": i.store_path,
-                                "nar_hash": i.nar_hash,
-                                "nar_size": i.nar_size,
-                                "delivery": i.delivery,
+                    let images_json = if entry.images.is_empty() {
+                        "[]".to_string()
+                    } else {
+                        let images = entry
+                            .images
+                            .iter()
+                            .map(|i| {
+                                serde_json::json!({
+                                    "format": i.format,
+                                    "store_path": i.store_path,
+                                    "nar_hash": i.nar_hash,
+                                    "nar_size": i.nar_size,
+                                    "delivery": i.delivery,
+                                })
                             })
-                        })
-                        .collect::<Vec<_>>();
+                            .collect::<Vec<_>>();
+                        serde_json::Value::Array(images).to_string()
+                    };
                     platform_rows.push(vals![
                         version_id,
                         platform,
@@ -247,7 +253,7 @@ impl Database {
                         entry.nar_size,
                         entry.closure_size,
                         serde_json::to_string(&entry.references)?,
-                        serde_json::Value::Array(images).to_string(),
+                        images_json,
                         entry.source_drv,
                     ]);
                     let mut catalog_artifacts = vec![("output", entry.store_path.as_str())];
@@ -311,16 +317,14 @@ impl Database {
                         catalog_artifacts_by_identity.insert(identity, store_path.to_string());
                     }
                     for ((artifact_kind, store_hash), store_path) in catalog_artifacts_by_identity {
-                        let metadata_digest = hex::encode(sha2::Sha256::digest(
-                            serde_json::to_vec(&CatalogArtifactDigestInput {
-                                artifact_kind: &artifact_kind,
-                                package_name: &package.package.name,
-                                package_version: &version.version,
-                                platform,
-                                store_hash: &store_hash,
-                                store_path: &store_path,
-                            })?,
-                        ));
+                        let metadata_digest = json_sha256_hex(&CatalogArtifactDigestInput {
+                            artifact_kind: &artifact_kind,
+                            package_name: &package.package.name,
+                            package_version: &version.version,
+                            platform,
+                            store_hash: &store_hash,
+                            store_path: &store_path,
+                        })?;
                         catalog_rows.push(vals![
                             registry_id,
                             snapshot.commit,
@@ -336,42 +340,38 @@ impl Database {
                 }
             }
         }
-        // The statements own each row's parameters. Do not retain a second
-        // complete copy while preparing later projections and remote SQL.
-        extend_multirow_insert(
+        // The statements own each row's parameters. Move rows directly into
+        // parameter vectors without cloning or retaining a second copy.
+        extend_multirow_insert_owned(
             &mut stmts,
             "INSERT INTO packages
              (id, registry_id, name, description, homepage, license, maintainer, sysroot)",
-            &package_rows,
+            package_rows,
             "",
         )?;
-        drop(package_rows);
 
-        extend_multirow_insert(
+        extend_multirow_insert_owned(
             &mut stmts,
             "INSERT INTO package_versions (id, package_id, version, previous)",
-            &version_rows,
+            version_rows,
             "",
         )?;
-        drop(version_rows);
-        extend_multirow_insert(
+        extend_multirow_insert_owned(
             &mut stmts,
             "INSERT INTO version_platforms
              (version_id, platform, store_path, nar_hash, nar_size,
               closure_size, refs, images, source_drv)",
-            &platform_rows,
+            platform_rows,
             "",
         )?;
-        drop(platform_rows);
-        extend_multirow_insert(
+        extend_multirow_insert_owned(
             &mut stmts,
             "INSERT INTO registry_catalog_artifacts
              (registry_id, source_revision, package_name, package_version,
               platform, artifact_kind, store_path, store_hash, metadata_digest)",
-            &catalog_rows,
+            catalog_rows,
             "",
         )?;
-        drop(catalog_rows);
 
         let mut release_rows: Vec<Vec<Value>> = Vec::with_capacity(snapshot.releases.len());
         let mut release_row_index: std::collections::BTreeMap<&str, usize> =
@@ -405,16 +405,15 @@ impl Database {
                 release_rows.push(row);
             }
         }
-        extend_multirow_insert(
+        extend_multirow_insert_owned(
             &mut stmts,
             "INSERT INTO releases
              (registry_id, semver, tag_oid, commit_oid, signer, tagged_at, pack_present)",
-            &release_rows,
+            release_rows,
             " ON CONFLICT(registry_id, semver) DO UPDATE SET
                signer = excluded.signer, tagged_at = excluded.tagged_at,
                pack_present = excluded.pack_present",
         )?;
-        drop(release_rows);
 
         let image_object_keys: Vec<String> = snapshot
             .release_images
@@ -582,25 +581,23 @@ impl Database {
                 ]);
             }
         }
-        extend_multirow_insert(
+        extend_multirow_insert_owned(
             &mut stmts,
             "INSERT INTO surface_objects
              (registry_id, cache_id, object_key, object_kind,
               partition_key, content_hash, size,
               mutable_publication_id, created_at, updated_at)",
-            &surface_object_rows,
+            surface_object_rows,
             " ON CONFLICT(registry_id, object_key) DO NOTHING",
         )?;
-        drop(surface_object_rows);
-        extend_multirow_insert(
+        extend_multirow_insert_owned(
             &mut stmts,
             "INSERT INTO registry_system_images
              (registry_id, release, source_commit, verified_tag_oid,
               catalog_digest, package_name, platform, format, delivery)",
-            &system_image_rows,
+            system_image_rows,
             "",
         )?;
-        drop(system_image_rows);
 
         for (release, object_key, expected_hash, expected_size, role) in image_roots {
             stmts.push(Statement::new(
@@ -672,9 +669,7 @@ impl Database {
             {
                 bail!("release artifact snapshot must be canonically sorted and deduplicated");
             }
-            let computed_manifest_digest = hex::encode(sha2::Sha256::digest(serde_json::to_vec(
-                &release_snapshot.artifacts,
-            )?));
+            let computed_manifest_digest = json_sha256_hex(&release_snapshot.artifacts)?;
             if computed_manifest_digest != release_snapshot.manifest_digest {
                 bail!("release artifact snapshot manifest digest does not match its artifacts");
             }
@@ -742,8 +737,7 @@ impl Database {
             ));
             let mut artifact_rows = Vec::with_capacity(release_snapshot.artifacts.len());
             for artifact in &release_snapshot.artifacts {
-                let metadata_digest =
-                    hex::encode(sha2::Sha256::digest(serde_json::to_vec(artifact)?));
+                let metadata_digest = json_sha256_hex(artifact)?;
                 artifact_rows.push(vals![
                     artifact.package_name,
                     artifact.package_version,
@@ -754,7 +748,7 @@ impl Database {
                     metadata_digest,
                 ]);
             }
-            extend_release_artifact_inserts(&mut stmts, &snapshot_id, &artifact_rows)?;
+            extend_release_artifact_inserts(&mut stmts, &snapshot_id, artifact_rows)?;
             stmts.push(Statement::new(
                 "UPDATE release_artifact_snapshots
                  SET actual_artifact_count = (SELECT COUNT(*)
@@ -861,10 +855,10 @@ impl Database {
                         .map(|release| vals![channel_id, bucket as i64, release])
                 })
                 .collect::<Vec<_>>();
-            extend_multirow_insert(
+            extend_multirow_insert_owned(
                 &mut stmts,
                 "INSERT INTO channel_partitions (channel_id, bucket, release)",
-                &partition_rows,
+                partition_rows,
                 "",
             )?;
         }
@@ -874,13 +868,12 @@ impl Database {
             .iter()
             .map(|(key_id, public_key, status)| vals![registry_id, key_id, public_key, status])
             .collect::<Vec<_>>();
-        extend_multirow_insert(
+        extend_multirow_insert_owned(
             &mut stmts,
             "INSERT INTO key_rosters (registry_id, key_id, public_key, status)",
-            &roster_rows,
+            roster_rows,
             "",
         )?;
-        drop(roster_rows);
         let mut mirror_group_by_url = std::collections::BTreeMap::new();
         if let Some(stack_json) = snapshot.cache_stack.as_deref() {
             let stack = aos_registry_format::stack::StackNode::from_json(stack_json)?;
