@@ -15,6 +15,18 @@ pub(super) fn refusal_reason(error: &anyhow::Error) -> &'static str {
         "external former destination session remains active" => "destination_active",
         "direct baseline already published" => "already_published",
         "direct guard session reservation already closed" => "reservation_closed",
+        "direct publication reservation remains held" => "reservation_held",
+        "direct expired reservation already published" => "expired_already_published",
+        "direct expired reservation still has final record key" => "expired_final_key_present",
+        "direct expired reservation still has publish effect" => "expired_publish_effect_present",
+        "direct retained record malformed" => "record_malformed",
+        "direct guard closure record conflicts with prior outcome" => "closure_conflict",
+        "direct independent source verification absent" => "source_verification_absent",
+        "direct guard independently retained source differs" => "source_differs",
+        "direct reservation baseline incarnation changed" => "baseline_incarnation_changed",
+        "direct original held witness changed" => "witness_changed",
+        "direct reservation physical owner differs" => "owner_differs",
+        "direct guard request noncanonical" => "request_noncanonical",
         "lease not yet valid or expired under qualified uncertainty" => "lease_time",
         "unqualified or rolled-back clock" => "clock_regressed",
         "cohort is not independently configured" => "cohort_absent",
@@ -123,6 +135,53 @@ mod tests {
             "private provider credentials",
         ] {
             assert!(!blocks_unknown(refusal_reason(&anyhow::anyhow!(message))));
+        }
+    }
+
+    #[test]
+    fn reserve_and_takeover_refusals_emit_distinct_fixed_labels() {
+        let cases = [
+            (
+                "direct publication reservation remains held",
+                "reservation_held",
+            ),
+            (
+                "direct expired reservation already published",
+                "expired_already_published",
+            ),
+            (
+                "direct expired reservation still has final record key",
+                "expired_final_key_present",
+            ),
+            (
+                "direct expired reservation still has publish effect",
+                "expired_publish_effect_present",
+            ),
+            ("direct retained record malformed", "record_malformed"),
+            (
+                "direct guard closure record conflicts with prior outcome",
+                "closure_conflict",
+            ),
+            (
+                "direct independent source verification absent",
+                "source_verification_absent",
+            ),
+            (
+                "direct guard independently retained source differs",
+                "source_differs",
+            ),
+            (
+                "direct reservation baseline incarnation changed",
+                "baseline_incarnation_changed",
+            ),
+            ("direct original held witness changed", "witness_changed"),
+            ("direct reservation physical owner differs", "owner_differs"),
+            ("direct guard request noncanonical", "request_noncanonical"),
+        ];
+        for (message, expected) in cases {
+            let label = refusal_reason(&anyhow::anyhow!(message));
+            assert_eq!(label, expected);
+            assert!(!blocks_unknown(label));
         }
     }
 }

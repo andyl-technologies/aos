@@ -144,6 +144,12 @@ pub(crate) fn authenticate_native_commit(
 /// Verifies whether a `NativeCommit` replay for a session whose `OWNER` has
 /// already been superseded by a later session matches durable committed history.
 ///
+/// Only a prior session closed as [`GuardClosureOutcome::Committed`] may replay
+/// `NativeCommit` after `OWNER` moved on. Sessions closed as
+/// [`GuardClosureOutcome::Aborted`] or [`GuardClosureOutcome::Orphaned`]
+/// (including expired same-content immutable takeovers) fail closed even if a
+/// historical `final_key` receipt remains retained in guard storage.
+///
 /// # Errors
 /// Returns an error if no matching `Committed` closure record or retained
 /// `DirectFinalGuardRecord` exists for `admission` and `expected_record`.
@@ -209,8 +215,10 @@ pub(crate) enum GuardClosureOutcome {
     Committed,
     /// Session aborted without final publication and released at the guard.
     Aborted,
-    /// Stored guard book whose SQL row was forgotten on restore was closed as
-    /// an orphan to free the key while retaining permanent closure history (`UP-17`).
+    /// Stored guard book whose SQL row was forgotten on restore, or an expired
+    /// published immutable same-content reservation superseded by a later
+    /// session, was closed as an orphan to free the key while retaining
+    /// permanent closure history (`UP-17`).
     Orphaned,
 }
 
@@ -324,7 +332,7 @@ pub(crate) fn check_closure_compatible(
 }
 
 /// Decision for a `Reserve` turn given the retained `OWNER`, closed-session
-/// book, and current guard Unix timestamp.
+/// book, incoming admission, and current guard Unix timestamp.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ReserveDecision {
     /// Reuse the active, unreleased reservation held by this same session.
@@ -334,6 +342,66 @@ pub(crate) enum ReserveDecision {
     /// Permanently close the expired, unreleased, unpromoted prior owner as
     /// aborted and acquire a fresh reservation for the new session.
     CloseExpiredAndAcquireNew,
+    /// Permanently close the expired, unreleased, already-published prior owner
+    /// as orphaned and acquire a fresh reservation for a new session uploading
+    /// byte-identical immutable content to the same physical key.
+    CloseExpiredPublishedSameContentAndAcquireNew,
+}
+
+/// Discriminant of [`DirectUploadTarget`] used to match compatible target kinds
+/// during expired same-content takeover without requiring identical session- or
+/// publication-scoped IDs (such as `upload_id` or `publication_id`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DirectTargetKind {
+    CacheObject,
+    PublicationObject,
+    OciBlob,
+}
+
+fn target_kind(target: &DirectUploadTarget) -> DirectTargetKind {
+    match target {
+        DirectUploadTarget::CacheObject { .. } => DirectTargetKind::CacheObject,
+        DirectUploadTarget::PublicationObject { .. } => DirectTargetKind::PublicationObject,
+        DirectUploadTarget::OciBlob { .. } => DirectTargetKind::OciBlob,
+    }
+}
+
+/// Reports whether `intent` targets an immutable content-addressed object
+/// eligible for expired same-content takeover.
+///
+/// Mutable pointer targets (`Visibility`, `is_mutable_path`) and leaf metadata
+/// (`.narinfo`, `LeafMetadata`) are strictly excluded so takeover can only
+/// occur for byte-identical immutable content objects.
+fn is_immutable_content_intent(intent: &DirectUploadIntent) -> bool {
+    if intent.dependency_phase != DirectDependencyPhase::Content {
+        return false;
+    }
+    match &intent.target {
+        DirectUploadTarget::OciBlob { .. } => true,
+        DirectUploadTarget::CacheObject { path, .. }
+        | DirectUploadTarget::PublicationObject { path, .. } => {
+            !aos_hub_model::keymap::is_mutable_path(path)
+        }
+    }
+}
+
+fn can_takeover_expired_published_same_content(
+    prior: &Reservation,
+    incoming: &DirectUploadAdmission,
+) -> bool {
+    let Some(final_record) = prior.final_record.as_ref() else {
+        return false;
+    };
+    valid_direct_digest(&incoming.intent.expected_sha256)
+        && is_immutable_content_intent(&prior.admission.intent)
+        && is_immutable_content_intent(&incoming.intent)
+        && target_kind(&prior.admission.intent.target) == target_kind(&incoming.intent.target)
+        && prior.admission.intent.expected_sha256 == incoming.intent.expected_sha256
+        && prior.admission.intent.byte_size == incoming.intent.byte_size
+        && prior.source.sha256 == incoming.intent.expected_sha256
+        && prior.source.byte_size == incoming.intent.byte_size
+        && final_record.sha256 == incoming.intent.expected_sha256
+        && final_record.byte_size == incoming.intent.byte_size
 }
 
 /// Decision for `Operation::ReadPublication` when `final_key(&operation)` is
@@ -466,8 +534,8 @@ pub(crate) fn publishing_step_name(owner: &Reservation) -> &'static str {
 ///
 /// # Errors
 ///
-/// Returns an error (`"direct publication reservation remains held"`) if `prior`
-/// is released, already has `final_record`, has not yet reached
+/// Returns a distinct source-owned error when `prior` is already released,
+/// already has `final_record`, has not yet reached
 /// `earliest_now >= prior.admission.expires_at`, or still has a retained
 /// `final_key` or publishing `Effect` record in guard storage.
 pub(crate) fn check_expired_takeover_allowed(
@@ -477,37 +545,94 @@ pub(crate) fn check_expired_takeover_allowed(
     has_publish_effect: bool,
 ) -> Result<()> {
     ensure!(
-        prior.final_record.is_none()
-            && !prior.is_released()
-            && earliest_now >= prior.admission.expires_at.get()
-            && !has_final_record_key
-            && !has_publish_effect,
+        !prior.is_released(),
+        "direct guard session reservation already closed"
+    );
+    ensure!(
+        prior.final_record.is_none(),
+        "direct expired reservation already published"
+    );
+    ensure!(
+        earliest_now >= prior.admission.expires_at.get(),
         "direct publication reservation remains held"
+    );
+    ensure!(
+        !has_final_record_key,
+        "direct expired reservation still has final record key"
+    );
+    ensure!(
+        !has_publish_effect,
+        "direct expired reservation still has publish effect"
     );
     Ok(())
 }
 
-/// Evaluates whether `session_id` may reuse or acquire the physical reservation
-/// at conservative lower-bound Unix timestamp `earliest_now`.
+/// Verifies that an expired, unreleased, already-published `prior` reservation
+/// may be closed as [`GuardClosureOutcome::Orphaned`] and superseded by
+/// `incoming` for byte-identical immutable content.
 ///
-/// Closed sessions (committed or aborted) are permanently barred from
-/// re-reserving the final key. A later session may acquire the key once the
-/// previous holder is released, OR once an unreleased, unpromoted
-/// (`final_record.is_none()`) prior holder's admission has strictly expired
-/// (`earliest_now >= owner.admission.expires_at`), provided the caller has
-/// already verified no unknown `direct-guard/pending/v1` effect remains,
-/// confirmed neither `final_key` nor the publishing `Effect` record exists for
-/// the prior holder, and records a permanent `GuardClosureOutcome::Aborted`
-/// closure for the prior session before replacing `OWNER`.
+/// `earliest_now` MUST be the conservative lower bound `now.saturating_sub(uncertainty)`,
+/// symmetric with `latest_now = now + uncertainty`, so clock skew can never
+/// expire a live holder prematurely.
 ///
 /// # Errors
 ///
-/// Returns an error if `session_closed` is true, if `session_id` already
-/// released its reservation, or if another session still holds an active or
-/// already-published unreleased reservation.
+/// Returns a distinct source-owned error when `prior` is already released, has
+/// not yet reached `earliest_now >= prior.admission.expires_at`, lacks a
+/// retained `final_record`, or does not prove identical immutable content
+/// `(target_kind, expected_sha256, byte_size)` across admission, source, and
+/// `final_record`.
+pub(crate) fn check_expired_published_same_content_takeover_allowed(
+    prior: &Reservation,
+    incoming: &DirectUploadAdmission,
+    earliest_now: u64,
+) -> Result<()> {
+    ensure!(
+        !prior.is_released(),
+        "direct guard session reservation already closed"
+    );
+    ensure!(
+        earliest_now >= prior.admission.expires_at.get(),
+        "direct publication reservation remains held"
+    );
+    ensure!(
+        prior.final_record.is_some(),
+        "direct publication reservation remains held"
+    );
+    ensure!(
+        can_takeover_expired_published_same_content(prior, incoming),
+        "direct expired reservation already published"
+    );
+    Ok(())
+}
+
+/// Evaluates whether `incoming` may reuse or acquire the physical reservation
+/// at conservative lower-bound Unix timestamp `earliest_now`.
+///
+/// Closed sessions (committed, aborted, or orphaned) are permanently barred
+/// from re-reserving the final key. A later session may acquire the key when:
+/// - the previous holder is released,
+/// - an unreleased, unpromoted (`final_record.is_none()`) prior holder's
+///   admission has strictly expired (`earliest_now >= owner.admission.expires_at`),
+///   provided the caller verifies no unknown pending effect, `final_key`, or
+///   publishing `Effect` exists and writes a permanent `Aborted` closure for
+///   the prior session, or
+/// - an unreleased, already-published (`final_record.is_some()`) prior holder's
+///   admission has strictly expired AND both reservations target the same
+///   immutable content kind with identical `(expected_sha256, byte_size)`
+///   across admission, retained source, and `final_record`, provided the caller
+///   writes a permanent `Orphaned` closure for the prior session while leaving
+///   its historical `final_key` receipt untouched.
+///
+/// # Errors
+///
+/// Returns an error if `session_closed` is true, if `incoming.session_id`
+/// already released its reservation, or if another session still holds an
+/// active reservation or an expired published reservation for mutable or
+/// differing content.
 pub(crate) fn evaluate_reserve_at(
     existing: Option<&Reservation>,
-    session_id: &str,
+    incoming: &DirectUploadAdmission,
     session_closed: bool,
     earliest_now: u64,
 ) -> Result<ReserveDecision> {
@@ -518,7 +643,7 @@ pub(crate) fn evaluate_reserve_at(
     let Some(owner) = existing else {
         return Ok(ReserveDecision::AcquireNew);
     };
-    if owner.admission.session_id == session_id {
+    if owner.admission.session_id == incoming.session_id {
         ensure!(
             !owner.is_released(),
             "direct guard session reservation already closed"
@@ -528,27 +653,33 @@ pub(crate) fn evaluate_reserve_at(
     if owner.is_released() {
         return Ok(ReserveDecision::AcquireNew);
     }
-    if owner.final_record.is_none() && earliest_now >= owner.admission.expires_at.get() {
-        return Ok(ReserveDecision::CloseExpiredAndAcquireNew);
+    if earliest_now >= owner.admission.expires_at.get() {
+        if owner.final_record.is_none() {
+            return Ok(ReserveDecision::CloseExpiredAndAcquireNew);
+        }
+        if can_takeover_expired_published_same_content(owner, incoming) {
+            return Ok(ReserveDecision::CloseExpiredPublishedSameContentAndAcquireNew);
+        }
+        anyhow::bail!("direct expired reservation already published");
     }
     anyhow::bail!("direct publication reservation remains held")
 }
 
-/// Evaluates whether `session_id` may reuse or acquire the physical reservation
-/// without taking over expired unpromoted owners (`now = 0`).
+/// Evaluates whether `incoming` may reuse or acquire the physical reservation
+/// without taking over expired owners (`now = 0`).
 ///
 /// # Errors
 ///
-/// Returns an error if `session_closed` is true, if `session_id` already
-/// released its reservation, or if another session still holds an unreleased
-/// reservation.
+/// Returns an error if `session_closed` is true, if `incoming.session_id`
+/// already released its reservation, or if another session still holds an
+/// unreleased reservation.
 #[cfg(test)]
 pub(crate) fn evaluate_reserve(
     existing: Option<&Reservation>,
-    session_id: &str,
+    incoming: &DirectUploadAdmission,
     session_closed: bool,
 ) -> Result<ReserveDecision> {
-    evaluate_reserve_at(existing, session_id, session_closed, 0)
+    evaluate_reserve_at(existing, incoming, session_closed, 0)
 }
 
 impl Reservation {
