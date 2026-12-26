@@ -1,9 +1,19 @@
 //! Strict cache admission for explicitly public immutable origin responses.
 
+use std::collections::BTreeMap;
+
 use http::{HeaderMap, Method};
 use sha2::{Digest as _, Sha256};
 
 pub(crate) const MAX_CACHE_BODY_BYTES: usize = 256 * 1024;
+/// Upper bound on edge-cached anonymous public HTML browse pages (1 MiB).
+///
+/// Full release documentation indexes (`/{slug}/-/docs?release=<R>`) cap at
+/// 1,000 entries (~445 KiB), exceeding the 256 KiB small-object byte-delivery
+/// cap while remaining well within Worker memory budgets.
+pub(crate) const MAX_BROWSE_HTML_CACHE_BODY_BYTES: usize = 1024 * 1024;
+/// Maximum raw query-string byte length accepted for edge-cached browse URLs.
+const MAX_CACHEABLE_BROWSE_QUERY_BYTES: usize = 256;
 pub(crate) const MAX_CACHE_AGE_SECS: i64 = 60;
 /// Bounded edge TTL in seconds for anonymous public HTML browse pages,
 /// matching `worker-only` mode's `public, max-age=10` cache policy.
@@ -131,7 +141,7 @@ pub(crate) fn registry_browse_purge_keys(
     slug: &str,
     prior_revision: BrowseCacheRevision<'_>,
 ) -> Vec<String> {
-    let mut keys = Vec::with_capacity(8);
+    let mut keys = Vec::with_capacity(10);
     keys.push(instance_browse_purge_key(
         origin,
         deployment,
@@ -142,6 +152,7 @@ pub(crate) fn registry_browse_purge_keys(
         format!("/{slug}/"),
         format!("/{slug}/-/packages"),
         format!("/{slug}/-/abilities"),
+        format!("/{slug}/-/docs"),
         format!("/{slug}/-/images"),
         format!("/{slug}/-/containers"),
         // Query-bearing container detail pages are deliberately not
@@ -342,6 +353,131 @@ pub(crate) fn delivery_key(
     ))
 }
 
+/// Validates a bounded release, platform, or selector token in a browse query.
+fn is_safe_browse_token(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 64
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_' | b'+'))
+}
+
+/// Validates a canonical `sha256:<64 lowercase hex>` content digest token.
+fn is_canonical_sha256_token(value: &str) -> bool {
+    value.strip_prefix("sha256:").is_some_and(|hex| {
+        hex.len() == 64 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    })
+}
+
+/// Returns whether `rest` is exactly `count` non-empty, non-dot path segments.
+fn has_exact_path_segments(rest: &str, count: usize) -> bool {
+    let mut seen = 0usize;
+    for segment in rest.split('/') {
+        if segment.is_empty() || segment == "." || segment == ".." {
+            return false;
+        }
+        seen += 1;
+    }
+    seen == count
+}
+
+/// Validates whether a browse URL's query string is eligible for anonymous
+/// edge caching and returns a canonicalized URL with sorted query parameters.
+///
+/// Queryless browse URLs pass through unchanged. Query-bearing URLs are
+/// admitted only for bounded, deterministic release-pinned or immutable-digest
+/// browse routes so arbitrary search, filter, pagination, or container-detail
+/// queries can never fragment or flood the edge cache:
+///
+/// - `/{slug}/-/abilities?release=<R>[&platform=<P>]`
+/// - `/{slug}/-/docs?release=<R>[&kind=<package|option|operation>]`
+/// - `/{slug}/-/docs/{pkg}/{ver}/{plat}?release=<R>&digest=sha256:<hex>` (or either pin)
+/// - `/{slug}/-/packages?release=<R>`, `/{slug}/-/packages/{name}?release=<R>`
+/// - `/{slug}/-/images?release=<R>`, `/{slug}/-/containers?release=<R>`
+#[must_use]
+pub(crate) fn canonical_browse_url(url: &url::Url) -> Option<url::Url> {
+    let Some(raw_query) = url.query() else {
+        return Some(url.clone());
+    };
+    if raw_query.is_empty() || raw_query.len() > MAX_CACHEABLE_BROWSE_QUERY_BYTES {
+        return None;
+    }
+    let (_, tail) = url.path().split_once("/-/")?;
+    let mut params = BTreeMap::<String, String>::new();
+    for (key, value) in url.query_pairs() {
+        if key.is_empty() || value.is_empty() {
+            return None;
+        }
+        // Reject duplicate query keys so edge cache keys never disagree with
+        // origin parameter parsing.
+        if params
+            .insert(key.into_owned(), value.into_owned())
+            .is_some()
+        {
+            return None;
+        }
+    }
+    if params.is_empty() {
+        return None;
+    }
+
+    let allowed = if tail == "abilities" {
+        params.contains_key("release")
+            && params.iter().all(|(key, value)| match key.as_str() {
+                "release" | "platform" => is_safe_browse_token(value),
+                _ => false,
+            })
+    } else if tail == "docs" {
+        params.contains_key("release")
+            && params.iter().all(|(key, value)| match key.as_str() {
+                "release" => is_safe_browse_token(value),
+                "kind" => matches!(value.as_str(), "package" | "option" | "operation"),
+                _ => false,
+            })
+    } else if let Some(doc_coords) = tail.strip_prefix("docs/") {
+        has_exact_path_segments(doc_coords, 3)
+            && params.iter().all(|(key, value)| match key.as_str() {
+                "release" => is_safe_browse_token(value),
+                "digest" => is_canonical_sha256_token(value),
+                _ => false,
+            })
+    } else if tail == "packages"
+        || tail == "images"
+        || tail == "containers"
+        || tail
+            .strip_prefix("packages/")
+            .is_some_and(|rest| has_exact_path_segments(rest, 1))
+    {
+        params.len() == 1
+            && params
+                .get("release")
+                .is_some_and(|value| is_safe_browse_token(value))
+    } else {
+        false
+    };
+
+    if !allowed {
+        return None;
+    }
+
+    let mut canonical = url.clone();
+    canonical.set_query(None);
+    {
+        let mut pairs = canonical.query_pairs_mut();
+        for (key, value) in &params {
+            pairs.append_pair(key, value);
+        }
+    }
+    Some(canonical)
+}
+
+/// Returns whether a browse URL's query string is eligible for anonymous edge
+/// caching.
+#[must_use]
+pub(crate) fn browse_query_cacheable(url: &url::Url) -> bool {
+    canonical_browse_url(url).is_some()
+}
+
 /// Binds anonymous request variants to one deployment, asset build, and
 /// publication/visibility revision context.
 pub(crate) fn request_key(
@@ -354,7 +490,6 @@ pub(crate) fn request_key(
 ) -> Option<String> {
     if *method != Method::GET
         || url.scheme() != "https"
-        || url.query().is_some()
         || url.fragment().is_some()
         || headers.contains_key("authorization")
         || headers.contains_key("cookie")
@@ -375,13 +510,14 @@ pub(crate) fn request_key(
     {
         return None;
     }
+    let canonical_url = canonical_browse_url(url)?;
 
     let mut digest = Sha256::new();
     for value in [
         "aos-hybrid-public-cache-v2",
         deployment,
         asset_version,
-        url.as_str(),
+        canonical_url.as_str(),
     ] {
         digest.update((value.len() as u64).to_be_bytes());
         digest.update(value.as_bytes());
@@ -495,7 +631,7 @@ pub(crate) fn front_response_policy(
     if let Some(age_secs) = response_age(status, headers, body_bytes) {
         return Some(FrontCachePolicy::Immutable { age_secs });
     }
-    if body_bytes > MAX_CACHE_BODY_BYTES {
+    if body_bytes > MAX_BROWSE_HTML_CACHE_BODY_BYTES {
         return None;
     }
     let content_type = headers

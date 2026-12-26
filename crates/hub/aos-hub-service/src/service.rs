@@ -63,6 +63,7 @@ mod delivery_workflow;
 #[cfg(test)]
 mod delivery_workflow_tests;
 mod instance_settings;
+pub(crate) mod native_doc_cache;
 mod oci_namespaces;
 mod publication_manifest;
 mod registry_delete;
@@ -1591,6 +1592,9 @@ pub struct RpcService {
     pub release_evidence: Option<Arc<dyn crate::release_receipt_signer::ReleaseEvidenceAuthority>>,
     /// Bounds buffered Git pack bodies and serializes their memory-heavy validation.
     pack_admission: Arc<pack_admission::PackAdmission>,
+    /// Bounded in-memory LRU caches for verified immutable documentation and
+    /// release ability graphs.
+    pub(crate) native_doc_caches: Arc<native_doc_cache::NativeDocumentationCaches>,
 }
 
 macro_rules! reviewed_external_operation {

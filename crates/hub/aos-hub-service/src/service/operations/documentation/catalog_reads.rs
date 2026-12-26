@@ -33,21 +33,18 @@ impl RpcService {
             .await
             .map_err(RpcError::internal)?
             .ok_or_else(|| RpcError::not_found("native package documentation"))?;
-        let fetch =
-            self.topology_surface_fetcher(aos_hub_db::db::SurfaceTarget::Registry(registry.id));
-        let (canonical_json, _) =
-            crate::indexer::native_documentation::fetch_native_documentation_content(
-                fetch.as_ref(),
+        let cached = self
+            .fetch_native_documentation_content_cached(
+                registry.id,
                 &locator.package,
                 &locator.version,
                 &locator.platform,
                 &locator.artifact,
             )
-            .await
-            .map_err(RpcError::internal)?;
+            .await?;
         Ok(pb::GetPackageDocumentationResponse {
             identity: Some(native_documentation_identity(&locator)),
-            canonical_json,
+            canonical_json: cached.bytes.clone(),
             etag: locator.artifact.document_sha256,
         })
     }
@@ -83,22 +80,19 @@ impl RpcService {
             .await
             .map_err(RpcError::internal)?
             .ok_or_else(|| RpcError::not_found("native package reference"))?;
-        let fetch =
-            self.topology_surface_fetcher(aos_hub_db::db::SurfaceTarget::Registry(registry.id));
-        let (canonical_json, _) =
-            crate::indexer::native_documentation::fetch_native_documentation_content(
-                fetch.as_ref(),
+        let cached = self
+            .fetch_native_documentation_content_cached(
+                registry.id,
                 &locator.package,
                 &locator.version,
                 &locator.platform,
                 &locator.artifact,
             )
-            .await
-            .map_err(RpcError::internal)?;
+            .await?;
         Ok(pb::GetPackageAbilityReferenceResponse {
             identity: Some(package_ability_reference_identity(&locator)),
             etag: locator.artifact.document_sha256,
-            canonical_json,
+            canonical_json: cached.bytes.clone(),
         })
     }
 
@@ -224,21 +218,18 @@ impl RpcService {
             .await
             .map_err(RpcError::internal)?
             .ok_or_else(|| RpcError::not_found("native documentation artifact"))?;
-        let fetch =
-            self.topology_surface_fetcher(aos_hub_db::db::SurfaceTarget::Registry(registry.id));
-        let (canonical_json, _) =
-            crate::indexer::native_documentation::fetch_native_documentation_content(
-                fetch.as_ref(),
+        let cached = self
+            .fetch_native_documentation_content_cached(
+                registry.id,
                 &locator.package,
                 &locator.version,
                 &locator.platform,
                 &locator.artifact,
             )
-            .await
-            .map_err(RpcError::internal)?;
+            .await?;
         Ok(pb::GetPackageDocumentationResponse {
             identity: Some(native_documentation_identity(&locator)),
-            canonical_json,
+            canonical_json: cached.bytes.clone(),
             etag: locator.artifact.document_sha256,
         })
     }
@@ -268,22 +259,19 @@ impl RpcService {
             .await
             .map_err(RpcError::internal)?
             .ok_or_else(|| RpcError::not_found("native package documentation"))?;
-        let fetch =
-            self.topology_surface_fetcher(aos_hub_db::db::SurfaceTarget::Registry(registry.id));
-        let (canonical_json, _) =
-            crate::indexer::native_documentation::fetch_native_documentation_content(
-                fetch.as_ref(),
+        let cached = self
+            .fetch_native_documentation_content_cached(
+                registry.id,
                 &locator.package,
                 &locator.version,
                 &locator.platform,
                 &locator.artifact,
             )
-            .await
-            .map_err(RpcError::internal)?;
+            .await?;
         Ok(pb::GetPackageDocumentationSchemaResponse {
             documentation_identity: Some(native_documentation_identity(&locator)),
             ability_reference_identity: None,
-            canonical_json,
+            canonical_json: cached.bytes.clone(),
             etag: locator.artifact.document_sha256,
         })
     }

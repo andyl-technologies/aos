@@ -231,9 +231,9 @@ async fn anonymous_browse_cache_key(
     if req.method() != Method::Get {
         return Ok(None);
     }
-    if req.url()?.query().is_some() {
+    let Some(canonical_url) = crate::hybrid_front::canonical_browse_url(&req.url()?) else {
         return Ok(None);
-    }
+    };
     let visibility_rev = read_kv_revision(env, BROWSE_INSTANCE_REVISION_KEY).await;
     let publication_rev = match target {
         AnonymousBrowseTarget::Instance => None,
@@ -245,7 +245,7 @@ async fn anonymous_browse_cache_key(
         publication: publication_rev.as_deref(),
         visibility: visibility_rev.as_deref(),
     };
-    browse_cache_key_url(req.url()?, env, revision).map(Some)
+    browse_cache_key_url(canonical_url, env, revision).map(Some)
 }
 
 fn browse_cache_key_url(

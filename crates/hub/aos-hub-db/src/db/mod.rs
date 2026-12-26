@@ -556,7 +556,10 @@ mod index_single_flight;
 mod native_documentation;
 mod registry_index_build;
 mod release_browse;
-pub use native_documentation::{NativeDocumentationIndex, NativeDocumentationLocator};
+pub use native_documentation::{
+    NativeDocumentationIndex, NativeDocumentationLocator, NativeReleaseAbilityLocators,
+    NativeReleaseCatalogIdentity,
+};
 mod release_publication;
 mod staged_releases;
 #[cfg(test)]

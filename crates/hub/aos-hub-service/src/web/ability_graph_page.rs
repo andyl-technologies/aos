@@ -47,10 +47,9 @@ pub fn page(
             Ok((identity, href, reference.check()?))
         })
         .collect::<Result<Vec<_>>>()?;
-    // The graph covers one platform, so its first reference names it.
-    let shown_platform = references
-        .first()
-        .map(|(identity, _, _)| identity.platform.as_str());
+    // The graph covers one platform; use its explicit identity even when no
+    // package on that platform declares ability operations.
+    let shown_platform = Some(graph.platform.as_str());
 
     let content = html! {
         @if platforms.len() > 1 {
@@ -63,6 +62,9 @@ pub fn page(
                     ]))) aria-current=[(shown_platform == Some(platform)).then_some("true")] { (platform) }
                 }
             }
+        }
+        @if references.is_empty() {
+            (ui::empty("No native ability declarations have been published in this release.", None))
         }
         @if references.len() > 1 {
             nav.ability-index aria-label="Packages on this page" {

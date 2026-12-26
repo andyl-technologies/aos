@@ -4,7 +4,7 @@
 //! Detail reads reverify the immutable directory and use the shared runtime
 //! reader; generated search projections never replace signed artifact bytes.
 
-use aos_hub_db::db::{IndexStatus, NativeDocumentationIndex};
+use aos_hub_db::db::{IndexStatus, NativeDocumentationIndex, NativeDocumentationLocator};
 use aos_hub_model::clock::Instant;
 use axum::http::HeaderMap;
 use maud::{Html, html};
@@ -46,12 +46,15 @@ pub(crate) async fn browse(
     let Some((registry, status)) = load_visible(svc, headers, slug).await else {
         return Rendered::NotFound;
     };
-    let context =
-        match ReleaseContext::load(&svc.db, registry.id, query.release.as_deref(), false).await {
-            Ok(context) => context,
-            Err(error) => return error,
-        };
-    let session = session_indicator(svc, headers).await;
+    let (context, session) = futures_util::future::join(
+        ReleaseContext::load(&svc.db, registry.id, query.release.as_deref(), false),
+        session_indicator(svc, headers),
+    )
+    .await;
+    let context = match context {
+        Ok(context) => context,
+        Err(error) => return error,
+    };
     let Some(release) = context.selected() else {
         return Rendered::Html(unavailable_page(
             &registry,
@@ -67,8 +70,7 @@ pub(crate) async fn browse(
         return redirect;
     }
     match svc
-        .db
-        .native_documentation_at_release(registry.id, release)
+        .native_documentation_at_release_cached(registry.id, release)
         .await
     {
         Ok(documents) => native_index_page(
@@ -120,7 +122,7 @@ pub(crate) async fn package_reference(
         svc,
         registry.id,
         slug,
-        &locator.release,
+        &locator,
         package,
         version,
         platform,
@@ -129,8 +131,7 @@ pub(crate) async fn package_reference(
     )
     .await
     {
-        Ok(Some(rendered)) => rendered,
-        Ok(None) => Rendered::NotFound,
+        Ok(rendered) => rendered,
         Err(error) => error,
     }
 }
@@ -141,21 +142,14 @@ async fn native_package_reference(
     svc: &RpcService,
     registry_id: i64,
     slug: &str,
-    release: &str,
+    locator: &NativeDocumentationLocator,
     package: &str,
     version: &str,
     platform: &str,
     query: &BrowseQuery,
     headers: &HeaderMap,
-) -> Result<Option<Rendered>, Rendered> {
-    let locator = svc
-        .db
-        .native_documentation_locator(registry_id, package, version, platform, Some(release))
-        .await
-        .map_err(|_| Rendered::ServiceUnavailable)?;
-    let Some(locator) = locator else {
-        return Ok(None);
-    };
+) -> Result<Rendered, Rendered> {
+    let release = &locator.release;
     let artifact = &locator.artifact;
     if query
         .digest
@@ -164,29 +158,30 @@ async fn native_package_reference(
     {
         return Err(Rendered::NotFound);
     }
-    if query.release.as_deref() != Some(release)
-        || query.digest.as_deref() != Some(&artifact.document_sha256)
+    if query.release.as_deref() != Some(release.as_str())
+        || query.digest.as_deref() != Some(artifact.document_sha256.as_str())
     {
-        return Ok(Some(Rendered::TemporaryRedirect(format!(
+        return Ok(Rendered::TemporaryRedirect(format!(
             "{}?{}",
             reference_path(slug, package, version, platform),
             query_string(&[
-                ("release", Some(release)),
-                ("digest", Some(&artifact.document_sha256)),
+                ("release", Some(release.as_str())),
+                ("digest", Some(artifact.document_sha256.as_str())),
             ]),
-        ))));
+        )));
     }
-    let fetch = crate::placement_read::TopologySurfaceFetch::new(
-        std::sync::Arc::clone(&svc.db),
-        std::sync::Arc::clone(&svc.surface),
-        aos_hub_db::db::SurfaceTarget::Registry(registry_id),
-    );
-    let document = crate::indexer::native_documentation::fetch_native_documentation(
-        &fetch, package, version, platform, artifact,
+    let (cached, session) = futures_util::future::join(
+        svc.fetch_native_documentation_content_cached(
+            registry_id,
+            package,
+            version,
+            platform,
+            artifact,
+        ),
+        session_indicator(svc, headers),
     )
-    .await
-    .map_err(|_| Rendered::ServiceUnavailable)?;
-    let session = session_indicator(svc, headers).await;
+    .await;
+    let cached = cached.map_err(|_| Rendered::ServiceUnavailable)?;
     let package_href = format!(
         "/{slug}/-/packages/{}?release={}",
         urlencode(package),
@@ -200,16 +195,16 @@ async fn native_package_reference(
         }
         p { a href=(package_href) { "Install " (package) " →" } }
         // The document renderer escapes published text itself.
-        (Html::from_already_escaped(document.render_html()))
+        (Html::from_already_escaped(cached.document.render_html()))
     };
     let docs_href = format!("/{slug}/-/docs?release={}", urlencode(release));
-    Ok(Some(Rendered::Html(super::browse_pages::document(
+    Ok(Rendered::Html(super::browse_pages::document(
         &format!("{package} reference"),
         &registry_crumbs(slug, &[(docs_href, "Docs".into()), crumb(package)]),
         body,
         &state_line(None, Instant::now()),
         &session,
-    ))))
+    )))
 }
 
 /// Builds the path of one package version's reference.
@@ -247,18 +242,49 @@ fn native_index_page(
     }
 
     // One entry past the limit tells a full page from a truncated one.
+    // Precompute each matching document's reference href once instead of
+    // re-encoding release/digest/path parameters for every option entry.
     let terms = aos_module_docs::tokenize(term);
-    let mut entries: Vec<_> = documents
-        .iter()
-        .flat_map(|document| document.search.iter().map(move |entry| (document, entry)))
-        .filter(|(_, entry)| {
-            selected_kind.is_none_or(|kind| kind == entry.kind)
-                && terms.iter().all(|term| entry.terms.contains_key(term))
-        })
-        .take(ENTRY_LIMIT + 1)
-        .collect();
-    let truncated = entries.len() > ENTRY_LIMIT;
-    entries.truncate(ENTRY_LIMIT);
+    let mut entries = Vec::with_capacity(ENTRY_LIMIT.min(documents.len().saturating_mul(4)));
+    let mut doc_hrefs: Vec<String> = Vec::new();
+    let mut truncated = false;
+    'outer: for document in documents {
+        let mut doc_href_index: Option<usize> = None;
+        for entry in &document.search {
+            if !selected_kind.is_none_or(|kind| kind == entry.kind)
+                || !terms.iter().all(|term| entry.terms.contains_key(term))
+            {
+                continue;
+            }
+            if entries.len() == ENTRY_LIMIT {
+                truncated = true;
+                break 'outer;
+            }
+            let href_index = match doc_href_index {
+                Some(index) => index,
+                None => {
+                    let href = format!(
+                        "{}?{}",
+                        reference_path(
+                            slug,
+                            &document.package,
+                            &document.version,
+                            &document.platform
+                        ),
+                        query_string(&[
+                            ("release", Some(release)),
+                            ("digest", Some(&document.document_sha256)),
+                        ]),
+                    );
+                    let index = doc_hrefs.len();
+                    doc_hrefs.push(href);
+                    doc_href_index = Some(index);
+                    index
+                }
+            };
+            entries.push((document, entry, href_index));
+        }
+    }
 
     let path = format!("/{slug}/-/docs");
     let kept: Vec<(&str, &str)> = [
@@ -291,12 +317,8 @@ fn native_index_page(
         @if entries.is_empty() {
             (no_entries(&path, release, kept.is_empty()))
         } @else {
-            ul.doc-entries { @for (document, entry) in entries { li {
-                a href=(format!(
-                    "{}?{}",
-                    reference_path(slug, &document.package, &document.version, &document.platform),
-                    query_string(&[("release", Some(release)), ("digest", Some(&document.document_sha256))]),
-                )) { (entry.title) }
+            ul.doc-entries { @for (document, entry, href_index) in entries { li {
+                a href=(&doc_hrefs[href_index]) { (entry.title) }
                 " " code { (entry.kind) }
                 @if !entry.summary.is_empty() { p { (entry.summary) } }
                 p.dim { (document.package) " " (document.version) " (" (document.platform) ")" }

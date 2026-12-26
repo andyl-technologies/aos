@@ -314,19 +314,16 @@ async fn native_package_reference_projection(
     else {
         return Ok(None);
     };
-    let fetch = crate::placement_read::TopologySurfaceFetch::new(
-        std::sync::Arc::clone(&svc.db),
-        std::sync::Arc::clone(&svc.surface),
-        aos_hub_db::db::SurfaceTarget::Registry(registry_id),
-    );
-    let document = crate::indexer::native_documentation::fetch_native_documentation(
-        &fetch,
-        &locator.package,
-        &locator.version,
-        &locator.platform,
-        &locator.artifact,
-    )
-    .await?;
+    let cached = svc
+        .fetch_native_documentation_content_cached(
+            registry_id,
+            &locator.package,
+            &locator.version,
+            &locator.platform,
+            &locator.artifact,
+        )
+        .await
+        .map_err(|error| anyhow::anyhow!("fetch native package reference: {error:?}"))?;
     Ok(Some((
         pages::PackageDocumentationReference {
             package: locator.package,
@@ -336,7 +333,7 @@ async fn native_package_reference_projection(
             document_sha256: locator.artifact.document_sha256,
             nar_hash: locator.artifact.nar_hash,
         },
-        document,
+        cached.document.clone(),
     )))
 }
 

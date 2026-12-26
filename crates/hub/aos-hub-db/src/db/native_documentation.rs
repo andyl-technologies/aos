@@ -3,6 +3,8 @@
 //! Search rows are generated from the shared runtime reader during admission.
 //! They cannot authenticate or replace the canonical immutable document.
 
+use std::collections::{BTreeSet, HashMap};
+
 use anyhow::{Context, Result, ensure};
 use aos_module_docs::SearchDocument;
 use serde::{Deserialize, Serialize};
@@ -29,7 +31,7 @@ pub struct NativeDocumentationIndex {
 }
 
 /// Holds the exact native document locator selected from a completed signed release.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct NativeDocumentationLocator {
     /// Names the selected release.
     pub release: String,
@@ -47,6 +49,37 @@ pub struct NativeDocumentationLocator {
     pub platform: String,
     /// Retains its authenticated directory locator.
     pub artifact: aos_registry_format::manifest::NativeArtifactMeta,
+}
+
+/// Immutable identity of one completed release's browse catalog and snapshot.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct NativeReleaseCatalogIdentity {
+    /// Identifies the verified release commit.
+    pub commit: String,
+    /// Identifies the verified annotated release tag.
+    pub tag_oid: String,
+    /// Identifies the completed immutable artifact snapshot.
+    pub snapshot_id: String,
+    /// Identifies the snapshot's verified artifact manifest digest.
+    pub manifest_digest: String,
+    /// Identifies the retained browse catalog digest.
+    pub catalog_digest: String,
+}
+
+/// Batch-loaded authenticated documentation locators for one release platform's
+/// packages that declare native ability operations.
+#[derive(Debug, Clone)]
+pub struct NativeReleaseAbilityLocators {
+    /// Names the selected release.
+    pub release: String,
+    /// Identifies the release's immutable catalog and snapshot state.
+    pub catalog_identity: NativeReleaseCatalogIdentity,
+    /// Names the resolved target platform.
+    pub platform: String,
+    /// Lists all distinct documented platforms in lexical order for this release.
+    pub platforms: Vec<String>,
+    /// Lists authenticated locators on `platform` with at least one operation declaration.
+    pub locators: Vec<NativeDocumentationLocator>,
 }
 
 /// Couples a bounded search projection to its authenticated release identity.
@@ -228,6 +261,168 @@ impl Database {
         Ok(Some(documents))
     }
 
+    /// Loads the immutable identity of one completed release's browse catalog.
+    ///
+    /// Returns `None` when the release does not exist or its artifact snapshot
+    /// is not complete. Callers use this single lightweight lookup to validate
+    /// in-memory caches keyed by immutable release state.
+    ///
+    /// # Errors
+    /// Returns an error on database failure or malformed row values.
+    pub async fn native_release_catalog_identity(
+        &self,
+        registry_id: i64,
+        release: &str,
+    ) -> Result<Option<NativeReleaseCatalogIdentity>> {
+        let row = self
+            .backend
+            .query_opt(
+                "SELECT rel.commit_oid, rel.tag_oid, snapshot.snapshot_id,
+                        snapshot.manifest_digest, catalog.content_digest
+                 FROM releases rel
+                 JOIN release_browse_catalogs catalog
+                   ON catalog.registry_id = rel.registry_id AND catalog.source_commit = rel.commit_oid
+                 JOIN release_artifact_snapshot_heads head
+                   ON head.registry_id = rel.registry_id AND head.release_id = rel.id
+                 JOIN release_artifact_snapshots snapshot
+                   ON snapshot.snapshot_id = head.complete_artifact_snapshot_id
+                  AND snapshot.registry_id = rel.registry_id AND snapshot.release_id = rel.id
+                  AND snapshot.source_commit = rel.commit_oid AND snapshot.verified_tag_oid = rel.tag_oid
+                  AND snapshot.state = 'complete'
+                 WHERE rel.registry_id = ?1 AND rel.semver = ?2",
+                &vals![registry_id, release],
+            )
+            .await?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        Ok(Some(NativeReleaseCatalogIdentity {
+            commit: row.get(0)?,
+            tag_oid: row.get(1)?,
+            snapshot_id: row.get(2)?,
+            manifest_digest: row.get(3)?,
+            catalog_digest: row.get(4)?,
+        }))
+    }
+
+    /// Loads one completed release's catalog alongside its immutable identity.
+    async fn release_catalog_with_identity(
+        &self,
+        registry_id: i64,
+        release: &str,
+    ) -> Result<
+        Option<(
+            NativeReleaseCatalogIdentity,
+            Vec<aos_registry_format::manifest::PackageToml>,
+        )>,
+    > {
+        let row = self
+            .backend
+            .query_opt(
+                "SELECT rel.commit_oid, rel.tag_oid, snapshot.snapshot_id,
+                        snapshot.manifest_digest, catalog.packages_json, catalog.content_digest
+                 FROM releases rel
+                 JOIN release_browse_catalogs catalog
+                   ON catalog.registry_id = rel.registry_id AND catalog.source_commit = rel.commit_oid
+                 JOIN release_artifact_snapshot_heads head
+                   ON head.registry_id = rel.registry_id AND head.release_id = rel.id
+                 JOIN release_artifact_snapshots snapshot
+                   ON snapshot.snapshot_id = head.complete_artifact_snapshot_id
+                  AND snapshot.registry_id = rel.registry_id AND snapshot.release_id = rel.id
+                  AND snapshot.source_commit = rel.commit_oid AND snapshot.verified_tag_oid = rel.tag_oid
+                  AND snapshot.state = 'complete'
+                 WHERE rel.registry_id = ?1 AND rel.semver = ?2",
+                &vals![registry_id, release],
+            )
+            .await?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let bytes: String = row.get(4)?;
+        let digest: String = row.get(5)?;
+        ensure!(
+            hex::encode(Sha256::digest(bytes.as_bytes())) == digest,
+            "release browse catalog digest mismatch"
+        );
+        let catalog: Vec<aos_registry_format::manifest::PackageToml> =
+            serde_json::from_str(&bytes).context("invalid release browse catalog")?;
+        Ok(Some((
+            NativeReleaseCatalogIdentity {
+                commit: row.get(0)?,
+                tag_oid: row.get(1)?,
+                snapshot_id: row.get(2)?,
+                manifest_digest: row.get(3)?,
+                catalog_digest: digest,
+            },
+            catalog,
+        )))
+    }
+
+    /// Resolves one locator within a single already-loaded completed release catalog.
+    async fn find_locator_in_release(
+        &self,
+        release: &str,
+        identity: &NativeReleaseCatalogIdentity,
+        catalog: &[aos_registry_format::manifest::PackageToml],
+        package: &str,
+        version: &str,
+        platform: &str,
+    ) -> Result<Option<NativeDocumentationLocator>> {
+        let Some(package_entry) = catalog.iter().find(|entry| entry.package.name == package) else {
+            return Ok(None);
+        };
+        for selected_version in package_entry
+            .versions
+            .iter()
+            .rev()
+            .filter(|entry| version.is_empty() || entry.version == version)
+        {
+            for (selected_platform, entry) in selected_version
+                .platforms
+                .iter()
+                .filter(|(name, _)| platform.is_empty() || *name == platform)
+            {
+                let Some(artifact) = &entry.module_documentation else {
+                    continue;
+                };
+                let present = self
+                    .backend
+                    .query_opt(
+                        "SELECT 1
+                         FROM release_artifacts
+                         WHERE snapshot_id = ?1
+                           AND package_name = ?2
+                           AND package_version = ?3
+                           AND platform = ?4
+                           AND store_path = ?5
+                           AND artifact_kind = 'output'",
+                        &vals![
+                            identity.snapshot_id,
+                            package_entry.package.name,
+                            selected_version.version,
+                            selected_platform,
+                            artifact.store_path
+                        ],
+                    )
+                    .await?;
+                if present.is_none() {
+                    continue;
+                }
+                return Ok(Some(NativeDocumentationLocator {
+                    release: release.to_owned(),
+                    commit: identity.commit.clone(),
+                    tag_oid: identity.tag_oid.clone(),
+                    snapshot_id: identity.snapshot_id.clone(),
+                    package: package_entry.package.name.clone(),
+                    version: selected_version.version.clone(),
+                    platform: selected_platform.clone(),
+                    artifact: artifact.clone(),
+                }));
+            }
+        }
+        Ok(None)
+    }
+
     /// Resolves native documentation only through completed authenticated releases.
     ///
     /// # Errors
@@ -240,66 +435,199 @@ impl Database {
         platform: &str,
         release: Option<&str>,
     ) -> Result<Option<NativeDocumentationLocator>> {
+        if let Some(exact_release) = release {
+            let Some((identity, catalog)) = self
+                .release_catalog_with_identity(registry_id, exact_release)
+                .await?
+            else {
+                return Ok(None);
+            };
+            return self
+                .find_locator_in_release(
+                    exact_release,
+                    &identity,
+                    &catalog,
+                    package,
+                    version,
+                    platform,
+                )
+                .await;
+        }
+
         let mut releases = self.list_releases(registry_id).await?;
         let preferred = self.default_browse_release(registry_id).await?;
         if let Some(preferred) = preferred {
             releases.sort_by_key(|entry| entry.semver != preferred);
         }
-        for selected in releases
-            .iter()
-            .filter(|entry| release.is_none_or(|release| entry.semver == release))
-        {
-            let Some(catalog) = self
-                .release_browse_packages(registry_id, &selected.semver)
+        for selected in &releases {
+            let Some((identity, catalog)) = self
+                .release_catalog_with_identity(registry_id, &selected.semver)
                 .await?
             else {
                 continue;
             };
-            let Some(package) = catalog.iter().find(|entry| entry.package.name == package) else {
-                continue;
-            };
-            for selected_version in package
-                .versions
-                .iter()
-                .rev()
-                .filter(|entry| version.is_empty() || entry.version == version)
+            if let Some(locator) = self
+                .find_locator_in_release(
+                    &selected.semver,
+                    &identity,
+                    &catalog,
+                    package,
+                    version,
+                    platform,
+                )
+                .await?
             {
-                for (selected_platform, entry) in selected_version
-                    .platforms
-                    .iter()
-                    .filter(|(name, _)| platform.is_empty() || *name == platform)
-                {
-                    let Some(artifact) = &entry.module_documentation else {
-                        continue;
-                    };
-                    let snapshot = self.backend.query_opt(
-                        "SELECT snapshot.snapshot_id FROM releases rel
-                         JOIN release_artifact_snapshot_heads head ON head.release_id = rel.id AND head.registry_id = rel.registry_id
-                         JOIN release_artifact_snapshots snapshot ON snapshot.snapshot_id = head.complete_artifact_snapshot_id
-                          AND snapshot.source_commit = rel.commit_oid AND snapshot.verified_tag_oid = rel.tag_oid AND snapshot.state = 'complete'
-                         JOIN release_artifacts artifact ON artifact.snapshot_id = snapshot.snapshot_id
-                          AND artifact.package_name = ?3 AND artifact.package_version = ?4
-                          AND artifact.platform = ?5 AND artifact.store_path = ?6 AND artifact.artifact_kind = 'output'
-                         WHERE rel.registry_id = ?1 AND rel.semver = ?2",
-                        &vals![registry_id, selected.semver, package.package.name, selected_version.version, selected_platform, artifact.store_path],
-                    ).await?;
-                    let Some(snapshot) = snapshot else {
-                        continue;
-                    };
-                    return Ok(Some(NativeDocumentationLocator {
-                        release: selected.semver.clone(),
-                        commit: selected.commit_oid.clone(),
-                        tag_oid: selected.tag_oid.clone(),
-                        snapshot_id: snapshot.get(0)?,
-                        package: package.package.name.clone(),
-                        version: selected_version.version.clone(),
-                        platform: selected_platform.clone(),
-                        artifact: artifact.clone(),
-                    }));
-                }
+                return Ok(Some(locator));
             }
         }
         Ok(None)
+    }
+
+    /// Batch-loads authenticated documentation locators for one release platform's
+    /// packages that declare native ability operations, plus every documented
+    /// platform in that release, in two SQL queries regardless of package count.
+    ///
+    /// Verifies catalog digest, projection digests, artifact identities, and
+    /// projection completeness identically to [`Self::native_documentation_at_release`].
+    /// Packages whose verified search projection contains zero `"operation"`
+    /// entries are omitted from `locators` so callers avoid fetching blobs that
+    /// declare no abilities.
+    ///
+    /// Returns `None` when the release has no complete catalog, no documented
+    /// platforms, or does not contain `selected_platform`.
+    ///
+    /// # Errors
+    /// Returns an error for corrupted catalogs, mismatched digests, incomplete
+    /// search projections, or database failures.
+    pub async fn native_release_ability_locators(
+        &self,
+        registry_id: i64,
+        release: &str,
+        selected_platform: &str,
+    ) -> Result<Option<NativeReleaseAbilityLocators>> {
+        let Some((catalog_identity, catalog)) = self
+            .release_catalog_with_identity(registry_id, release)
+            .await?
+        else {
+            return Ok(None);
+        };
+        let artifact_index = index_native_documentation_artifacts(&catalog)?;
+        let rows = self
+            .backend
+            .query(
+                "SELECT docs.package_name, docs.package_version, docs.platform,
+                        docs.document_sha256, docs.search_json, docs.content_digest,
+                        artifact.store_path
+                 FROM releases rel
+                 JOIN release_native_documentation docs
+                   ON docs.registry_id = rel.registry_id AND docs.source_commit = rel.commit_oid
+                 JOIN release_artifact_snapshot_heads head
+                   ON head.registry_id = rel.registry_id AND head.release_id = rel.id
+                 JOIN release_artifact_snapshots snapshot
+                   ON snapshot.snapshot_id = head.complete_artifact_snapshot_id
+                  AND snapshot.source_commit = rel.commit_oid AND snapshot.verified_tag_oid = rel.tag_oid
+                  AND snapshot.state = 'complete'
+                 JOIN release_artifacts artifact
+                   ON artifact.snapshot_id = snapshot.snapshot_id
+                  AND artifact.package_name = docs.package_name
+                  AND artifact.package_version = docs.package_version
+                  AND artifact.platform = docs.platform
+                  AND artifact.artifact_kind = 'output' AND artifact.store_path = docs.store_path
+                 WHERE rel.registry_id = ?1
+                   AND rel.semver = ?2
+                   AND rel.commit_oid = ?3
+                   AND rel.tag_oid = ?4
+                   AND snapshot.snapshot_id = ?5
+                 ORDER BY docs.package_name, docs.package_version, docs.platform",
+                &vals![
+                    registry_id,
+                    release,
+                    catalog_identity.commit,
+                    catalog_identity.tag_oid,
+                    catalog_identity.snapshot_id
+                ],
+            )
+            .await?;
+
+        ensure!(
+            rows.len() == artifact_index.len(),
+            "native search projection is incomplete"
+        );
+
+        let mut distinct_platforms = BTreeSet::new();
+        let mut verified_rows = Vec::with_capacity(rows.len());
+        for row in rows {
+            let package: String = row.get(0)?;
+            let version: String = row.get(1)?;
+            let platform: String = row.get(2)?;
+            let document_sha256: String = row.get(3)?;
+            let search_json: String = row.get(4)?;
+            let digest: String = row.get(5)?;
+            let store_path: String = row.get(6)?;
+            ensure!(
+                hex::encode(Sha256::digest(search_json.as_bytes())) == digest,
+                "native search projection digest differs"
+            );
+            let artifact = artifact_index
+                .get(&(package.as_str(), version.as_str(), platform.as_str()))
+                .copied()
+                .context("native search projection has no authenticated catalog locator")?;
+            ensure!(
+                artifact.document_sha256 == document_sha256 && artifact.store_path == store_path,
+                "native search projection document identity differs"
+            );
+            distinct_platforms.insert(platform.clone());
+            verified_rows.push((package, version, platform, search_json, artifact));
+        }
+
+        let platforms: Vec<String> = distinct_platforms.into_iter().collect();
+        let target_platform = if selected_platform.is_empty() {
+            let Some(first) = platforms.first() else {
+                return Ok(None);
+            };
+            first.clone()
+        } else if platforms.iter().any(|value| value == selected_platform) {
+            selected_platform.to_owned()
+        } else {
+            return Ok(None);
+        };
+
+        let mut locators = Vec::new();
+        for (package, version, platform, search_json, artifact) in verified_rows {
+            if platform != target_platform {
+                continue;
+            }
+            // Fast prefilter before deserializing search rows: a serialized
+            // SearchDocument cannot have `kind == "operation"` without this
+            // JSON string literal. Any candidate is still parsed and checked
+            // structurally so prose mentioning "operation" never causes a false
+            // positive.
+            if !search_json.contains("\"operation\"") {
+                continue;
+            }
+            let search: Vec<SearchDocument> = serde_json::from_str(&search_json)?;
+            if !search.iter().any(|entry| entry.kind == "operation") {
+                continue;
+            }
+            locators.push(NativeDocumentationLocator {
+                release: release.to_owned(),
+                commit: catalog_identity.commit.clone(),
+                tag_oid: catalog_identity.tag_oid.clone(),
+                snapshot_id: catalog_identity.snapshot_id.clone(),
+                package,
+                version,
+                platform,
+                artifact: artifact.clone(),
+            });
+        }
+
+        Ok(Some(NativeReleaseAbilityLocators {
+            release: release.to_owned(),
+            catalog_identity,
+            platform: target_platform,
+            platforms,
+            locators,
+        }))
     }
 
     /// Retains native search projections for one verified committed catalog.
@@ -344,48 +672,62 @@ impl Database {
         Ok(())
     }
 
-    /// Loads native search projections from an exact completed release snapshot.
+    /// Loads native search projections together with the exact completed release
+    /// catalog identity that authenticated them.
+    ///
+    /// Both queries are pinned to the same `(commit_oid, tag_oid, snapshot_id)`
+    /// read from the completed release snapshot so concurrent snapshot advances
+    /// cannot mix catalog and projection rows across revisions.
     ///
     /// # Errors
-    /// Returns an error for missing catalog rows, projection corruption, or database failures.
-    pub async fn native_documentation_at_release(
+    /// Returns an error for missing catalog rows, duplicate catalog locators,
+    /// projection corruption, or database failures.
+    pub async fn native_documentation_at_release_with_identity(
         &self,
         registry_id: i64,
         release: &str,
-    ) -> Result<Vec<NativeDocumentationIndex>> {
-        let catalog = self
-            .release_browse_packages(registry_id, release)
+    ) -> Result<(NativeReleaseCatalogIdentity, Vec<NativeDocumentationIndex>)> {
+        let (catalog_identity, catalog) = self
+            .release_catalog_with_identity(registry_id, release)
             .await?
             .context("native documentation release catalog is unavailable")?;
-        let rows = self.backend.query(
-            "SELECT docs.package_name, docs.package_version, docs.platform,
-                    docs.document_sha256, docs.search_json, docs.content_digest, artifact.store_path
-             FROM releases rel
-             JOIN release_native_documentation docs
-               ON docs.registry_id = rel.registry_id AND docs.source_commit = rel.commit_oid
-             JOIN release_artifact_snapshot_heads head
-               ON head.registry_id = rel.registry_id AND head.release_id = rel.id
-             JOIN release_artifact_snapshots snapshot
-               ON snapshot.snapshot_id = head.complete_artifact_snapshot_id
-              AND snapshot.source_commit = rel.commit_oid AND snapshot.verified_tag_oid = rel.tag_oid
-              AND snapshot.state = 'complete'
-             JOIN release_artifacts artifact
-               ON artifact.snapshot_id = snapshot.snapshot_id
-              AND artifact.package_name = docs.package_name
-              AND artifact.package_version = docs.package_version
-              AND artifact.platform = docs.platform
-              AND artifact.artifact_kind = 'output' AND artifact.store_path = docs.store_path
-             WHERE rel.registry_id = ?1 AND rel.semver = ?2
-             ORDER BY docs.package_name, docs.package_version, docs.platform",
-            &vals![registry_id, release],
-        ).await?;
-        let catalog_by_name: std::collections::BTreeMap<
-            &str,
-            &aos_registry_format::manifest::PackageToml,
-        > = catalog
-            .iter()
-            .map(|entry| (entry.package.name.as_str(), entry))
-            .collect();
+        let artifact_index = index_native_documentation_artifacts(&catalog)?;
+        let rows = self
+            .backend
+            .query(
+                "SELECT docs.package_name, docs.package_version, docs.platform,
+                        docs.document_sha256, docs.search_json, docs.content_digest,
+                        artifact.store_path
+                 FROM releases rel
+                 JOIN release_native_documentation docs
+                   ON docs.registry_id = rel.registry_id AND docs.source_commit = rel.commit_oid
+                 JOIN release_artifact_snapshot_heads head
+                   ON head.registry_id = rel.registry_id AND head.release_id = rel.id
+                 JOIN release_artifact_snapshots snapshot
+                   ON snapshot.snapshot_id = head.complete_artifact_snapshot_id
+                  AND snapshot.source_commit = rel.commit_oid AND snapshot.verified_tag_oid = rel.tag_oid
+                  AND snapshot.state = 'complete'
+                 JOIN release_artifacts artifact
+                   ON artifact.snapshot_id = snapshot.snapshot_id
+                  AND artifact.package_name = docs.package_name
+                  AND artifact.package_version = docs.package_version
+                  AND artifact.platform = docs.platform
+                  AND artifact.artifact_kind = 'output' AND artifact.store_path = docs.store_path
+                 WHERE rel.registry_id = ?1
+                   AND rel.semver = ?2
+                   AND rel.commit_oid = ?3
+                   AND rel.tag_oid = ?4
+                   AND snapshot.snapshot_id = ?5
+                 ORDER BY docs.package_name, docs.package_version, docs.platform",
+                &vals![
+                    registry_id,
+                    release,
+                    catalog_identity.commit,
+                    catalog_identity.tag_oid,
+                    catalog_identity.snapshot_id
+                ],
+            )
+            .await?;
         let mut documents = Vec::with_capacity(rows.len());
         for row in rows {
             let package: String = row.get(0)?;
@@ -399,11 +741,9 @@ impl Database {
                 hex::encode(Sha256::digest(search_json.as_bytes())) == digest,
                 "native search projection digest differs"
             );
-            let artifact = catalog_by_name
-                .get(package.as_str())
-                .and_then(|entry| entry.versions.iter().find(|entry| entry.version == version))
-                .and_then(|entry| entry.platforms.get(&platform))
-                .and_then(|entry| entry.module_documentation.as_ref())
+            let artifact = artifact_index
+                .get(&(package.as_str(), version.as_str(), platform.as_str()))
+                .copied()
                 .context("native search projection has no authenticated catalog locator")?;
             ensure!(
                 artifact.document_sha256 == document_sha256 && artifact.store_path == store_path,
@@ -418,18 +758,58 @@ impl Database {
                 search: serde_json::from_str(&search_json)?,
             });
         }
-        let expected = catalog
-            .iter()
-            .flat_map(|package| &package.versions)
-            .flat_map(|version| version.platforms.values())
-            .filter(|entry| entry.module_documentation.is_some())
-            .count();
         ensure!(
-            documents.len() == expected,
+            documents.len() == artifact_index.len(),
             "native search projection is incomplete"
         );
-        Ok(documents)
+        Ok((catalog_identity, documents))
     }
+
+    /// Loads native search projections from an exact completed release snapshot.
+    ///
+    /// # Errors
+    /// Returns an error for missing catalog rows, duplicate catalog locators,
+    /// projection corruption, or database failures.
+    pub async fn native_documentation_at_release(
+        &self,
+        registry_id: i64,
+        release: &str,
+    ) -> Result<Vec<NativeDocumentationIndex>> {
+        Ok(self
+            .native_documentation_at_release_with_identity(registry_id, release)
+            .await?
+            .1)
+    }
+}
+
+fn index_native_documentation_artifacts<'a>(
+    catalog: &'a [aos_registry_format::manifest::PackageToml],
+) -> Result<
+    HashMap<(&'a str, &'a str, &'a str), &'a aos_registry_format::manifest::NativeArtifactMeta>,
+> {
+    let mut index = HashMap::new();
+    for package in catalog {
+        for version in &package.versions {
+            for (platform, entry) in &version.platforms {
+                if let Some(artifact) = entry.module_documentation.as_ref() {
+                    ensure!(
+                        index
+                            .insert(
+                                (
+                                    package.package.name.as_str(),
+                                    version.version.as_str(),
+                                    platform.as_str(),
+                                ),
+                                artifact,
+                            )
+                            .is_none(),
+                        "duplicate native documentation locator in release browse catalog"
+                    );
+                }
+            }
+        }
+    }
+    Ok(index)
 }
 
 fn native_documentation_artifact<'a>(
@@ -597,6 +977,308 @@ source_nar_hash = ""
             db.bounded_native_documentation_search(registry, 1)
                 .await
                 .is_err()
+        );
+        assert!(
+            db.native_release_ability_locators(registry, "1.0.0", "")
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn native_release_ability_locators_batches_queries_and_skips_zero_operation_packages() {
+        let db = Database::open_in_memory().await.unwrap();
+        let registry = db
+            .register_registry("batch-abilities", &[], false)
+            .await
+            .unwrap();
+
+        let mut packages = Vec::new();
+        let mut documents = Vec::new();
+        let mut artifacts = Vec::new();
+        for index in 0..40_usize {
+            let name = format!("pkg-{index:02}");
+            let store_hash = format!("{index:032x}");
+            let store_path = format!("/nix/store/{store_hash}-{name}-doc");
+            let doc_digest = format!("sha256:{index:064x}");
+            let nar_digest = format!("sha256:{:064x}", index + 1000);
+            let mut package: aos_registry_format::manifest::PackageToml = toml::from_str(&format!(
+                r#"
+[package]
+name = "{name}"
+description = "Package {index}"
+license = "MIT"
+maintainer = "maintainer"
+[[versions]]
+version = "1.0.0"
+[versions.platforms.x86_64-linux]
+store_path = "/nix/store/{index:032x}-{name}"
+nar_hash = "sha256:aa"
+nar_size = 10
+closure_size = 10
+source_drv = ""
+source_nar_hash = ""
+"#
+            ))
+            .unwrap();
+            let locator = aos_registry_format::manifest::NativeArtifactMeta {
+                store_path: store_path.clone(),
+                nar_hash: nar_digest,
+                nar_size: 512,
+                references: Vec::new(),
+                document_sha256: doc_digest.clone(),
+                document_size: 120,
+            };
+            package.versions[0]
+                .platforms
+                .get_mut("x86_64-linux")
+                .unwrap()
+                .module_documentation = Some(locator);
+            packages.push(package);
+
+            // Only 3 packages declare operations; 1 package mentions "operation"
+            // only in option prose (must not trigger a false positive).
+            let mut search = vec![SearchDocument {
+                kind: "package".into(),
+                key: name.clone(),
+                title: name.clone(),
+                summary: "1.0.0".into(),
+                terms: std::collections::BTreeMap::new(),
+            }];
+            if matches!(index, 3 | 17 | 29) {
+                search.push(SearchDocument {
+                    kind: "operation".into(),
+                    key: "4:demo.run".into(),
+                    title: "demo.run".into(),
+                    summary: "Run demo operation".into(),
+                    terms: std::collections::BTreeMap::new(),
+                });
+            } else if index == 5 {
+                search.push(SearchDocument {
+                    kind: "option".into(),
+                    key: "service.note".into(),
+                    title: "service.note".into(),
+                    summary: "Describes an \"operation\" without declaring one".into(),
+                    terms: std::collections::BTreeMap::new(),
+                });
+            }
+            documents.push(NativeDocumentationIndex {
+                package: name.clone(),
+                version: "1.0.0".into(),
+                platform: "x86_64-linux".into(),
+                document_sha256: doc_digest,
+                store_path: store_path.clone(),
+                search,
+            });
+            artifacts.push(crate::db::ReleaseSnapshotArtifact {
+                package_name: name,
+                package_version: "1.0.0".into(),
+                platform: "x86_64-linux".into(),
+                artifact_kind: "output".into(),
+                store_path,
+                store_hash,
+            });
+        }
+
+        // Add one aarch64-linux package with zero operations to verify distinct platform list.
+        let arm_hash = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string();
+        let arm_store_path = format!("/nix/store/{arm_hash}-arm-only-doc");
+        let arm_digest = format!("sha256:{}", "b".repeat(64));
+        let mut arm_pkg: aos_registry_format::manifest::PackageToml = toml::from_str(
+            r#"
+[package]
+name = "arm-only"
+description = "ARM package"
+license = "MIT"
+maintainer = "maintainer"
+[[versions]]
+version = "1.0.0"
+[versions.platforms.aarch64-linux]
+store_path = "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-arm-only"
+nar_hash = "sha256:aa"
+nar_size = 10
+closure_size = 10
+source_drv = ""
+source_nar_hash = ""
+"#,
+        )
+        .unwrap();
+        arm_pkg.versions[0]
+            .platforms
+            .get_mut("aarch64-linux")
+            .unwrap()
+            .module_documentation = Some(aos_registry_format::manifest::NativeArtifactMeta {
+            store_path: arm_store_path.clone(),
+            nar_hash: format!("sha256:{}", "c".repeat(64)),
+            nar_size: 256,
+            references: Vec::new(),
+            document_sha256: arm_digest.clone(),
+            document_size: 90,
+        });
+        packages.push(arm_pkg);
+        documents.push(NativeDocumentationIndex {
+            package: "arm-only".into(),
+            version: "1.0.0".into(),
+            platform: "aarch64-linux".into(),
+            document_sha256: arm_digest,
+            store_path: arm_store_path.clone(),
+            search: Vec::new(),
+        });
+        artifacts.push(crate::db::ReleaseSnapshotArtifact {
+            package_name: "arm-only".into(),
+            package_version: "1.0.0".into(),
+            platform: "aarch64-linux".into(),
+            artifact_kind: "output".into(),
+            store_path: arm_store_path,
+            store_hash: arm_hash,
+        });
+
+        artifacts.sort_by(|left, right| {
+            (
+                &left.package_name,
+                &left.package_version,
+                &left.platform,
+                &left.artifact_kind,
+                &left.store_path,
+                &left.store_hash,
+            )
+                .cmp(&(
+                    &right.package_name,
+                    &right.package_version,
+                    &right.platform,
+                    &right.artifact_kind,
+                    &right.store_path,
+                    &right.store_hash,
+                ))
+        });
+        let commit = "d".repeat(40);
+        db.retain_release_browse_catalog(registry, &commit, &packages, Some("2.0.0"))
+            .await
+            .unwrap();
+        db.retain_native_documentation(registry, &commit, &documents)
+            .await
+            .unwrap();
+        let manifest_digest = hex::encode(Sha256::digest(serde_json::to_vec(&artifacts).unwrap()));
+        db.apply_snapshot(
+            registry,
+            &IndexSnapshot {
+                commit: commit.clone(),
+                name: "Batch abilities".into(),
+                releases: vec![ReleaseRow {
+                    semver: "2.0.0".into(),
+                    tag_oid: "e".repeat(40),
+                    commit_oid: commit.clone(),
+                    signer: Some("maintainer".into()),
+                    tagged_at: Some(1),
+                    pack_present: true,
+                }],
+                release_artifact_snapshots: vec![ReleaseArtifactSnapshot {
+                    release_tag: "2.0.0".into(),
+                    source_commit: commit.clone(),
+                    verified_tag_oid: "e".repeat(40),
+                    manifest_digest,
+                    artifacts,
+                    container_release: None,
+                }],
+                ..IndexSnapshot::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        let (db, queries) = count_queries(db);
+
+        // 1. Catalog identity lookup takes exactly 1 SQL query.
+        let identity = db
+            .native_release_catalog_identity(registry, "2.0.0")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(queries.load(Ordering::Relaxed), 1);
+        assert_eq!(identity.commit, commit);
+
+        // 2. Batch ability locator lookup across 41 packages takes exactly 2 SQL queries.
+        queries.store(0, Ordering::Relaxed);
+        let x86 = db
+            .native_release_ability_locators(registry, "2.0.0", "x86_64-linux")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            queries.load(Ordering::Relaxed),
+            2,
+            "batch ability locators must stay O(1) SQL queries regardless of package count"
+        );
+        assert_eq!(x86.platform, "x86_64-linux");
+        assert_eq!(x86.platforms, vec!["aarch64-linux", "x86_64-linux"]);
+        let names: Vec<&str> = x86.locators.iter().map(|l| l.package.as_str()).collect();
+        assert_eq!(names, vec!["pkg-03", "pkg-17", "pkg-29"]);
+
+        // 3. Empty platform selects lexically first platform (aarch64-linux), which has 0 ops.
+        queries.store(0, Ordering::Relaxed);
+        let default_plat = db
+            .native_release_ability_locators(registry, "2.0.0", "")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(queries.load(Ordering::Relaxed), 2);
+        assert_eq!(default_plat.platform, "aarch64-linux");
+        assert!(default_plat.locators.is_empty());
+
+        // 4. Unknown platform returns None.
+        assert!(
+            db.native_release_ability_locators(registry, "2.0.0", "riscv64-linux")
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        // 5. Exact-release single locator takes 2 SQL queries (not 4).
+        queries.store(0, Ordering::Relaxed);
+        let single = db
+            .native_documentation_locator(
+                registry,
+                "pkg-17",
+                "1.0.0",
+                "x86_64-linux",
+                Some("2.0.0"),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(queries.load(Ordering::Relaxed), 2);
+        assert_eq!(single.package, "pkg-17");
+        assert_eq!(single.release, "2.0.0");
+
+        // 6. native_documentation_at_release_with_identity returns the exact
+        //    pinned catalog identity in 2 SQL queries.
+        queries.store(0, Ordering::Relaxed);
+        let (returned_identity, returned_docs) = db
+            .native_documentation_at_release_with_identity(registry, "2.0.0")
+            .await
+            .unwrap();
+        assert_eq!(queries.load(Ordering::Relaxed), 2);
+        assert_eq!(returned_identity, identity);
+        assert_eq!(returned_docs.len(), 41);
+
+        // 7. Duplicate (package, version, platform) locators in a malformed
+        //    browse catalog fail closed instead of silently overwriting.
+        let mut duplicated_catalog = packages.clone();
+        duplicated_catalog.push(packages[0].clone());
+        db.retain_release_browse_catalog(registry, &commit, &duplicated_catalog, Some("2.0.0"))
+            .await
+            .unwrap();
+        assert!(
+            db.native_release_ability_locators(registry, "2.0.0", "x86_64-linux")
+                .await
+                .is_err(),
+            "duplicate catalog locator must fail closed in native_release_ability_locators"
+        );
+        assert!(
+            db.native_documentation_at_release_with_identity(registry, "2.0.0")
+                .await
+                .is_err(),
+            "duplicate catalog locator must fail closed in native_documentation_at_release_with_identity"
         );
     }
 

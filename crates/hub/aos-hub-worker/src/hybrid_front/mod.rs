@@ -8,7 +8,8 @@
 //! explicitly immutable responses. Each isolate admits 64 active origin calls
 //! (configurable via `HUB_ORIGIN_SHIELD_MAX_ACTIVE`) and retains at most 4096
 //! counters. Client budgets are 120 page reads or 2400 batched controls per
-//! minute. Cache entries are capped at 256 KiB.
+//! minute. Immutable byte-cache entries are capped at 256 KiB; anonymous
+//! browse HTML entries are capped at 1 MiB.
 
 mod policy;
 mod shield;
@@ -17,10 +18,10 @@ mod shield;
 pub(crate) use policy::{
     BrowseCacheRevision, DIRECT_UPLOAD_READINESS_HEADER, DIRECT_UPLOAD_REGISTRY_ID_HEADER,
     FrontCachePolicy, PUBLICATION_REVISION_HEADER, VISIBILITY_REVISION_HEADER,
-    browse_cache_key_url, browse_response_cacheable, cache_store_key, delivery_key,
-    direct_upload_readiness_headers, front_response_policy, instance_browse_purge_key,
-    is_internal_revision_header, needs_explicit_zero_content_length, origin_class,
-    registry_browse_purge_keys, request_key, response_age,
+    browse_cache_key_url, browse_query_cacheable, browse_response_cacheable, cache_store_key,
+    canonical_browse_url, delivery_key, direct_upload_readiness_headers, front_response_policy,
+    instance_browse_purge_key, is_internal_revision_header, needs_explicit_zero_content_length,
+    origin_class, registry_browse_purge_keys, request_key, response_age,
 };
 #[cfg(any(target_arch = "wasm32", test))]
 pub(crate) use shield::ShieldLimits;
