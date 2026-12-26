@@ -529,7 +529,7 @@ async fn reserve(
     let earliest_now = now.saturating_sub(qualified.uncertainty);
     let decision = super::state::evaluate_reserve_at(
         existing.as_ref(),
-        &turn.admission.session_id,
+        &turn.admission,
         session_closed,
         earliest_now,
     )?;
@@ -545,7 +545,8 @@ async fn reserve(
             owner
         }
         super::state::ReserveDecision::AcquireNew
-        | super::state::ReserveDecision::CloseExpiredAndAcquireNew => {
+        | super::state::ReserveDecision::CloseExpiredAndAcquireNew
+        | super::state::ReserveDecision::CloseExpiredPublishedSameContentAndAcquireNew => {
             let old = existing;
             ensure!(
                 read::<serde_json::Value>(storage, "pending-mutation")
@@ -556,54 +557,92 @@ async fn reserve(
                         .is_none(),
                 "direct guard prior physical effect unknown"
             );
-            if decision == super::state::ReserveDecision::CloseExpiredAndAcquireNew {
-                // `owner.admission.expires_at` strictly bounds every provider
-                // dispatch and promotion permission for `prior`, and we already
-                // verified `direct-guard/pending/v1` is absent. Before closing
-                // `prior`, also verify neither `final_key` nor its publishing
-                // `Effect` (`final-create` / `final-close`) exists in storage
-                // so a crash between publishing and updating `OWNER.final_record`
-                // stays strictly fenced.
-                let prior = old
-                    .as_ref()
-                    .ok_or_else(|| anyhow::anyhow!("direct expired reservation owner absent"))?;
-                let has_final_record_key = read::<DirectFinalGuardRecord>(
-                    storage,
-                    &final_key(&prior.binding.reservation_operation_id),
-                )
-                .await?
-                .is_some();
-                let publish_step = super::state::publishing_step_name(prior);
-                let publish_op = verification::step_id(
-                    &prior.admission,
-                    prior.binding.placement.placement_id,
-                    &prior.complete.operation_id,
-                    publish_step,
-                )?;
-                let has_publish_effect =
-                    read::<Effect>(storage, &format!("direct-guard/effect/v1/{publish_op}"))
-                        .await?
-                        .is_some();
-                super::state::check_expired_takeover_allowed(
-                    prior,
-                    earliest_now,
-                    has_final_record_key,
-                    has_publish_effect,
-                )?;
-                let closure = super::state::GuardClosureRecord {
-                    session_id: prior.admission.session_id.clone(),
-                    logical_fingerprint: prior.admission.logical_fingerprint.clone(),
-                    outcome: super::state::GuardClosureOutcome::Aborted,
-                    closed_at: now,
-                    final_etag: None,
-                    final_sha256: None,
-                    guard_incarnation: storage.get::<u64>("guard-incarnation").await?,
-                };
-                let prior_closed_key = closed_session_key(&prior.admission.session_id)?;
-                let existing_closure: Option<super::state::StoredClosureRecord> =
-                    read(storage, &prior_closed_key).await?;
-                super::state::check_closure_compatible(existing_closure.as_ref(), &closure)?;
-                write(storage, &prior_closed_key, &closure).await?;
+            match decision {
+                super::state::ReserveDecision::CloseExpiredAndAcquireNew => {
+                    // `owner.admission.expires_at` strictly bounds every provider
+                    // dispatch and promotion permission for `prior`, and we already
+                    // verified `direct-guard/pending/v1` is absent. Before closing
+                    // `prior`, also verify neither `final_key` nor its publishing
+                    // `Effect` (`final-create` / `final-close`) exists in storage
+                    // so a crash between publishing and updating `OWNER.final_record`
+                    // stays strictly fenced.
+                    let prior = old.as_ref().ok_or_else(|| {
+                        anyhow::anyhow!("direct expired reservation owner absent")
+                    })?;
+                    let has_final_record_key = read::<DirectFinalGuardRecord>(
+                        storage,
+                        &final_key(&prior.binding.reservation_operation_id),
+                    )
+                    .await?
+                    .is_some();
+                    let publish_step = super::state::publishing_step_name(prior);
+                    let publish_op = verification::step_id(
+                        &prior.admission,
+                        prior.binding.placement.placement_id,
+                        &prior.complete.operation_id,
+                        publish_step,
+                    )?;
+                    let has_publish_effect =
+                        read::<Effect>(storage, &format!("direct-guard/effect/v1/{publish_op}"))
+                            .await?
+                            .is_some();
+                    super::state::check_expired_takeover_allowed(
+                        prior,
+                        earliest_now,
+                        has_final_record_key,
+                        has_publish_effect,
+                    )?;
+                    let closure = super::state::GuardClosureRecord {
+                        session_id: prior.admission.session_id.clone(),
+                        logical_fingerprint: prior.admission.logical_fingerprint.clone(),
+                        outcome: super::state::GuardClosureOutcome::Aborted,
+                        closed_at: now,
+                        final_etag: None,
+                        final_sha256: None,
+                        guard_incarnation: storage.get::<u64>("guard-incarnation").await?,
+                    };
+                    let prior_closed_key = closed_session_key(&prior.admission.session_id)?;
+                    let existing_closure: Option<super::state::StoredClosureRecord> =
+                        read(storage, &prior_closed_key).await?;
+                    super::state::check_closure_compatible(existing_closure.as_ref(), &closure)?;
+                    write(storage, &prior_closed_key, &closure).await?;
+                }
+                super::state::ReserveDecision::CloseExpiredPublishedSameContentAndAcquireNew => {
+                    // The expired prior session published byte-identical immutable
+                    // content to R2 but never completed NativeCommit. Close its
+                    // book as `Orphaned` while leaving its historical `final_key`
+                    // receipt untouched so delayed calls for the prior session
+                    // fail closed and the new session acquires `OWNER` at
+                    // `revision + 1`.
+                    let prior = old.as_ref().ok_or_else(|| {
+                        anyhow::anyhow!("direct expired reservation owner absent")
+                    })?;
+                    prior.validate()?;
+                    super::state::check_expired_published_same_content_takeover_allowed(
+                        prior,
+                        &turn.admission,
+                        earliest_now,
+                    )?;
+                    let prior_final = prior.final_record.as_ref().ok_or_else(|| {
+                        anyhow::anyhow!("direct expired reservation final record absent")
+                    })?;
+                    let closure = super::state::GuardClosureRecord {
+                        session_id: prior.admission.session_id.clone(),
+                        logical_fingerprint: prior.admission.logical_fingerprint.clone(),
+                        outcome: super::state::GuardClosureOutcome::Orphaned,
+                        closed_at: now,
+                        final_etag: Some(prior_final.final_etag.clone()),
+                        final_sha256: Some(prior_final.sha256.clone()),
+                        guard_incarnation: storage.get::<u64>("guard-incarnation").await?,
+                    };
+                    let prior_closed_key = closed_session_key(&prior.admission.session_id)?;
+                    let existing_closure: Option<super::state::StoredClosureRecord> =
+                        read(storage, &prior_closed_key).await?;
+                    super::state::check_closure_compatible(existing_closure.as_ref(), &closure)?;
+                    write(storage, &prior_closed_key, &closure).await?;
+                }
+                super::state::ReserveDecision::AcquireNew
+                | super::state::ReserveDecision::ReuseActive => {}
             }
             let revision = old.as_ref().map_or(1, |old| {
                 old.binding.reservation_revision.get().saturating_add(1)

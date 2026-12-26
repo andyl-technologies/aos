@@ -580,16 +580,18 @@ fn aborted_reservation_releases_final_key_for_later_sessions_and_legacy_while_ba
 
     let owner = fixture::reservation("fixture-deployment", "fixture/final");
     let session = owner.complete.session.clone();
+    let mut later_admission = owner.admission.clone();
+    later_admission.session_id = "later-session".into();
 
     // Active reservation blocks legacy writes and other sessions, but allows
     // exact same-session retry.
     assert!(!owner.is_released());
     assert!(!allows_legacy(Some(&owner)));
     assert_eq!(
-        evaluate_reserve(Some(&owner), &owner.admission.session_id, false).unwrap(),
+        evaluate_reserve(Some(&owner), &owner.admission, false).unwrap(),
         ReserveDecision::ReuseActive
     );
-    assert!(evaluate_reserve(Some(&owner), "later-session", false).is_err());
+    assert!(evaluate_reserve(Some(&owner), &later_admission, false).is_err());
 
     // Mismatched session cannot release another owner's reservation.
     let mut wrong_session = session.clone();
@@ -625,12 +627,12 @@ fn aborted_reservation_releases_final_key_for_later_sessions_and_legacy_while_ba
             .acknowledge_publication(fixture::final_record(&owner))
             .is_err()
     );
-    assert!(evaluate_reserve(Some(&released), &owner.admission.session_id, false).is_err());
-    assert!(evaluate_reserve(Some(&released), &owner.admission.session_id, true).is_err());
+    assert!(evaluate_reserve(Some(&released), &owner.admission, false).is_err());
+    assert!(evaluate_reserve(Some(&released), &owner.admission, true).is_err());
 
     // A later session can now acquire the key cleanly.
     assert_eq!(
-        evaluate_reserve(Some(&released), "later-session", false).unwrap(),
+        evaluate_reserve(Some(&released), &later_admission, false).unwrap(),
         ReserveDecision::AcquireNew
     );
 
@@ -638,8 +640,8 @@ fn aborted_reservation_releases_final_key_for_later_sessions_and_legacy_while_ba
     // the aborted session barred from re-reserving.
     let mut later_owner = fixture::reservation("fixture-deployment", "fixture/final");
     later_owner.admission.session_id = "later-session".into();
-    assert!(evaluate_reserve(Some(&later_owner), &owner.admission.session_id, true).is_err());
-    assert!(evaluate_reserve(None, &owner.admission.session_id, true).is_err());
+    assert!(evaluate_reserve(Some(&later_owner), &owner.admission, true).is_err());
+    assert!(evaluate_reserve(None, &owner.admission, true).is_err());
 }
 
 #[test]
@@ -824,6 +826,11 @@ fn expired_unpromoted_owner_allows_takeover_while_active_and_published_remain_fe
 
     let owner = fixture::reservation("fixture-deployment", "fixture/final");
     let expires_at = owner.admission.expires_at.get();
+    let mut later_same_content = owner.admission.clone();
+    later_same_content.session_id = "later-session".into();
+    let mut later_different_content = later_same_content.clone();
+    later_different_content.intent.expected_sha256 = "ab".repeat(32);
+
     assert!(owner.final_record.is_none());
     assert!(!owner.is_released());
     assert_eq!(publishing_step_name(&owner), "final-close");
@@ -837,8 +844,11 @@ fn expired_unpromoted_owner_allows_takeover_while_active_and_published_remain_fe
     let uncertainty = 2u64;
     for wall_now in [expires_at - 1, expires_at, expires_at + uncertainty - 1] {
         let earliest_now = wall_now.saturating_sub(uncertainty);
-        assert!(evaluate_reserve_at(Some(&owner), "later-session", false, earliest_now).is_err());
-        assert!(check_expired_takeover_allowed(&owner, earliest_now, false, false).is_err());
+        let err = evaluate_reserve_at(Some(&owner), &later_same_content, false, earliest_now)
+            .unwrap_err();
+        assert_eq!(super::diagnostics::refusal_reason(&err), "reservation_held");
+        let err = check_expired_takeover_allowed(&owner, earliest_now, false, false).unwrap_err();
+        assert_eq!(super::diagnostics::refusal_reason(&err), "reservation_held");
     }
 
     // Once `earliest_now >= owner.admission.expires_at` with no final publication,
@@ -846,20 +856,33 @@ fn expired_unpromoted_owner_allows_takeover_while_active_and_published_remain_fe
     let earliest_at_expiry = (expires_at + uncertainty).saturating_sub(uncertainty);
     assert_eq!(earliest_at_expiry, expires_at);
     assert_eq!(
-        evaluate_reserve_at(Some(&owner), "later-session", false, earliest_at_expiry).unwrap(),
+        evaluate_reserve_at(Some(&owner), &later_same_content, false, earliest_at_expiry).unwrap(),
         ReserveDecision::CloseExpiredAndAcquireNew
     );
     assert_eq!(
-        evaluate_reserve_at(Some(&owner), "later-session", false, expires_at + 60).unwrap(),
+        evaluate_reserve_at(Some(&owner), &later_same_content, false, expires_at + 60).unwrap(),
         ReserveDecision::CloseExpiredAndAcquireNew
     );
     check_expired_takeover_allowed(&owner, earliest_at_expiry, false, false).unwrap();
 
     // Crash window between publishing (`final-close`/`final-create` or `final_key`)
-    // and updating `OWNER.final_record` MUST remain strictly fenced even after expiry.
-    assert!(check_expired_takeover_allowed(&owner, expires_at + 3_600, true, false).is_err());
-    assert!(check_expired_takeover_allowed(&owner, expires_at + 3_600, false, true).is_err());
-    assert!(check_expired_takeover_allowed(&owner, expires_at + 3_600, true, true).is_err());
+    // and updating `OWNER.final_record` MUST remain strictly fenced even after expiry,
+    // with distinct diagnostic labels for operators.
+    let err = check_expired_takeover_allowed(&owner, expires_at + 3_600, true, false).unwrap_err();
+    assert_eq!(
+        super::diagnostics::refusal_reason(&err),
+        "expired_final_key_present"
+    );
+    let err = check_expired_takeover_allowed(&owner, expires_at + 3_600, false, true).unwrap_err();
+    assert_eq!(
+        super::diagnostics::refusal_reason(&err),
+        "expired_publish_effect_present"
+    );
+    let err = check_expired_takeover_allowed(&owner, expires_at + 3_600, true, true).unwrap_err();
+    assert_eq!(
+        super::diagnostics::refusal_reason(&err),
+        "expired_final_key_present"
+    );
 
     // Recording the permanent Aborted closure for the expired prior session
     // succeeds and permanently bars delayed requests from the prior session.
@@ -875,27 +898,312 @@ fn expired_unpromoted_owner_allows_takeover_while_active_and_published_remain_fe
     check_closure_compatible(None, &closure).unwrap();
     let stored = StoredClosureRecord::Record(closure.clone());
     check_closure_compatible(Some(&stored), &closure).unwrap();
-    assert!(
-        evaluate_reserve_at(
-            Some(&owner),
-            &owner.admission.session_id,
-            stored.is_closed(),
-            expires_at + 60,
-        )
-        .is_err()
+    let err = evaluate_reserve_at(
+        Some(&owner),
+        &owner.admission,
+        stored.is_closed(),
+        expires_at + 60,
+    )
+    .unwrap_err();
+    assert_eq!(
+        super::diagnostics::refusal_reason(&err),
+        "reservation_closed"
     );
 
     // An expired reservation that ALREADY published (`final_record.is_some()`)
-    // MUST remain strictly fenced until NativeCommit or orphan closure.
+    // MUST remain strictly fenced when incoming content differs or when tested
+    // via the unpromoted-only `check_expired_takeover_allowed` path.
     let published = owner
         .acknowledge_publication(fixture::final_record(&owner))
         .unwrap();
     assert!(published.final_record.is_some());
     assert!(!published.is_released());
-    assert!(evaluate_reserve_at(Some(&published), "later-session", false, expires_at).is_err());
-    assert!(
-        evaluate_reserve_at(Some(&published), "later-session", false, expires_at + 3_600).is_err()
+    let err = evaluate_reserve_at(
+        Some(&published),
+        &later_different_content,
+        false,
+        expires_at,
+    )
+    .unwrap_err();
+    assert_eq!(
+        super::diagnostics::refusal_reason(&err),
+        "expired_already_published"
     );
+    let err = evaluate_reserve_at(
+        Some(&published),
+        &later_different_content,
+        false,
+        expires_at + 3_600,
+    )
+    .unwrap_err();
+    assert_eq!(
+        super::diagnostics::refusal_reason(&err),
+        "expired_already_published"
+    );
+    let err =
+        check_expired_takeover_allowed(&published, expires_at + 3_600, false, false).unwrap_err();
+    assert_eq!(
+        super::diagnostics::refusal_reason(&err),
+        "expired_already_published"
+    );
+}
+
+#[test]
+fn expired_published_same_content_immutable_takeover_fences_mutable_and_mismatched() {
+    use super::state::{
+        GuardClosureOutcome, GuardClosureRecord, ReserveDecision, StoredClosureRecord,
+        check_closure_compatible, check_expired_published_same_content_takeover_allowed,
+        evaluate_reserve_at, verify_superseded_native_commit_replay,
+    };
+
+    let make_published = |target: DirectUploadTarget, phase: DirectDependencyPhase| {
+        let mut owner = fixture::reservation("fixture-deployment", "fixture/final");
+        owner.admission.intent.target = target;
+        owner.admission.intent.dependency_phase = phase;
+        let record = fixture::final_record(&owner);
+        owner.final_record = Some(record);
+        owner
+    };
+
+    let immutable_cases = [
+        (
+            DirectUploadTarget::CacheObject {
+                cache_id: "cache-1".into(),
+                path: "nar/abc123.nar.zst".into(),
+            },
+            DirectUploadTarget::CacheObject {
+                cache_id: "cache-1".into(),
+                path: "nar/abc123.nar.zst".into(),
+            },
+        ),
+        (
+            DirectUploadTarget::PublicationObject {
+                publication_id: "pub-1".into(),
+                surface_object_id: WireInteger::new(10),
+                path: format!("images/sha256/{}/aos.img.zst", "aa".repeat(32)),
+            },
+            DirectUploadTarget::PublicationObject {
+                publication_id: "pub-2".into(),
+                surface_object_id: WireInteger::new(20),
+                path: format!("images/sha256/{}/aos.img.zst", "aa".repeat(32)),
+            },
+        ),
+        (
+            DirectUploadTarget::OciBlob {
+                upload_id: "oci-upload-1".into(),
+            },
+            DirectUploadTarget::OciBlob {
+                upload_id: "oci-upload-2".into(),
+            },
+        ),
+    ];
+
+    for (prior_target, incoming_target) in immutable_cases {
+        let published = make_published(prior_target, DirectDependencyPhase::Content);
+        let expires_at = published.admission.expires_at.get();
+        let mut incoming = published.admission.clone();
+        incoming.session_id = "later-same-content-session".into();
+        incoming.intent.target = incoming_target;
+
+        // Before expiry, even identical immutable content MUST stay strictly fenced.
+        let err =
+            evaluate_reserve_at(Some(&published), &incoming, false, expires_at - 1).unwrap_err();
+        assert_eq!(super::diagnostics::refusal_reason(&err), "reservation_held");
+        let err = check_expired_published_same_content_takeover_allowed(
+            &published,
+            &incoming,
+            expires_at - 1,
+        )
+        .unwrap_err();
+        assert_eq!(super::diagnostics::refusal_reason(&err), "reservation_held");
+
+        // At and after expiry, byte-identical immutable content allows safe takeover.
+        assert_eq!(
+            evaluate_reserve_at(Some(&published), &incoming, false, expires_at).unwrap(),
+            ReserveDecision::CloseExpiredPublishedSameContentAndAcquireNew
+        );
+        assert_eq!(
+            evaluate_reserve_at(Some(&published), &incoming, false, expires_at + 600).unwrap(),
+            ReserveDecision::CloseExpiredPublishedSameContentAndAcquireNew
+        );
+        check_expired_published_same_content_takeover_allowed(&published, &incoming, expires_at)
+            .unwrap();
+    }
+
+    // Verify permanent Orphaned closure semantics after expired same-content takeover.
+    let published = make_published(
+        DirectUploadTarget::OciBlob {
+            upload_id: "oci-upload-prior".into(),
+        },
+        DirectDependencyPhase::Content,
+    );
+    let expires_at = published.admission.expires_at.get();
+    let prior_record = published.final_record.clone().unwrap();
+    let orphaned = GuardClosureRecord {
+        session_id: published.admission.session_id.clone(),
+        logical_fingerprint: published.admission.logical_fingerprint.clone(),
+        outcome: GuardClosureOutcome::Orphaned,
+        closed_at: expires_at,
+        final_etag: Some(prior_record.final_etag.clone()),
+        final_sha256: Some(prior_record.sha256.clone()),
+        guard_incarnation: Some(3),
+    };
+    let stored_orphaned = StoredClosureRecord::Record(orphaned.clone());
+    check_closure_compatible(Some(&stored_orphaned), &orphaned).unwrap();
+
+    // Delayed Reserve from the orphaned prior session fails closed.
+    let err = evaluate_reserve_at(
+        Some(&published),
+        &published.admission,
+        stored_orphaned.is_closed(),
+        expires_at + 10,
+    )
+    .unwrap_err();
+    assert_eq!(
+        super::diagnostics::refusal_reason(&err),
+        "reservation_closed"
+    );
+
+    // Delayed NativeCommit replay for an Orphaned prior session fails closed
+    // even though `final_key` remains preserved in storage.
+    assert!(
+        verify_superseded_native_commit_replay(
+            Some(&stored_orphaned),
+            Some(&prior_record),
+            &published.admission,
+            &prior_record,
+        )
+        .is_err()
+    );
+
+    // Refusal cases: differing sha256, differing byte_size, differing target kind,
+    // tampered source/final_record, mutable pointers, and leaf metadata.
+    let base_published = make_published(
+        DirectUploadTarget::PublicationObject {
+            publication_id: "pub-1".into(),
+            surface_object_id: WireInteger::new(1),
+            path: format!("images/sha256/{}/aos.img.zst", "cc".repeat(32)),
+        },
+        DirectDependencyPhase::Content,
+    );
+    let base_expires = base_published.admission.expires_at.get();
+    let mut base_incoming = base_published.admission.clone();
+    base_incoming.session_id = "later-session".into();
+
+    let mut diff_sha = base_incoming.clone();
+    diff_sha.intent.expected_sha256 = "dd".repeat(32);
+
+    let mut diff_size = base_incoming.clone();
+    diff_size.intent.byte_size = WireInteger::new(base_incoming.intent.byte_size.get() + 1);
+
+    let mut diff_target_kind = base_incoming.clone();
+    diff_target_kind.intent.target = DirectUploadTarget::OciBlob {
+        upload_id: "oci-upload-other".into(),
+    };
+
+    for mismatched in [&diff_sha, &diff_size, &diff_target_kind] {
+        let err = evaluate_reserve_at(Some(&base_published), mismatched, false, base_expires)
+            .unwrap_err();
+        assert_eq!(
+            super::diagnostics::refusal_reason(&err),
+            "expired_already_published"
+        );
+        let err = check_expired_published_same_content_takeover_allowed(
+            &base_published,
+            mismatched,
+            base_expires,
+        )
+        .unwrap_err();
+        assert_eq!(
+            super::diagnostics::refusal_reason(&err),
+            "expired_already_published"
+        );
+    }
+
+    // Tampered retained `source` or `final_record` digest/size refuses takeover.
+    let mut mismatched_source = base_published.clone();
+    mismatched_source.source.sha256 = "ee".repeat(32);
+    let err = evaluate_reserve_at(
+        Some(&mismatched_source),
+        &base_incoming,
+        false,
+        base_expires,
+    )
+    .unwrap_err();
+    assert_eq!(
+        super::diagnostics::refusal_reason(&err),
+        "expired_already_published"
+    );
+
+    let mut mismatched_final = base_published.clone();
+    mismatched_final.final_record.as_mut().unwrap().byte_size =
+        WireInteger::new(base_incoming.intent.byte_size.get() + 1);
+    let err = evaluate_reserve_at(Some(&mismatched_final), &base_incoming, false, base_expires)
+        .unwrap_err();
+    assert_eq!(
+        super::diagnostics::refusal_reason(&err),
+        "expired_already_published"
+    );
+
+    // Mutable pointer targets and leaf metadata MUST stay strictly fenced even
+    // after expiry with identical SHA-256 and byte_size.
+    let forbidden_cases = [
+        (
+            DirectUploadTarget::PublicationObject {
+                publication_id: "pub-1".into(),
+                surface_object_id: WireInteger::new(2),
+                path: "info/refs".into(),
+            },
+            DirectDependencyPhase::Visibility,
+        ),
+        (
+            DirectUploadTarget::PublicationObject {
+                publication_id: "pub-1".into(),
+                surface_object_id: WireInteger::new(3),
+                path: "info/refs".into(),
+            },
+            DirectDependencyPhase::Content,
+        ),
+        (
+            DirectUploadTarget::PublicationObject {
+                publication_id: "pub-1".into(),
+                surface_object_id: WireInteger::new(4),
+                path: "tuf/timestamp.json".into(),
+            },
+            DirectDependencyPhase::Content,
+        ),
+        (
+            DirectUploadTarget::CacheObject {
+                cache_id: "cache-1".into(),
+                path: "abcd1234.narinfo".into(),
+            },
+            DirectDependencyPhase::LeafMetadata,
+        ),
+        (
+            DirectUploadTarget::CacheObject {
+                cache_id: "cache-1".into(),
+                path: "abcd1234.narinfo".into(),
+            },
+            DirectDependencyPhase::Content,
+        ),
+    ];
+
+    for (target, phase) in forbidden_cases {
+        let published = make_published(target, phase);
+        let mut incoming = published.admission.clone();
+        incoming.session_id = "later-forbidden-session".into();
+        let err = evaluate_reserve_at(
+            Some(&published),
+            &incoming,
+            false,
+            published.admission.expires_at.get() + 3_600,
+        )
+        .unwrap_err();
+        assert_eq!(
+            super::diagnostics::refusal_reason(&err),
+            "expired_already_published"
+        );
+    }
 }
 
 #[test]
@@ -953,6 +1261,24 @@ fn superseded_native_commit_replay_requires_matching_committed_closure_and_final
     assert!(
         verify_superseded_native_commit_replay(
             Some(&aborted_closure),
+            Some(&record),
+            &owner.admission,
+            &record,
+        )
+        .is_err()
+    );
+    let orphaned_closure = StoredClosureRecord::Record(GuardClosureRecord {
+        session_id: owner.admission.session_id.clone(),
+        logical_fingerprint: owner.admission.logical_fingerprint.clone(),
+        outcome: GuardClosureOutcome::Orphaned,
+        closed_at: 200,
+        final_etag: Some(record.final_etag.clone()),
+        final_sha256: Some(record.sha256.clone()),
+        guard_incarnation: Some(1),
+    });
+    assert!(
+        verify_superseded_native_commit_replay(
+            Some(&orphaned_closure),
             Some(&record),
             &owner.admission,
             &record,
