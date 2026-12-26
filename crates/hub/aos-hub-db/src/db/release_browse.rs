@@ -7,7 +7,7 @@
 //! descriptions and platform store identities. Native reference declarations
 //! and search tokens are retained separately by the native documentation index.
 
-use anyhow::{ensure, Context as _, Result};
+use anyhow::{Context as _, Result, ensure};
 use aos_registry_format::manifest::PackageToml;
 use sha2::{Digest as _, Sha256};
 
@@ -48,7 +48,7 @@ impl Database {
         if let Some(version) = default_release {
             semver::Version::parse(version).context("invalid default browsing release")?;
         }
-        let packages_json = serde_json::to_string(&serde_json::to_value(packages)?)?;
+        let packages_json = serde_json::to_string(packages)?;
         let content_digest = hex::encode(Sha256::digest(packages_json.as_bytes()));
         let package_count = i64::try_from(packages.len())?;
         let documentation_count = i64::try_from(
@@ -254,7 +254,10 @@ impl Database {
     /// Checks whether every published release has its browse projections.
     ///
     /// Missing rows force one full index after a schema upgrade. Empty package
-    /// and documentation catalogs count as complete.
+    /// and documentation catalogs count as complete. Verifies release catalogs,
+    /// release notes, completed artifact snapshots, and exact native
+    /// documentation row counts in one SQL query without deserializing full
+    /// catalog JSON blobs.
     ///
     /// # Errors
     /// Returns an error on database failure or malformed row values.
@@ -267,7 +270,32 @@ impl Database {
                ON catalog.registry_id = rel.registry_id AND catalog.source_commit = rel.commit_oid
              LEFT JOIN release_browse_notes note
                ON note.registry_id = rel.registry_id AND note.tag_oid = rel.tag_oid
-             WHERE rel.registry_id = ?1 AND (catalog.source_commit IS NULL OR note.tag_oid IS NULL)
+             LEFT JOIN release_artifact_snapshot_heads head
+               ON head.registry_id = rel.registry_id AND head.release_id = rel.id
+             LEFT JOIN release_artifact_snapshots snapshot
+               ON snapshot.snapshot_id = head.complete_artifact_snapshot_id
+              AND snapshot.registry_id = rel.registry_id
+              AND snapshot.release_id = rel.id
+              AND snapshot.source_commit = rel.commit_oid
+              AND snapshot.verified_tag_oid = rel.tag_oid
+              AND snapshot.state = 'complete'
+             WHERE rel.registry_id = ?1
+               AND (catalog.source_commit IS NULL
+                 OR note.tag_oid IS NULL
+                 OR snapshot.snapshot_id IS NULL
+                 OR catalog.documentation_count <> (
+                      SELECT COUNT(*)
+                      FROM release_native_documentation docs
+                      JOIN release_artifacts artifact
+                        ON artifact.snapshot_id = snapshot.snapshot_id
+                       AND artifact.package_name = docs.package_name
+                       AND artifact.package_version = docs.package_version
+                       AND artifact.platform = docs.platform
+                       AND artifact.artifact_kind = 'output'
+                       AND artifact.store_path = docs.store_path
+                      WHERE docs.registry_id = rel.registry_id
+                        AND docs.source_commit = rel.commit_oid
+                    ))
              UNION ALL
              SELECT 1 FROM registry_index current_index
              LEFT JOIN registry_public_catalog_heads head
@@ -282,19 +310,7 @@ impl Database {
                 &vals![registry_id],
             )
             .await?;
-        if missing.is_some() {
-            return Ok(false);
-        }
-        for release in self.list_releases(registry_id).await? {
-            if self
-                .native_documentation_at_release(registry_id, &release.semver)
-                .await
-                .is_err()
-            {
-                return Ok(false);
-            }
-        }
-        Ok(true)
+        Ok(missing.is_none())
     }
 
     /// Loads the complete package catalog for an exact published release.
@@ -422,11 +438,12 @@ mod tests {
         db.retain_release_browse_catalog(registry, "head-commit", &head, Some("1.0.0"))
             .await
             .unwrap();
-        assert!(db
-            .release_browse_packages(registry, "1.0.0")
-            .await
-            .unwrap()
-            .is_none());
+        assert!(
+            db.release_browse_packages(registry, "1.0.0")
+                .await
+                .unwrap()
+                .is_none()
+        );
         let snapshot = IndexSnapshot {
             commit: "head-commit".into(),
             public_catalog_commit: Some("branch-commit".into()),
@@ -521,27 +538,31 @@ mod tests {
                 .as_deref(),
             Some("1.0.0")
         );
-        assert!(db
-            .release_browse_packages(registry, "HEAD")
-            .await
-            .unwrap()
-            .is_none());
-        assert!(db
-            .release_browse_packages(registry + 1, "1.0.0")
-            .await
-            .unwrap()
-            .is_none());
-        assert!(!db
-            .release_browse_projection_complete(registry)
-            .await
-            .unwrap());
+        assert!(
+            db.release_browse_packages(registry, "HEAD")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            db.release_browse_packages(registry + 1, "1.0.0")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            !db.release_browse_projection_complete(registry)
+                .await
+                .unwrap()
+        );
         db.retain_release_notes(registry, "signed-tag", "Maintenance fixes")
             .await
             .unwrap();
-        assert!(db
-            .release_browse_projection_complete(registry)
-            .await
-            .unwrap());
+        assert!(
+            db.release_browse_projection_complete(registry)
+                .await
+                .unwrap()
+        );
         assert_eq!(
             db.release_browse_notes(registry, "1.0.0")
                 .await
@@ -566,15 +587,17 @@ mod tests {
             )
             .await
             .unwrap();
-        assert!(db
-            .release_browse_packages(registry, "1.0.0")
-            .await
-            .unwrap()
-            .is_none());
-        assert!(db
-            .release_browse_notes(registry, "1.0.0")
-            .await
-            .unwrap()
-            .is_none());
+        assert!(
+            db.release_browse_packages(registry, "1.0.0")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            db.release_browse_notes(registry, "1.0.0")
+                .await
+                .unwrap()
+                .is_none()
+        );
     }
 }

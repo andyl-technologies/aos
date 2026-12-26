@@ -6,7 +6,7 @@
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, VecDeque};
-use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering as AtomicOrdering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
@@ -17,6 +17,7 @@ use aos_hub_db::db::BindingWriteRevisionRecord;
 use aos_hub_db::db::Database;
 use aos_hub_db::db::OciUploadChunkRecord;
 use aos_hub_db::db::SurfacePlacementRecord;
+use aos_hub_db::storage_work::LEGACY_MAX_GIT_INSPECTION_BATCH;
 use aos_hub_db::storage_work::MAX_BINDING_CONTROL_BYTES;
 use aos_hub_db::storage_work::MAX_DOCUMENTATION_INSPECTION_BATCH;
 use aos_hub_db::storage_work::MAX_DOCUMENTATION_ROWS;
@@ -327,6 +328,10 @@ pub struct RemoteStorageWorkClient {
     /// Tracks whether the paired Worker advertises `inspect_documentation_objects`.
     /// Defaults to `true` and disables cleanly on older Workers during rolling deploys.
     supports_documentation_batch: AtomicBool,
+    /// Maximum Git object batch size accepted by the paired Worker. Defaults to
+    /// [`MAX_GIT_INSPECTION_BATCH`] and drops to [`LEGACY_MAX_GIT_INSPECTION_BATCH`]
+    /// if an older Worker rejects a larger batch during a rolling deploy.
+    max_git_inspection_batch: AtomicUsize,
 }
 
 impl RemoteStorageWorkClient {
@@ -416,6 +421,7 @@ impl RemoteStorageWorkClient {
             binding_custody_cohorts: binding_cohorts::BindingCustodyCohorts::default(),
             published_bindings: RwLock::new(BTreeMap::new()),
             supports_documentation_batch: AtomicBool::new(true),
+            max_git_inspection_batch: AtomicUsize::new(MAX_GIT_INSPECTION_BATCH),
         })
     }
 
@@ -2074,6 +2080,25 @@ impl HybridSurfaceFetch {
                     split_git_batch(&mut pending, batch);
                     continue;
                 }
+                Err(error) if batch.len() > LEGACY_MAX_GIT_INSPECTION_BATCH => {
+                    let message = format!("{error:#}");
+                    if message.contains("HTTP 400") || message.contains("HTTP 401") {
+                        tracing::info!(
+                            batch_len = batch.len(),
+                            fallback_limit = LEGACY_MAX_GIT_INSPECTION_BATCH,
+                            error = %message,
+                            "storage Worker rejected expanded Git batch size; falling back to legacy limit"
+                        );
+                        self.work
+                            .max_git_inspection_batch
+                            .fetch_min(LEGACY_MAX_GIT_INSPECTION_BATCH, AtomicOrdering::Relaxed);
+                        for chunk in batch.chunks(LEGACY_MAX_GIT_INSPECTION_BATCH).rev() {
+                            pending.push_front(chunk.to_vec());
+                        }
+                        continue;
+                    }
+                    return Err(error);
+                }
                 Err(error) => return Err(error),
             };
             match outcome {
@@ -2307,6 +2332,45 @@ impl HybridSurfaceFetch {
         Ok(results)
     }
 
+    async fn fetch_metadata_chunk(
+        &self,
+        batch: Vec<String>,
+    ) -> Result<Vec<(String, Option<Vec<u8>>)>> {
+        let mut cursor = 0;
+        let mut chunk_observations = Vec::with_capacity(batch.len());
+        loop {
+            let plan = self.work.plan_for_placement(
+                &self.placement,
+                &self.binding,
+                StorageWorkOperation::InspectMetadataObjects {
+                    paths: batch.clone(),
+                    cursor,
+                },
+                aos_hub_model::clock::now_unix_secs(),
+            )?;
+            let result = self.execute(&plan).await?;
+            let StorageWorkOutcome::MetadataObjects { page } = result.outcome else {
+                bail!("storage Worker returned an unexpected metadata batch result");
+            };
+            for object in page.objects {
+                let bytes = object
+                    .document
+                    .map(|document| {
+                        base64::engine::general_purpose::STANDARD
+                            .decode(document.content_base64)
+                            .context("decoding batched metadata from storage Worker")
+                    })
+                    .transpose()?;
+                chunk_observations.push((object.path, bytes));
+            }
+            let Some(next) = page.next_cursor else {
+                break;
+            };
+            cursor = next;
+        }
+        Ok(chunk_observations)
+    }
+
     async fn head(
         &self,
         path: &str,
@@ -2404,40 +2468,16 @@ impl SurfaceFetch for HybridSurfaceFetch {
         let mut requested = paths.to_vec();
         requested.sort();
         requested.dedup();
-        let mut observations = BTreeMap::new();
-        for batch in requested.chunks(MAX_METADATA_INSPECTION_BATCH) {
-            let mut cursor = 0;
-            loop {
-                let plan = self.work.plan_for_placement(
-                    &self.placement,
-                    &self.binding,
-                    StorageWorkOperation::InspectMetadataObjects {
-                        paths: batch.to_vec(),
-                        cursor,
-                    },
-                    aos_hub_model::clock::now_unix_secs(),
-                )?;
-                let result = self.execute(&plan).await?;
-                let StorageWorkOutcome::MetadataObjects { page } = result.outcome else {
-                    bail!("storage Worker returned an unexpected metadata batch result");
-                };
-                for object in page.objects {
-                    let bytes = object
-                        .document
-                        .map(|document| {
-                            base64::engine::general_purpose::STANDARD
-                                .decode(document.content_base64)
-                                .context("decoding batched metadata from storage Worker")
-                        })
-                        .transpose()?;
-                    observations.insert(object.path, bytes);
-                }
-                let Some(next) = page.next_cursor else {
-                    break;
-                };
-                cursor = next;
-            }
-        }
+        let batches = requested
+            .chunks(MAX_METADATA_INSPECTION_BATCH)
+            .map(|chunk| chunk.to_vec())
+            .collect::<Vec<_>>();
+        let groups = futures_util::stream::iter(batches)
+            .map(|batch| self.fetch_metadata_chunk(batch))
+            .buffer_unordered(MAX_PARALLEL_GIT_INSPECTION_BATCHES)
+            .try_collect::<Vec<_>>()
+            .await?;
+        let observations: BTreeMap<_, _> = groups.into_iter().flatten().collect();
         paths
             .iter()
             .map(|path| {
@@ -2630,8 +2670,13 @@ impl SurfaceFetch for HybridSurfaceFetch {
         let mut sorted = oids.to_vec();
         sorted.sort_unstable();
         sorted.dedup();
+        let batch_size = self
+            .work
+            .max_git_inspection_batch
+            .load(AtomicOrdering::Relaxed)
+            .clamp(1, MAX_GIT_INSPECTION_BATCH);
         let batches = sorted
-            .chunks(MAX_GIT_INSPECTION_BATCH)
+            .chunks(batch_size)
             .map(|chunk| chunk.to_vec())
             .collect::<Vec<_>>();
         let groups = futures_util::stream::iter(batches)
@@ -5209,5 +5254,182 @@ mod tests {
             format!("{err:#}").contains("storage placement or binding changed"),
             "expired fence must recheck SQL live and reject mutated placement: {err:#}"
         );
+    }
+
+    #[tokio::test]
+    async fn inspect_git_objects_uses_32_batch_and_falls_back_to_legacy_8_on_http_400_and_401() {
+        for reject_status in [
+            axum::http::StatusCode::BAD_REQUEST,
+            axum::http::StatusCode::UNAUTHORIZED,
+        ] {
+            let db = Arc::new(Database::open_in_memory().await.unwrap());
+            let registry = db
+                .register_registry("git-batch-fallback", &[], false)
+                .await
+                .unwrap();
+            let binding = db
+                .ensure_instance_default_binding("deployment_r2", None, Some("fallback-bucket"))
+                .await
+                .unwrap();
+            let placement = db
+                .create_surface_placement(&aos_hub_db::db::NewSurfacePlacementSpec {
+                    surface: aos_hub_db::db::SurfaceTarget::Registry(registry),
+                    name: "primary".into(),
+                    binding_id: binding.id,
+                    prefix: "reg".into(),
+                    kind: "complete".into(),
+                    desired_state: "active".into(),
+                    hash_range: None,
+                    desired_read_enabled: true,
+                    read_order: 0,
+                    requires_conditional_writes: false,
+                })
+                .await
+                .unwrap();
+            let placement = db
+                .observe_surface_placement(
+                    placement.id,
+                    "ready",
+                    "complete",
+                    placement.resource_version,
+                )
+                .await
+                .unwrap();
+
+            let key_bytes = b"git-batch-fallback-test-key-32bytes!";
+            let mut blobs = BTreeMap::new();
+            let mut oids = Vec::new();
+            for idx in 0..20 {
+                let content = format!("blob payload {idx}").into_bytes();
+                let oid = object::hash_object(object::ObjectKind::Blob, &content);
+                blobs.insert(oid.to_hex(), content);
+                oids.push(oid);
+            }
+            oids.sort_unstable();
+
+            let blobs = Arc::new(blobs);
+            let rejected_large_batches = Arc::new(AtomicUsize::new(0));
+            let max_accepted_batch = Arc::new(AtomicUsize::new(0));
+            let always_reject_401 = Arc::new(AtomicBool::new(false));
+            let blobs_srv = Arc::clone(&blobs);
+            let rejected_srv = Arc::clone(&rejected_large_batches);
+            let accepted_srv = Arc::clone(&max_accepted_batch);
+            let always_401_srv = Arc::clone(&always_reject_401);
+            let app = axum::Router::new().route(
+                "/",
+                axum::routing::post(move |body: axum::body::Bytes| {
+                    let blobs = Arc::clone(&blobs_srv);
+                    let rejected = Arc::clone(&rejected_srv);
+                    let accepted = Arc::clone(&accepted_srv);
+                    let always_401 = Arc::clone(&always_401_srv);
+                    async move {
+                        if always_401.load(AtomicOrdering::SeqCst) {
+                            return (axum::http::StatusCode::UNAUTHORIZED, Vec::new());
+                        }
+                        let plan: StorageWorkPlan = serde_json::from_slice(&body).unwrap();
+                        let StorageWorkOperation::InspectGitObjects { oids } = &plan.operation
+                        else {
+                            return (axum::http::StatusCode::BAD_REQUEST, Vec::new());
+                        };
+                        if oids.len() > LEGACY_MAX_GIT_INSPECTION_BATCH {
+                            rejected.fetch_add(1, AtomicOrdering::SeqCst);
+                            return (reject_status, Vec::new());
+                        }
+                        accepted.fetch_max(oids.len(), AtomicOrdering::SeqCst);
+                        let mut objects = Vec::with_capacity(oids.len());
+                        let mut source_bytes = 0_u64;
+                        for oid_hex in oids {
+                            let content = blobs.get(oid_hex).unwrap();
+                            let oid_val = object::Oid::from_hex(oid_hex).unwrap();
+                            let loose =
+                                object::encode_loose(object::ObjectKind::Blob, content).unwrap();
+                            let key = plan.object_key(&oid_val.loose_path()).unwrap();
+                            source_bytes += loose.len() as u64;
+                            objects.push(StorageGitObjectProjection {
+                                source: aos_hub_db::storage_work::StorageObjectIdentity {
+                                    key,
+                                    size: loose.len() as u64,
+                                    etag: "\"etag\"".into(),
+                                    provider_version: None,
+                                },
+                                oid: oid_hex.clone(),
+                                object_kind: "blob".into(),
+                                content_base64: base64::engine::general_purpose::STANDARD
+                                    .encode(content),
+                            });
+                        }
+                        let result = StorageWorkResult {
+                            plan_id: plan.plan_id,
+                            placement_id: plan.placement_id,
+                            placement_resource_version: plan.placement_resource_version,
+                            binding_id: plan.binding_id,
+                            binding_resource_version: plan.binding_resource_version,
+                            source_bytes,
+                            versioned_sources: Vec::new(),
+                            outcome: StorageWorkOutcome::GitObjects { objects },
+                        };
+                        (
+                            axum::http::StatusCode::OK,
+                            serde_json::to_vec(&result).unwrap(),
+                        )
+                    }
+                }),
+            );
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                axum::serve(listener, app).await.unwrap();
+            });
+
+            let mut work = RemoteStorageWorkClient::new(
+                "https://worker.example",
+                "fallback-deploy".into(),
+                key_bytes,
+            )
+            .unwrap();
+            work.endpoint = format!("http://{addr}/");
+            let work = Arc::new(
+                work.with_controlled_http(reqwest::Client::builder().no_proxy().build().unwrap()),
+            );
+            let provider = HybridSurfaceProvider::new(Arc::clone(&db), Arc::clone(&work));
+            let fetch = provider.placement_fetcher(&placement).await.unwrap();
+
+            assert_eq!(
+                work.max_git_inspection_batch.load(AtomicOrdering::Relaxed),
+                MAX_GIT_INSPECTION_BATCH
+            );
+
+            let first = fetch.inspect_git_objects(&oids).await.unwrap();
+            assert_eq!(first.len(), 20);
+            for (oid, entry) in oids.iter().zip(&first) {
+                let (kind, bytes) = entry.as_ref().unwrap();
+                assert_eq!(*kind, object::ObjectKind::Blob);
+                assert_eq!(bytes, blobs.get(&oid.to_hex()).unwrap());
+            }
+            assert_eq!(rejected_large_batches.load(AtomicOrdering::SeqCst), 1);
+            assert_eq!(
+                max_accepted_batch.load(AtomicOrdering::SeqCst),
+                LEGACY_MAX_GIT_INSPECTION_BATCH
+            );
+            assert_eq!(
+                work.max_git_inspection_batch.load(AtomicOrdering::Relaxed),
+                LEGACY_MAX_GIT_INSPECTION_BATCH
+            );
+
+            // Second call uses the legacy 8-OID batch cap immediately without another rejection.
+            let second = fetch.inspect_git_objects(&oids).await.unwrap();
+            assert_eq!(second.len(), 20);
+            assert_eq!(rejected_large_batches.load(AtomicOrdering::SeqCst), 1);
+
+            // Persistent HTTP 401 on <=8-OID batches must fail closed.
+            always_reject_401.store(true, AtomicOrdering::SeqCst);
+            let err = fetch.inspect_git_objects(&oids[..4]).await.unwrap_err();
+            assert!(
+                format!("{err:#}").contains("HTTP 401"),
+                "persistent 401 on <=8 batch must fail closed, got: {err:#}"
+            );
+
+            server.abort();
+        }
     }
 }

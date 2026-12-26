@@ -2,6 +2,30 @@
 
 use super::*;
 
+// Field declaration order is strictly alphabetical so `serde_json::to_vec`
+// emits bytes identical to `serde_json::json!({...})` without allocating a
+// `serde_json::Value` map per catalog artifact.
+#[derive(serde::Serialize)]
+struct CatalogArtifactDigestInput<'a> {
+    artifact_kind: &'a str,
+    package_name: &'a str,
+    package_version: &'a str,
+    platform: &'a str,
+    store_hash: &'a str,
+    store_path: &'a str,
+}
+
+fn artifact_sort_key(artifact: &ReleaseSnapshotArtifact) -> (&str, &str, &str, &str, &str, &str) {
+    (
+        &artifact.package_name,
+        &artifact.package_version,
+        &artifact.platform,
+        &artifact.artifact_kind,
+        &artifact.store_path,
+        &artifact.store_hash,
+    )
+}
+
 impl Database {
     pub(in crate::db) async fn apply_snapshot_transaction(
         &self,
@@ -73,12 +97,23 @@ impl Database {
             .registry_by_id(registry_id)
             .await?
             .context("indexed registry does not exist")?;
-        let prior_releases: std::collections::HashSet<String> = if registry.org_id.is_some() {
-            self.list_releases(registry_id)
-                .await?
-                .into_iter()
-                .map(|release| release.semver)
-                .collect()
+        let existing_releases: std::collections::BTreeMap<String, (String, String)> = self
+            .backend
+            .query(
+                "SELECT semver, tag_oid, commit_oid FROM releases WHERE registry_id = ?1",
+                &vals![registry_id],
+            )
+            .await?
+            .into_iter()
+            .map(|row| {
+                Ok((
+                    row.get::<String>(0)?,
+                    (row.get::<String>(1)?, row.get::<String>(2)?),
+                ))
+            })
+            .collect::<Result<_>>()?;
+        let prior_releases: std::collections::HashSet<&str> = if registry.org_id.is_some() {
+            existing_releases.keys().map(String::as_str).collect()
         } else {
             std::collections::HashSet::new()
         };
@@ -277,14 +312,14 @@ impl Database {
                     }
                     for ((artifact_kind, store_hash), store_path) in catalog_artifacts_by_identity {
                         let metadata_digest = hex::encode(sha2::Sha256::digest(
-                            serde_json::to_vec(&serde_json::json!({
-                                "package_name": package.package.name,
-                                "package_version": version.version,
-                                "platform": platform,
-                                "artifact_kind": artifact_kind,
-                                "store_path": store_path,
-                                "store_hash": store_hash,
-                            }))?,
+                            serde_json::to_vec(&CatalogArtifactDigestInput {
+                                artifact_kind: &artifact_kind,
+                                package_name: &package.package.name,
+                                package_version: &version.version,
+                                platform,
+                                store_hash: &store_hash,
+                                store_path: &store_path,
+                            })?,
                         ));
                         catalog_rows.push(vals![
                             registry_id,
@@ -338,47 +373,95 @@ impl Database {
         )?;
         drop(catalog_rows);
 
+        let mut release_rows: Vec<Vec<Value>> = Vec::with_capacity(snapshot.releases.len());
+        let mut release_row_index: std::collections::BTreeMap<&str, usize> =
+            std::collections::BTreeMap::new();
         for release in &snapshot.releases {
-            if let Some(existing) = self
-                .backend
-                .query_opt(
-                    "SELECT tag_oid, commit_oid FROM releases
-                     WHERE registry_id = ?1 AND semver = ?2",
-                    &vals![registry_id, release.semver],
-                )
-                .await?
+            if let Some((existing_tag_oid, existing_commit_oid)) =
+                existing_releases.get(&release.semver)
+                && (existing_tag_oid != &release.tag_oid
+                    || existing_commit_oid != &release.commit_oid)
             {
-                let existing_tag_oid: String = existing.get(0)?;
-                let existing_commit_oid: String = existing.get(1)?;
-                if existing_tag_oid != release.tag_oid || existing_commit_oid != release.commit_oid
-                {
-                    bail!(
-                        "release '{}' changed stable tag/commit identity",
-                        release.semver
-                    );
-                }
+                bail!(
+                    "release '{}' changed stable tag/commit identity",
+                    release.semver
+                );
             }
-            stmts.push(Statement::new(
-                "INSERT INTO releases
-                 (registry_id, semver, tag_oid, commit_oid, signer, tagged_at, pack_present)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
-                 ON CONFLICT(registry_id, semver) DO UPDATE SET
-                   signer = excluded.signer, tagged_at = excluded.tagged_at,
-                   pack_present = excluded.pack_present",
-                vals![
-                    registry_id,
-                    release.semver,
-                    release.tag_oid,
-                    release.commit_oid,
-                    release.signer,
-                    release.tagged_at,
-                    release.pack_present,
+            let row = vals![
+                registry_id,
+                release.semver,
+                release.tag_oid,
+                release.commit_oid,
+                release.signer,
+                release.tagged_at,
+                release.pack_present,
+            ];
+            // Deduplicate by semver within one multi-row upsert so PostgreSQL
+            // `ON CONFLICT DO UPDATE` never targets the same row twice.
+            if let Some(&index) = release_row_index.get(release.semver.as_str()) {
+                release_rows[index] = row;
+            } else {
+                release_row_index.insert(release.semver.as_str(), release_rows.len());
+                release_rows.push(row);
+            }
+        }
+        extend_multirow_insert(
+            &mut stmts,
+            "INSERT INTO releases
+             (registry_id, semver, tag_oid, commit_oid, signer, tagged_at, pack_present)",
+            &release_rows,
+            " ON CONFLICT(registry_id, semver) DO UPDATE SET
+               signer = excluded.signer, tagged_at = excluded.tagged_at,
+               pack_present = excluded.pack_present",
+        )?;
+        drop(release_rows);
+
+        let image_object_keys: Vec<String> = snapshot
+            .release_images
+            .iter()
+            .flat_map(|catalog| &catalog.images)
+            .filter(|image| !image.delivery.is_store_backed())
+            .flat_map(|image| {
+                [
+                    image.delivery.object_key.clone(),
+                    image.delivery.artifact_contract.document.object_key.clone(),
                 ]
-                .to_vec(),
-            ));
+            })
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        let mut existing_image_objects: std::collections::BTreeMap<
+            String,
+            (String, Option<String>, Option<i64>),
+        > = std::collections::BTreeMap::new();
+        for chunk in image_object_keys.chunks(SNAPSHOT_MAX_BOUND_PARAMETERS - 1) {
+            let placeholders = (0..chunk.len())
+                .map(|index| format!("?{}", index + 2))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let mut params = vals![registry_id];
+            for key in chunk {
+                params.push(Value::Text(key.clone()));
+            }
+            let rows = self
+                .backend
+                .query(
+                    &format!(
+                        "SELECT object_key, object_kind, content_hash, size
+                         FROM surface_objects
+                         WHERE registry_id = ?1 AND object_key IN ({placeholders})"
+                    ),
+                    &params,
+                )
+                .await?;
+            for row in rows {
+                existing_image_objects.insert(row.get(0)?, (row.get(1)?, row.get(2)?, row.get(3)?));
+            }
         }
 
         let mut image_catalog_rows = std::collections::BTreeSet::new();
+        let mut surface_object_rows = Vec::new();
+        let mut system_image_rows = Vec::new();
         for catalog in &snapshot.release_images {
             let release = snapshot
                 .releases
@@ -454,36 +537,29 @@ impl Database {
                     ] {
                         let size = i64::try_from(size)
                             .context("signed image object size exceeds database range")?;
-                        if let Some(existing) = self
-                            .surface_object_named(SurfaceTarget::Registry(registry_id), key)
-                            .await?
-                            && (existing.object_kind != "immutable"
-                                || existing.content_hash.as_deref() != Some(hash)
-                                || existing.size != Some(size))
+                        if let Some((object_kind, content_hash, existing_size)) =
+                            existing_image_objects.get(key)
+                            && (object_kind != "immutable"
+                                || content_hash.as_deref() != Some(hash)
+                                || *existing_size != Some(size))
                         {
                             bail!(
                                 "signed image object key '{}' conflicts with existing surface identity",
                                 key
                             );
                         }
-                        stmts.push(Statement::new(
-                            "INSERT INTO surface_objects
-                             (registry_id, cache_id, object_key, object_kind,
-                              partition_key, content_hash, size,
-                              mutable_publication_id, created_at, updated_at)
-                             VALUES (?1, NULL, ?2, 'immutable', ?3, ?4, ?5,
-                                     NULL, ?6, ?6)
-                             ON CONFLICT(registry_id, object_key) DO NOTHING",
-                            vals![
-                                registry_id,
-                                key,
-                                sha2::Sha256::digest(key.as_bytes()).to_vec(),
-                                hash,
-                                size,
-                                indexed_at
-                            ]
-                            .to_vec(),
-                        ));
+                        surface_object_rows.push(vals![
+                            registry_id,
+                            Value::Null,
+                            key,
+                            "immutable",
+                            sha2::Sha256::digest(key.as_bytes()).to_vec(),
+                            hash,
+                            size,
+                            Value::Null,
+                            indexed_at,
+                            indexed_at
+                        ]);
                         image_roots.push((
                             catalog.release_tag.clone(),
                             key.to_string(),
@@ -493,26 +569,38 @@ impl Database {
                         ));
                     }
                 }
-                stmts.push(Statement::new(
-                    "INSERT INTO registry_system_images
-                     (registry_id, release, source_commit, verified_tag_oid,
-                      catalog_digest, package_name, platform, format, delivery)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-                    vals![
-                        registry_id,
-                        catalog.release_tag,
-                        catalog.source_commit,
-                        catalog.verified_tag_oid,
-                        catalog.catalog_digest,
-                        image.package,
-                        image.platform,
-                        image.format,
-                        encode_stored_system_image(image)?,
-                    ]
-                    .to_vec(),
-                ));
+                system_image_rows.push(vals![
+                    registry_id,
+                    catalog.release_tag,
+                    catalog.source_commit,
+                    catalog.verified_tag_oid,
+                    catalog.catalog_digest,
+                    image.package,
+                    image.platform,
+                    image.format,
+                    encode_stored_system_image(image)?,
+                ]);
             }
         }
+        extend_multirow_insert(
+            &mut stmts,
+            "INSERT INTO surface_objects
+             (registry_id, cache_id, object_key, object_kind,
+              partition_key, content_hash, size,
+              mutable_publication_id, created_at, updated_at)",
+            &surface_object_rows,
+            " ON CONFLICT(registry_id, object_key) DO NOTHING",
+        )?;
+        drop(surface_object_rows);
+        extend_multirow_insert(
+            &mut stmts,
+            "INSERT INTO registry_system_images
+             (registry_id, release, source_commit, verified_tag_oid,
+              catalog_digest, package_name, platform, format, delivery)",
+            &system_image_rows,
+            "",
+        )?;
+        drop(system_image_rows);
 
         for (release, object_key, expected_hash, expected_size, role) in image_roots {
             stmts.push(Statement::new(
@@ -539,32 +627,53 @@ impl Database {
             ));
         }
 
-        for release_snapshot in &snapshot.release_artifact_snapshots {
-            let mut canonical_artifacts = release_snapshot.artifacts.clone();
-            canonical_artifacts.sort_by(|left, right| {
-                (
-                    &left.package_name,
-                    &left.package_version,
-                    &left.platform,
-                    &left.artifact_kind,
-                    &left.store_path,
-                    &left.store_hash,
+        let existing_complete_snapshots: std::collections::BTreeMap<
+            String,
+            (String, String, String, String, i64),
+        > = if snapshot.release_artifact_snapshots.is_empty() {
+            std::collections::BTreeMap::new()
+        } else {
+            self.backend
+                .query(
+                    "SELECT rel.semver, ras.source_commit, ras.verified_tag_oid,
+                            ras.manifest_digest, ras.state, ras.actual_artifact_count
+                     FROM releases rel
+                     JOIN release_artifact_snapshot_heads head
+                       ON head.release_id = rel.id AND head.registry_id = rel.registry_id
+                     JOIN release_artifact_snapshots ras
+                       ON ras.snapshot_id = head.complete_artifact_snapshot_id
+                      AND ras.release_id = head.release_id
+                      AND ras.registry_id = head.registry_id
+                     WHERE rel.registry_id = ?1",
+                    &vals![registry_id],
                 )
-                    .cmp(&(
-                        &right.package_name,
-                        &right.package_version,
-                        &right.platform,
-                        &right.artifact_kind,
-                        &right.store_path,
-                        &right.store_hash,
+                .await?
+                .into_iter()
+                .map(|row| {
+                    Ok((
+                        row.get::<String>(0)?,
+                        (
+                            row.get::<String>(1)?,
+                            row.get::<String>(2)?,
+                            row.get::<String>(3)?,
+                            row.get::<String>(4)?,
+                            row.get::<i64>(5)?,
+                        ),
                     ))
-            });
-            canonical_artifacts.dedup();
-            if canonical_artifacts != release_snapshot.artifacts {
+                })
+                .collect::<Result<_>>()?
+        };
+
+        for release_snapshot in &snapshot.release_artifact_snapshots {
+            if !release_snapshot
+                .artifacts
+                .windows(2)
+                .all(|pair| artifact_sort_key(&pair[0]) < artifact_sort_key(&pair[1]))
+            {
                 bail!("release artifact snapshot must be canonically sorted and deduplicated");
             }
             let computed_manifest_digest = hex::encode(sha2::Sha256::digest(serde_json::to_vec(
-                &canonical_artifacts,
+                &release_snapshot.artifacts,
             )?));
             if computed_manifest_digest != release_snapshot.manifest_digest {
                 bail!("release artifact snapshot manifest digest does not match its artifacts");
@@ -573,7 +682,31 @@ impl Database {
                 .context("release artifact snapshot is too large")?;
             // Snapshot rows own registry-local release membership, even when
             // two registries publish byte-identical signed releases.
-            let mut snapshot_id = hex::encode(sha2::Sha256::digest(
+            if let Some((
+                existing_commit,
+                existing_tag_oid,
+                existing_manifest_digest,
+                existing_state,
+                existing_count,
+            )) = existing_complete_snapshots.get(&release_snapshot.release_tag)
+            {
+                if existing_commit != &release_snapshot.source_commit
+                    || existing_tag_oid != &release_snapshot.verified_tag_oid
+                    || existing_manifest_digest != &release_snapshot.manifest_digest
+                    || existing_state != "complete"
+                    || *existing_count != expected_count
+                {
+                    bail!(
+                        "release '{}' already owns a different terminal artifact snapshot",
+                        release_snapshot.release_tag
+                    );
+                }
+                // Complete artifact snapshots are immutable and already pinned
+                // in `release_artifact_snapshot_heads`; skip redundant no-op
+                // inserts and per-artifact hashing while retaining any legacy ID.
+                continue;
+            }
+            let snapshot_id = hex::encode(sha2::Sha256::digest(
                 format!(
                     "{registry_id}\0{}\0{}\0{}\0{}",
                     release_snapshot.release_tag,
@@ -583,49 +716,6 @@ impl Database {
                 )
                 .as_bytes(),
             ));
-            if let Some(existing) = self
-                .backend
-                .query_opt(
-                    "SELECT ras.snapshot_id, ras.source_commit, ras.verified_tag_oid,
-                            ras.manifest_digest, ras.state, ras.actual_artifact_count
-                     FROM releases rel
-                     JOIN release_artifact_snapshot_heads head
-                       ON head.release_id = rel.id AND head.registry_id = rel.registry_id
-                     JOIN release_artifact_snapshots ras
-                       ON ras.snapshot_id = head.complete_artifact_snapshot_id
-                      AND ras.release_id = head.release_id
-                      AND ras.registry_id = head.registry_id
-                     WHERE rel.registry_id = ?1 AND rel.semver = ?2",
-                    &vals![registry_id, release_snapshot.release_tag],
-                )
-                .await?
-            {
-                let existing_identity = (
-                    existing.get::<String>(1)?,
-                    existing.get::<String>(2)?,
-                    existing.get::<String>(3)?,
-                    existing.get::<String>(4)?,
-                    existing.get::<i64>(5)?,
-                );
-                if existing_identity
-                    != (
-                        release_snapshot.source_commit.clone(),
-                        release_snapshot.verified_tag_oid.clone(),
-                        release_snapshot.manifest_digest.clone(),
-                        "complete".to_string(),
-                        expected_count,
-                    )
-                {
-                    bail!(
-                        "release '{}' already owns a different terminal artifact snapshot",
-                        release_snapshot.release_tag
-                    );
-                }
-                // Retain preexisting IDs after validating their full content
-                // identity and registry ownership. This also preserves rows
-                // created before IDs included the owning registry.
-                snapshot_id = existing.get(0)?;
-            }
             let snapshot_started_at = unix_now();
             stmts.push(Statement::new(
                 "INSERT INTO release_artifact_snapshots
@@ -711,29 +801,41 @@ impl Database {
                )",
             vals![registry_id].to_vec(),
         ));
-        for channel in &snapshot.channels {
-            if channel.frontier.is_none()
-                && self
-                    .backend
-                    .query_opt(
-                        "SELECT 1 FROM release_channel_advances
-                         WHERE registry_id = ?1 AND channel = ?2 LIMIT 1",
-                        &vals![registry_id, channel.name],
+        let existing_channels: std::collections::BTreeMap<String, i64> =
+            if snapshot.channels.is_empty() {
+                std::collections::BTreeMap::new()
+            } else {
+                self.backend
+                    .query(
+                        "SELECT name, id FROM channels WHERE registry_id = ?1",
+                        &vals![registry_id],
                     )
                     .await?
-                    .is_some()
-            {
+                    .into_iter()
+                    .map(|row| Ok((row.get::<String>(0)?, row.get::<i64>(1)?)))
+                    .collect::<Result<_>>()?
+            };
+        let advanced_channels: std::collections::BTreeSet<String> =
+            if snapshot.channels.iter().any(|c| c.frontier.is_none()) {
+                self.backend
+                    .query(
+                        "SELECT DISTINCT channel FROM release_channel_advances
+                         WHERE registry_id = ?1",
+                        &vals![registry_id],
+                    )
+                    .await?
+                    .into_iter()
+                    .map(|row| row.get::<String>(0))
+                    .collect::<Result<_>>()?
+            } else {
+                std::collections::BTreeSet::new()
+            };
+        for channel in &snapshot.channels {
+            if channel.frontier.is_none() && advanced_channels.contains(&channel.name) {
                 continue;
             }
-            let channel_id = if let Some(row) = self
-                .backend
-                .query_opt(
-                    "SELECT id FROM channels WHERE registry_id = ?1 AND name = ?2",
-                    &vals![registry_id, channel.name],
-                )
-                .await?
-            {
-                row.get(0)?
+            let channel_id = if let Some(&id) = existing_channels.get(&channel.name) {
+                id
             } else {
                 next_channel += 1;
                 next_channel
@@ -745,30 +847,40 @@ impl Database {
                    frontier = excluded.frontier, active = 1",
                 vals![channel_id, registry_id, channel.name, channel.frontier].to_vec(),
             ));
-            for (bucket, release) in channel.partitions.iter().enumerate() {
-                if let Some(release) = release {
-                    stmts.push(Statement::new(
-                        "INSERT INTO channel_partitions (channel_id, bucket, release)
-                         VALUES (?1, ?2, ?3)
-                         ON CONFLICT(channel_id, bucket) DO UPDATE SET release = excluded.release",
-                        vals![channel_id, bucket as i64, release].to_vec(),
-                    ));
-                } else {
-                    stmts.push(Statement::new(
-                        "DELETE FROM channel_partitions WHERE channel_id = ?1 AND bucket = ?2",
-                        vals![channel_id, bucket as i64].to_vec(),
-                    ));
-                }
-            }
+            stmts.push(Statement::new(
+                "DELETE FROM channel_partitions WHERE channel_id = ?1",
+                vals![channel_id].to_vec(),
+            ));
+            let partition_rows = channel
+                .partitions
+                .iter()
+                .enumerate()
+                .filter_map(|(bucket, release)| {
+                    release
+                        .as_ref()
+                        .map(|release| vals![channel_id, bucket as i64, release])
+                })
+                .collect::<Vec<_>>();
+            extend_multirow_insert(
+                &mut stmts,
+                "INSERT INTO channel_partitions (channel_id, bucket, release)",
+                &partition_rows,
+                "",
+            )?;
         }
 
-        for (key_id, public_key, status) in &snapshot.roster {
-            stmts.push(Statement::new(
-                "INSERT INTO key_rosters (registry_id, key_id, public_key, status)
-                 VALUES (?1, ?2, ?3, ?4)",
-                vals![registry_id, key_id, public_key, status].to_vec(),
-            ));
-        }
+        let roster_rows = snapshot
+            .roster
+            .iter()
+            .map(|(key_id, public_key, status)| vals![registry_id, key_id, public_key, status])
+            .collect::<Vec<_>>();
+        extend_multirow_insert(
+            &mut stmts,
+            "INSERT INTO key_rosters (registry_id, key_id, public_key, status)",
+            &roster_rows,
+            "",
+        )?;
+        drop(roster_rows);
         let mut mirror_group_by_url = std::collections::BTreeMap::new();
         if let Some(stack_json) = snapshot.cache_stack.as_deref() {
             let stack = aos_registry_format::stack::StackNode::from_json(stack_json)?;
@@ -944,7 +1056,7 @@ impl Database {
                 indexed_at,
             )?);
             for release in &snapshot.releases {
-                if prior_releases.contains(&release.semver) {
+                if prior_releases.contains(release.semver.as_str()) {
                     continue;
                 }
                 let event = aos_hub_model::webhook::WebhookEvent::ReleasePublished {
@@ -1020,25 +1132,31 @@ impl Database {
                 .await?,
         );
         self.backend.checked_batch(&checked_stmts).await?;
-        for release in &snapshot.releases {
-            let row = self
+        if !snapshot.releases.is_empty() {
+            let committed_releases: std::collections::BTreeMap<String, (String, String)> = self
                 .backend
-                .query_opt(
-                    "SELECT 1 FROM releases WHERE registry_id = ?1 AND semver = ?2
-                   AND tag_oid = ?3 AND commit_oid = ?4",
-                    &vals![
-                        registry_id,
-                        release.semver,
-                        release.tag_oid,
-                        release.commit_oid
-                    ],
+                .query(
+                    "SELECT semver, tag_oid, commit_oid FROM releases WHERE registry_id = ?1",
+                    &vals![registry_id],
                 )
-                .await?;
-            if row.is_none() {
-                bail!(
-                    "release '{}' stable identity changed during snapshot application",
-                    release.semver
-                );
+                .await?
+                .into_iter()
+                .map(|row| {
+                    Ok((
+                        row.get::<String>(0)?,
+                        (row.get::<String>(1)?, row.get::<String>(2)?),
+                    ))
+                })
+                .collect::<Result<_>>()?;
+            for release in &snapshot.releases {
+                if committed_releases.get(&release.semver)
+                    != Some(&(release.tag_oid.clone(), release.commit_oid.clone()))
+                {
+                    bail!(
+                        "release '{}' stable identity changed during snapshot application",
+                        release.semver
+                    );
+                }
             }
         }
         Ok(())
@@ -1409,5 +1527,33 @@ impl Database {
             }
         }
         Ok(index)
+    }
+}
+
+#[cfg(test)]
+mod digest_tests {
+    use super::CatalogArtifactDigestInput;
+
+    #[test]
+    fn catalog_artifact_digest_input_matches_serde_json_value() {
+        let typed = serde_json::to_vec(&CatalogArtifactDigestInput {
+            artifact_kind: "output",
+            package_name: "curl",
+            package_version: "8.5.0",
+            platform: "x86_64-linux",
+            store_hash: "0123456789abcdef",
+            store_path: "/nix/store/0123456789abcdef-curl-8.5.0",
+        })
+        .unwrap();
+        let value = serde_json::to_vec(&serde_json::json!({
+            "package_name": "curl",
+            "package_version": "8.5.0",
+            "platform": "x86_64-linux",
+            "artifact_kind": "output",
+            "store_path": "/nix/store/0123456789abcdef-curl-8.5.0",
+            "store_hash": "0123456789abcdef",
+        }))
+        .unwrap();
+        assert_eq!(typed, value);
     }
 }

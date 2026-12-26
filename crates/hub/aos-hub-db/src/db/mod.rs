@@ -316,7 +316,7 @@ macro_rules! vals {
 // every statement honors that limit while collapsing the hot path.
 const SNAPSHOT_MAX_BOUND_PARAMETERS: usize = 100;
 
-fn extend_multirow_insert(
+pub(in crate::db) fn extend_multirow_insert(
     statements: &mut Vec<Statement>,
     insert: &str,
     rows: &[Vec<Value>],

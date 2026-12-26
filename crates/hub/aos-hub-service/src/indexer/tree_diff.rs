@@ -168,18 +168,23 @@ pub(crate) async fn load_registry_tree_incremental(
     {
         let files = object::tree_map(
             &reader
-                .read_kind(closures_entry.oid, ObjectKind::Tree)
+                .read_kind_shared(closures_entry.oid, ObjectKind::Tree)
                 .await?,
         )?;
         let closure_files = files
             .values()
             .filter(|entry| !entry.is_tree())
             .collect::<Vec<_>>();
+        let all_closure_oids = closure_files
+            .iter()
+            .map(|file| file.oid)
+            .collect::<Vec<_>>();
+        reader.preload_objects(&all_closure_oids).await?;
         for batch in closure_files.chunks(OBJECT_FETCH_CONCURRENCY) {
-            let oids = batch.iter().map(|file| file.oid).collect::<Vec<_>>();
-            reader.preload_objects(&oids).await?;
             for file in batch {
-                let content = read_utf8_blob(reader, file.oid, &file.name).await?;
+                let bytes = reader.read_kind_shared(file.oid, ObjectKind::Blob).await?;
+                let content = std::str::from_utf8(&bytes)
+                    .with_context(|| format!("committed file {} is not UTF-8", file.name))?;
                 for line in content.lines().filter(|l| !l.trim().is_empty()) {
                     if closures.len() >= MAX_CLOSURE_ENTRIES {
                         bail!(
@@ -251,10 +256,13 @@ async fn assemble_packages_incremental(
         .iter()
         .map(|((bucket, file), oid)| (bucket.clone(), file.clone(), *oid))
         .collect::<Vec<_>>();
+    let all_changed_oids = changed_entries
+        .iter()
+        .map(|(_, _, oid)| *oid)
+        .collect::<Vec<_>>();
+    reader.preload_packages(&all_changed_oids).await?;
     let mut parsed_changed: BTreeMap<(String, String), PackageToml> = BTreeMap::new();
     for batch in changed_entries.chunks(OBJECT_FETCH_CONCURRENCY) {
-        let oids = batch.iter().map(|(_, _, oid)| *oid).collect::<Vec<_>>();
-        reader.preload_objects(&oids).await?;
         let loaded = try_join_all(batch.iter().map(|(bucket, file, oid)| async move {
             let pkg = reader.read_package(*oid, file).await?;
             Ok::<_, anyhow::Error>(((bucket.clone(), file.clone()), pkg))
@@ -385,6 +393,7 @@ async fn enrich_incremental_packages_from_store(
                 .or_default()
                 .push((idx, file_name));
         }
+        let mut reload_jobs = Vec::new();
         for (bucket, entries) in files_by_bucket {
             let bucket_entry = bucket_trees.get(&bucket).with_context(|| {
                 format!("target tree missing packages/{bucket} for store-affected package")
@@ -410,8 +419,16 @@ async fn enrich_incremental_packages_from_store(
                     !blob_entry.is_tree(),
                     "committed packages/{bucket}/{file_name} is a tree"
                 );
-                packages[idx] = reader.read_package(blob_entry.oid, &file_name).await?;
+                reload_jobs.push((idx, file_name, blob_entry.oid));
             }
+        }
+        let reload_oids = reload_jobs
+            .iter()
+            .map(|(_, _, oid)| *oid)
+            .collect::<Vec<_>>();
+        reader.preload_packages(&reload_oids).await?;
+        for (idx, file_name, oid) in reload_jobs {
+            packages[idx] = reader.read_package(oid, &file_name).await?;
         }
     }
 
@@ -454,13 +471,13 @@ async fn diff_packages_trees(
 
     let base_buckets = match base_pkg {
         Some(entry) if entry.is_tree() => {
-            object::tree_map(&reader.read_kind(entry.oid, ObjectKind::Tree).await?)?
+            object::tree_map(&reader.read_kind_shared(entry.oid, ObjectKind::Tree).await?)?
         }
         _ => BTreeMap::new(),
     };
     let target_buckets = match target_pkg {
         Some(entry) if entry.is_tree() => {
-            object::tree_map(&reader.read_kind(entry.oid, ObjectKind::Tree).await?)?
+            object::tree_map(&reader.read_kind_shared(entry.oid, ObjectKind::Tree).await?)?
         }
         _ => BTreeMap::new(),
     };
@@ -490,25 +507,29 @@ async fn diff_packages_trees(
         }
     }
 
-    for batch in buckets_to_diff.chunks(OBJECT_FETCH_CONCURRENCY) {
-        let mut oids = Vec::with_capacity(batch.len() * 2);
-        for (_, base_oid, target_oid) in batch {
-            if let Some(oid) = base_oid {
-                oids.push(*oid);
-            }
-            oids.push(*target_oid);
+    let mut all_bucket_oids = Vec::with_capacity(buckets_to_diff.len() * 2);
+    for (_, base_oid, target_oid) in &buckets_to_diff {
+        if let Some(oid) = base_oid {
+            all_bucket_oids.push(*oid);
         }
-        reader.preload_objects(&oids).await?;
+        all_bucket_oids.push(*target_oid);
+    }
+    reader.preload_trees(&all_bucket_oids).await?;
+
+    for batch in buckets_to_diff.chunks(OBJECT_FETCH_CONCURRENCY) {
         let loaded = try_join_all(batch.iter().map(
             |(bucket_name, base_oid, target_oid)| async move {
                 let base_files = match base_oid {
                     Some(oid) => {
-                        object::tree_map(&reader.read_kind(*oid, ObjectKind::Tree).await?)?
+                        object::tree_map(&reader.read_kind_shared(*oid, ObjectKind::Tree).await?)?
                     }
                     None => BTreeMap::new(),
                 };
-                let target_files =
-                    object::tree_map(&reader.read_kind(*target_oid, ObjectKind::Tree).await?)?;
+                let target_files = object::tree_map(
+                    &reader
+                        .read_kind_shared(*target_oid, ObjectKind::Tree)
+                        .await?,
+                )?;
                 Ok::<_, anyhow::Error>((bucket_name.clone(), base_files, target_files))
             },
         ))
@@ -570,9 +591,16 @@ async fn diff_store_trees(
     };
     anyhow::ensure!(base_entry.is_tree(), "base store entry is not a tree");
 
-    let base_shards = object::tree_map(&reader.read_kind(base_entry.oid, ObjectKind::Tree).await?)?;
-    let target_shards =
-        object::tree_map(&reader.read_kind(target_entry.oid, ObjectKind::Tree).await?)?;
+    let base_shards = object::tree_map(
+        &reader
+            .read_kind_shared(base_entry.oid, ObjectKind::Tree)
+            .await?,
+    )?;
+    let target_shards = object::tree_map(
+        &reader
+            .read_kind_shared(target_entry.oid, ObjectKind::Tree)
+            .await?,
+    )?;
 
     let mut shards_to_diff = Vec::new();
     for (shard_name, target_shard) in &target_shards {
@@ -596,25 +624,29 @@ async fn diff_store_trees(
         }
     }
 
-    for batch in shards_to_diff.chunks(OBJECT_FETCH_CONCURRENCY) {
-        let mut oids = Vec::with_capacity(batch.len() * 2);
-        for (_, base_oid, target_oid) in batch {
-            if let Some(oid) = base_oid {
-                oids.push(*oid);
-            }
-            oids.push(*target_oid);
+    let mut all_shard_oids = Vec::with_capacity(shards_to_diff.len() * 2);
+    for (_, base_oid, target_oid) in &shards_to_diff {
+        if let Some(oid) = base_oid {
+            all_shard_oids.push(*oid);
         }
-        reader.preload_objects(&oids).await?;
+        all_shard_oids.push(*target_oid);
+    }
+    reader.preload_objects(&all_shard_oids).await?;
+
+    for batch in shards_to_diff.chunks(OBJECT_FETCH_CONCURRENCY) {
         let loaded = try_join_all(batch.iter().map(
             |(shard_name, base_oid, target_oid)| async move {
                 let base_files = match base_oid {
                     Some(oid) => {
-                        object::tree_map(&reader.read_kind(*oid, ObjectKind::Tree).await?)?
+                        object::tree_map(&reader.read_kind_shared(*oid, ObjectKind::Tree).await?)?
                     }
                     None => BTreeMap::new(),
                 };
-                let target_files =
-                    object::tree_map(&reader.read_kind(*target_oid, ObjectKind::Tree).await?)?;
+                let target_files = object::tree_map(
+                    &reader
+                        .read_kind_shared(*target_oid, ObjectKind::Tree)
+                        .await?,
+                )?;
                 Ok::<_, anyhow::Error>((shard_name.clone(), base_files, target_files))
             },
         ))

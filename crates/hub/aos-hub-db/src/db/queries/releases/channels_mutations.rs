@@ -101,6 +101,16 @@ impl Database {
         // no mid-flight `last_insert_rowid`; the per-registry sequential indexer
         // rules out a concurrent writer colliding on the id base.
         let mut next_channel = self.max_id("channels").await?;
+        let existing_channels: std::collections::BTreeMap<String, i64> = self
+            .backend
+            .query(
+                "SELECT name, id FROM channels WHERE registry_id = ?1",
+                &vals![registry_id],
+            )
+            .await?
+            .into_iter()
+            .map(|row| Ok((row.get::<String>(0)?, row.get::<i64>(1)?)))
+            .collect::<Result<_>>()?;
         let mut stmts = vec![Self::registry_index_mutation_guard(
             registry_id,
             indexed_placement_id,
@@ -113,15 +123,8 @@ impl Database {
             .unchecked(),
         );
         for channel in channels {
-            let channel_id = if let Some(row) = self
-                .backend
-                .query_opt(
-                    "SELECT id FROM channels WHERE registry_id = ?1 AND name = ?2",
-                    &vals![registry_id, channel.name],
-                )
-                .await?
-            {
-                row.get(0)?
+            let channel_id = if let Some(&id) = existing_channels.get(&channel.name) {
+                id
             } else {
                 next_channel += 1;
                 next_channel
@@ -136,29 +139,31 @@ impl Database {
                 )
                 .unchecked(),
             );
-            for (bucket, release) in channel.partitions.iter().enumerate() {
-                if let Some(release) = release {
-                    stmts.push(
-                        Statement::new(
-                            "INSERT INTO channel_partitions (channel_id, bucket, release)
-                         VALUES (?1, ?2, ?3)
-                         ON CONFLICT(channel_id, bucket) DO UPDATE SET
-                           release = excluded.release",
-                            vals![channel_id, bucket as i64, release].to_vec(),
-                        )
-                        .unchecked(),
-                    );
-                } else {
-                    stmts.push(
-                        Statement::new(
-                            "DELETE FROM channel_partitions
-                         WHERE channel_id = ?1 AND bucket = ?2",
-                            vals![channel_id, bucket as i64].to_vec(),
-                        )
-                        .unchecked(),
-                    );
-                }
-            }
+            stmts.push(
+                Statement::new(
+                    "DELETE FROM channel_partitions WHERE channel_id = ?1",
+                    vals![channel_id].to_vec(),
+                )
+                .unchecked(),
+            );
+            let partition_rows = channel
+                .partitions
+                .iter()
+                .enumerate()
+                .filter_map(|(bucket, release)| {
+                    release
+                        .as_ref()
+                        .map(|release| vals![channel_id, bucket as i64, release])
+                })
+                .collect::<Vec<_>>();
+            let mut partition_stmts = Vec::new();
+            extend_multirow_insert(
+                &mut partition_stmts,
+                "INSERT INTO channel_partitions (channel_id, bucket, release)",
+                &partition_rows,
+                "",
+            )?;
+            stmts.extend(partition_stmts.into_iter().map(Statement::unchecked));
         }
         stmts.push(
             Statement::new(

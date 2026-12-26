@@ -420,15 +420,22 @@ pub trait SurfaceFetch: BackendBounds {
 
     /// Fetches metadata paths in input order, including explicit absent entries.
     ///
-    /// Local adapters retain concurrent reads. Remote adapters may combine and
-    /// paginate storage work while returning exactly one observation per path.
+    /// Local adapters retain bounded concurrent reads. Remote adapters may combine
+    /// and paginate storage work while returning exactly one observation per path.
     /// Callers bound the number of paths to limit local concurrency and memory.
     ///
     /// # Errors
     ///
     /// Returns an error if any metadata read fails for a reason other than absence.
     async fn fetch_metadata_batch(&self, paths: &[String]) -> Result<Vec<Option<Vec<u8>>>> {
-        futures_util::future::try_join_all(paths.iter().map(|path| self.fetch(path))).await
+        let mut results = Vec::with_capacity(paths.len());
+        for chunk in paths.chunks(32) {
+            results.extend(
+                futures_util::future::try_join_all(chunk.iter().map(|path| self.fetch(path)))
+                    .await?,
+            );
+        }
+        Ok(results)
     }
 
     /// Observes one exact object version for a hybrid delivery grant.

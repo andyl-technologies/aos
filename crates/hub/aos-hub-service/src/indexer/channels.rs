@@ -12,7 +12,7 @@ use aos_registry_format::tagobject::{TagTarget, verify_name_binding};
 
 use crate::fetch::SurfaceFetch;
 
-use super::{CHANNEL_FETCH_CONCURRENCY, IndexOutcome, MAX_BRANCHES, MAX_RELEASE_TAGS};
+use super::{IndexOutcome, MAX_BRANCHES, MAX_RELEASE_TAGS};
 
 /// Extract the commit message body from a commit's signed payload.
 ///
@@ -201,52 +201,50 @@ pub(super) async fn resolve_channels(
         )
         .await?;
         let buckets = (0u16..=255).collect::<Vec<_>>();
-        let mut resolved = Vec::with_capacity(buckets.len());
-        for batch in buckets.chunks(CHANNEL_FETCH_CONCURRENCY) {
-            let paths = batch
-                .iter()
-                .map(|bucket| format!("channels/{channel_name}/{bucket:02x}"))
-                .collect::<Vec<_>>();
-            let payloads = fetch.fetch_metadata_batch(&paths).await?;
-            anyhow::ensure!(
-                payloads.len() == batch.len(),
-                "channel metadata batch returned an incomplete observation set"
-            );
+        let paths = buckets
+            .iter()
+            .map(|bucket| format!("channels/{channel_name}/{bucket:02x}"))
+            .collect::<Vec<_>>();
+        let payloads = fetch.fetch_metadata_batch(&paths).await?;
+        anyhow::ensure!(
+            payloads.len() == buckets.len(),
+            "channel metadata batch returned an incomplete observation set"
+        );
 
-            for ((bucket, path), payload) in batch.iter().copied().zip(paths).zip(payloads) {
-                let Some(payload) = payload else {
-                    resolved.push((bucket, None));
-                    continue;
-                };
-                let lenient = lenient_tag(&payload, channel_name)?;
-                let signed = if registry.require_signatures
-                    || require_publication_signatures
-                    || channel_usage
-                    || image_release_tag_oids.contains(&lenient.tag.object)
-                {
-                    let trusted = if registry.require_signatures || require_publication_signatures {
-                        channel_trusted.as_slice()
-                    } else {
-                        // Image-bearing channels remain rooted in the configured
-                        // catalog anchors plus their exact typed channel usage.
-                        image_channel_trusted.as_slice()
-                    };
-                    verify_signed_tag(&payload, channel_name, trusted)
-                        .with_context(|| format!("signed image channel partition {path}"))?
+        let mut resolved = Vec::with_capacity(buckets.len());
+        for ((bucket, path), payload) in buckets.into_iter().zip(paths).zip(payloads) {
+            let Some(payload) = payload else {
+                resolved.push((bucket, None));
+                continue;
+            };
+            let lenient = lenient_tag(&payload, channel_name)?;
+            let signed = if registry.require_signatures
+                || require_publication_signatures
+                || channel_usage
+                || image_release_tag_oids.contains(&lenient.tag.object)
+            {
+                let trusted = if registry.require_signatures || require_publication_signatures {
+                    channel_trusted.as_slice()
                 } else {
-                    lenient
+                    // Image-bearing channels remain rooted in the configured
+                    // catalog anchors plus their exact typed channel usage.
+                    image_channel_trusted.as_slice()
                 };
-                if signed.tag.target_type != TagTarget::Tag {
-                    bail!("partition {path} does not target a tag object");
-                }
-                let semver_str = tag_to_semver.get(&signed.tag.object).with_context(|| {
-                    format!(
-                        "partition {path} targets unknown tag object {}",
-                        signed.tag.object
-                    )
-                })?;
-                resolved.push((bucket, Some(semver_str.clone())));
+                verify_signed_tag(&payload, channel_name, trusted)
+                    .with_context(|| format!("signed image channel partition {path}"))?
+            } else {
+                lenient
+            };
+            if signed.tag.target_type != TagTarget::Tag {
+                bail!("partition {path} does not target a tag object");
             }
+            let semver_str = tag_to_semver.get(&signed.tag.object).with_context(|| {
+                format!(
+                    "partition {path} targets unknown tag object {}",
+                    signed.tag.object
+                )
+            })?;
+            resolved.push((bucket, Some(semver_str.clone())));
         }
 
         let mut partitions: Vec<Option<String>> = vec![None; 256];
