@@ -25,8 +25,13 @@ arbitrary remote execution:
 
 - **Metadata and bounded inspection:** `Head`, `ListPrefix` (paginated),
   `ReadBounded` (small verified metadata files such as narinfo, manifests, and
-  index files), `InspectSha256`, `InspectOciRange`, `InspectOciInventoryHash`,
-  and `InspectGitTreeEntries` / pack-index tree projection.
+  index files), `InspectMetadataObjects`, `InspectGitObject` / `InspectGitObjects`,
+  `InspectDocumentation` / `InspectDocumentationObjects` (batched, paginated
+  native documentation index-field verification with automatic fallback to
+  per-artifact `InspectDocumentation` on older Workers during rolling deploys),
+  `InspectDocumentationContent`, `InspectSha256`, `InspectOciRange`,
+  `InspectOciInventoryHash`, and `InspectGitTreeEntries` / pack-index tree
+  projection.
 - **Guarded writes and composition:** `PutBounded`, `CreateMultipart`,
   `CompleteMultipart`, `AbortMultipart`, `ComposeOciBlob`, `CopyPlacementObject`,
   and `DeleteObject` / `DeleteStagingObject` (each routed through
@@ -107,8 +112,18 @@ single declarative, secret-free configuration contract on Native:
 
 - **Registry indexing:** Native drives the indexing schedule and runs
   `aos-registry-format` trust verification and anti-rollback checks over
-  bounded metadata fetched through storage work. Failed index runs preserve the
-  previous committed index.
+  bounded metadata fetched through storage work. Concurrent index runs for the
+  same `(registry_id, placement_id)` serialize through an in-process
+  single-flight gate (coalescing only followers that entered before the leader
+  started reading storage) and coordinate across replicas via a
+  `registry_index_build_heads` lease (periodic background ticks skip cleanly
+  when busy, while explicit/post-publish callers surface retryable contention
+  without regressing index state). Content-verified `deployment_r2` inspection
+  bursts reuse the fetcher's post-execution verified placement/binding fence
+  for a short TTL after an initial live SQL check, while external bindings,
+  evidence-producing reads (`Head`, `InspectSha256`, OCI ranges, pack-index
+  verification), mutating plans, retries, and final snapshot commits always
+  recheck SQL live. Failed index runs preserve the previous committed index.
 - **OCI distribution:** Concurrent manifest uploads coalesce on a registry +
   digest finalization claim in PostgreSQL. Blob composition and range/digest
   verification execute on the Worker; Native owns repository tags, manifest

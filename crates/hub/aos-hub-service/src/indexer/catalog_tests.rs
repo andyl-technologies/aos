@@ -464,3 +464,289 @@ async fn indexer_enforces_monotonic_key_roster_version_floor() {
         Some(3)
     );
 }
+
+#[tokio::test]
+async fn concurrent_duplicate_index_runs_coalesce_without_cas_collision() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct CountingSlowSurface {
+        inner: CatalogSurface,
+        refs_fetches: Arc<AtomicUsize>,
+        object_fetches: Arc<AtomicUsize>,
+    }
+
+    #[async_trait::async_trait]
+    impl SurfaceFetch for CountingSlowSurface {
+        async fn fetch(&self, path: &str) -> Result<Option<Vec<u8>>> {
+            if path == "info/refs" {
+                self.refs_fetches.fetch_add(1, Ordering::SeqCst);
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            } else if path.starts_with("objects/") {
+                self.object_fetches.fetch_add(1, Ordering::SeqCst);
+            }
+            self.inner.fetch(path).await
+        }
+
+        fn describe(&self) -> String {
+            "counting-slow-surface".into()
+        }
+    }
+
+    let db = Database::open_in_memory().await.unwrap();
+    let key = SigningKey::from_bytes(&[19; 32]);
+    let reg = registry(&db, &key).await;
+    let mut inner = CatalogSurface::default();
+    let released = inner.commit("Coalesced catalog", 10, &key);
+    let release_tag = inner.tag("1.0.0", released, "commit", &key);
+    inner.refs(released, released, &[("1.0.0", release_tag)]);
+    inner.channel(release_tag, &key);
+
+    let refs_fetches = Arc::new(AtomicUsize::new(0));
+    let object_fetches = Arc::new(AtomicUsize::new(0));
+    let surface = CountingSlowSurface {
+        inner,
+        refs_fetches: Arc::clone(&refs_fetches),
+        object_fetches: Arc::clone(&object_fetches),
+    };
+
+    let (first, second) = tokio::join!(
+        super::index_and_record(&db, &surface, &reg),
+        super::index_and_record(&db, &surface, &reg),
+    );
+    let first = first.unwrap();
+    let second = second.unwrap();
+
+    assert_eq!(first.commit, released.to_hex());
+    assert_eq!(second.commit, released.to_hex());
+    assert_eq!(first.packages, 1);
+    assert_eq!(second.packages, 1);
+    assert_eq!(
+        db.index_status(reg.id).await.unwrap().unwrap().state,
+        "fresh"
+    );
+}
+
+#[tokio::test]
+async fn follower_arriving_after_leader_fetch_does_not_drop_channel_partition_rollout() {
+    use std::sync::Arc;
+    use tokio::sync::{Notify, RwLock};
+
+    struct MutableSurface {
+        inner: Arc<RwLock<CatalogSurface>>,
+        leader_read_channels: Arc<Notify>,
+        release_leader: Arc<Notify>,
+        channel_ff_calls: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    #[async_trait::async_trait]
+    impl SurfaceFetch for MutableSurface {
+        async fn fetch(&self, path: &str) -> Result<Option<Vec<u8>>> {
+            let bytes = {
+                let guard = self.inner.read().await;
+                guard.fetch(path).await?
+            };
+            if path == "channels/stable/ff"
+                && self
+                    .channel_ff_calls
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                    == 0
+            {
+                // Leader has already observed `info/refs` and every partition at 1.0.0.
+                // Hold the leader here while channel partitions roll to 1.1.0 and a
+                // follower enters the single-flight queue after `fetch_started_seq`.
+                self.leader_read_channels.notify_one();
+                self.release_leader.notified().await;
+            }
+            Ok(bytes)
+        }
+
+        fn describe(&self) -> String {
+            "mutable-channel-surface".into()
+        }
+    }
+
+    let db = Arc::new(Database::open_in_memory().await.unwrap());
+    let key = SigningKey::from_bytes(&[23; 32]);
+    let reg = registry(&db, &key).await;
+
+    let mut inner = CatalogSurface::default();
+    let c1 = inner.commit("Release 1.0.0", 10, &key);
+    let t1 = inner.tag("1.0.0", c1, "commit", &key);
+    let c2 = inner.commit("Release 1.1.0", 20, &key);
+    let t2 = inner.tag("1.1.0", c2, "commit", &key);
+    // Both releases are already in `info/refs`, while channel partitions still point at 1.0.0.
+    inner.refs(c2, c2, &[("1.0.0", t1), ("1.1.0", t2)]);
+    inner.channel(t1, &key);
+
+    let shared = Arc::new(RwLock::new(inner));
+    let leader_read_channels = Arc::new(Notify::new());
+    let release_leader = Arc::new(Notify::new());
+    let surface = Arc::new(MutableSurface {
+        inner: Arc::clone(&shared),
+        leader_read_channels: Arc::clone(&leader_read_channels),
+        release_leader: Arc::clone(&release_leader),
+        channel_ff_calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+    });
+
+    // Leader starts, reads all 1.0.0 partitions, and pauses before committing.
+    let db_a = Arc::clone(&db);
+    let surf_a = Arc::clone(&surface);
+    let reg_a = reg.clone();
+    let leader =
+        tokio::spawn(async move { super::index_and_record(&db_a, surf_a.as_ref(), &reg_a).await });
+    leader_read_channels.notified().await;
+
+    // Roll channel partitions forward to 1.1.0 WITHOUT changing `info/refs`,
+    // then trigger the follower after the leader already began fetching.
+    shared.write().await.channel(t2, &key);
+
+    let db_b = Arc::clone(&db);
+    let surf_b = Arc::clone(&surface);
+    let reg_b = reg.clone();
+    let follower =
+        tokio::spawn(async move { super::index_and_record(&db_b, surf_b.as_ref(), &reg_b).await });
+    tokio::task::yield_now().await;
+    release_leader.notify_one();
+
+    leader.await.unwrap().unwrap();
+    follower.await.unwrap().unwrap();
+
+    // Follower must NOT coalesce away the post-fetch channel rollout.
+    assert_eq!(
+        db.default_browse_release(reg.id).await.unwrap().as_deref(),
+        Some("1.1.0"),
+        "post-fetch channel partition rollout must be indexed by the waiting follower"
+    );
+    assert!(
+        surface
+            .channel_ff_calls
+            .load(std::sync::atomic::Ordering::SeqCst)
+            >= 2,
+        "follower arriving after fetch_started_seq must execute its own pass"
+    );
+}
+
+#[tokio::test]
+async fn auto_claimed_build_lease_lifecycle_handles_success_failure_busy_and_expired_takeover() {
+    struct FailingFetch;
+
+    #[async_trait::async_trait]
+    impl SurfaceFetch for FailingFetch {
+        async fn fetch(&self, _path: &str) -> Result<Option<Vec<u8>>> {
+            anyhow::bail!("simulated invalid surface failure")
+        }
+
+        fn describe(&self) -> String {
+            "failing-surface".into()
+        }
+    }
+
+    let db = Database::open_in_memory().await.unwrap();
+    let key = SigningKey::from_bytes(&[29; 32]);
+    let reg = registry(&db, &key).await;
+    let mut surface = CatalogSurface::default();
+    let c1 = surface.commit("Initial release", 10, &key);
+    let t1 = surface.tag("1.0.0", c1, "commit", &key);
+    surface.refs(c1, c1, &[("1.0.0", t1)]);
+    surface.channel(t1, &key);
+
+    // 1. Seed initial index, then verify a second run auto-claims and completes the lease
+    //    (proving no leaked `building` lease remains because a fresh claim acquires immediately).
+    super::index_and_record(&db, &surface, &reg).await.unwrap();
+    let second = super::index_and_record(&db, &surface, &reg).await.unwrap();
+    assert!(second.incremental);
+    assert!(!second.pending);
+    let now = aos_hub_model::clock::now_unix_secs();
+    let probe_id = "1".repeat(32);
+    let probe = db
+        .claim_registry_index_build(reg.id, &probe_id, now, 60)
+        .await
+        .unwrap();
+    let aos_hub_db::db::RegistryIndexBuildClaim::Acquired {
+        owner_token: probe_token,
+        ..
+    } = probe
+    else {
+        panic!("auto-claimed lease remained active after successful completion: {probe:?}");
+    };
+    db.fail_registry_index_build(reg.id, &probe_id, &probe_token, "release probe", now)
+        .await
+        .unwrap();
+
+    // 2. A failed index pass must release its auto-claimed lease as `failed`
+    //    so another replica can immediately claim the registry.
+    assert!(
+        super::index_registry(&db, &FailingFetch, &reg, None)
+            .await
+            .is_err()
+    );
+
+    // 3. Another replica holding an active lease (`Busy`):
+    //    - best-effort tick (`skip_if_lease_busy: true`) skips cleanly with `pending = true`
+    //    - explicit caller (`skip_if_lease_busy: false`) surfaces `IndexBuildLeaseBusy`
+    //      without regressing the healthy `fresh` index to `failed`.
+    let active_build_id = "b".repeat(32);
+    let claim = db
+        .claim_registry_index_build(reg.id, &active_build_id, now, 300)
+        .await
+        .unwrap();
+    let aos_hub_db::db::RegistryIndexBuildClaim::Acquired { owner_token, .. } = claim else {
+        panic!("failed index pass leaked its auto-claimed build lease: {claim:?}");
+    };
+
+    let skipped = super::index_and_record_with_options(
+        &db,
+        &surface,
+        &reg,
+        None,
+        None,
+        super::IndexOptions {
+            skip_if_lease_busy: true,
+            ..super::IndexOptions::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert!(skipped.pending);
+
+    let busy_err = super::index_and_record(&db, &surface, &reg)
+        .await
+        .unwrap_err();
+    assert!(
+        busy_err
+            .downcast_ref::<super::IndexBuildLeaseBusy>()
+            .is_some(),
+        "expected IndexBuildLeaseBusy, got {busy_err:#}"
+    );
+    assert_eq!(
+        db.index_status(reg.id).await.unwrap().unwrap().state,
+        "fresh",
+        "Busy contention must not mark a healthy fresh index as failed"
+    );
+
+    // 4. Takeover after an expired stale lease (`lease_expires_at <= now`).
+    db.fail_registry_index_build(reg.id, &active_build_id, &owner_token, "abort", now)
+        .await
+        .unwrap();
+    let stale_build_id = "e".repeat(32);
+    let expired_claim = db
+        .claim_registry_index_build(reg.id, &stale_build_id, now - 100, 10)
+        .await
+        .unwrap();
+    assert!(matches!(
+        expired_claim,
+        aos_hub_db::db::RegistryIndexBuildClaim::Acquired { .. }
+    ));
+
+    let recovered = super::index_and_record(&db, &surface, &reg).await.unwrap();
+    assert!(!recovered.pending);
+    let final_probe = db
+        .claim_registry_index_build(reg.id, &"f".repeat(32), now, 60)
+        .await
+        .unwrap();
+    assert!(matches!(
+        final_probe,
+        aos_hub_db::db::RegistryIndexBuildClaim::Acquired { .. }
+    ));
+}

@@ -146,6 +146,7 @@ async fn lost_response_case(change_placement: bool, mutation: bool) {
         placement,
         binding,
         work: Arc::new(work),
+        read_fence_cache: Mutex::new(None),
     };
     let operation = if mutation {
         StorageWorkOperation::CreateMultipart {

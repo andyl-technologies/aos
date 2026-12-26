@@ -5,11 +5,11 @@ use std::sync::Arc;
 use aos_hub_db::db::Database;
 use aos_hub_db::db::NewSurfacePlacementSpec;
 use aos_hub_db::db::SurfaceTarget;
+use aos_hub_db::storage_authority::GuardIncarnation;
+use aos_hub_db::storage_authority::StorageGuardStamp;
 use aos_hub_db::storage_authority::control::StorageAuthorityObjectScope;
 use aos_hub_db::storage_authority::external_object::copy::source::CopySourceClosure;
 use aos_hub_db::storage_authority::lease::LeaseInteger;
-use aos_hub_db::storage_authority::GuardIncarnation;
-use aos_hub_db::storage_authority::StorageGuardStamp;
 use aos_hub_db::storage_work::StorageCredentialSelector;
 
 use super::*;
@@ -163,14 +163,16 @@ async fn source_requires_exact_accepted_domain_and_never_synthesizes_a_version()
     }
     let mut invented = object.clone();
     invented.provider_version = Some("1".into());
-    assert!(validate_source(
-        &plan,
-        "info/refs",
-        &invented,
-        Some(&guarded),
-        Some(&profile)
-    )
-    .is_err());
+    assert!(
+        validate_source(
+            &plan,
+            "info/refs",
+            &invented,
+            Some(&guarded),
+            Some(&profile)
+        )
+        .is_err()
+    );
     // Genuine unconfigured legacy results retain their existing optional form.
     validate_source(&plan, "info/refs", &object, None, None).unwrap();
 }
@@ -264,6 +266,7 @@ async fn accepted_profile_without_actual_sql_authority_cannot_qualify_stored_rea
         placement,
         binding,
         work: Arc::new(work),
+        read_fence_cache: tokio::sync::Mutex::new(None),
     };
     assert!(fetch.stored_inspection_profile().await.is_err());
 }
@@ -297,37 +300,43 @@ async fn bare_provider_version_never_substitutes_for_authenticated_installed_rea
         &[evidence.clone()],
     )
     .unwrap();
-    assert!(validate_source_observed(
-        &plan,
-        "different",
-        &identity,
-        None,
-        Some(profile),
-        &[evidence.clone()]
-    )
-    .is_err());
+    assert!(
+        validate_source_observed(
+            &plan,
+            "different",
+            &identity,
+            None,
+            Some(profile),
+            &[evidence.clone()]
+        )
+        .is_err()
+    );
     let mut changed = evidence.clone();
     changed.source.provider_version = Some("substituted".into());
-    assert!(validate_source_observed(
-        &plan,
-        "info/refs",
-        &identity,
-        None,
-        Some(profile),
-        &[changed]
-    )
-    .is_err());
+    assert!(
+        validate_source_observed(
+            &plan,
+            "info/refs",
+            &identity,
+            None,
+            Some(profile),
+            &[changed]
+        )
+        .is_err()
+    );
     changed = evidence;
     changed.scope.guard_namespace_id = "foreign".into();
-    assert!(validate_source_observed(
-        &plan,
-        "info/refs",
-        &identity,
-        None,
-        Some(profile),
-        &[changed]
-    )
-    .is_err());
+    assert!(
+        validate_source_observed(
+            &plan,
+            "info/refs",
+            &identity,
+            None,
+            Some(profile),
+            &[changed]
+        )
+        .is_err()
+    );
 }
 
 #[tokio::test]

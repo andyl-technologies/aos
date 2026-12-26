@@ -520,6 +520,7 @@ mod registry_delete_operation;
 pub use registry_delete_operation::*;
 mod registry_delete_readiness;
 pub use registry_delete_readiness::*;
+mod index_single_flight;
 mod native_documentation;
 mod registry_index_build;
 mod release_browse;
@@ -535,6 +536,7 @@ pub use surface_topology::*;
 mod signing_keys;
 mod topology;
 mod worker_jobs;
+pub use index_single_flight::{CompletedIndexRun, IndexRunGuard, IndexRunSingleFlight};
 pub use placement_policy::*;
 pub use publication_delta::*;
 pub use publication_manifest_batch::*;
@@ -857,6 +859,7 @@ pub const MAX_PENDING_OIDC_FLOWS_TOTAL: i64 = 4_096;
 /// The hub database handle.
 pub struct Database {
     pub(super) backend: Box<dyn Backend>,
+    index_run_single_flight: IndexRunSingleFlight,
     #[cfg(not(target_arch = "wasm32"))]
     direct_dependency_plans: direct_target::plan_scope::PublicationPlanCache,
     #[cfg(not(target_arch = "wasm32"))]
@@ -866,6 +869,22 @@ pub struct Database {
 impl Database {
     /// The instance-config key the sealed draft-signing seed is stored under.
     const DRAFT_SIGNING_KEY: &'static str = "draft_signing_key";
+
+    /// Acquires the in-process single-flight gate for indexing
+    /// `(registry_id, placement_id)` on this database handle.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the internal single-flight map lock is poisoned.
+    pub async fn acquire_index_run_guard(
+        &self,
+        registry_id: i64,
+        placement_id: Option<i64>,
+    ) -> Result<IndexRunGuard> {
+        self.index_run_single_flight
+            .acquire(registry_id, placement_id)
+            .await
+    }
 }
 
 /// The wire names of a permission slice, for JSON storage.

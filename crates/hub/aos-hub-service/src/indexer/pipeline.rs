@@ -455,6 +455,7 @@ pub(super) async fn index_registry_inner(
         .as_ref()
         .map(|base| &base.docs)
         .unwrap_or(&empty_docs);
+    let run_doc_cache = native_documentation::RunDocumentationCache::default();
     // Each tree projection expands into SQL parameters and a serialized remote
     // request. Keep only one such write in flight: overlapping eight complete
     // projection buffers can exceed the Worker's memory limit. Signed trees
@@ -471,6 +472,7 @@ pub(super) async fn index_registry_inner(
             let browse_projection_gate = &browse_projection_gate;
             let head_tree_snapshot = &head_tree_snapshot;
             let diff_base = diff_base.as_ref();
+            let run_doc_cache = &run_doc_cache;
             let span = tracing::info_span!(
                 "registry_release",
                 release = %tag_name,
@@ -689,13 +691,15 @@ pub(super) async fn index_registry_inner(
                 }
 
                 let artifacts = release_snapshot_artifacts(&release_tree.packages);
-                let native_documents = native_documentation::verify_native_documentation_incremental(
-                    fetch,
-                    &release_tree.packages,
-                    diff_base.map(|base| base.packages.as_slice()),
-                    reusable_docs,
-                )
-                .await?;
+                let native_documents =
+                    native_documentation::verify_native_documentation_incremental(
+                        fetch,
+                        &release_tree.packages,
+                        diff_base.map(|base| base.packages.as_slice()),
+                        reusable_docs,
+                        run_doc_cache,
+                    )
+                    .await?;
                 {
                     let _projection = browse_projection_gate.lock().await;
                     db.retain_release_browse_catalog(
@@ -883,6 +887,7 @@ pub(super) async fn index_registry_inner(
             &tree.packages,
             diff_base.as_ref().map(|base| base.packages.as_slice()),
             reusable_docs,
+            &run_doc_cache,
         )
         .await?;
         db.retain_release_browse_catalog(

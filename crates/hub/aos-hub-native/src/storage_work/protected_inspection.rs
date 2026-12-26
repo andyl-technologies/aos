@@ -231,6 +231,7 @@ pub(super) async fn validate_current(
             | StorageWorkOperation::InspectGitObject { .. }
             | StorageWorkOperation::InspectGitObjects { .. }
             | StorageWorkOperation::InspectDocumentation { .. }
+            | StorageWorkOperation::InspectDocumentationObjects { .. }
             | StorageWorkOperation::InspectDocumentationContent { .. }
             | StorageWorkOperation::Head { .. }
             | StorageWorkOperation::HashOciRange { .. }
@@ -458,6 +459,10 @@ pub(super) async fn validate_current(
             StorageWorkOutcome::Documentation { .. },
         )
         | (
+            StorageWorkOperation::InspectDocumentationObjects { .. },
+            StorageWorkOutcome::DocumentationObjects { .. },
+        )
+        | (
             StorageWorkOperation::InspectDocumentationContent { .. },
             StorageWorkOutcome::DocumentationContent { .. },
         ) => {
@@ -584,6 +589,28 @@ fn validate_versioned_selection(
                 && evidence.source.size == artifact.nar_size
                 && evidence.sha256
                     == aos_registry_format::store::canonical_digest_hex(&artifact.nar_hash)?
+        }
+        Op::InspectDocumentationObjects { items, cursor } => {
+            let mut matched = false;
+            for item in items.get(cursor.item_index..).unwrap_or_default() {
+                if path
+                    == format!(
+                        "{}.narinfo",
+                        aos_registry_format::store::store_path_hash(&item.artifact.store_path)?
+                    )
+                    || (path.starts_with("nar/")
+                        && path.ends_with(".nar")
+                        && evidence.source.size == item.artifact.nar_size
+                        && evidence.sha256
+                            == aos_registry_format::store::canonical_digest_hex(
+                                &item.artifact.nar_hash,
+                            )?)
+                {
+                    matched = true;
+                    break;
+                }
+            }
+            matched
         }
         _ => false,
     };

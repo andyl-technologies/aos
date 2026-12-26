@@ -385,6 +385,20 @@ pub struct SurfaceInventoryHashChunk {
         Option<aos_hub_db::storage_work::protected_inspection::ProtectedInspectionSource>,
 }
 
+/// One signed package documentation artifact requested for storage-local
+/// index-field inspection.
+#[derive(Debug, Clone, Copy)]
+pub struct DocumentationInspectionRequest<'a> {
+    /// Exact package name from the signed release manifest.
+    pub package_name: &'a str,
+    /// Exact package version from the signed release manifest.
+    pub package_version: &'a str,
+    /// Exact platform from the signed release manifest.
+    pub platform: &'a str,
+    /// Signed immutable NAR and document identity.
+    pub artifact: &'a aos_registry_format::manifest::NativeArtifactMeta,
+}
+
 /// Read access to a registry surface by relative path (the "Blobs" read port).
 ///
 /// Mirrors the native hub's surface reader so the relocated read logic (facade,
@@ -525,6 +539,35 @@ pub trait SurfaceFetch: BackendBounds {
         _artifact: &aos_registry_format::manifest::NativeArtifactMeta,
     ) -> Result<DocumentationInspection> {
         bail!("this surface does not support storage-local documentation inspection")
+    }
+
+    /// Returns verified index fields for a slice of signed documentation
+    /// artifacts in request order.
+    ///
+    /// Adapters without a batch storage-work protocol fall back to bounded
+    /// concurrent calls to [`inspect_package_documentation`](Self::inspect_package_documentation).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if any artifact fails verification or transport.
+    async fn inspect_package_documentation_batch(
+        &self,
+        requests: &[DocumentationInspectionRequest<'_>],
+    ) -> Result<Vec<DocumentationInspection>> {
+        let mut results = Vec::with_capacity(requests.len());
+        for chunk in requests.chunks(8) {
+            let chunk_results = futures_util::future::try_join_all(chunk.iter().map(|request| {
+                self.inspect_package_documentation(
+                    request.package_name,
+                    request.package_version,
+                    request.platform,
+                    request.artifact,
+                )
+            }))
+            .await?;
+            results.extend(chunk_results);
+        }
+        Ok(results)
     }
 
     /// Returns the canonical document parsed and verified beside storage.

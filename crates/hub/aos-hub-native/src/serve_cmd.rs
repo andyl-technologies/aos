@@ -1243,8 +1243,9 @@ pub(crate) fn build_hybrid_direct_upload_runtime(
 ) -> Result<DirectRuntime> {
     match (profile_file, guard_key_file) {
         (Some(profile_file), Some(guard_key_file)) => {
-            let profile =
-                aos_hub_native::cloudflare::HybridDirectUploadDeployConfig::from_file(profile_file)?;
+            let profile = aos_hub_native::cloudflare::HybridDirectUploadDeployConfig::from_file(
+                profile_file,
+            )?;
             let raw_guard_key = aos_hub_native::auth::seal::read_secret_file(guard_key_file)
                 .with_context(|| {
                     format!(
@@ -1697,11 +1698,16 @@ pub(crate) async fn index_all(
                 continue;
             }
         };
-        if let Err(err) = aos_hub_service::indexer::index_and_record_from_placement(
+        if let Err(err) = aos_hub_service::indexer::index_and_record_with_options(
             db,
             fetch.as_ref(),
             &registry,
             Some(placement.id),
+            None,
+            aos_hub_service::indexer::IndexOptions {
+                skip_if_lease_busy: true,
+                ..aos_hub_service::indexer::IndexOptions::default()
+            },
         )
         .await
         {
@@ -2140,11 +2146,8 @@ mod direct_upload_startup_tests {
             sample_profile("deployment-2").as_bytes(),
         );
         let storage_key = b"fedcba9876543210fedcba9876543210";
-        let guard_key = write_private_file(
-            dir.path(),
-            "guard.key",
-            b"0123456789abcdef0123456789abcdef",
-        );
+        let guard_key =
+            write_private_file(dir.path(), "guard.key", b"0123456789abcdef0123456789abcdef");
         let reused_guard_key = write_private_file(
             dir.path(),
             "reused.key",

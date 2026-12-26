@@ -102,7 +102,20 @@ pub const CURRENT_INDEX_SCHEMA_VERSION: i64 = 1;
 pub struct IndexOptions {
     /// Bypass incremental Git-tree diffing and walk the complete target tree.
     pub force_full_reindex: bool,
+    /// When `true`, a best-effort periodic tick skips cleanly (`pending = true`)
+    /// if another replica currently holds the cross-replica
+    /// `registry_index_build_heads` lease. Explicit, post-publish, queued
+    /// `Job::Reindex`, and CLI callers leave this `false` so contention surfaces
+    /// [`IndexBuildLeaseBusy`] rather than silently dropping a required reindex.
+    pub skip_if_lease_busy: bool,
 }
+
+/// Returned when another replica currently holds the active cross-replica
+/// `registry_index_build_heads` lease and the caller did not set
+/// [`IndexOptions::skip_if_lease_busy`].
+#[derive(Debug, thiserror::Error)]
+#[error("registry index build lease is currently held by another replica")]
+pub struct IndexBuildLeaseBusy;
 
 /// Outcome of one indexing run.
 #[derive(Debug)]
@@ -220,6 +233,36 @@ pub async fn index_and_record_with_build_owner(
     indexed_placement_id: Option<i64>,
     build_owner: Option<(&str, &str)>,
 ) -> Result<IndexOutcome> {
+    index_and_record_with_options(
+        db,
+        fetch,
+        registry,
+        indexed_placement_id,
+        build_owner,
+        IndexOptions::default(),
+    )
+    .await
+}
+
+/// Indexes a registry from one known placement with explicit [`IndexOptions`]
+/// and records the resulting state.
+///
+/// Cross-replica lease contention ([`IndexBuildLeaseBusy`]) is propagated to
+/// the caller without regressing a healthy index to `failed` or failing open
+/// index jobs.
+///
+/// # Errors
+///
+/// Returns the indexing error after recording failure state (except for
+/// retryable [`IndexBuildLeaseBusy`] contention).
+pub async fn index_and_record_with_options(
+    db: &Database,
+    fetch: &dyn SurfaceFetch,
+    registry: &RegistryRecord,
+    indexed_placement_id: Option<i64>,
+    build_owner: Option<(&str, &str)>,
+    options: IndexOptions,
+) -> Result<IndexOutcome> {
     if db.registry_has_active_publication(registry.id).await? {
         return Ok(pending_outcome());
     }
@@ -231,8 +274,15 @@ pub async fn index_and_record_with_build_owner(
         .registry_publication_state(registry.id)
         .await?
         .and_then(|state| state.current_publication_id);
-    match index_registry_with_build_owner(db, fetch, registry, indexed_placement_id, build_owner)
-        .await
+    match index_registry_with_options(
+        db,
+        fetch,
+        registry,
+        indexed_placement_id,
+        build_owner,
+        options,
+    )
+    .await
     {
         Ok(outcome) => {
             if !outcome.pending {
@@ -249,6 +299,9 @@ pub async fn index_and_record_with_build_owner(
             Ok(outcome)
         }
         Err(err) => {
+            if err.downcast_ref::<IndexBuildLeaseBusy>().is_some() {
+                return Err(err);
+            }
             let detail = format!("{err:#}");
             if aos_hub_model::url_guard::is_fetch_error(&err) {
                 db.mark_index_stale(registry.id, &detail).await?;
@@ -373,8 +426,19 @@ pub async fn index_registry_with_build_owner(
     .await
 }
 
+/// Default cross-replica lease duration for unowned `registry_index_build_heads`
+/// claims acquired by [`index_registry_with_options`].
+const INDEX_BUILD_LEASE_SECONDS: i64 = 300;
+
 /// Indexes one registry with explicit [`IndexOptions`] (for example, forcing a
 /// full tree walk instead of incremental Git-tree diffing).
+///
+/// Concurrent runs targeting the same `(registry_id, indexed_placement_id)` on
+/// the same [`Database`] handle serialize through an in-process single-flight
+/// gate and coalesce duplicate triggers whose surface `info/refs` has not
+/// advanced. When `build_owner` is `None`, the leader also acquires a
+/// cross-process `registry_index_build_heads` lease so multi-replica Native
+/// deployments do not execute overlapping walks against the same registry.
 ///
 /// # Errors
 ///
@@ -396,20 +460,225 @@ pub async fn index_registry_with_options(
         force_full_reindex = options.force_full_reindex,
     );
     async {
+        let mut run_guard = db
+            .acquire_index_run_guard(registry.id, indexed_placement_id)
+            .await?;
+
+        if run_guard.waited_behind_active()
+            && !options.force_full_reindex
+            && build_owner.is_none()
+            && let Some(done) = run_guard.last_completed().cloned()
+            && let Some(coalesced) =
+                try_coalesce_completed_run(db, registry.id, run_guard.entered_seq(), &done).await?
+        {
+            tracing::info!(
+                coalesced = true,
+                commit = %coalesced.commit,
+                "coalesced duplicate concurrent registry index run"
+            );
+            return Ok(coalesced);
+        }
+
+        // Claim a cross-replica DB build lease when the caller has not already
+        // claimed one (e.g. Worker queue jobs pass an explicit `build_owner`).
+        let owned_claim = if build_owner.is_none() && db.index_status(registry.id).await?.is_some()
+        {
+            let build_id = uuid::Uuid::new_v4().simple().to_string();
+            let now = aos_hub_model::clock::now_unix_secs();
+            match db
+                .claim_registry_index_build(registry.id, &build_id, now, INDEX_BUILD_LEASE_SECONDS)
+                .await?
+            {
+                aos_hub_db::db::RegistryIndexBuildClaim::Acquired {
+                    owner_token,
+                    base_generation,
+                    target_generation,
+                } => Some((build_id, owner_token, base_generation, target_generation)),
+                aos_hub_db::db::RegistryIndexBuildClaim::Busy => {
+                    if options.skip_if_lease_busy && !options.force_full_reindex {
+                        tracing::info!(
+                            "skipping best-effort registry index run: another replica holds build lease"
+                        );
+                        return Ok(pending_outcome());
+                    }
+                    return Err(IndexBuildLeaseBusy.into());
+                }
+                aos_hub_db::db::RegistryIndexBuildClaim::AlreadyFinished => {
+                    return Ok(pending_outcome());
+                }
+            }
+        } else {
+            None
+        };
+
+        let effective_owner = match (&build_owner, &owned_claim) {
+            (Some(owner), _) => Some(*owner),
+            (None, Some((build_id, owner_token, _, _))) => {
+                Some((build_id.as_str(), owner_token.as_str()))
+            }
+            (None, None) => None,
+        };
+
+        let fetch_started_seq = run_guard.mark_fetch_started();
         let outcome = index_registry_with_leases(
             db,
             fetch,
             registry,
             indexed_placement_id,
-            build_owner,
+            effective_owner,
             options,
         )
         .await;
+
+        match (&outcome, &owned_claim) {
+            (Ok(_), Some((build_id, owner_token, base_generation, target_generation))) => {
+                let now = aos_hub_model::clock::now_unix_secs();
+                match db.index_status(registry.id).await {
+                    Ok(Some(status)) => {
+                        let complete_res = db
+                            .complete_registry_index_build(
+                                registry.id,
+                                build_id,
+                                owner_token,
+                                *base_generation,
+                                *target_generation,
+                                status.generation,
+                                status.content_digest.as_deref(),
+                                now,
+                            )
+                            .await;
+                        if let Err(error) = complete_res {
+                            tracing::warn!(
+                                error = %format!("{error:#}"),
+                                "completing auto-claimed registry index build lease failed; releasing"
+                            );
+                            let _ = db
+                                .fail_registry_index_build(
+                                    registry.id,
+                                    build_id,
+                                    owner_token,
+                                    "index build lease completion mismatch",
+                                    now,
+                                )
+                                .await;
+                        }
+                    }
+                    Ok(None) => {
+                        tracing::warn!(
+                            "auto-claimed registry index build completed without an index status row; releasing lease"
+                        );
+                        let _ = db
+                            .fail_registry_index_build(
+                                registry.id,
+                                build_id,
+                                owner_token,
+                                "index status row absent after run",
+                                now,
+                            )
+                            .await;
+                    }
+                    Err(error) => {
+                        tracing::warn!(
+                            error = %format!("{error:#}"),
+                            "reading index status after run failed; releasing auto-claimed build lease"
+                        );
+                        let _ = db
+                            .fail_registry_index_build(
+                                registry.id,
+                                build_id,
+                                owner_token,
+                                "index status lookup failed during lease completion",
+                                now,
+                            )
+                            .await;
+                    }
+                }
+            }
+            (Err(err), Some((build_id, owner_token, _, _))) => {
+                let detail = format!("{err:#}");
+                let truncated: String = detail.chars().take(4_096).collect();
+                let message = if truncated.is_empty() {
+                    "registry index run failed".to_owned()
+                } else {
+                    truncated
+                };
+                let _ = db
+                    .fail_registry_index_build(
+                        registry.id,
+                        build_id,
+                        owner_token,
+                        &message,
+                        aos_hub_model::clock::now_unix_secs(),
+                    )
+                    .await;
+            }
+            _ => {}
+        }
+
+        match &outcome {
+            Ok(result) if !result.pending && !result.commit.is_empty() => {
+                if let Ok(Some(refs_digest)) = db.refs_digest(registry.id).await {
+                    let generation = db
+                        .index_status(registry.id)
+                        .await
+                        .ok()
+                        .flatten()
+                        .map(|status| status.generation);
+                    run_guard.record_completed(aos_hub_db::db::CompletedIndexRun {
+                        fetch_started_seq,
+                        refs_digest,
+                        generation,
+                        commit: result.commit.clone(),
+                        packages: result.packages,
+                        releases: result.releases,
+                        channels: result.channels,
+                    });
+                }
+            }
+            Ok(_) => {}
+            Err(_) => {
+                run_guard.clear_completed();
+            }
+        }
+
         tracing::info!(success = outcome.is_ok(), "registry index run completed");
         outcome
     }
     .instrument(span)
     .await
+}
+
+async fn try_coalesce_completed_run(
+    db: &Database,
+    registry_id: i64,
+    entered_seq: u64,
+    done: &aos_hub_db::db::CompletedIndexRun,
+) -> Result<Option<IndexOutcome>> {
+    // Only coalesce when the waiting follower entered strictly *before* the
+    // leader began reading any surface state. A follower that arrived after
+    // `fetch_started_seq` may reflect a channel-partition rollout, image or
+    // container revalidation, or publication-head update that does not change
+    // `info/refs`, so it must run its own pass.
+    if entered_seq >= done.fetch_started_seq {
+        return Ok(None);
+    }
+
+    let current_generation = db
+        .index_status(registry_id)
+        .await?
+        .map(|status| status.generation);
+    if current_generation != done.generation {
+        return Ok(None);
+    }
+
+    Ok(Some(IndexOutcome {
+        commit: done.commit.clone(),
+        packages: done.packages,
+        releases: done.releases,
+        channels: done.channels,
+        incremental: true,
+        pending: false,
+    }))
 }
 
 // Temporary image verification leases must be released on every terminal walk.

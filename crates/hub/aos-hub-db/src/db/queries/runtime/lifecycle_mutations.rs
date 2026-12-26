@@ -67,6 +67,7 @@ impl Database {
         let (backend, temp_file) = SqlxBackend::connect_sqlite_in_memory_bootstrapped().await?;
         Ok(Self {
             backend: Box::new(backend),
+            index_run_single_flight: Default::default(),
             direct_dependency_plans: Default::default(),
             _temp_sqlite: Some(temp_file),
         })
@@ -149,6 +150,7 @@ impl Database {
     pub fn attach(backend: Box<dyn Backend>) -> Self {
         Self {
             backend,
+            index_run_single_flight: Default::default(),
             #[cfg(not(target_arch = "wasm32"))]
             direct_dependency_plans: Default::default(),
             #[cfg(not(target_arch = "wasm32"))]

@@ -96,11 +96,16 @@ pub async fn index_all(
                 continue;
             }
         };
-        if let Err(err) = aos_hub_service::indexer::index_and_record_from_placement(
+        if let Err(err) = aos_hub_service::indexer::index_and_record_with_options(
             &db,
             fetch.as_ref(),
             &registry,
             Some(placement.id),
+            None,
+            aos_hub_service::indexer::IndexOptions {
+                skip_if_lease_busy: true,
+                ..aos_hub_service::indexer::IndexOptions::default()
+            },
         )
         .await
         {
@@ -145,8 +150,8 @@ pub async fn rescan_all(
         Arc::clone(&secrets),
         Arc::clone(&egress),
     );
-    let writers = R2SurfaceWriteProvider::new(bucket, Arc::clone(&db), secrets, egress)
-        .with_guard_env(env);
+    let writers =
+        R2SurfaceWriteProvider::new(bucket, Arc::clone(&db), secrets, egress).with_guard_env(env);
     aos_hub_service::cache_scan::reap_due_cache_tombstones(
         &db,
         aos_hub_model::clock::now_unix_secs(),

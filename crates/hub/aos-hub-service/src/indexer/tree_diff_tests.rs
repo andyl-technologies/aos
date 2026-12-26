@@ -698,6 +698,7 @@ async fn incremental_git_tree_diff_matches_full_index_and_skips_unchanged_blobs(
         None,
         IndexOptions {
             force_full_reindex: true,
+            ..IndexOptions::default()
         },
     )
     .await
@@ -1097,11 +1098,13 @@ async fn incremental_native_documentation_never_reuses_altered_or_invalid_metada
 
     // Case 1: Identical NativeArtifactMeta reuses cached entry without fetching.
     surface.clear_fetches();
+    let run_cache = super::native_documentation::RunDocumentationCache::default();
     let reused = super::native_documentation::verify_native_documentation_incremental(
         &surface,
         &base_packages,
         Some(&base_packages),
         &reusable,
+        &run_cache,
     )
     .await
     .unwrap();
@@ -1119,6 +1122,7 @@ async fn incremental_native_documentation_never_reuses_altered_or_invalid_metada
             &invalid_pkgs,
             Some(&base_packages),
             &reusable,
+            &run_cache,
         )
         .await
         .is_err(),
@@ -1137,6 +1141,7 @@ async fn incremental_native_documentation_never_reuses_altered_or_invalid_metada
             &altered_pkgs,
             Some(&base_packages),
             &reusable,
+            &run_cache,
         )
         .await
         .is_err(),

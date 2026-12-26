@@ -20,8 +20,8 @@ use crate::keymap;
 use crate::r2_adapter::{R2Contract, R2HeadObject};
 
 use super::inspect::{
-    hash_oci_range, inspect_documentation, inspect_git_object, inspect_git_objects,
-    inspect_oci_range, read_bounded_source,
+    hash_oci_range, inspect_documentation, inspect_documentation_objects, inspect_git_object,
+    inspect_git_objects, inspect_oci_range, read_bounded_source,
 };
 use super::metadata_batch;
 use super::r2::{R2SurfaceFetch, WorkerR2BucketAdapter, r2_copy_stream};
@@ -58,6 +58,7 @@ pub(crate) async fn execute_external_storage_work(
         | StorageWorkOperation::InspectGitObjects { .. }
         | StorageWorkOperation::FilterGitTreeEntries { .. }
         | StorageWorkOperation::InspectDocumentation { .. }
+        | StorageWorkOperation::InspectDocumentationObjects { .. }
         | StorageWorkOperation::InspectDocumentationContent { .. }
         | StorageWorkOperation::InspectOciRange { .. }
         | StorageWorkOperation::HashOciRange { .. } => "read",
@@ -375,6 +376,11 @@ pub(crate) async fn execute_external_storage_work(
             )
             .await?
         }
+        StorageWorkOperation::InspectDocumentationObjects { items, cursor } => {
+            return Ok(Some(
+                inspect_documentation_objects(&fetcher, plan, items, *cursor).await?,
+            ));
+        }
         StorageWorkOperation::InspectDocumentationContent {
             package_name,
             package_version,
@@ -616,6 +622,9 @@ pub(crate) async fn execute_r2_storage_work(
                 *cursor,
             )
             .await?
+        }
+        StorageWorkOperation::InspectDocumentationObjects { items, cursor } => {
+            return inspect_documentation_objects(&fetcher, plan, items, *cursor).await;
         }
         StorageWorkOperation::InspectOciRange { path, start, end } => {
             inspect_oci_range(&fetcher, plan, path, *start, *end).await?
