@@ -1240,20 +1240,31 @@ fn pinned_docs_and_abilities_browse_queries_are_edge_cacheable_and_canonicalized
     };
     let digest = format!("sha256:{}", "a".repeat(64));
 
-    // Eligible pinned browse routes receive deterministic cache keys.
+    // Eligible pinned and paginated browse routes receive deterministic cache keys.
     for eligible in [
+        "https://public.invalid/?page=2".to_string(),
         "https://public.invalid/acme/main/-/docs?release=2026.9.0".to_string(),
-        "https://public.invalid/acme/main/-/docs?release=2026.9.0&kind=operation".to_string(),
+        "https://public.invalid/acme/main/-/docs?release=2026.9.0&page=1".to_string(),
+        "https://public.invalid/acme/main/-/docs?release=2026.9.0&kind=operation&page=12"
+            .to_string(),
         format!(
             "https://public.invalid/acme/main/-/docs/nginx/1.30.4/x86_64-linux?release=2026.9.0&digest={digest}"
         ),
         "https://public.invalid/acme/main/-/abilities?release=2026.9.0".to_string(),
+        "https://public.invalid/acme/main/-/abilities?release=2026.9.0&page=3".to_string(),
         "https://public.invalid/acme/main/-/abilities?release=2026.9.0&platform=x86_64-linux"
             .to_string(),
+        "https://public.invalid/acme/main/-/abilities?release=2026.9.0&platform=x86_64-linux&page=100000"
+            .to_string(),
         "https://public.invalid/acme/main/-/packages?release=2026.9.0".to_string(),
+        "https://public.invalid/acme/main/-/packages?release=2026.9.0&page=2".to_string(),
         "https://public.invalid/acme/main/-/packages/nginx?release=2026.9.0".to_string(),
         "https://public.invalid/acme/main/-/images?release=2026.9.0".to_string(),
+        "https://public.invalid/acme/main/-/images?release=2026.9.0&page=4".to_string(),
         "https://public.invalid/acme/main/-/containers?release=2026.9.0".to_string(),
+        "https://public.invalid/acme/main/-/containers?release=2026.9.0&page=2".to_string(),
+        "https://public.invalid/acme/main/-/releases?page=2".to_string(),
+        "https://public.invalid/acme/main/-/channels?page=2".to_string(),
     ] {
         let url = url::Url::parse(&eligible).unwrap();
         assert!(
@@ -1288,6 +1299,50 @@ fn pinned_docs_and_abilities_browse_queries_are_edge_cacheable_and_canonicalized
         request_key("dep", "assets", rev1, &Method::GET, &order_b, &headers),
         "equivalent query parameter orders must share one cache key"
     );
+    let page_order_a = url::Url::parse(
+        "https://public.invalid/acme/main/-/abilities?release=2026.9.0&platform=x86_64-linux&page=2",
+    )
+    .unwrap();
+    let page_order_b = url::Url::parse(
+        "https://public.invalid/acme/main/-/abilities?page=2&platform=x86_64-linux&release=2026.9.0",
+    )
+    .unwrap();
+    assert_eq!(
+        canonical_browse_url(&page_order_a),
+        canonical_browse_url(&page_order_b),
+        "paginated query pairs must canonicalize deterministically"
+    );
+
+    // Explicit `page=1` normalizes to the unpaged canonical URL and shares its cache key.
+    for (with_page_one, base) in [
+        ("https://public.invalid/?page=1", "https://public.invalid/"),
+        (
+            "https://public.invalid/acme/main/-/releases?page=1",
+            "https://public.invalid/acme/main/-/releases",
+        ),
+        (
+            "https://public.invalid/acme/main/-/abilities?release=2026.9.0&page=1",
+            "https://public.invalid/acme/main/-/abilities?release=2026.9.0",
+        ),
+    ] {
+        let p1_url = url::Url::parse(with_page_one).unwrap();
+        let base_url = url::Url::parse(base).unwrap();
+        let canonical = canonical_browse_url(&p1_url).unwrap();
+        assert_eq!(
+            canonical.as_str(),
+            base,
+            "{with_page_one} must normalize away page=1 without a trailing '?'"
+        );
+        assert_eq!(
+            canonical_browse_url(&p1_url),
+            canonical_browse_url(&base_url),
+        );
+        assert_eq!(
+            request_key("dep", "assets", rev1, &Method::GET, &p1_url, &headers),
+            request_key("dep", "assets", rev1, &Method::GET, &base_url, &headers),
+            "{with_page_one} and {base} must share one cache key"
+        );
+    }
 
     // Authenticated requests to pinned docs/abilities remain strictly uncached.
     let mut authed = HeaderMap::new();
@@ -1297,19 +1352,36 @@ fn pinned_docs_and_abilities_browse_queries_are_edge_cacheable_and_canonicalized
     bearer.insert("authorization", "Bearer secret".parse().unwrap());
     assert!(request_key("dep", "assets", rev1, &Method::GET, &order_a, &bearer).is_none());
 
-    // Arbitrary search, filter, pagination, container-detail, malformed, and
-    // duplicate-parameter queries stay uncached.
+    // Arbitrary search, filter, non-canonical pagination, container-detail,
+    // malformed, and duplicate-parameter queries stay uncached.
     for rejected in [
         "https://public.invalid/?q=nginx",
+        "https://public.invalid/?page=0",
         "https://public.invalid/acme/main/-/docs?release=2026.9.0&q=nginx",
+        "https://public.invalid/acme/main/-/docs?release=2026.9.0&q=nginx&page=2",
         "https://public.invalid/acme/main/-/docs?release=2026.9.0&kind=secret",
         "https://public.invalid/acme/main/-/docs?kind=option",
+        "https://public.invalid/acme/main/-/docs?page=2",
         "https://public.invalid/acme/main/-/docs/nginx/1.30.4/x86_64-linux?digest=sha256:nothex",
+        "https://public.invalid/acme/main/-/docs/nginx/1.30.4/x86_64-linux?release=2026.9.0&page=2",
         "https://public.invalid/acme/main/-/docs/nginx/1.30.4?release=2026.9.0",
         "https://public.invalid/acme/main/-/abilities?platform=x86_64-linux",
+        "https://public.invalid/acme/main/-/abilities?release=2026.9.0&q=systemd",
+        "https://public.invalid/acme/main/-/abilities?release=2026.9.0&q=systemd&page=2",
         "https://public.invalid/acme/main/-/abilities?release=2026.9.0&release=2026.8.0",
+        "https://public.invalid/acme/main/-/abilities?release=2026.9.0&page=0",
+        "https://public.invalid/acme/main/-/abilities?release=2026.9.0&page=01",
+        "https://public.invalid/acme/main/-/abilities?release=2026.9.0&page=-1",
+        "https://public.invalid/acme/main/-/abilities?release=2026.9.0&page=+1",
+        "https://public.invalid/acme/main/-/abilities?release=2026.9.0&page=100001",
+        "https://public.invalid/acme/main/-/abilities?release=2026.9.0&page=abc",
+        "https://public.invalid/acme/main/-/abilities?release=2026.9.0&page=1&page=2",
         "https://public.invalid/acme/main/-/packages?release=2026.9.0&filter=name:nginx",
-        "https://public.invalid/acme/main/-/packages?release=2026.9.0&page=2",
+        "https://public.invalid/acme/main/-/packages/nginx?release=2026.9.0&page=2",
+        "https://public.invalid/acme/main/-/releases?major=2026&page=2",
+        "https://public.invalid/acme/main/-/releases?from=1.0.0&to=2.0.0",
+        "https://public.invalid/acme/main/-/releases?page=01",
+        "https://public.invalid/acme/main/-/channels?page=0",
         "https://public.invalid/acme/main/-/containers/repository?repository=app",
         "https://public.invalid/acme/main/-/containers/manifest?repository=app&digest=sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
         "https://public.invalid/acme/main/-/channels/stable?bucket=42",

@@ -8,12 +8,15 @@ use sha2::{Digest as _, Sha256};
 pub(crate) const MAX_CACHE_BODY_BYTES: usize = 256 * 1024;
 /// Upper bound on edge-cached anonymous public HTML browse pages (1 MiB).
 ///
-/// Full release documentation indexes (`/{slug}/-/docs?release=<R>`) cap at
-/// 1,000 entries (~445 KiB), exceeding the 256 KiB small-object byte-delivery
-/// cap while remaining well within Worker memory budgets.
+/// Paginated public browse pages (`/-/abilities`, `/-/docs`, `/-/packages`,
+/// `/-/images`, `/-/releases`, `/-/channels`) stay well below 256 KiB, while
+/// single-package full documentation references can occasionally exceed 256 KiB
+/// while remaining comfortably within Worker memory budgets.
 pub(crate) const MAX_BROWSE_HTML_CACHE_BODY_BYTES: usize = 1024 * 1024;
 /// Maximum raw query-string byte length accepted for edge-cached browse URLs.
 const MAX_CACHEABLE_BROWSE_QUERY_BYTES: usize = 256;
+/// Maximum 1-based page number admitted to the anonymous browse edge cache.
+const MAX_CACHEABLE_BROWSE_PAGE: u32 = 100_000;
 pub(crate) const MAX_CACHE_AGE_SECS: i64 = 60;
 /// Bounded edge TTL in seconds for anonymous public HTML browse pages,
 /// matching `worker-only` mode's `public, max-age=10` cache policy.
@@ -381,19 +384,33 @@ fn has_exact_path_segments(rest: &str, count: usize) -> bool {
     seen == count
 }
 
+/// Validates a canonical positive decimal page number in `1..=100_000`
+/// without leading zeros, signs, or whitespace.
+fn is_canonical_page_number(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    if bytes.is_empty() || bytes[0] == b'0' || !bytes.iter().all(u8::is_ascii_digit) {
+        return false;
+    }
+    value
+        .parse::<u32>()
+        .is_ok_and(|page| (1..=MAX_CACHEABLE_BROWSE_PAGE).contains(&page))
+}
+
 /// Validates whether a browse URL's query string is eligible for anonymous
 /// edge caching and returns a canonicalized URL with sorted query parameters.
 ///
 /// Queryless browse URLs pass through unchanged. Query-bearing URLs are
-/// admitted only for bounded, deterministic release-pinned or immutable-digest
-/// browse routes so arbitrary search, filter, pagination, or container-detail
-/// queries can never fragment or flood the edge cache:
+/// admitted only for bounded, deterministic release-pinned, paginated, or
+/// immutable-digest browse routes so arbitrary free-text search, filter, or
+/// container-detail queries can never fragment or flood the edge cache:
 ///
-/// - `/{slug}/-/abilities?release=<R>[&platform=<P>]`
-/// - `/{slug}/-/docs?release=<R>[&kind=<package|option|operation>]`
+/// - `/?page=<N>`
+/// - `/{slug}/-/abilities?release=<R>[&platform=<P>][&page=<N>]`
+/// - `/{slug}/-/docs?release=<R>[&kind=<package|option|operation>][&page=<N>]`
 /// - `/{slug}/-/docs/{pkg}/{ver}/{plat}?release=<R>&digest=sha256:<hex>` (or either pin)
-/// - `/{slug}/-/packages?release=<R>`, `/{slug}/-/packages/{name}?release=<R>`
-/// - `/{slug}/-/images?release=<R>`, `/{slug}/-/containers?release=<R>`
+/// - `/{slug}/-/packages?release=<R>[&page=<N>]`, `/{slug}/-/packages/{name}?release=<R>`
+/// - `/{slug}/-/images?release=<R>[&page=<N>]`, `/{slug}/-/containers?release=<R>[&page=<N>]`
+/// - `/{slug}/-/releases[?page=<N>]`, `/{slug}/-/channels[?page=<N>]`
 #[must_use]
 pub(crate) fn canonical_browse_url(url: &url::Url) -> Option<url::Url> {
     let Some(raw_query) = url.query() else {
@@ -402,7 +419,6 @@ pub(crate) fn canonical_browse_url(url: &url::Url) -> Option<url::Url> {
     if raw_query.is_empty() || raw_query.len() > MAX_CACHEABLE_BROWSE_QUERY_BYTES {
         return None;
     }
-    let (_, tail) = url.path().split_once("/-/")?;
     let mut params = BTreeMap::<String, String>::new();
     for (key, value) in url.query_pairs() {
         if key.is_empty() || value.is_empty() {
@@ -421,37 +437,57 @@ pub(crate) fn canonical_browse_url(url: &url::Url) -> Option<url::Url> {
         return None;
     }
 
-    let allowed = if tail == "abilities" {
-        params.contains_key("release")
-            && params.iter().all(|(key, value)| match key.as_str() {
-                "release" | "platform" => is_safe_browse_token(value),
-                _ => false,
-            })
-    } else if tail == "docs" {
-        params.contains_key("release")
-            && params.iter().all(|(key, value)| match key.as_str() {
-                "release" => is_safe_browse_token(value),
-                "kind" => matches!(value.as_str(), "package" | "option" | "operation"),
-                _ => false,
-            })
-    } else if let Some(doc_coords) = tail.strip_prefix("docs/") {
-        has_exact_path_segments(doc_coords, 3)
-            && params.iter().all(|(key, value)| match key.as_str() {
-                "release" => is_safe_browse_token(value),
-                "digest" => is_canonical_sha256_token(value),
-                _ => false,
-            })
-    } else if tail == "packages"
-        || tail == "images"
-        || tail == "containers"
-        || tail
-            .strip_prefix("packages/")
-            .is_some_and(|rest| has_exact_path_segments(rest, 1))
-    {
+    let allowed = if url.path() == "/" {
         params.len() == 1
             && params
-                .get("release")
-                .is_some_and(|value| is_safe_browse_token(value))
+                .get("page")
+                .is_some_and(|value| is_canonical_page_number(value))
+    } else if let Some((_, tail)) = url.path().split_once("/-/") {
+        if tail == "abilities" {
+            params.contains_key("release")
+                && params.iter().all(|(key, value)| match key.as_str() {
+                    "release" | "platform" => is_safe_browse_token(value),
+                    "page" => is_canonical_page_number(value),
+                    _ => false,
+                })
+        } else if tail == "docs" {
+            params.contains_key("release")
+                && params.iter().all(|(key, value)| match key.as_str() {
+                    "release" => is_safe_browse_token(value),
+                    "kind" => matches!(value.as_str(), "package" | "option" | "operation"),
+                    "page" => is_canonical_page_number(value),
+                    _ => false,
+                })
+        } else if let Some(doc_coords) = tail.strip_prefix("docs/") {
+            has_exact_path_segments(doc_coords, 3)
+                && params.iter().all(|(key, value)| match key.as_str() {
+                    "release" => is_safe_browse_token(value),
+                    "digest" => is_canonical_sha256_token(value),
+                    _ => false,
+                })
+        } else if tail == "packages" || tail == "images" || tail == "containers" {
+            params.contains_key("release")
+                && params.iter().all(|(key, value)| match key.as_str() {
+                    "release" => is_safe_browse_token(value),
+                    "page" => is_canonical_page_number(value),
+                    _ => false,
+                })
+        } else if tail
+            .strip_prefix("packages/")
+            .is_some_and(|rest| has_exact_path_segments(rest, 1))
+        {
+            params.len() == 1
+                && params
+                    .get("release")
+                    .is_some_and(|value| is_safe_browse_token(value))
+        } else if tail == "releases" || tail == "channels" {
+            params.len() == 1
+                && params
+                    .get("page")
+                    .is_some_and(|value| is_canonical_page_number(value))
+        } else {
+            false
+        }
     } else {
         false
     };
@@ -460,9 +496,15 @@ pub(crate) fn canonical_browse_url(url: &url::Url) -> Option<url::Url> {
         return None;
     }
 
+    // Normalize default first-page links (`page=1`) to the unpaged URL so
+    // page 1 shares a single edge-cache entry with its base route.
+    if params.get("page").is_some_and(|value| value == "1") {
+        params.remove("page");
+    }
+
     let mut canonical = url.clone();
     canonical.set_query(None);
-    {
+    if !params.is_empty() {
         let mut pairs = canonical.query_pairs_mut();
         for (key, value) in &params {
             pairs.append_pair(key, value);

@@ -11,15 +11,15 @@ use maud::{Html, html};
 
 use super::browse::{BrowseQuery, Rendered, browse_rate_limited, load_visible, session_indicator};
 use super::browse_pages::{
-    crumb, document, query_string, registry_crumbs, registry_nav_at_release, state_line,
+    crumb, document, pager_nav, query_string, registry_crumbs, registry_nav_at_release, state_line,
 };
 use super::console::manage::ui;
-use super::console_render::{SessionIndicator, urlencode};
+use super::console_render::{Pager, SessionIndicator, urlencode};
 use super::release_browse::{ReleaseContext, unavailable_page};
 use crate::service::RpcService;
 
-/// Entries listed for one search, across every package.
-const ENTRY_LIMIT: usize = 1000;
+/// Entries listed per page of `/-/docs`.
+const ENTRIES_PER_PAGE: usize = 100;
 
 /// The kinds of entry a search can be limited to, as `(token, label)`.
 const ENTRY_KINDS: [(&str, &str); 3] = [
@@ -241,59 +241,91 @@ fn native_index_page(
         );
     }
 
-    // One entry past the limit tells a full page from a truncated one.
-    // Precompute each matching document's reference href once instead of
-    // re-encoding release/digest/path parameters for every option entry.
     let terms = aos_module_docs::tokenize(term);
-    let mut entries = Vec::with_capacity(ENTRY_LIMIT.min(documents.len().saturating_mul(4)));
+    let is_unfiltered = selected_kind.is_none() && terms.is_empty();
+    let total_matches: usize = if is_unfiltered {
+        documents.iter().map(|doc| doc.search.len()).sum()
+    } else {
+        documents
+            .iter()
+            .flat_map(|doc| doc.search.iter())
+            .filter(|entry| {
+                selected_kind.is_none_or(|kind| kind == entry.kind)
+                    && terms.iter().all(|term| entry.terms.contains_key(term))
+            })
+            .count()
+    };
+
+    let pager = Pager::new(query.page_number(), ENTRIES_PER_PAGE, total_matches);
+    let (start, end) = pager.range();
+
+    // Extract only the current page's window (`start..end`) and compute each
+    // matching document's reference href once instead of re-encoding it per
+    // option entry. Unfiltered reads skip whole documents before `start` in
+    // O(1) per document.
+    let mut entries = Vec::with_capacity(end.saturating_sub(start));
     let mut doc_hrefs: Vec<String> = Vec::new();
-    let mut truncated = false;
+    let mut matched_index = 0usize;
     'outer: for document in documents {
+        if is_unfiltered {
+            let doc_len = document.search.len();
+            if matched_index.saturating_add(doc_len) <= start {
+                matched_index = matched_index.saturating_add(doc_len);
+                continue;
+            }
+        }
         let mut doc_href_index: Option<usize> = None;
         for entry in &document.search {
-            if !selected_kind.is_none_or(|kind| kind == entry.kind)
-                || !terms.iter().all(|term| entry.terms.contains_key(term))
+            if !is_unfiltered
+                && (!selected_kind.is_none_or(|kind| kind == entry.kind)
+                    || !terms.iter().all(|term| entry.terms.contains_key(term)))
             {
                 continue;
             }
-            if entries.len() == ENTRY_LIMIT {
-                truncated = true;
+            if matched_index >= end {
                 break 'outer;
             }
-            let href_index = match doc_href_index {
-                Some(index) => index,
-                None => {
-                    let href = format!(
-                        "{}?{}",
-                        reference_path(
-                            slug,
-                            &document.package,
-                            &document.version,
-                            &document.platform
-                        ),
-                        query_string(&[
-                            ("release", Some(release)),
-                            ("digest", Some(&document.document_sha256)),
-                        ]),
-                    );
-                    let index = doc_hrefs.len();
-                    doc_hrefs.push(href);
-                    doc_href_index = Some(index);
-                    index
-                }
-            };
-            entries.push((document, entry, href_index));
+            if matched_index >= start {
+                let href_index = match doc_href_index {
+                    Some(index) => index,
+                    None => {
+                        let href = format!(
+                            "{}?{}",
+                            reference_path(
+                                slug,
+                                &document.package,
+                                &document.version,
+                                &document.platform
+                            ),
+                            query_string(&[
+                                ("release", Some(release)),
+                                ("digest", Some(&document.document_sha256)),
+                            ]),
+                        );
+                        let index = doc_hrefs.len();
+                        doc_hrefs.push(href);
+                        doc_href_index = Some(index);
+                        index
+                    }
+                };
+                entries.push((document, entry, href_index));
+            }
+            matched_index += 1;
         }
     }
 
     let path = format!("/{slug}/-/docs");
-    let kept: Vec<(&str, &str)> = [
-        ("q", Some(term).filter(|term| !term.is_empty())),
+    let non_empty_term = Some(term).filter(|term| !term.is_empty());
+    let kept: Vec<(&str, &str)> = [("q", non_empty_term), ("kind", selected_kind)]
+        .into_iter()
+        .filter_map(|(name, value)| Some((name, value?)))
+        .collect();
+    let pager_query = query_string(&[
+        ("release", Some(release)),
+        ("q", non_empty_term),
         ("kind", selected_kind),
-    ]
-    .into_iter()
-    .filter_map(|(name, value)| Some((name, value?)))
-    .collect();
+    ]);
+    let navigation = pager_nav(pager, &path, &pager_query);
 
     let body = html! {
         (context.bar(slug, "docs", &path, &kept))
@@ -317,15 +349,23 @@ fn native_index_page(
         @if entries.is_empty() {
             (no_entries(&path, release, kept.is_empty()))
         } @else {
+            p.dim {
+                @if pager.pages() > 1 {
+                    "Showing " (start + 1) "–" (end) " of " (total_matches) " entries."
+                } @else if total_matches == 1 {
+                    "1 entry."
+                } @else {
+                    (total_matches) " entries."
+                }
+            }
+            (navigation)
             ul.doc-entries { @for (document, entry, href_index) in entries { li {
                 a href=(&doc_hrefs[href_index]) { (entry.title) }
                 " " code { (entry.kind) }
                 @if !entry.summary.is_empty() { p { (entry.summary) } }
                 p.dim { (document.package) " " (document.version) " (" (document.platform) ")" }
             } } }
-        }
-        @if truncated {
-            p.dim { "Showing the first " (ENTRY_LIMIT) " entries. Narrow your search." }
+            (navigation)
         }
     };
     Rendered::Html(document(
@@ -355,14 +395,29 @@ mod tests {
     use aos_module_docs::SearchDocument;
     use std::collections::BTreeMap;
 
-    #[test]
-    fn native_index_page_caps_total_entries_across_documents_and_renders_nav() {
-        let entry = |title: &str| SearchDocument {
-            key: title.to_string(),
-            title: title.to_string(),
-            kind: "option".to_string(),
-            summary: "summary".to_string(),
-            terms: BTreeMap::new(),
+    fn sample_context() -> ReleaseContext {
+        let release_row = ReleaseRow {
+            semver: "2026.9.0".to_string(),
+            commit_oid: "1".repeat(64),
+            tag_oid: "2".repeat(64),
+            signer: None,
+            tagged_at: Some(1_700_000_000),
+            pack_present: true,
+        };
+        ReleaseContext::select(vec![release_row], None, Some("2026.9.0"), false).unwrap()
+    }
+
+    fn sample_documents() -> Vec<NativeDocumentationIndex> {
+        let entry = |title: &str, token: &str| {
+            let mut terms = BTreeMap::new();
+            terms.insert(token.to_string(), 100);
+            SearchDocument {
+                key: title.to_string(),
+                title: title.to_string(),
+                kind: "option".to_string(),
+                summary: "summary".to_string(),
+                terms,
+            }
         };
         let doc = |pkg: &str, count: usize| NativeDocumentationIndex {
             package: pkg.to_string(),
@@ -372,28 +427,30 @@ mod tests {
                 "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
                     .to_string(),
             store_path: format!("/var/lib/store/{pkg}-1.0.0"),
-            search: (0..count).map(|i| entry(&format!("{pkg}-{i}"))).collect(),
+            search: (0..count)
+                .map(|i| entry(&format!("{pkg}-{i:04}"), "network"))
+                .collect(),
         };
-        let documents = vec![doc("alpha", 600), doc("beta", 600)];
-        let release_row = ReleaseRow {
-            semver: "2026.9.0".to_string(),
-            commit_oid: "1".repeat(64),
-            tag_oid: "2".repeat(64),
-            signer: None,
-            tagged_at: Some(1_700_000_000),
-            pack_present: true,
-        };
-        let context =
-            ReleaseContext::select(vec![release_row], None, Some("2026.9.0"), false).unwrap();
-        let query = BrowseQuery {
+        vec![doc("alpha", 600), doc("beta", 650)]
+    }
+
+    #[test]
+    fn native_index_page_paginates_past_1000_entries_and_preserves_filters() {
+        let documents = sample_documents();
+        let context = sample_context();
+
+        // Page 1 shows entries 1..=100 of 1,250 and keeps release + kind + q on pager links.
+        let query_p1 = BrowseQuery {
+            q: Some("network".to_string()),
             kind: Some("option".to_string()),
+            page: Some(1),
             ..BrowseQuery::default()
         };
-        let Rendered::Html(html) = native_index_page(
+        let Rendered::Html(html_p1) = native_index_page(
             "acme/main",
             &context,
             "2026.9.0",
-            &query,
+            &query_p1,
             &documents,
             None,
             Instant::now(),
@@ -401,9 +458,82 @@ mod tests {
         ) else {
             panic!("expected HTML");
         };
-        assert_eq!(html.matches("<code>option</code>").count(), 1000);
-        assert!(html.contains("Showing the first 1000 entries."));
-        assert!(html.contains("<option value=\"option\" selected>Option</option>"));
-        assert!(html.contains("class=\"local-nav\""));
+        assert_eq!(
+            html_p1.matches("<code>option</code>").count(),
+            ENTRIES_PER_PAGE
+        );
+        assert!(html_p1.contains("Showing 1–100 of 1250 entries."));
+        assert!(html_p1.contains("page 1 of 13"));
+        assert!(html_p1.contains("alpha-0000"));
+        assert!(html_p1.contains("alpha-0099"));
+        assert!(!html_p1.contains("alpha-0100"));
+        assert!(html_p1.contains(
+            "href=\"/acme/main/-/docs?release=2026.9.0&amp;q=network&amp;kind=option&amp;page=2\""
+        ));
+        assert!(html_p1.contains("<option value=\"option\" selected>Option</option>"));
+        assert!(html_p1.contains("class=\"local-nav\""));
+        assert!(
+            html_p1.len() < 150 * 1024,
+            "docs page 1 HTML ({} bytes) must stay bounded under 150 KiB",
+            html_p1.len()
+        );
+
+        // Page 11 reaches entries 1001..=1100 (beta-0400..=beta-0499), past the old 1000 cap.
+        let query_p11 = BrowseQuery {
+            q: Some("network".to_string()),
+            kind: Some("option".to_string()),
+            page: Some(11),
+            ..BrowseQuery::default()
+        };
+        let Rendered::Html(html_p11) = native_index_page(
+            "acme/main",
+            &context,
+            "2026.9.0",
+            &query_p11,
+            &documents,
+            None,
+            Instant::now(),
+            &SessionIndicator::default(),
+        ) else {
+            panic!("expected HTML");
+        };
+        assert_eq!(
+            html_p11.matches("<code>option</code>").count(),
+            ENTRIES_PER_PAGE
+        );
+        assert!(html_p11.contains("Showing 1001–1100 of 1250 entries."));
+        assert!(html_p11.contains("page 11 of 13"));
+        assert!(html_p11.contains("beta-0400"));
+        assert!(html_p11.contains("beta-0499"));
+        assert!(!html_p11.contains("beta-0399"));
+        assert!(html_p11.contains(
+            "href=\"/acme/main/-/docs?release=2026.9.0&amp;q=network&amp;kind=option&amp;page=10\""
+        ));
+        assert!(html_p11.contains(
+            "href=\"/acme/main/-/docs?release=2026.9.0&amp;q=network&amp;kind=option&amp;page=12\""
+        ));
+
+        // Out-of-range page clamps cleanly to the final partial page (50 entries).
+        let query_last = BrowseQuery {
+            page: Some(999),
+            ..BrowseQuery::default()
+        };
+        let Rendered::Html(html_last) = native_index_page(
+            "acme/main",
+            &context,
+            "2026.9.0",
+            &query_last,
+            &documents,
+            None,
+            Instant::now(),
+            &SessionIndicator::default(),
+        ) else {
+            panic!("expected HTML");
+        };
+        assert_eq!(html_last.matches("<code>option</code>").count(), 50);
+        assert!(html_last.contains("Showing 1201–1250 of 1250 entries."));
+        assert!(html_last.contains("page 13 of 13"));
+        assert!(html_last.contains("beta-0649"));
+        assert!(html_last.contains("href=\"/acme/main/-/docs?release=2026.9.0&amp;page=12\""));
     }
 }

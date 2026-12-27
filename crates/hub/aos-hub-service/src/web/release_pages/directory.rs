@@ -255,3 +255,137 @@ pub(super) fn filter_query(query: &BrowseQuery) -> String {
     }
     pairs.finish()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::web::browse_pages::LIST_PER_PAGE;
+
+    fn test_registry() -> RegistryRecord {
+        RegistryRecord {
+            id: 1,
+            stable_id: "registry:00000000000000000000000000000001".into(),
+            scope_key: "registry:00000000000000000000000000000001".into(),
+            owner_scope_key: "instance".into(),
+            slug: "acme/main".into(),
+            trust_keys: Vec::new(),
+            require_signatures: true,
+            org_id: None,
+            project_path: String::new(),
+            visibility: "public".into(),
+            crawl_policy: "allow_all".into(),
+            llms_txt_body: None,
+            resource_version: 1,
+            updated_at: 0,
+        }
+    }
+
+    fn make_releases(count: usize) -> Vec<ReleaseRow> {
+        (0..count)
+            .map(|index| {
+                let minor = 1 + (index / 20);
+                let patch = index % 20;
+                ReleaseRow {
+                    semver: format!("2026.{minor}.{patch}"),
+                    tag_oid: format!("tag-{index:04}"),
+                    commit_oid: format!("{index:040x}"),
+                    signer: Some("signer".into()),
+                    tagged_at: Some(1_700_000_000 + i64::try_from(index).unwrap_or(0)),
+                    pack_present: true,
+                }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn releases_page_paginates_with_list_per_page_and_preserves_filters() {
+        let total = LIST_PER_PAGE * 2 + 12;
+        let releases = make_releases(total);
+        let context = ReleaseContext::select(releases, None, None, false).unwrap();
+        let registry = test_registry();
+        let contents = BTreeMap::new();
+
+        // Page 1 renders the first LIST_PER_PAGE releases and pager links.
+        let p1 = releases_page(
+            &registry,
+            None,
+            &context,
+            &contents,
+            &[],
+            &BrowseQuery::default(),
+            Instant::now(),
+            &SessionIndicator::default(),
+        );
+        assert_eq!(
+            p1.matches("class=\"release-version\"").count(),
+            LIST_PER_PAGE
+        );
+        assert!(p1.contains("page 1 of 3"));
+        assert!(p1.contains("href=\"/acme/main/-/releases?page=2\""));
+        assert!(p1.contains("href=\"/acme/main/-/releases?page=3\""));
+
+        // Page 2 renders the second window with prev and next links.
+        let p2 = releases_page(
+            &registry,
+            None,
+            &context,
+            &contents,
+            &[],
+            &BrowseQuery {
+                page: Some(2),
+                ..BrowseQuery::default()
+            },
+            Instant::now(),
+            &SessionIndicator::default(),
+        );
+        assert_eq!(
+            p2.matches("class=\"release-version\"").count(),
+            LIST_PER_PAGE
+        );
+        assert!(p2.contains("page 2 of 3"));
+        assert!(p2.contains("href=\"/acme/main/-/releases?page=1\""));
+        assert!(p2.contains("href=\"/acme/main/-/releases?page=3\""));
+
+        // Out-of-range page clamps to the final partial page.
+        let p_last = releases_page(
+            &registry,
+            None,
+            &context,
+            &contents,
+            &[],
+            &BrowseQuery {
+                page: Some(99),
+                ..BrowseQuery::default()
+            },
+            Instant::now(),
+            &SessionIndicator::default(),
+        );
+        assert_eq!(p_last.matches("class=\"release-version\"").count(), 12);
+        assert!(p_last.contains("page 3 of 3"));
+
+        // Active filters are preserved across pager links.
+        let filtered = releases_page(
+            &registry,
+            None,
+            &context,
+            &contents,
+            &[],
+            &BrowseQuery {
+                major: Some("2026".into()),
+                status: Some("stable".into()),
+                page: Some(2),
+                ..BrowseQuery::default()
+            },
+            Instant::now(),
+            &SessionIndicator::default(),
+        );
+        assert!(
+            filtered
+                .contains("href=\"/acme/main/-/releases?major=2026&amp;status=stable&amp;page=1\"")
+        );
+        assert!(
+            filtered
+                .contains("href=\"/acme/main/-/releases?major=2026&amp;status=stable&amp;page=3\"")
+        );
+    }
+}

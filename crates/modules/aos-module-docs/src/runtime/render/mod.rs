@@ -12,7 +12,7 @@ use aos_module_format::graph::ExecutionPhase;
 use super::DefinitionSource;
 use crate::OptionType;
 
-pub(super) use html::html;
+pub(super) use html::{abilities_summary_html, html};
 pub(super) use plain::plain;
 
 pub(super) fn type_label(option: &OptionType) -> String {

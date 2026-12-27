@@ -1064,3 +1064,46 @@ async fn releases_alias_redirects_temporarily_with_307() {
     assert_eq!(headers[header::LOCATION], "/demo/-/releases/1.0.0");
     assert_eq!(headers[header::CACHE_CONTROL], "no-store");
 }
+
+#[tokio::test]
+async fn releases_page_paginates_via_http_query_parameter() {
+    let db = Arc::new(Database::open_in_memory().await.unwrap());
+    let reg = db.register_registry("many-rel", &[], false).await.unwrap();
+    let releases: Vec<aos_hub_db::db::ReleaseRow> = (0..65)
+        .map(|index| aos_hub_db::db::ReleaseRow {
+            semver: format!("2026.9.{index}"),
+            tag_oid: format!("tag-{index:04}"),
+            commit_oid: format!("{index:040x}"),
+            signer: Some("signer".into()),
+            tagged_at: Some(1_700_000_000 + index),
+            pack_present: true,
+        })
+        .collect();
+    db.apply_snapshot(
+        reg,
+        &aos_hub_db::db::IndexSnapshot {
+            commit: "a".repeat(40),
+            name: "Many releases".into(),
+            releases,
+            ..aos_hub_db::db::IndexSnapshot::default()
+        },
+    )
+    .await
+    .unwrap();
+    let app = router(Arc::new(
+        AppState::new(Arc::clone(&db), "http://127.0.0.1:8420".into()).await,
+    ))
+    .await;
+
+    let (status, _, page1) = get(&app, "/many-rel/-/releases").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(page1.matches("class=\"release-version\"").count(), 50);
+    assert!(page1.contains("page 1 of 2"));
+    assert!(page1.contains("href=\"/many-rel/-/releases?page=2\""));
+
+    let (status, _, page2) = get(&app, "/many-rel/-/releases?page=2").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(page2.matches("class=\"release-version\"").count(), 15);
+    assert!(page2.contains("page 2 of 2"));
+    assert!(page2.contains("href=\"/many-rel/-/releases?page=1\""));
+}

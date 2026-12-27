@@ -460,6 +460,15 @@ impl RuntimeDocument {
     pub fn render_html(&self) -> String {
         render::html(&self.source)
     }
+
+    /// Renders a compact HTML table of declared, handled, and consumed ability
+    /// operations without repeating full options tables or plain-text dumps.
+    ///
+    /// Suitable for release-wide ability indexes where each package links out
+    /// to its full [`Self::render_html`] reference page.
+    pub fn render_abilities_summary_html(&self) -> String {
+        render::abilities_summary_html(&self.source)
+    }
 }
 
 fn invalid(error: impl std::fmt::Display) -> DocumentationError {

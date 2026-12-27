@@ -163,6 +163,151 @@ pub(in super::super) fn html(source: &Source) -> String {
     html
 }
 
+/// Maximum configured effect instance names listed inline per operation row.
+const MAX_SUMMARY_INSTANCES: usize = 8;
+
+/// Maximum input or result field names listed inline per operation row.
+const MAX_SUMMARY_FIELDS: usize = 6;
+
+/// Renders a compact, scannable HTML summary of only the ability operations
+/// declared, handled, or consumed in a module reference.
+///
+/// Omits `@base` owner prose, full option tables, JSON contract `<pre>` dumps,
+/// and the embedded plain-text reference so multi-package release pages stay
+/// small and readable. Transaction documents return an empty string because
+/// they describe execution paths rather than static declarations.
+pub(in super::super) fn abilities_summary_html(source: &Source) -> String {
+    let Source::ModuleReference(reference) = source else {
+        return String::new();
+    };
+
+    let has_operations = reference
+        .abilities
+        .values()
+        .any(|operations| !operations.is_empty());
+    if !has_operations {
+        return String::from("<p class=\"dim\">No ability operations declared.</p>");
+    }
+
+    let mut html = String::from(
+        "<div class=\"table-scroll\" role=\"region\" aria-label=\"Ability operations\" tabindex=\"0\">\
+         <table class=\"ability-summary\"><thead><tr>\
+         <th scope=\"col\">Operation</th>\
+         <th scope=\"col\">Declared by</th>\
+         <th scope=\"col\">Handled by</th>\
+         <th scope=\"col\">Consumed by</th>\
+         <th scope=\"col\">Configured instances</th>\
+         <th scope=\"col\">Fields</th>\
+         </tr></thead><tbody>",
+    );
+
+    for (ability, operations) in &reference.abilities {
+        for (name, operation) in operations {
+            let declared_by = unique_owners(
+                operation
+                    .sources
+                    .input
+                    .iter()
+                    .chain(&operation.sources.result),
+            );
+            let handled_by =
+                format_handler_summary(&operation.sources.handler, operation.handler_available);
+            let consumed_by = unique_owners(operation.sources.effects.iter());
+            let instances = format_bounded_list(
+                operation.configured_effects.iter().map(String::as_str),
+                MAX_SUMMARY_INSTANCES,
+            );
+            let fields = format_operation_fields(operation);
+
+            let _ = write!(
+                html,
+                "<tr><td><code>{}</code></td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
+                escape(&format!("{ability}.{name}")),
+                escape(&declared_by),
+                escape(&handled_by),
+                escape(&consumed_by),
+                escape(&instances),
+                escape(&fields),
+            );
+        }
+    }
+
+    html.push_str("</tbody></table></div>");
+    html
+}
+
+fn unique_owners<'a>(definitions: impl Iterator<Item = &'a DefinitionSource>) -> String {
+    let owners: BTreeSet<&str> = definitions
+        .map(|definition| definition.owner.as_str())
+        .collect();
+    if owners.is_empty() {
+        return String::from("—");
+    }
+    owners.into_iter().collect::<Vec<_>>().join(", ")
+}
+
+fn format_handler_summary(definitions: &[DefinitionSource], handler_available: bool) -> String {
+    let owners: BTreeSet<&str> = definitions
+        .iter()
+        .map(|definition| definition.owner.as_str())
+        .collect();
+    if owners.is_empty() {
+        if handler_available {
+            return String::from("available");
+        }
+        return String::from("—");
+    }
+    let joined = owners.into_iter().collect::<Vec<_>>().join(", ");
+    if handler_available {
+        joined
+    } else {
+        format!("{joined} (unselected)")
+    }
+}
+
+fn format_bounded_list<'a>(items: impl Iterator<Item = &'a str>, limit: usize) -> String {
+    let mut shown = Vec::with_capacity(limit);
+    let mut extra = 0usize;
+    for item in items {
+        if shown.len() < limit {
+            shown.push(item);
+        } else {
+            extra += 1;
+        }
+    }
+    if shown.is_empty() {
+        return String::from("—");
+    }
+    if extra > 0 {
+        format!("{} (+{extra} more)", shown.join(", "))
+    } else {
+        shown.join(", ")
+    }
+}
+
+fn format_operation_fields(operation: &super::super::OperationReference) -> String {
+    let mut parts = Vec::new();
+    if !operation.input.is_empty() {
+        let inputs = format_bounded_list(
+            operation.input.keys().map(String::as_str),
+            MAX_SUMMARY_FIELDS,
+        );
+        parts.push(format!("in: {inputs}"));
+    }
+    if !operation.result.is_empty() {
+        let results = format_bounded_list(
+            operation.result.keys().map(String::as_str),
+            MAX_SUMMARY_FIELDS,
+        );
+        parts.push(format!("out: {results}"));
+    }
+    if parts.is_empty() {
+        String::from("—")
+    } else {
+        parts.join("; ")
+    }
+}
+
 fn html_module_reference(html: &mut String, namespace: &str, reference: &ModuleReference) {
     html_owner_details(html, namespace, reference);
     if let Some(release) = &reference.os_release {
