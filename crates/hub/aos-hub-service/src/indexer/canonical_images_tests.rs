@@ -840,16 +840,31 @@ async fn canonical_release_images_fail_closed_on_tampering_or_missing_objects() 
             "x86_64-linux",
         )
         .unwrap();
-        // Tamper served bytes while leaving ETag unchanged to test digest verification.
-        surface
-            .objects
-            .insert(meta_key, b"{\"tampered\":true}".to_vec());
+        // Tamper served bytes (still valid schema, different bytes/SHA-256)
+        // while leaving ETag unchanged to test committed digest verification.
+        let mut tampered_json: serde_json::Value =
+            serde_json::from_slice(surface.objects.get(&meta_key).unwrap()).unwrap();
+        tampered_json["tampered"] = serde_json::json!(true);
+        surface.objects.insert(
+            meta_key.clone(),
+            serde_json::to_vec(&tampered_json).unwrap(),
+        );
         let err = index_registry(&db, &surface, &registry, Some(placement_id))
             .await
             .unwrap_err();
         assert!(
             format!("{err:#}").contains("bytes disagree with committed publication identity"),
             "{err:#}"
+        );
+
+        // Malformed / incomplete metadata JSON must also fail closed.
+        surface
+            .objects
+            .insert(meta_key, b"{\"tampered\":true}".to_vec());
+        assert!(
+            index_registry(&db, &surface, &registry, Some(placement_id))
+                .await
+                .is_err()
         );
     }
 

@@ -335,6 +335,49 @@ impl SurfaceFetch for TopologySurfaceFetch {
         Ok(None)
     }
 
+    async fn inspect_canonical_image_metadata(
+        &self,
+        path: &str,
+        max_bytes: usize,
+    ) -> Result<Option<crate::fetch::CanonicalImageMetadataInspection>> {
+        let plan = self
+            .db
+            .readable_surface_placements(self.surface, self.requirement(path))
+            .await?;
+        let mut last_retryable = None;
+        for placement in plan.candidates {
+            let fetch = match self.provider.placement_fetcher(&placement).await {
+                Ok(fetch) => fetch,
+                Err(error) if classify_read_error(&error) == ReadFailureClass::Retryable => {
+                    last_retryable = Some(error);
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
+            match fetch
+                .inspect_canonical_image_metadata(path, max_bytes)
+                .await
+            {
+                Ok(Some(inspected)) => return Ok(Some(inspected)),
+                Ok(None) => continue,
+                Err(error) if classify_read_error(&error) == ReadFailureClass::Retryable => {
+                    last_retryable = Some(error);
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        if let Some(error) = last_retryable {
+            return Err(error)
+                .context("all readable placements failed canonical image metadata inspection");
+        }
+        if plan.miss_is_inconsistent {
+            return Err(terminal_read_error(format!(
+                "authoritative canonical image metadata '{path}' is missing from every readable placement"
+            )));
+        }
+        Ok(None)
+    }
+
     async fn inventory_evidence_bounded(
         &self,
         path: &str,

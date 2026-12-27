@@ -399,6 +399,18 @@ pub struct DocumentationInspectionRequest<'a> {
     pub artifact: &'a aos_registry_format::manifest::NativeArtifactMeta,
 }
 
+/// Verified compact projection of one canonical release-surface OS image
+/// metadata document observed from a surface object.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CanonicalImageMetadataInspection {
+    /// Full raw byte length of the `metadata` JSON object on the surface.
+    pub size: u64,
+    /// Lowercase 64-hex SHA-256 of the complete raw `metadata` JSON bytes.
+    pub sha256: String,
+    /// Compact projected metadata fields needed by the image indexer.
+    pub metadata: aos_hub_db::storage_work::ProjectedCanonicalImageMetadata,
+}
+
 /// Read access to a registry surface by relative path (the "Blobs" read port).
 ///
 /// Mirrors the native hub's surface reader so the relocated read logic (facade,
@@ -672,6 +684,49 @@ pub trait SurfaceFetch: BackendBounds {
         range: (u64, u64),
     ) -> Result<Option<StreamedRead>> {
         self.fetch_stream(path, Some(range)).await
+    }
+
+    /// Reads, hashes, and projects one canonical release-surface OS image
+    /// metadata document
+    /// (`releases/<class>/<release>/images/<variant>/<platform>/metadata`).
+    ///
+    /// The default implementation reads bounded raw bytes through
+    /// [`fetch_bounded`](Self::fetch_bounded), computes SHA-256 over the raw
+    /// bytes, and extracts only the compact indexer fields. Hybrid adapters
+    /// execute the bounded read, hash, and projection beside storage so large
+    /// `aos.image.metadata/v2` documents never cross the Native-Worker boundary
+    /// raw.
+    ///
+    /// Returns `Ok(None)` when the object does not exist.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for a non-canonical metadata path, oversized or
+    /// malformed JSON, invalid metadata fields, or transport failures.
+    async fn inspect_canonical_image_metadata(
+        &self,
+        path: &str,
+        max_bytes: usize,
+    ) -> Result<Option<CanonicalImageMetadataInspection>> {
+        anyhow::ensure!(
+            aos_hub_db::storage_work::admitted_canonical_image_metadata_path(path),
+            "canonical image metadata inspection requires a canonical release metadata path"
+        );
+        let effective_max =
+            max_bytes.min(aos_hub_db::storage_work::MAX_CANONICAL_IMAGE_METADATA_BYTES);
+        let Some(bytes) = self.fetch_bounded(path, effective_max).await? else {
+            return Ok(None);
+        };
+        let size =
+            u64::try_from(bytes.len()).context("canonical image metadata length exceeds u64")?;
+        let sha256 = hex::encode(Sha256::digest(&bytes));
+        let metadata = aos_hub_db::storage_work::project_canonical_image_metadata(&bytes)
+            .with_context(|| format!("parsing canonical image metadata '{path}'"))?;
+        Ok(Some(CanonicalImageMetadataInspection {
+            size,
+            sha256,
+            metadata,
+        }))
     }
 
     /// Stream one surface path, optionally just the inclusive byte `range`.

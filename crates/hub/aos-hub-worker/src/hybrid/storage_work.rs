@@ -55,6 +55,7 @@ pub(super) async fn storage_capabilities(mut request: Request, env: &Env) -> Res
             "filter_git_tree_entries_v1".into(),
             "inspect_metadata".into(),
             "inspect_metadata_objects".into(),
+            "inspect_canonical_image_metadata".into(),
             "inspect_documentation".into(),
             "inspect_documentation_objects".into(),
             "inspect_documentation_content".into(),
