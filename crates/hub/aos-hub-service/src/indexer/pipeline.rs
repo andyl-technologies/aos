@@ -21,8 +21,8 @@ use crate::fetch::SurfaceFetch;
 
 use super::channels::{
     append_signing_usage_key, complete_channel_names, default_catalog_release, index_incremental,
-    lenient_tag, probe_pack_presence, resolve_cache_layout, resolve_channels, sshsig_signer,
-    validate_ref_cardinality,
+    lenient_tag, probe_pack_presence_in_publication, resolve_cache_layout, resolve_channels,
+    sshsig_signer, validate_ref_cardinality,
 };
 use super::container::{
     incremental_preconditions, reconcile_legacy_oci_admin_projections, release_requires_signature,
@@ -74,7 +74,7 @@ async fn resolve_incremental_diff_base(
     status: Option<&aos_hub_db::db::IndexStatus>,
     options: IndexOptions,
 ) -> Result<Option<IncrementalDiffBase>> {
-    if options.force_full_reindex {
+    if options.force_full_reindex || options.scrub_storage {
         return Ok(None);
     }
     let Some(status) = status else {
@@ -120,6 +120,7 @@ async fn resolve_incremental_diff_base(
     Ok(None)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn index_registry_inner(
     db: &Database,
     fetch: &dyn SurfaceFetch,
@@ -127,6 +128,7 @@ pub(super) async fn index_registry_inner(
     indexed_placement_id: Option<i64>,
     build_owner: Option<(&str, &str)>,
     options: IndexOptions,
+    observed_commit: &mut Option<String>,
     snapshot_leases: &mut Vec<String>,
 ) -> Result<IndexOutcome> {
     let starting_generation = db
@@ -189,14 +191,29 @@ pub(super) async fn index_registry_inner(
             // Hide the last-good image rows until a complete revalidation
             // succeeds. Package-only registries retain the historical benign
             // pending behavior below.
+            let current_status = db.index_status(registry.id).await?;
+            let already_fresh = current_status
+                .as_ref()
+                .is_some_and(|status| status.state == "fresh");
+            if options.preserve_fresh_on_transient_error
+                && !options.force_full_reindex
+                && !options.scrub_storage
+                && already_fresh
+            {
+                tracing::warn!(
+                    registry_id = registry.id,
+                    slug = %registry.slug,
+                    error = %format!("{err:#}"),
+                    "preserving fresh registry index after transient info/refs error"
+                );
+                return Ok(pending_outcome());
+            }
             if db.has_system_image_catalog(registry.id).await? {
                 db.mark_index_stale(registry.id, &format!("{err:#}"))
                     .await?;
                 return Ok(pending_outcome());
             }
-            let already_terminal = db
-                .index_status(registry.id)
-                .await?
+            let already_terminal = current_status
                 .is_some_and(|status| status.state == "fresh" || status.state == "empty");
             if !already_terminal {
                 db.mark_index_pending(registry.id).await?;
@@ -217,32 +234,40 @@ pub(super) async fn index_registry_inner(
     let status = db.index_status(registry.id).await?;
 
     if !options.force_full_reindex
+        && !options.scrub_storage
         && let Some(commit_oid) = default_channel
             .as_ref()
             .and_then(|name| refs.branches.get(name))
     {
         let advertised_commit = commit_oid.to_hex();
-        let has_canonical_pub_images = match starting_publication_id.as_deref() {
-            Some(publication_id) => {
-                db.registry_publication_has_canonical_release_images(publication_id)
-                    .await?
-            }
-            None => false,
-        };
-        let has_images = db.has_system_image_catalog(registry.id).await?
-            || db.has_container_release_catalog(registry.id).await?
-            || has_canonical_pub_images;
+        *observed_commit = Some(advertised_commit.clone());
         let projection_complete = db.release_browse_projection_complete(registry.id).await?;
         let publication_pin_matches =
             db.registry_index_publication_id(registry.id).await? == starting_publication_id;
+        // Upgrade a pre-v3 0-image index snapshot once when the current
+        // committed publication declares canonical release-surface images.
+        let missing_canonical_upgrade = match starting_publication_id.as_deref() {
+            Some(publication_id) => {
+                !db.has_system_image_catalog(registry.id).await?
+                    && db
+                        .registry_publication_has_canonical_release_images(publication_id)
+                        .await?
+            }
+            None => false,
+        };
+        let pending_legacy_oci_admin = !db
+            .pending_oci_admin_projection_roots(registry.id, 1)
+            .await?
+            .is_empty();
         if publication_pin_matches
+            && !missing_canonical_upgrade
+            && !pending_legacy_oci_admin
             && incremental_preconditions(
                 status.as_ref().map(|status| status.state.as_str()),
                 status
                     .as_ref()
                     .and_then(|status| status.last_indexed_commit.as_deref()),
                 db.refs_digest(registry.id).await?.as_deref() == Some(refs_digest.as_str()),
-                has_images,
                 projection_complete,
                 &advertised_commit,
             )
@@ -311,6 +336,7 @@ pub(super) async fn index_registry_inner(
         },
     };
     let advertised_commit = commit_oid.to_hex();
+    *observed_commit = Some(advertised_commit.clone());
 
     // Signed partitions can change without info/refs changing. Every pass
     // rebuilds the default release projection together with those partitions;
@@ -431,12 +457,14 @@ pub(super) async fn index_registry_inner(
         &refs_digest,
     )
     .await?;
-    let reusable_releases = if status
-        .as_ref()
-        .is_some_and(|status| status.state == "fresh")
+    let reusable_releases = if !options.force_full_reindex
+        && !options.scrub_storage
+        && status
+            .as_ref()
+            .is_some_and(|status| status.state == "fresh")
         && indexed_roster_matches(db, registry.id, &roster_rows).await?
     {
-        reusable_release_snapshots(db, registry.id).await?
+        reusable_release_snapshots(db, registry.id, indexed_placement_id).await?
     } else {
         BTreeMap::new()
     };
@@ -497,19 +525,10 @@ pub(super) async fn index_registry_inner(
                         && (snapshot.image.is_none() || publication.is_some())
                 }) {
                     Some(snapshot) => {
-                        // Container evidence binds an exact placement. Reuse
-                        // package-only releases; container-bearing releases
-                        // still take the complete signed validation path.
-                        let commit_oid = Oid::from_hex(&snapshot.release.commit_oid)?;
                         let missing_canonical_images = snapshot.image.is_none()
                             && has_canonical_release_image_metadata(db, publication, tag_name)
                                 .await?;
-                        if !missing_canonical_images
-                            && reader
-                                .retained_container_release(commit_oid)
-                                .await?
-                                .is_none()
-                        {
+                        if !missing_canonical_images {
                             Some(snapshot)
                         } else {
                             None
@@ -528,6 +547,7 @@ pub(super) async fn index_registry_inner(
                                 publication,
                                 &image,
                                 &mut release_leases,
+                                options.scrub_storage,
                             )
                             .await?;
                             let tag_oid = image.verified_tag_oid.clone();
@@ -536,7 +556,14 @@ pub(super) async fn index_registry_inner(
                         None => (None, Vec::new(), None),
                     };
                     let mut release = reusable.release;
-                    release.pack_present = probe_pack_presence(fetch, tag_name).await?;
+                    release.pack_present = probe_pack_presence_in_publication(
+                        db,
+                        fetch,
+                        publication,
+                        tag_name,
+                        options.scrub_storage,
+                    )
+                    .await?;
                     tracing::debug!(release = %tag_name, "reused verified release snapshot");
                     tracing::info!(reused = true, "registry release index phase completed");
                     return Ok::<_, anyhow::Error>((
@@ -547,6 +574,7 @@ pub(super) async fn index_registry_inner(
                         release_leases,
                         image_tag_oid,
                         None,
+                        true,
                     ));
                 }
 
@@ -681,6 +709,7 @@ pub(super) async fn index_registry_inner(
                                 &release_tree.packages,
                                 tag_name,
                                 &mut release_leases,
+                                options.scrub_storage,
                             )
                             .await
                             .with_context(|| {
@@ -700,6 +729,7 @@ pub(super) async fn index_registry_inner(
                             publication,
                             &release_tree.root.registry.name,
                             tag_name,
+                            options.scrub_storage,
                         )
                         .await
                         .with_context(|| {
@@ -800,7 +830,14 @@ pub(super) async fn index_registry_inner(
                     commit_oid: source_commit.clone(),
                     signer,
                     tagged_at: signed.tag.tagger_when,
-                    pack_present: probe_pack_presence(fetch, tag_name).await?,
+                    pack_present: probe_pack_presence_in_publication(
+                        db,
+                        fetch,
+                        publication,
+                        tag_name,
+                        options.scrub_storage,
+                    )
+                    .await?,
                 };
                 tracing::info!(reused = false, "registry release index phase completed");
                 Ok::<_, anyhow::Error>((
@@ -811,12 +848,18 @@ pub(super) async fn index_registry_inner(
                     release_leases,
                     image_tag_oid,
                     Some((source_commit, release_tree)),
+                    false,
                 ))
             }
             .instrument(span)
         }))
         .await?;
-        for (release, artifacts, image, presence, leases, image_tag_oid, loaded_tree) in verified {
+        for (release, artifacts, image, presence, leases, image_tag_oid, loaded_tree, reused) in
+            verified
+        {
+            if reused {
+                retained_catalog_commits.insert(release.commit_oid.clone());
+            }
             releases.push(release);
             release_artifact_snapshots.push(artifacts);
             release_images.extend(image);

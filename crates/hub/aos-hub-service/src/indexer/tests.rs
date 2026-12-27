@@ -419,7 +419,7 @@ async fn fresh_index_exposes_complete_release_snapshots_for_reuse() {
     .unwrap();
 
     assert!(
-        reusable_release_snapshots(&db, registry_id)
+        reusable_release_snapshots(&db, registry_id, None)
             .await
             .unwrap()
             .is_empty(),
@@ -434,7 +434,9 @@ async fn fresh_index_exposes_complete_release_snapshots_for_reuse() {
         .await
         .unwrap();
 
-    let reusable = reusable_release_snapshots(&db, registry_id).await.unwrap();
+    let reusable = reusable_release_snapshots(&db, registry_id, None)
+        .await
+        .unwrap();
     let snapshot = reusable.get("1.0.0").unwrap();
     assert_eq!(snapshot.release.semver, release.semver);
     assert_eq!(snapshot.release.tag_oid, release.tag_oid);
@@ -990,4 +992,1134 @@ async fn permanent_surface_error_still_fails() {
     assert!(result.is_err(), "a permanent error propagates");
     let status = db.index_status(registry.id).await.unwrap().unwrap();
     assert!(matches!(status.state.as_str(), "failed" | "stale"));
+}
+
+#[test]
+fn transient_index_error_classification_is_conservative_and_fail_closed() {
+    for transient in [
+        anyhow::anyhow!("sending storage work plan: operation timed out"),
+        anyhow::anyhow!("storage Worker returned HTTP 503 Service Unavailable"),
+        anyhow::anyhow!("storage Worker returned HTTP 504 Gateway Timeout"),
+        anyhow::anyhow!("storage Worker returned HTTP 429 Too Many Requests"),
+        anyhow::anyhow!("R2 get demo/info/refs: Please try again. (10001)"),
+        anyhow::Error::new(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "connection timed out",
+        )),
+        anyhow::Error::new(IndexBuildLeaseBusy),
+    ] {
+        assert!(
+            is_transient_index_error(&transient),
+            "expected transient error: {transient:#}"
+        );
+    }
+
+    for integrity_or_permanent in [
+        anyhow::anyhow!("signed image object 'images/raw' is unavailable"),
+        anyhow::anyhow!("native documentation NAR is unavailable"),
+        anyhow::anyhow!("objects/ab/cd is corrupt"),
+        anyhow::anyhow!("signed image object 'images/raw' does not match catalog SHA-256"),
+        anyhow::anyhow!("signed image object 'images/raw' changed after publication verification"),
+        anyhow::anyhow!("invalid signature on release tag '1.0.0'"),
+        anyhow::anyhow!("native documentation projection digest differs"),
+        anyhow::anyhow!("release catalog signature verification failed"),
+        anyhow::Error::new(std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            "unexpected eof while decompressing loose object",
+        )),
+        aos_hub_model::url_guard::FetchError("path escapes surface root".into()).into(),
+        aos_hub_model::url_guard::FetchError("response exceeds the 1048576-byte cap".into()).into(),
+        aos_hub_model::url_guard::FetchError("HTTP 403 Forbidden".into()).into(),
+        aos_hub_model::url_guard::FetchError("unsupported scheme ftp".into()).into(),
+    ] {
+        assert!(
+            !is_transient_index_error(&integrity_or_permanent),
+            "integrity/missing-object error must fail closed: {integrity_or_permanent:#}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn periodic_transient_error_preserves_fresh_state_while_integrity_and_new_commit_fail_closed()
+{
+    use aos_registry_format::object::{self, ObjectKind, TreeEntry};
+    use aos_registry_format::tag::render_tag_payload;
+    use ed25519_dalek::SigningKey;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    struct FlakyPeriodicSurface {
+        objects: BTreeMap<String, Vec<u8>>,
+        fail_channels_transient: AtomicBool,
+        fail_channels_integrity: AtomicBool,
+        fetch_count: AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl SurfaceFetch for FlakyPeriodicSurface {
+        async fn fetch(&self, path: &str) -> Result<Option<Vec<u8>>> {
+            self.fetch_count.fetch_add(1, Ordering::Relaxed);
+            if path.starts_with("channels/") {
+                if self.fail_channels_transient.load(Ordering::Relaxed) {
+                    anyhow::bail!("storage Worker returned HTTP 503 Service Unavailable");
+                }
+                if self.fail_channels_integrity.load(Ordering::Relaxed) {
+                    return Ok(Some(b"corrupt invalid signature tag".to_vec()));
+                }
+            }
+            Ok(self.objects.get(path).cloned())
+        }
+
+        fn describe(&self) -> String {
+            "flaky-periodic-surface".into()
+        }
+    }
+
+    let key = SigningKey::from_bytes(&[55; 32]);
+    let trusted = vec![sshsig::trusted_key_line("periodic", &key.verifying_key())];
+    let db = Database::open_in_memory().await.unwrap();
+    let registry_id = db
+        .register_registry("periodic-preserve", &trusted, true)
+        .await
+        .unwrap();
+    let registry = db.registry_by_id(registry_id).await.unwrap().unwrap();
+
+    let mut objects = BTreeMap::new();
+    let mut put = |kind: ObjectKind, body: &[u8]| -> Oid {
+        let oid = object::hash_object(kind, body);
+        objects.insert(oid.loose_path(), object::encode_loose(kind, body).unwrap());
+        oid
+    };
+    let reg_toml = put(ObjectKind::Blob, b"[registry]\nname = \"Periodic\"\n");
+    let root = {
+        let entries = vec![TreeEntry {
+            mode: "100644".into(),
+            name: "registry.toml".into(),
+            oid: reg_toml,
+        }];
+        put(ObjectKind::Tree, &object::encode_tree(&entries))
+    };
+    let headers = format!(
+        "tree {root}\nauthor Test <t@example.org> 10 +0000\ncommitter Test <t@example.org> 10 +0000\n"
+    );
+    let payload = format!("{headers}\nInit\n");
+    let sig = sshsig::sign_armored(payload.as_bytes(), &key)
+        .trim_end()
+        .replace('\n', "\n ");
+    let commit1 = put(
+        ObjectKind::Commit,
+        format!("{headers}gpgsig-sha256 {sig}\n\nInit\n").as_bytes(),
+    );
+    let tag_body = render_tag_payload("1.0.0", &commit1.to_hex(), "commit", "Test", 10).unwrap();
+    let tag_sig = sshsig::sign_armored(tag_body.as_bytes(), &key);
+    let tag1 = put(ObjectKind::Tag, format!("{tag_body}{tag_sig}").as_bytes());
+    let chan_body = render_tag_payload("stable", &tag1.to_hex(), "tag", "Test", 10).unwrap();
+    let chan_sig = sshsig::sign_armored(chan_body.as_bytes(), &key);
+    for bucket in 0..=255 {
+        objects.insert(
+            format!("channels/stable/{bucket:02x}"),
+            format!("{chan_body}{chan_sig}").into_bytes(),
+        );
+    }
+    objects.insert(
+        "info/refs".into(),
+        format!("{commit1}\trefs/heads/stable\n{tag1}\trefs/tags/1.0.0\n").into_bytes(),
+    );
+    objects.insert("HEAD".into(), b"ref: refs/heads/stable\n".to_vec());
+
+    let surface = FlakyPeriodicSurface {
+        objects,
+        fail_channels_transient: AtomicBool::new(false),
+        fail_channels_integrity: AtomicBool::new(false),
+        fetch_count: AtomicUsize::new(0),
+    };
+
+    // Initial full index establishes `fresh` state at commit1.
+    index_and_record(&db, &surface, &registry).await.unwrap();
+    let status = db.index_status(registry_id).await.unwrap().unwrap();
+    assert_eq!(status.state, "fresh");
+    assert_eq!(
+        status.last_indexed_commit.as_deref(),
+        Some(commit1.to_hex().as_str())
+    );
+
+    // 1. Transient periodic error on unchanged commit preserves `fresh`.
+    surface
+        .fail_channels_transient
+        .store(true, Ordering::Relaxed);
+    let periodic_opts = IndexOptions {
+        preserve_fresh_on_transient_error: true,
+        skip_if_lease_busy: true,
+        ..IndexOptions::default()
+    };
+    assert!(
+        index_and_record_with_options(&db, &surface, &registry, None, None, periodic_opts)
+            .await
+            .is_err()
+    );
+    let status = db.index_status(registry_id).await.unwrap().unwrap();
+    assert_eq!(
+        status.state, "fresh",
+        "transient periodic error on unchanged commit must preserve fresh state"
+    );
+    assert!(status.error.is_none());
+
+    // 2. Transient error on info/refs itself also preserves `fresh` during periodic tick.
+    let timeout_fetch = FailingFetch {
+        error: "sending storage work plan: operation timed out".into(),
+    };
+    assert!(
+        index_and_record_with_options(&db, &timeout_fetch, &registry, None, None, periodic_opts)
+            .await
+            .is_err()
+    );
+    let status = db.index_status(registry_id).await.unwrap().unwrap();
+    assert_eq!(status.state, "fresh");
+
+    // 3. Explicit `force_full_reindex` still fails closed on transient errors.
+    let forced_opts = IndexOptions {
+        force_full_reindex: true,
+        preserve_fresh_on_transient_error: true,
+        ..IndexOptions::default()
+    };
+    assert!(
+        index_and_record_with_options(&db, &surface, &registry, None, None, forced_opts)
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        db.index_status(registry_id).await.unwrap().unwrap().state,
+        "failed"
+    );
+
+    // Recover back to fresh.
+    surface
+        .fail_channels_transient
+        .store(false, Ordering::Relaxed);
+    index_and_record(&db, &surface, &registry).await.unwrap();
+    assert_eq!(
+        db.index_status(registry_id).await.unwrap().unwrap().state,
+        "fresh"
+    );
+
+    // 4. Real cryptographic/integrity error during periodic tick MUST still fail closed.
+    surface
+        .fail_channels_integrity
+        .store(true, Ordering::Relaxed);
+    assert!(
+        index_and_record_with_options(&db, &surface, &registry, None, None, periodic_opts)
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        db.index_status(registry_id).await.unwrap().unwrap().state,
+        "failed",
+        "real signature/integrity failure must fail closed even on periodic tick"
+    );
+
+    // Recover back to fresh for scrub and new-commit fail-closed checks.
+    surface
+        .fail_channels_integrity
+        .store(false, Ordering::Relaxed);
+    index_and_record(&db, &surface, &registry).await.unwrap();
+    assert_eq!(
+        db.index_status(registry_id).await.unwrap().unwrap().state,
+        "fresh"
+    );
+
+    // 5. Explicit `scrub_storage: true` combined with `preserve_fresh_on_transient_error: true`
+    //    MUST still fail closed on transient errors.
+    surface
+        .fail_channels_transient
+        .store(true, Ordering::Relaxed);
+    let scrub_opts = IndexOptions {
+        scrub_storage: true,
+        preserve_fresh_on_transient_error: true,
+        ..IndexOptions::default()
+    };
+    assert!(
+        index_and_record_with_options(&db, &surface, &registry, None, None, scrub_opts)
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        db.index_status(registry_id).await.unwrap().unwrap().state,
+        "failed",
+        "explicit scrub_storage must fail closed even when preserve_fresh_on_transient_error is set"
+    );
+
+    // Recover back to fresh, then advertise a NEW commit that hits a transient error.
+    surface
+        .fail_channels_transient
+        .store(false, Ordering::Relaxed);
+    index_and_record(&db, &surface, &registry).await.unwrap();
+    assert_eq!(
+        db.index_status(registry_id).await.unwrap().unwrap().state,
+        "fresh"
+    );
+
+    // 6. A new advertised commit (`commit2 != commit1`) hitting a transient error
+    //    during a periodic tick MUST fail closed rather than silently hiding a
+    //    broken new release behind `fresh`.
+    let mut new_commit_objects = surface.objects.clone();
+    let headers2 = format!(
+        "tree {root}\nparent {commit1}\nauthor Test <t@example.org> 20 +0000\ncommitter Test <t@example.org> 20 +0000\n"
+    );
+    let payload2 = format!("{headers2}\nRelease 2\n");
+    let sig2 = sshsig::sign_armored(payload2.as_bytes(), &key)
+        .trim_end()
+        .replace('\n', "\n ");
+    let commit2 = {
+        let body = format!("{headers2}gpgsig-sha256 {sig2}\n\nRelease 2\n");
+        let oid = object::hash_object(ObjectKind::Commit, body.as_bytes());
+        new_commit_objects.insert(
+            oid.loose_path(),
+            object::encode_loose(ObjectKind::Commit, body.as_bytes()).unwrap(),
+        );
+        oid
+    };
+    let tag2_body = render_tag_payload("1.1.0", &commit2.to_hex(), "commit", "Test", 20).unwrap();
+    let tag2_sig = sshsig::sign_armored(tag2_body.as_bytes(), &key);
+    let tag2 = {
+        let body = format!("{tag2_body}{tag2_sig}");
+        let oid = object::hash_object(ObjectKind::Tag, body.as_bytes());
+        new_commit_objects.insert(
+            oid.loose_path(),
+            object::encode_loose(ObjectKind::Tag, body.as_bytes()).unwrap(),
+        );
+        oid
+    };
+    new_commit_objects.insert(
+        "info/refs".into(),
+        format!("{commit2}\trefs/heads/stable\n{tag1}\trefs/tags/1.0.0\n{tag2}\trefs/tags/1.1.0\n")
+            .into_bytes(),
+    );
+    let new_commit_surface = FlakyPeriodicSurface {
+        objects: new_commit_objects,
+        fail_channels_transient: AtomicBool::new(true),
+        fail_channels_integrity: AtomicBool::new(false),
+        fetch_count: AtomicUsize::new(0),
+    };
+    assert!(
+        index_and_record_with_options(
+            &db,
+            &new_commit_surface,
+            &registry,
+            None,
+            None,
+            periodic_opts
+        )
+        .await
+        .is_err()
+    );
+    assert_eq!(
+        db.index_status(registry_id).await.unwrap().unwrap().state,
+        "failed",
+        "transient error on a new advertised commit must fail closed"
+    );
+}
+
+#[tokio::test]
+async fn published_image_verification_uses_sql_without_remote_etag_probes_unless_scrubbing() {
+    use super::images::{
+        ExpectedImageObject, ImageObjectRole, verify_published_system_image_objects,
+    };
+    use aos_hub_db::db::{
+        NewRegistryPublication, NewSurfacePlacementSpec, RegistryPublicationManifestObject,
+        SetRegistryPublicationPlacement, SurfaceTarget,
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct CountingEtagFetch {
+        etag: String,
+        etag_probes: AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl SurfaceFetch for CountingEtagFetch {
+        async fn fetch(&self, path: &str) -> Result<Option<Vec<u8>>> {
+            panic!("unexpected raw fetch for {path}")
+        }
+
+        async fn inventory_strong_etag(&self, _path: &str) -> Result<Option<String>> {
+            self.etag_probes.fetch_add(1, Ordering::Relaxed);
+            Ok(Some(self.etag.clone()))
+        }
+
+        fn describe(&self) -> String {
+            "counting-etag-fetch".into()
+        }
+    }
+
+    let db = Database::open_in_memory().await.unwrap();
+    let org_id = db.create_org("sql-pub-org", "SQL Pub Org").await.unwrap();
+    let org = db.org_by_id(org_id).await.unwrap().unwrap();
+    let registry_id = db
+        .create_managed_registry(org_id, "", "sql-pub-verify", "public", &[], false)
+        .await
+        .unwrap();
+    let binding_id = db
+        .create_topology_binding(
+            Some(org_id),
+            "sql-pub-binding",
+            &org.stable_id,
+            "r2-pub",
+            "r2",
+            None,
+            Some("test-bucket"),
+            Some("reg"),
+            Some("https"),
+            Some("dns"),
+            Some(b"storage.example.invalid"),
+            Some(443),
+            Some("auto"),
+            Some("private"),
+        )
+        .await
+        .unwrap();
+    let placement = db
+        .create_surface_placement(&NewSurfacePlacementSpec {
+            surface: SurfaceTarget::Registry(registry_id),
+            name: "primary".into(),
+            binding_id,
+            prefix: "reg".into(),
+            kind: "complete".into(),
+            desired_state: "active".into(),
+            hash_range: None,
+            desired_read_enabled: true,
+            read_order: 0,
+            requires_conditional_writes: false,
+        })
+        .await
+        .unwrap();
+    db.observe_surface_placement(placement.id, "ready", "complete", 1)
+        .await
+        .unwrap();
+
+    let payload = b"system-image-disk-bytes";
+    let sha = hex::encode(Sha256::digest(payload));
+    let size = payload.len() as i64;
+    let pub_id = "pub-sql-fast-1";
+    let key = "images/sha256/disk.img.zst";
+    let strong_etag = "\"pub-etag-v1\"";
+
+    db.create_registry_publication(&NewRegistryPublication {
+        publication_id: pub_id.into(),
+        registry_id,
+        generation: "gen-sql-1".into(),
+        manifest_digest: "e".repeat(64),
+        refs_digest: "f".repeat(64),
+        default_commit: Some("a".repeat(64)),
+        parent_publication_id: None,
+    })
+    .await
+    .unwrap();
+    db.set_registry_publication_placement(&SetRegistryPublicationPlacement {
+        publication_id: pub_id.into(),
+        placement_id: placement.id,
+        required: true,
+        state: "preparing".into(),
+        observed_at: 1,
+    })
+    .await
+    .unwrap();
+    db.admit_registry_publication_manifest_objects(
+        registry_id,
+        pub_id,
+        &[RegistryPublicationManifestObject {
+            object_key: key.into(),
+            expected_hash: sha.clone(),
+            expected_size: size,
+            object_kind: "immutable".into(),
+        }],
+    )
+    .await
+    .unwrap();
+    let object = db
+        .surface_object_named(SurfaceTarget::Registry(registry_id), key)
+        .await
+        .unwrap()
+        .unwrap();
+    db.record_registry_publication_object_presence(
+        pub_id,
+        object.id,
+        placement.id,
+        &sha,
+        size,
+        Some(strong_etag),
+        1,
+    )
+    .await
+    .unwrap();
+    db.advance_registry_publication(pub_id, "preparing", "writing_pointers", 2)
+        .await
+        .unwrap();
+    let updated_placement = db.surface_placement(placement.id).await.unwrap().unwrap();
+    let updated_placement = db
+        .begin_registry_pointer_advance(
+            pub_id,
+            updated_placement.id,
+            updated_placement.resource_version,
+            updated_placement.watermark_resource_version.unwrap(),
+            3,
+        )
+        .await
+        .unwrap();
+    db.finalize_registry_pointer_advance(
+        pub_id,
+        updated_placement.id,
+        updated_placement.resource_version,
+        updated_placement.watermark_resource_version.unwrap(),
+        4,
+    )
+    .await
+    .unwrap();
+    let pub_state = db
+        .registry_publication_state(registry_id)
+        .await
+        .unwrap()
+        .unwrap();
+    db.commit_ready_registry_publication(registry_id, pub_id, pub_state.resource_version, 5)
+        .await
+        .unwrap();
+
+    let expected = BTreeMap::from([(
+        key.to_string(),
+        ExpectedImageObject {
+            sha256: sha.clone(),
+            byte_size: size,
+            role: ImageObjectRole::Disk,
+        },
+    )]);
+
+    // Normal verification uses committed SQL evidence with ZERO remote ETag probes.
+    let fetch = CountingEtagFetch {
+        etag: strong_etag.into(),
+        etag_probes: AtomicUsize::new(0),
+    };
+    let verified =
+        verify_published_system_image_objects(&db, &fetch, pub_id, placement.id, &expected, false)
+            .await
+            .unwrap();
+    assert_eq!(verified.len(), 1);
+    assert_eq!(verified[0].strong_etag, strong_etag);
+    assert_eq!(
+        fetch.etag_probes.load(Ordering::Relaxed),
+        0,
+        "publication-backed verification must not issue remote ETag probes when not scrubbing"
+    );
+
+    // Tampered catalog digest still fails closed even in SQL-only mode.
+    let tampered = BTreeMap::from([(
+        key.to_string(),
+        ExpectedImageObject {
+            sha256: "f".repeat(64),
+            byte_size: size,
+            role: ImageObjectRole::Disk,
+        },
+    )]);
+    assert!(
+        verify_published_system_image_objects(&db, &fetch, pub_id, placement.id, &tampered, false)
+            .await
+            .is_err(),
+        "catalog SHA-256 mismatch against registry_publication_objects must fail closed"
+    );
+
+    // Explicit scrub probes physical storage and rejects ETag drift.
+    let drifted_fetch = CountingEtagFetch {
+        etag: "\"drifted-etag-v2\"".into(),
+        etag_probes: AtomicUsize::new(0),
+    };
+    assert!(
+        verify_published_system_image_objects(
+            &db,
+            &drifted_fetch,
+            pub_id,
+            placement.id,
+            &expected,
+            true,
+        )
+        .await
+        .is_err(),
+        "scrub_storage must probe physical ETag and fail closed on drift"
+    );
+    assert_eq!(drifted_fetch.etag_probes.load(Ordering::Relaxed), 1);
+}
+
+#[tokio::test]
+async fn image_and_doc_bearing_registry_reuses_immutable_releases_with_zero_doc_and_etag_fetches() {
+    use aos_hub_db::db::{
+        NewRegistryPublication, NewSurfacePlacementSpec, RegistryPublicationManifestObject,
+        SetRegistryPublicationPlacement, SurfaceTarget,
+    };
+    use aos_registry_format::object::{self, ObjectKind, TreeEntry};
+    use aos_registry_format::tag::render_tag_payload;
+    use ed25519_dalek::SigningKey;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct CountingReleaseSurface {
+        objects: BTreeMap<String, Vec<u8>>,
+        git_object_reads: AtomicUsize,
+        doc_nar_reads: AtomicUsize,
+        etag_probes: AtomicUsize,
+    }
+
+    impl CountingReleaseSurface {
+        fn reset_counts(&self) {
+            self.git_object_reads.store(0, Ordering::Relaxed);
+            self.doc_nar_reads.store(0, Ordering::Relaxed);
+            self.etag_probes.store(0, Ordering::Relaxed);
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl SurfaceFetch for CountingReleaseSurface {
+        async fn fetch(&self, path: &str) -> Result<Option<Vec<u8>>> {
+            if path.starts_with("objects/") {
+                self.git_object_reads.fetch_add(1, Ordering::Relaxed);
+            }
+            if path.starts_with("nar/") && path.ends_with(".nar") {
+                self.doc_nar_reads.fetch_add(1, Ordering::Relaxed);
+            }
+            Ok(self.objects.get(path).cloned())
+        }
+
+        async fn size(&self, path: &str) -> Result<Option<u64>> {
+            Ok(self.objects.get(path).map(|bytes| bytes.len() as u64))
+        }
+
+        async fn inventory_strong_etag(&self, _path: &str) -> Result<Option<String>> {
+            self.etag_probes.fetch_add(1, Ordering::Relaxed);
+            Ok(Some("\"fixture-etag-v1\"".into()))
+        }
+
+        fn describe(&self) -> String {
+            "counting-release-surface".into()
+        }
+    }
+
+    fn make_doc_nar(doc_json: &[u8]) -> Vec<u8> {
+        let mut nar = Vec::new();
+        let mut push_str = |bytes: &[u8]| {
+            nar.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
+            nar.extend_from_slice(bytes);
+            while nar.len() % 8 != 0 {
+                nar.push(0);
+            }
+        };
+        for token in [
+            b"nix-archive-1".as_slice(),
+            b"(",
+            b"type",
+            b"directory",
+            b"entry",
+            b"(",
+            b"name",
+            b"options.json",
+            b"node",
+            b"(",
+            b"type",
+            b"regular",
+            b"contents",
+            doc_json,
+            b")",
+            b")",
+            b")",
+        ] {
+            push_str(token);
+        }
+        nar
+    }
+
+    let key = SigningKey::from_bytes(&[61; 32]);
+    let trusted = vec![sshsig::trusted_key_line("reuse-img", &key.verifying_key())];
+    let db = Database::open_in_memory().await.unwrap();
+    let org_id = db.create_org("reuse-org", "Reuse Org").await.unwrap();
+    let org = db.org_by_id(org_id).await.unwrap().unwrap();
+    let registry_id = db
+        .create_managed_registry(org_id, "", "reuse-img", "public", &trusted, true)
+        .await
+        .unwrap();
+    let binding_id = db
+        .create_topology_binding(
+            Some(org_id),
+            "reuse-r2-binding",
+            &org.stable_id,
+            "r2-reuse",
+            "r2",
+            None,
+            Some("test-bucket"),
+            Some("reuse-img"),
+            Some("https"),
+            Some("dns"),
+            Some(b"storage.example.invalid"),
+            Some(443),
+            Some("auto"),
+            Some("private"),
+        )
+        .await
+        .unwrap();
+    let placement = db
+        .create_surface_placement(&NewSurfacePlacementSpec {
+            surface: SurfaceTarget::Registry(registry_id),
+            name: "primary".into(),
+            binding_id,
+            prefix: "reuse-img".into(),
+            kind: "complete".into(),
+            desired_state: "active".into(),
+            hash_range: None,
+            desired_read_enabled: true,
+            read_order: 0,
+            requires_conditional_writes: false,
+        })
+        .await
+        .unwrap();
+    db.observe_surface_placement(placement.id, "ready", "complete", 1)
+        .await
+        .unwrap();
+
+    let mut objects = BTreeMap::new();
+    let put_git = |objects: &mut BTreeMap<String, Vec<u8>>, kind: ObjectKind, body: &[u8]| -> Oid {
+        let oid = object::hash_object(kind, body);
+        objects.insert(oid.loose_path(), object::encode_loose(kind, body).unwrap());
+        oid
+    };
+
+    // Build doc NAR + disk image + image-info for release 1.0.0.
+    let doc1_json = br#"{"schema":"aos.module.documentation","scope":["package","aos-system"],"system":"x86_64-linux","packages":[{"name":"aos-system","version":"1.0.0"}],"options":[],"abilities":{}}"#;
+    let doc1_nar = make_doc_nar(doc1_json);
+    let doc1_nar_sha = hex::encode(Sha256::digest(&doc1_nar));
+    let doc1_json_sha = hex::encode(Sha256::digest(doc1_json));
+    let doc1_hash = "1".repeat(32);
+    let doc1_store_path = format!("/nix/store/{doc1_hash}-aos-system-docs");
+    let doc1_narinfo_key = format!("{doc1_hash}.narinfo");
+    let doc1_nar_key = format!("nar/{doc1_nar_sha}.nar");
+    let doc1_narinfo = format!(
+        "StorePath: {doc1_store_path}\nURL: {doc1_nar_key}\nCompression: none\nFileHash: sha256:{doc1_nar_sha}\nFileSize: {}\nNarHash: sha256:{doc1_nar_sha}\nNarSize: {}\n",
+        doc1_nar.len(),
+        doc1_nar.len()
+    );
+    objects.insert(doc1_narinfo_key.clone(), doc1_narinfo.into_bytes());
+    objects.insert(doc1_nar_key.clone(), doc1_nar.clone());
+
+    let disk_nar = b"disk-nar-bytes-1.0.0".to_vec();
+    let disk_nar_sha = hex::encode(Sha256::digest(&disk_nar));
+    let disk_hash = "2".repeat(32);
+    let disk_store_path = format!("/nix/store/{disk_hash}-aos-system-raw");
+    let disk_narinfo_key = format!("{disk_hash}.narinfo");
+    let disk_nar_key = format!("nar/{disk_nar_sha}.nar");
+    let disk_narinfo = format!(
+        "StorePath: {disk_store_path}\nURL: {disk_nar_key}\nCompression: none\nFileHash: sha256:{disk_nar_sha}\nFileSize: {}\nNarHash: sha256:{disk_nar_sha}\nNarSize: {}\n",
+        disk_nar.len(),
+        disk_nar.len()
+    );
+    objects.insert(disk_narinfo_key.clone(), disk_narinfo.into_bytes());
+    objects.insert(disk_nar_key.clone(), disk_nar.clone());
+
+    let raw_bytes = b"direct-raw-image-1.0.0".to_vec();
+    let raw_sha = hex::encode(Sha256::digest(&raw_bytes));
+    let raw_key = aos_registry_format::manifest::immutable_image_object_key(
+        &raw_sha,
+        "aos-1.0.0-x86_64.img.zst",
+    );
+    let info_bytes = br#"{"format":"raw"}"#.to_vec();
+    let info_sha = hex::encode(Sha256::digest(&info_bytes));
+    let info_key = aos_registry_format::manifest::immutable_image_contract_object_key(
+        &raw_sha,
+        &info_sha,
+        "image-info.json",
+    );
+    objects.insert(raw_key.clone(), raw_bytes.clone());
+    objects.insert(info_key.clone(), info_bytes.clone());
+
+    let reg_toml = put_git(
+        &mut objects,
+        ObjectKind::Blob,
+        b"[registry]\nname = \"ReuseImg\"\n",
+    );
+    let pkg1_toml = format!(
+        r#"[package]
+name = "aos-system"
+description = "System image"
+license = "MIT"
+maintainer = "test"
+sysroot = true
+
+[[versions]]
+version = "1.0.0"
+
+[versions.platforms.x86_64-linux]
+store_path = "{disk_store_path}"
+nar_hash = "sha256:{disk_nar_sha}"
+nar_size = {disk_nar_len}
+closure_size = {disk_nar_len}
+source_drv = ""
+source_nar_hash = ""
+requires-features = ["native-package-modules-v1"]
+
+[versions.platforms.x86_64-linux.references]
+requires-features = ["native-package-modules-v1"]
+hashes = []
+
+[versions.platforms.x86_64-linux.deployment]
+store_path = "{doc1_store_path}"
+nar_hash = "sha256:{doc1_nar_sha}"
+nar_size = {doc1_nar_len}
+references = []
+document_sha256 = "sha256:{doc1_json_sha}"
+document_size = {doc1_json_len}
+
+[versions.platforms.x86_64-linux.module_documentation]
+store_path = "{doc1_store_path}"
+nar_hash = "sha256:{doc1_nar_sha}"
+nar_size = {doc1_nar_len}
+references = []
+document_sha256 = "sha256:{doc1_json_sha}"
+document_size = {doc1_json_len}
+
+[[versions.platforms.x86_64-linux.images]]
+format = "raw"
+store_path = "{disk_store_path}"
+nar_hash = "sha256:{disk_nar_sha}"
+nar_size = {disk_nar_len}
+
+[versions.platforms.x86_64-linux.images.delivery]
+schema_version = 1
+release = "1.0.0"
+platform = "x86_64-linux"
+architecture = "x86_64"
+logical_image_id = "{logical_id}"
+logical_disk_sha256 = "{raw_sha}"
+object_key = "{raw_key}"
+sha256 = "{raw_sha}"
+byte_size = {raw_len}
+filename = "aos-1.0.0-x86_64.img.zst"
+media_type = "application/vnd.aos.disk-image.raw+zstd"
+compression = "zstd"
+compatible_targets = ["bare-metal"]
+
+[versions.platforms.x86_64-linux.images.delivery.artifact_contract]
+schema = "aos.test.boot-artifacts/v1"
+
+[versions.platforms.x86_64-linux.images.delivery.artifact_contract.document]
+filename = "image-info.json"
+object_key = "{info_key}"
+sha256 = "{info_sha}"
+byte_size = {info_len}
+media_type = "application/vnd.aos.image-info+json"
+"#,
+        logical_id = "d".repeat(64),
+        disk_nar_len = disk_nar.len(),
+        doc1_nar_len = doc1_nar.len(),
+        doc1_json_len = doc1_json.len(),
+        raw_len = raw_bytes.len(),
+        info_len = info_bytes.len(),
+    );
+    let pkg1_blob = put_git(&mut objects, ObjectKind::Blob, pkg1_toml.as_bytes());
+    let bucket1 = put_git(
+        &mut objects,
+        ObjectKind::Tree,
+        &object::encode_tree(&[TreeEntry {
+            mode: "100644".into(),
+            name: "aos-system.toml".into(),
+            oid: pkg1_blob,
+        }]),
+    );
+    let packages1 = put_git(
+        &mut objects,
+        ObjectKind::Tree,
+        &object::encode_tree(&[TreeEntry {
+            mode: "40000".into(),
+            name: "00".into(),
+            oid: bucket1,
+        }]),
+    );
+    let root1 = put_git(
+        &mut objects,
+        ObjectKind::Tree,
+        &object::encode_tree(&[
+            TreeEntry {
+                mode: "40000".into(),
+                name: "packages".into(),
+                oid: packages1,
+            },
+            TreeEntry {
+                mode: "100644".into(),
+                name: "registry.toml".into(),
+                oid: reg_toml,
+            },
+        ]),
+    );
+    let headers1 = format!(
+        "tree {root1}\nauthor Test <t@example.org> 10 +0000\ncommitter Test <t@example.org> 10 +0000\n"
+    );
+    let payload1 = format!("{headers1}\nRelease 1.0.0\n");
+    let sig1 = sshsig::sign_armored(payload1.as_bytes(), &key)
+        .trim_end()
+        .replace('\n', "\n ");
+    let commit1 = put_git(
+        &mut objects,
+        ObjectKind::Commit,
+        format!("{headers1}gpgsig-sha256 {sig1}\n\nRelease 1.0.0\n").as_bytes(),
+    );
+    let tag1_body = render_tag_payload("1.0.0", &commit1.to_hex(), "commit", "Test", 10).unwrap();
+    let tag1_sig = sshsig::sign_armored(tag1_body.as_bytes(), &key);
+    let tag1 = put_git(
+        &mut objects,
+        ObjectKind::Tag,
+        format!("{tag1_body}{tag1_sig}").as_bytes(),
+    );
+    let chan1_body = render_tag_payload("stable", &tag1.to_hex(), "tag", "Test", 10).unwrap();
+    let chan1_sig = sshsig::sign_armored(chan1_body.as_bytes(), &key);
+    for bucket in 0..=255 {
+        objects.insert(
+            format!("channels/stable/{bucket:02x}"),
+            format!("{chan1_body}{chan1_sig}").into_bytes(),
+        );
+    }
+    let receipt_digest = aos_registry_format::manifest::image_catalog_digest(
+        "ReuseImg",
+        [
+            (
+                raw_key.as_str(),
+                "disk",
+                raw_bytes.len() as u64,
+                raw_sha.as_str(),
+            ),
+            (
+                info_key.as_str(),
+                "image-info",
+                info_bytes.len() as u64,
+                info_sha.as_str(),
+            ),
+        ],
+    );
+    let receipt1 = serde_json::to_vec(&serde_json::json!({
+        "schemaVersion": 1,
+        "commit": commit1.to_hex(),
+        "registry": "ReuseImg",
+        "catalogDigest": receipt_digest,
+        "objects": [
+            { "key": raw_key, "role": "disk", "byteSize": raw_bytes.len(), "sha256": raw_sha },
+            { "key": info_key, "role": "image-info", "byteSize": info_bytes.len(), "sha256": info_sha },
+        ]
+    }))
+    .unwrap();
+    objects.insert(format!("publication-receipts/{commit1}.json"), receipt1);
+
+    let refs1 = format!("{commit1}\trefs/heads/stable\n{tag1}\trefs/tags/1.0.0\n").into_bytes();
+    let refs1_digest = hex::encode(Sha256::digest(&refs1));
+    objects.insert("info/refs".into(), refs1);
+    objects.insert("HEAD".into(), b"ref: refs/heads/stable\n".to_vec());
+
+    // Commit publication 1 in SQL so `registry_publication_objects` backs every image/cache object.
+    async fn commit_pub(
+        db: &Database,
+        registry_id: i64,
+        placement_id: i64,
+        pub_id: &str,
+        generation: &str,
+        refs_digest: String,
+        default_commit: String,
+        parent_publication_id: Option<&str>,
+        manifest_objs: &[(String, Vec<u8>)],
+    ) {
+        db.create_registry_publication(&NewRegistryPublication {
+            publication_id: pub_id.into(),
+            registry_id,
+            generation: generation.into(),
+            manifest_digest: hex::encode(Sha256::digest(pub_id.as_bytes())),
+            refs_digest,
+            default_commit: Some(default_commit),
+            parent_publication_id: parent_publication_id.map(str::to_owned),
+        })
+        .await
+        .unwrap();
+        db.set_registry_publication_placement(&SetRegistryPublicationPlacement {
+            publication_id: pub_id.into(),
+            placement_id,
+            required: true,
+            state: "preparing".into(),
+            observed_at: 10,
+        })
+        .await
+        .unwrap();
+        let entries: Vec<RegistryPublicationManifestObject> = manifest_objs
+            .iter()
+            .map(|(k, b)| RegistryPublicationManifestObject {
+                object_key: k.clone(),
+                expected_hash: hex::encode(Sha256::digest(b)),
+                expected_size: b.len() as i64,
+                object_kind: "immutable".into(),
+            })
+            .collect();
+        db.admit_registry_publication_manifest_objects(registry_id, pub_id, &entries)
+            .await
+            .unwrap();
+        for (k, b) in manifest_objs {
+            let obj = db
+                .surface_object_named(SurfaceTarget::Registry(registry_id), k)
+                .await
+                .unwrap()
+                .unwrap();
+            db.record_registry_publication_object_presence(
+                pub_id,
+                obj.id,
+                placement_id,
+                &hex::encode(Sha256::digest(b)),
+                b.len() as i64,
+                Some("\"fixture-etag-v1\""),
+                10,
+            )
+            .await
+            .unwrap();
+        }
+        db.advance_registry_publication(pub_id, "preparing", "writing_pointers", 11)
+            .await
+            .unwrap();
+        let updated_placement = db.surface_placement(placement_id).await.unwrap().unwrap();
+        let updated_placement = db
+            .begin_registry_pointer_advance(
+                pub_id,
+                updated_placement.id,
+                updated_placement.resource_version,
+                updated_placement.watermark_resource_version.unwrap(),
+                12,
+            )
+            .await
+            .unwrap();
+        db.finalize_registry_pointer_advance(
+            pub_id,
+            updated_placement.id,
+            updated_placement.resource_version,
+            updated_placement.watermark_resource_version.unwrap(),
+            13,
+        )
+        .await
+        .unwrap();
+        let pub_state = db
+            .registry_publication_state(registry_id)
+            .await
+            .unwrap()
+            .unwrap();
+        db.commit_ready_registry_publication(registry_id, pub_id, pub_state.resource_version, 14)
+            .await
+            .unwrap();
+    }
+
+    let pub1_objects = vec![
+        (raw_key.clone(), raw_bytes.clone()),
+        (info_key.clone(), info_bytes.clone()),
+        (disk_narinfo_key.clone(), objects[&disk_narinfo_key].clone()),
+        (disk_nar_key.clone(), disk_nar.clone()),
+    ];
+    commit_pub(
+        &db,
+        registry_id,
+        placement.id,
+        "pub-reuse-1",
+        "gen-reuse-1",
+        refs1_digest,
+        commit1.to_hex(),
+        None,
+        &pub1_objects,
+    )
+    .await;
+
+    let registry = db.registry_by_id(registry_id).await.unwrap().unwrap();
+    let mut surface = CountingReleaseSurface {
+        objects,
+        git_object_reads: AtomicUsize::new(0),
+        doc_nar_reads: AtomicUsize::new(0),
+        etag_probes: AtomicUsize::new(0),
+    };
+
+    // Pass 1: Initial full index of image+doc bearing release 1.0.0.
+    let first = index_and_record_from_placement(&db, &surface, &registry, Some(placement.id))
+        .await
+        .unwrap();
+    assert!(!first.incremental);
+    assert_eq!(first.releases, 1);
+    assert_eq!(db.list_system_images(registry_id).await.unwrap().len(), 1);
+    assert_eq!(
+        surface.doc_nar_reads.load(Ordering::Relaxed),
+        1,
+        "initial cold index reads the release 1.0.0 doc NAR once"
+    );
+    assert_eq!(
+        surface.etag_probes.load(Ordering::Relaxed),
+        0,
+        "publication-backed image verification uses SQL without remote ETag probes"
+    );
+
+    // Pass 2: Unchanged periodic re-check MUST take incremental fast path with
+    // 0 Git object reads, 0 doc NAR reads, and 0 ETag probes even though the
+    // registry has a system image catalog!
+    surface.reset_counts();
+    let second = index_and_record_from_placement(&db, &surface, &registry, Some(placement.id))
+        .await
+        .unwrap();
+    assert!(
+        second.incremental,
+        "unchanged image-bearing registry must take incremental fast path"
+    );
+    assert_eq!(surface.git_object_reads.load(Ordering::Relaxed), 0);
+    assert_eq!(surface.doc_nar_reads.load(Ordering::Relaxed), 0);
+    assert_eq!(surface.etag_probes.load(Ordering::Relaxed), 0);
+
+    // Pass 3: Publish a new release 1.1.0 (no new doc NAR changes) alongside
+    // immutable 1.0.0 with a new publication. Release 1.0.0 MUST be reused in
+    // O(1) with 0 doc NAR reads and 0 ETag probes!
+    let headers2 = format!(
+        "tree {root1}\nparent {commit1}\nauthor Test <t@example.org> 20 +0000\ncommitter Test <t@example.org> 20 +0000\n"
+    );
+    let payload2 = format!("{headers2}\nRelease 1.1.0\n");
+    let sig2 = sshsig::sign_armored(payload2.as_bytes(), &key)
+        .trim_end()
+        .replace('\n', "\n ");
+    let commit2 = put_git(
+        &mut surface.objects,
+        ObjectKind::Commit,
+        format!("{headers2}gpgsig-sha256 {sig2}\n\nRelease 1.1.0\n").as_bytes(),
+    );
+    let tag2_body = render_tag_payload("1.1.0", &commit2.to_hex(), "commit", "Test", 20).unwrap();
+    let tag2_sig = sshsig::sign_armored(tag2_body.as_bytes(), &key);
+    let tag2 = put_git(
+        &mut surface.objects,
+        ObjectKind::Tag,
+        format!("{tag2_body}{tag2_sig}").as_bytes(),
+    );
+    let refs2 =
+        format!("{commit2}\trefs/heads/stable\n{tag1}\trefs/tags/1.0.0\n{tag2}\trefs/tags/1.1.0\n")
+            .into_bytes();
+    let refs2_digest = hex::encode(Sha256::digest(&refs2));
+    surface.objects.insert("info/refs".into(), refs2);
+    commit_pub(
+        &db,
+        registry_id,
+        placement.id,
+        "pub-reuse-2",
+        "gen-reuse-2",
+        refs2_digest,
+        commit2.to_hex(),
+        Some("pub-reuse-1"),
+        &pub1_objects,
+    )
+    .await;
+
+    surface.reset_counts();
+    let third = index_and_record_from_placement(&db, &surface, &registry, Some(placement.id))
+        .await
+        .unwrap();
+    assert!(!third.incremental);
+    assert_eq!(third.releases, 2);
+    assert_eq!(
+        surface.doc_nar_reads.load(Ordering::Relaxed),
+        0,
+        "reused release 1.0.0 and identical-doc 1.1.0 must trigger 0 doc NAR reads"
+    );
+    assert_eq!(
+        surface.etag_probes.load(Ordering::Relaxed),
+        0,
+        "reused publication-backed image objects must trigger 0 remote ETag probes"
+    );
 }

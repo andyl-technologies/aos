@@ -51,6 +51,7 @@ pub mod load;
 pub mod native_documentation;
 mod pipeline;
 mod releases;
+mod scrub;
 pub(crate) mod staging;
 mod staging_cache;
 #[cfg(test)]
@@ -58,6 +59,10 @@ mod tests;
 mod tree_diff;
 #[cfg(test)]
 mod tree_diff_tests;
+
+pub use self::scrub::{
+    StorageScrubAnomaly, StorageScrubAnomalyKind, StorageScrubReport, audit_registry_storage,
+};
 
 use anyhow::{Context, Result};
 use sha2::{Digest, Sha256};
@@ -110,6 +115,21 @@ pub struct IndexOptions {
     /// `Job::Reindex`, and CLI callers leave this `false` so contention surfaces
     /// [`IndexBuildLeaseBusy`] rather than silently dropping a required reindex.
     pub skip_if_lease_busy: bool,
+    /// When `true`, treat this pass as a periodic/background refresh: if the
+    /// registry is already `fresh` at the exact current advertised commit and
+    /// hits a transient transport, storage-work, timeout, or busy error, keep
+    /// the healthy live browse projection (`fresh`) intact instead of flipping
+    /// `registry_index.state` to `failed` or `stale`.
+    ///
+    /// Real cryptographic/integrity mismatches (wrong SHA-256, invalid
+    /// signature, missing required object), new-commit indexing failures,
+    /// `force_full_reindex`, and `scrub_storage` still fail closed.
+    pub preserve_fresh_on_transient_error: bool,
+    /// When `true`, explicitly scrub physical object storage against the
+    /// committed catalog (bypassing incremental reuse and SQL
+    /// `registry_publication_objects` short-circuiting) to detect out-of-band
+    /// storage drift or corruption and fail closed.
+    pub scrub_storage: bool,
 }
 
 /// Returned when another replica currently holds the active cross-replica
@@ -186,6 +206,98 @@ fn empty_outcome() -> IndexOutcome {
 fn is_transient_backend_error(err: &anyhow::Error) -> bool {
     let msg = format!("{err:#}");
     msg.contains("(10001)") || msg.contains("Please try again") || msg.contains("please try again")
+}
+
+/// Reports whether `err` is a retryable transport, timeout, overload, or
+/// storage-work error rather than a cryptographic, schema, security, or
+/// missing-object integrity failure.
+///
+/// Missing required objects (`"is unavailable"`, `"is missing"`, `"is absent"`),
+/// truncated/corrupt payloads (`UnexpectedEof`), hash mismatches, signature
+/// failures, symlink/path-escape errors, size-cap violations, and permanent
+/// HTTP 4xx errors always return `false` so fail-closed integrity and security
+/// checks are never suppressed.
+pub(super) fn is_transient_index_error(err: &anyhow::Error) -> bool {
+    if err.downcast_ref::<IndexBuildLeaseBusy>().is_some() {
+        return true;
+    }
+
+    let lower = format!("{err:#}").to_ascii_lowercase();
+    // Evaluate permanent integrity, security, and client/policy error classes
+    // first so they can never be reclassified as transient by a wrapper error.
+    if [
+        "mismatch",
+        "corrupt",
+        "invalid signature",
+        "disagrees",
+        "conflicts with",
+        "changed after publication",
+        "changed while",
+        "escapes",
+        "exceeds the",
+        "-byte cap",
+        "unsupported scheme",
+        "not valid",
+        "http 400",
+        "http 401",
+        "http 403",
+        "http 404",
+        "http 410",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+    {
+        return false;
+    }
+
+    if aos_hub_model::url_guard::is_fetch_error(err) || is_transient_backend_error(err) {
+        return true;
+    }
+
+    for cause in err.chain() {
+        if let Some(io_err) = cause.downcast_ref::<std::io::Error>()
+            && matches!(
+                io_err.kind(),
+                std::io::ErrorKind::TimedOut
+                    | std::io::ErrorKind::WouldBlock
+                    | std::io::ErrorKind::Interrupted
+                    | std::io::ErrorKind::ConnectionReset
+                    | std::io::ErrorKind::ConnectionAborted
+                    | std::io::ErrorKind::ConnectionRefused
+                    | std::io::ErrorKind::BrokenPipe
+            )
+        {
+            return true;
+        }
+    }
+
+    [
+        "sending storage work plan",
+        "timed out",
+        "timeout",
+        "http 408",
+        "http 429",
+        "http 500",
+        "http 502",
+        "http 503",
+        "http 504",
+        "http 520",
+        "http 522",
+        "http 524",
+        "too many requests",
+        "bad gateway",
+        "service unavailable",
+        "gateway timeout",
+        "temporarily unavailable",
+        "connection refused",
+        "connection reset",
+        "connection closed",
+        "broken pipe",
+        "channel closed",
+        "worker is busy",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
 }
 
 /// Index one registered registry, recording failure state on error.
@@ -268,21 +380,23 @@ pub async fn index_and_record_with_options(
     if db.registry_has_active_publication(registry.id).await? {
         return Ok(pending_outcome());
     }
-    let starting_generation = db
-        .index_status(registry.id)
-        .await?
+    let starting_status = db.index_status(registry.id).await?;
+    let starting_generation = starting_status
+        .as_ref()
         .map_or(0, |status| status.generation);
     let starting_publication_id = db
         .registry_publication_state(registry.id)
         .await?
         .and_then(|state| state.current_publication_id);
-    match index_registry_with_options(
+    let mut observed_commit = None;
+    match index_registry_with_options_observed(
         db,
         fetch,
         registry,
         indexed_placement_id,
         build_owner,
         options,
+        &mut observed_commit,
     )
     .await
     {
@@ -302,6 +416,31 @@ pub async fn index_and_record_with_options(
         }
         Err(err) => {
             if err.downcast_ref::<IndexBuildLeaseBusy>().is_some() {
+                return Err(err);
+            }
+            let was_fresh = starting_status.as_ref().is_some_and(|status| {
+                status.state == "fresh" && status.last_indexed_commit.is_some()
+            });
+            let commit_unchanged = observed_commit.is_none()
+                || observed_commit.as_deref()
+                    == starting_status
+                        .as_ref()
+                        .and_then(|status| status.last_indexed_commit.as_deref());
+            if options.preserve_fresh_on_transient_error
+                && !options.force_full_reindex
+                && !options.scrub_storage
+                && was_fresh
+                && commit_unchanged
+                && is_transient_index_error(&err)
+            {
+                tracing::warn!(
+                    registry_id = registry.id,
+                    slug = %registry.slug,
+                    commit = ?starting_status.as_ref().and_then(|status| status.last_indexed_commit.as_deref()),
+                    preserved_state = "fresh",
+                    error = %format!("{err:#}"),
+                    "preserving fresh registry index across transient periodic re-check error"
+                );
                 return Err(err);
             }
             let detail = format!("{err:#}");
@@ -454,12 +593,35 @@ pub async fn index_registry_with_options(
     build_owner: Option<(&str, &str)>,
     options: IndexOptions,
 ) -> Result<IndexOutcome> {
+    let mut observed_commit = None;
+    index_registry_with_options_observed(
+        db,
+        fetch,
+        registry,
+        indexed_placement_id,
+        build_owner,
+        options,
+        &mut observed_commit,
+    )
+    .await
+}
+
+async fn index_registry_with_options_observed(
+    db: &Database,
+    fetch: &dyn SurfaceFetch,
+    registry: &RegistryRecord,
+    indexed_placement_id: Option<i64>,
+    build_owner: Option<(&str, &str)>,
+    options: IndexOptions,
+    observed_commit: &mut Option<String>,
+) -> Result<IndexOutcome> {
     let span = tracing::info_span!(
         "registry_index",
         index_run = %uuid::Uuid::new_v4().simple(),
         registry_id = registry.id,
         placement_id = ?indexed_placement_id,
         force_full_reindex = options.force_full_reindex,
+        scrub_storage = options.scrub_storage,
     );
     async {
         let mut run_guard = db
@@ -468,6 +630,7 @@ pub async fn index_registry_with_options(
 
         if run_guard.waited_behind_active()
             && !options.force_full_reindex
+            && !options.scrub_storage
             && build_owner.is_none()
             && let Some(done) = run_guard.last_completed().cloned()
             && let Some(coalesced) =
@@ -497,7 +660,10 @@ pub async fn index_registry_with_options(
                     target_generation,
                 } => Some((build_id, owner_token, base_generation, target_generation)),
                 aos_hub_db::db::RegistryIndexBuildClaim::Busy => {
-                    if options.skip_if_lease_busy && !options.force_full_reindex {
+                    if options.skip_if_lease_busy
+                        && !options.force_full_reindex
+                        && !options.scrub_storage
+                    {
                         tracing::info!(
                             "skipping best-effort registry index run: another replica holds build lease"
                         );
@@ -529,6 +695,7 @@ pub async fn index_registry_with_options(
             indexed_placement_id,
             effective_owner,
             options,
+            observed_commit,
         )
         .await;
 
@@ -691,6 +858,7 @@ async fn index_registry_with_leases(
     indexed_placement_id: Option<i64>,
     build_owner: Option<(&str, &str)>,
     options: IndexOptions,
+    observed_commit: &mut Option<String>,
 ) -> Result<IndexOutcome> {
     let mut snapshot_leases = Vec::new();
     let outcome = index_registry_inner(
@@ -700,6 +868,7 @@ async fn index_registry_with_leases(
         indexed_placement_id,
         build_owner,
         options,
+        observed_commit,
         &mut snapshot_leases,
     )
     .await;

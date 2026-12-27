@@ -12,7 +12,8 @@ use std::sync::Arc;
 use aos_hub_native::db::Database;
 use aos_hub_native::fetch::LocalFsFetch;
 use aos_hub_native::indexer::{
-    index_and_record, index_and_record_from_placement, reconcile_registry_replica,
+    IndexOptions, audit_registry_storage, index_and_record, index_and_record_from_placement,
+    index_and_record_with_options, reconcile_registry_replica,
 };
 use aos_hub_native::server::{AppState, router};
 use axum::body::Body;
@@ -642,14 +643,35 @@ async fn signed_system_images_work_end_to_end_for_public_and_private_registries(
     let raw_narinfo = std::fs::read(&raw_narinfo_path).unwrap();
     std::fs::remove_file(&raw_narinfo_path).unwrap();
     let private_registry = db.registry_by_id(private_id).await.unwrap().unwrap();
+    let private_audit = audit_registry_storage(
+        &db,
+        &LocalFsFetch::new(&private_fixture.registry.root)
+            .with_image_snapshots(Arc::clone(&image_snapshots))
+            .with_image_snapshot_indexing(),
+        &private_registry,
+        private_placement_id.unwrap(),
+    )
+    .await
+    .unwrap();
+    assert!(private_audit.has_integrity_anomalies());
+    assert_eq!(
+        db.index_status(private_id).await.unwrap().unwrap().state,
+        "fresh",
+        "non-destructive storage audit must preserve fresh browse state"
+    );
     assert!(
-        index_and_record_from_placement(
+        index_and_record_with_options(
             &db,
             &LocalFsFetch::new(&private_fixture.registry.root)
                 .with_image_snapshots(Arc::clone(&image_snapshots))
                 .with_image_snapshot_indexing(),
             &private_registry,
             private_placement_id,
+            None,
+            IndexOptions {
+                scrub_storage: true,
+                ..IndexOptions::default()
+            },
         )
         .await
         .is_err()
@@ -742,14 +764,45 @@ async fn signed_system_images_work_end_to_end_for_public_and_private_registries(
     assert_eq!(bytes, public_fixture.raw);
     let (status, _, _) = request(&app, Method::HEAD, &image_uri, &[], Vec::new()).await;
     assert_eq!(status, StatusCode::OK);
+    // Routine unchanged re-check takes the O(1) incremental path without
+    // re-scanning immutable verified objects; non-destructive audit surfaces
+    // out-of-band storage corruption; explicit `scrub_storage` fails closed and
+    // withdraws catalog visibility.
+    let incremental = index_and_record_from_placement(
+        &db,
+        &LocalFsFetch::new(&public_fixture.registry.root)
+            .with_image_snapshots(Arc::clone(&image_snapshots))
+            .with_image_snapshot_indexing(),
+        &public_registry,
+        public_placement_id,
+    )
+    .await
+    .unwrap();
+    assert!(incremental.incremental);
+    let public_audit = audit_registry_storage(
+        &db,
+        &LocalFsFetch::new(&public_fixture.registry.root)
+            .with_image_snapshots(Arc::clone(&image_snapshots))
+            .with_image_snapshot_indexing(),
+        &public_registry,
+        public_placement_id.unwrap(),
+    )
+    .await
+    .unwrap();
+    assert!(public_audit.has_integrity_anomalies());
     assert!(
-        index_and_record_from_placement(
+        index_and_record_with_options(
             &db,
             &LocalFsFetch::new(&public_fixture.registry.root)
                 .with_image_snapshots(Arc::clone(&image_snapshots))
                 .with_image_snapshot_indexing(),
             &public_registry,
             public_placement_id,
+            None,
+            IndexOptions {
+                scrub_storage: true,
+                ..IndexOptions::default()
+            },
         )
         .await
         .is_err()

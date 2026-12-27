@@ -104,6 +104,7 @@ pub async fn index_all(
             None,
             aos_hub_service::indexer::IndexOptions {
                 skip_if_lease_busy: true,
+                preserve_fresh_on_transient_error: true,
                 ..aos_hub_service::indexer::IndexOptions::default()
             },
         )

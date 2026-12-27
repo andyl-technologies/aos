@@ -52,6 +52,12 @@ pub(super) async fn index_incremental(
         }
     }
     let releases = db.list_releases(registry.id).await?;
+    let image_release_tag_oids = db
+        .list_release_image_snapshots(registry.id)
+        .await?
+        .into_iter()
+        .map(|snapshot| snapshot.verified_tag_oid)
+        .collect::<std::collections::BTreeSet<_>>();
     let tag_to_semver = releases
         .iter()
         .map(|release| (release.tag_oid.clone(), release.semver.clone()))
@@ -64,7 +70,7 @@ pub(super) async fn index_incremental(
         &trusted,
         typed_publication,
         &tag_to_semver,
-        &std::collections::BTreeSet::new(),
+        &image_release_tag_oids,
     )
     .await?;
     let selected = default_catalog_release(default_channel, &channels, &releases);
@@ -284,21 +290,40 @@ pub(super) async fn resolve_channels(
     Ok(channels)
 }
 
-/// Probe the per-release `objects/info/packs` listing for pack presence.
+/// Checks per-release `objects/info/packs` presence using committed
+/// `registry_publication_objects` in SQL when backed by the current ready
+/// publication and not scrubbing, avoiding redundant remote storage probes.
 ///
 /// Per `docs/engineering/registry/http-layout.md`, release
 /// `X.Y.Z[-pre][+build]` lives under `releases/<X>/<Y>/<Z[-pre][+build]>/` and
 /// its full packs are listed in `objects/info/packs` inside it.
-pub(super) async fn probe_pack_presence(
+pub(super) async fn probe_pack_presence_in_publication(
+    db: &Database,
     fetch: &dyn SurfaceFetch,
+    publication: Option<&(String, i64)>,
     semver_str: &str,
+    scrub_storage: bool,
 ) -> Result<bool> {
-    let mut parts = semver_str.splitn(3, '.');
-    let (Some(major), Some(minor), Some(rest)) = (parts.next(), parts.next(), parts.next()) else {
+    let Some(path) = release_packs_path(semver_str) else {
         return Ok(false);
     };
-    let path = format!("releases/{major}/{minor}/{rest}/objects/info/packs");
+    if !scrub_storage && let Some((publication_id, placement_id)) = publication {
+        return Ok(db
+            .registry_publication_verified_object_at_placement(publication_id, *placement_id, &path)
+            .await?
+            .is_some());
+    }
     Ok(fetch.fetch(&path).await?.is_some())
+}
+
+fn release_packs_path(semver_str: &str) -> Option<String> {
+    let mut parts = semver_str.splitn(3, '.');
+    let (Some(major), Some(minor), Some(rest)) = (parts.next(), parts.next(), parts.next()) else {
+        return None;
+    };
+    Some(format!(
+        "releases/{major}/{minor}/{rest}/objects/info/packs"
+    ))
 }
 
 /// Resolve a registry's committed `[caches]` cache stack into the flattened

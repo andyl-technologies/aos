@@ -2761,3 +2761,399 @@ async fn index_install_fences_build_owner_and_pins_current_publication_head() {
         "stale index install built against superseded pub-1 must be refused after pub-2 committed"
     );
 }
+
+#[tokio::test]
+async fn list_reusable_container_release_snapshots_verifies_full_graph_and_disqualifies_drift() {
+    let db = Database::open_in_memory().await.unwrap();
+    let org_id = db
+        .create_org("oci-reuse-org", "OCI Reuse Org")
+        .await
+        .unwrap();
+    let binding_id = create_test_binding(&db, org_id, "oci-reuse-binding", "/tmp/oci-reuse").await;
+    let registry_id = db
+        .create_managed_registry(org_id, "", "oci-reuse-reg", "public", &[], false)
+        .await
+        .unwrap();
+    let mut placement_spec = topology_placement(
+        SurfaceTarget::Registry(registry_id),
+        "primary",
+        "primary",
+        0,
+    );
+    placement_spec.binding_id = binding_id;
+    let placement = db.create_surface_placement(&placement_spec).await.unwrap();
+    db.observe_surface_placement(placement.id, "ready", "complete", 1)
+        .await
+        .unwrap();
+    let placement = db.surface_placement(placement.id).await.unwrap().unwrap();
+    let placement_observation_version = placement.observation_version.unwrap();
+
+    let repo_id = 51001_i64;
+    db.backend
+        .execute(
+            "INSERT INTO oci_repositories
+               (id, registry_id, name, lifecycle_state, created_at, updated_at)
+             VALUES (?1, ?2, 'aos', 'active', 1, 1)",
+            &vals![repo_id, registry_id],
+        )
+        .await
+        .unwrap();
+
+    let insert_oci_object = async |encoded: &str,
+                                   media_type: &str,
+                                   object_kind: &str,
+                                   byte_size: i64,
+                                   artifact_type: Option<&str>,
+                                   subject_digest: Option<&str>,
+                                   etag: &str|
+           -> (SurfaceObjectRecord, String) {
+        let digest = format!("sha256:{encoded}");
+        let surface_obj = db
+            .create_surface_object(&SetSurfaceObject {
+                surface: SurfaceTarget::Registry(registry_id),
+                object_key: format!("oci/blobs/sha256/{encoded}"),
+                content_hash: Some(encoded.to_string()),
+                size: Some(byte_size),
+                object_kind: "immutable".to_string(),
+                mutable_publication_id: None,
+            })
+            .await
+            .unwrap();
+        let mut stmts = vec![
+            Statement::new(
+                "INSERT INTO oci_blobs
+                   (registry_id, digest, byte_size, media_type,
+                    surface_object_id, quota_bytes, lifecycle_state,
+                    created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?3, 'active', 1, 1)",
+                vals![registry_id, digest, byte_size, media_type, surface_obj.id].to_vec(),
+            ),
+            Statement::new(
+                "INSERT INTO oci_repository_objects
+                   (repository_id, registry_id, digest, object_kind,
+                    media_type, linked_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, 1)",
+                vals![repo_id, registry_id, digest, object_kind, media_type].to_vec(),
+            ),
+            Statement::new(
+                "INSERT INTO object_placements
+                   (surface_object_id, cache_id, registry_id, placement_id,
+                    state, observed_hash, observed_size, etag,
+                    observed_inventory_generation, observed_at,
+                    catalog_object_resource_version)
+                 VALUES (?1, NULL, ?2, ?3, 'present', ?4, ?5, ?6, 1, 1, ?7)",
+                vals![
+                    surface_obj.id,
+                    registry_id,
+                    placement.id,
+                    encoded,
+                    byte_size,
+                    etag,
+                    surface_obj.resource_version
+                ]
+                .to_vec(),
+            ),
+        ];
+        if object_kind == "manifest" {
+            stmts.push(Statement::new(
+                "INSERT INTO oci_manifests
+                   (registry_id, digest, media_type, byte_size,
+                    schema_version, artifact_type, subject_digest,
+                    config_digest, annotations_json, descriptor_count,
+                    created_at)
+                 VALUES (?1, ?2, ?3, ?4, 2, ?5, ?6, NULL, '{}', 1, 1)",
+                vals![
+                    registry_id,
+                    digest,
+                    media_type,
+                    byte_size,
+                    artifact_type,
+                    subject_digest
+                ]
+                .to_vec(),
+            ));
+        }
+        db.backend.batch(&stmts).await.unwrap();
+        (surface_obj, digest)
+    };
+
+    let idx_encoded = "1".repeat(64);
+    let (idx_obj, idx_digest) = insert_oci_object(
+        &idx_encoded,
+        "application/vnd.oci.image.index.v1+json",
+        "manifest",
+        512,
+        None,
+        None,
+        "\"etag-idx\"",
+    )
+    .await;
+
+    let plat_encoded = "2".repeat(64);
+    let (plat_obj, plat_digest) = insert_oci_object(
+        &plat_encoded,
+        "application/vnd.oci.image.manifest.v1+json",
+        "manifest",
+        256,
+        None,
+        None,
+        "\"etag-plat\"",
+    )
+    .await;
+    db.backend
+        .execute(
+            "INSERT INTO oci_descriptor_edges
+               (registry_id, manifest_digest, edge_role, ordinal, target_digest,
+                media_type, byte_size, platform_os, platform_architecture,
+                platform_variant, annotations_json, platform_os_version,
+                platform_os_features_json)
+             VALUES (?1, ?2, 'child', 0, ?3,
+                     'application/vnd.oci.image.manifest.v1+json', 256,
+                     'linux', 'amd64', NULL, '{}', NULL, '[]')",
+            &vals![registry_id, idx_digest, plat_digest],
+        )
+        .await
+        .unwrap();
+
+    let mut required_descriptors = vec![
+        VerifiedContainerReleaseDescriptor {
+            role: ContainerReleaseDescriptorRole::Index,
+            digest: idx_digest.clone(),
+            media_type: "application/vnd.oci.image.index.v1+json".into(),
+            byte_size: 512,
+            surface_object_id: idx_obj.id,
+            object_resource_version: idx_obj.resource_version,
+            placement_id: placement.id,
+            placement_resource_version: placement.resource_version,
+            placement_observation_version,
+            observed_inventory_generation: 1,
+            observed_at: 1,
+            strong_etag: "\"etag-idx\"".into(),
+        },
+        VerifiedContainerReleaseDescriptor {
+            role: ContainerReleaseDescriptorRole::PlatformManifest,
+            digest: plat_digest.clone(),
+            media_type: "application/vnd.oci.image.manifest.v1+json".into(),
+            byte_size: 256,
+            surface_object_id: plat_obj.id,
+            object_resource_version: plat_obj.resource_version,
+            placement_id: placement.id,
+            placement_resource_version: placement.resource_version,
+            placement_observation_version,
+            observed_inventory_generation: 1,
+            observed_at: 1,
+            strong_etag: "\"etag-plat\"".into(),
+        },
+    ];
+
+    let mandatory_evidence = [
+        (
+            "closure",
+            ContainerReleaseDescriptorRole::NixClosure,
+            "application/vnd.aos.nix-closure.v1+json",
+            '3',
+            'a',
+        ),
+        (
+            "sbom",
+            ContainerReleaseDescriptorRole::Sbom,
+            "application/spdx+json",
+            '4',
+            'b',
+        ),
+        (
+            "source",
+            ContainerReleaseDescriptorRole::Source,
+            "application/vnd.aos.source-closure.v1+json",
+            '5',
+            'c',
+        ),
+        (
+            "license",
+            ContainerReleaseDescriptorRole::License,
+            "application/vnd.aos.license-report.v1+json",
+            '6',
+            'd',
+        ),
+        (
+            "provenance",
+            ContainerReleaseDescriptorRole::Provenance,
+            "application/vnd.in-toto+json",
+            '7',
+            'e',
+        ),
+        (
+            "signature",
+            ContainerReleaseDescriptorRole::Signature,
+            "application/vnd.dsse.envelope.v1+json",
+            '8',
+            'f',
+        ),
+    ];
+
+    let mut evidence = Vec::new();
+    let mut sbom_payload_obj_id = 0_i64;
+    for (kind, role, media_type, ref_char, pay_char) in mandatory_evidence {
+        let ref_encoded: String = std::iter::repeat_n(ref_char, 64).collect();
+        let pay_encoded: String = std::iter::repeat_n(pay_char, 64).collect();
+        let artifact_type = Some(media_type);
+        let (ref_obj, ref_digest) = insert_oci_object(
+            &ref_encoded,
+            "application/vnd.oci.image.manifest.v1+json",
+            "manifest",
+            192,
+            artifact_type,
+            Some(&idx_digest),
+            &format!("\"etag-ref-{kind}\""),
+        )
+        .await;
+        let (pay_obj, pay_digest) = insert_oci_object(
+            &pay_encoded,
+            media_type,
+            "blob",
+            128,
+            None,
+            None,
+            &format!("\"etag-pay-{kind}\""),
+        )
+        .await;
+        if kind == "sbom" {
+            sbom_payload_obj_id = pay_obj.id;
+        }
+        db.backend
+            .execute(
+                "INSERT INTO oci_descriptor_edges
+                   (registry_id, manifest_digest, edge_role, ordinal, target_digest,
+                    media_type, byte_size, platform_os, platform_architecture,
+                    platform_variant, annotations_json, platform_os_version,
+                    platform_os_features_json)
+                 VALUES (?1, ?2, 'payload', 0, ?3, ?4, 128,
+                         NULL, NULL, NULL, '{}', NULL, '[]')",
+                &vals![registry_id, ref_digest, pay_digest, media_type],
+            )
+            .await
+            .unwrap();
+        required_descriptors.push(VerifiedContainerReleaseDescriptor {
+            role,
+            digest: ref_digest.clone(),
+            media_type: "application/vnd.oci.image.manifest.v1+json".into(),
+            byte_size: 192,
+            surface_object_id: ref_obj.id,
+            object_resource_version: ref_obj.resource_version,
+            placement_id: placement.id,
+            placement_resource_version: placement.resource_version,
+            placement_observation_version,
+            observed_inventory_generation: 1,
+            observed_at: 1,
+            strong_etag: format!("\"etag-ref-{kind}\""),
+        });
+        evidence.push(ContainerReleaseEvidenceSnapshot {
+            kind: kind.into(),
+            digest: pay_digest,
+            media_type: media_type.into(),
+            referrer_digest: ref_digest,
+        });
+    }
+
+    let artifacts = Vec::<ReleaseSnapshotArtifact>::new();
+    let snapshot = IndexSnapshot {
+        commit: "c".repeat(64),
+        name: "oci-reuse-reg".into(),
+        releases: vec![ReleaseRow {
+            semver: "1.0.0".into(),
+            tag_oid: "b".repeat(64),
+            commit_oid: "c".repeat(64),
+            signer: Some("fixture-key".into()),
+            tagged_at: Some(1),
+            pack_present: true,
+        }],
+        release_artifact_snapshots: vec![ReleaseArtifactSnapshot {
+            release_tag: "1.0.0".into(),
+            source_commit: "c".repeat(64),
+            verified_tag_oid: "b".repeat(64),
+            manifest_digest: hex::encode(sha2::Sha256::digest(
+                serde_json::to_vec(&artifacts).unwrap(),
+            )),
+            artifacts,
+            container_release: Some(ContainerReleaseRootSnapshot {
+                repository: "aos".into(),
+                container_name: "aos".into(),
+                index_digest: idx_digest.clone(),
+                index_media_type: "application/vnd.oci.image.index.v1+json".into(),
+                index_size: 512,
+                catalog_digest: "d".repeat(64),
+                package_name: "aos".into(),
+                closure_members: Vec::new(),
+                layers: Vec::new(),
+                evidence,
+                required_descriptors,
+            }),
+        }],
+        ..IndexSnapshot::default()
+    };
+    db.apply_snapshot_from_placement(registry_id, &snapshot, Some(placement.id))
+        .await
+        .unwrap();
+
+    // 1. Valid complete container release snapshot reuses cleanly.
+    let (all_tags, reusable) = db
+        .list_reusable_container_release_snapshots(registry_id, Some(placement.id))
+        .await
+        .unwrap();
+    assert!(all_tags.contains("1.0.0"));
+    assert!(
+        reusable.contains_key("1.0.0"),
+        "complete verified container release must be reusable at its exact placement"
+    );
+
+    // 2. Wrong placement_id disqualifies reuse while keeping tag in all_tags.
+    let (tags_wrong_p, reusable_wrong_p) = db
+        .list_reusable_container_release_snapshots(registry_id, Some(placement.id + 999))
+        .await
+        .unwrap();
+    assert!(tags_wrong_p.contains("1.0.0"));
+    assert!(!reusable_wrong_p.contains_key("1.0.0"));
+
+    // 3. Missing payload blob presence on the placement disqualifies reuse!
+    db.backend
+        .execute(
+            "UPDATE object_placements SET state = 'missing' WHERE surface_object_id = ?1",
+            &vals![sbom_payload_obj_id],
+        )
+        .await
+        .unwrap();
+    let (tags_missing_pay, reusable_missing_pay) = db
+        .list_reusable_container_release_snapshots(registry_id, Some(placement.id))
+        .await
+        .unwrap();
+    assert!(tags_missing_pay.contains("1.0.0"));
+    assert!(
+        !reusable_missing_pay.contains_key("1.0.0"),
+        "missing evidence payload blob presence must disqualify reuse"
+    );
+
+    // Restore payload presence, then delete one mandatory evidence row -> disqualified!
+    db.backend
+        .execute(
+            "UPDATE object_placements SET state = 'present' WHERE surface_object_id = ?1",
+            &vals![sbom_payload_obj_id],
+        )
+        .await
+        .unwrap();
+    db.backend
+        .execute(
+            "DELETE FROM oci_release_evidence WHERE registry_id = ?1 AND evidence_kind = 'license'",
+            &vals![registry_id],
+        )
+        .await
+        .unwrap();
+    let (tags_incomplete, reusable_incomplete) = db
+        .list_reusable_container_release_snapshots(registry_id, Some(placement.id))
+        .await
+        .unwrap();
+    assert!(tags_incomplete.contains("1.0.0"));
+    assert!(
+        !reusable_incomplete.contains_key("1.0.0"),
+        "incomplete mandatory evidence set must disqualify reuse"
+    );
+}
