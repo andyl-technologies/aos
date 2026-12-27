@@ -21,7 +21,6 @@ const CANONICAL_RELEASE_CLASSES: [&str; 3] = ["stable", "candidate", "edge"];
 /// Upper bound on one canonical `aos.image.metadata/v2` document read from the
 /// surface during indexing.
 const MAX_CANONICAL_IMAGE_METADATA_BYTES: usize = 4 * 1024 * 1024;
-
 #[derive(Debug)]
 pub(super) struct VerifiedSystemImageCatalog {
     pub(super) digest: String,
@@ -98,6 +97,7 @@ pub(super) async fn verify_canonical_release_system_images(
     publication: &(String, i64),
     registry_identity: &str,
     selected_release: &str,
+    scrub_storage: bool,
 ) -> Result<Option<VerifiedSystemImageCatalog>> {
     let (publication_id, placement_id) = publication;
     let mut published_objects = BTreeMap::<String, (String, i64)>::new();
@@ -158,6 +158,7 @@ pub(super) async fn verify_canonical_release_system_images(
             metadata_key.clone(),
             expected_meta_hash.clone(),
             expected_meta_size,
+            scrub_storage,
         )
         .await
         .with_context(|| format!("verifying canonical image metadata '{metadata_key}'"))?;
@@ -317,6 +318,7 @@ pub(super) async fn verify_canonical_release_system_images(
                 disk_key.clone(),
                 format_sha256.clone(),
                 format_size,
+                scrub_storage,
             )
             .await
             .with_context(|| format!("verifying canonical image object '{disk_key}'"))?;
@@ -550,6 +552,7 @@ pub(super) async fn verify_system_image_objects(
     packages: &[aos_registry_format::manifest::PackageToml],
     selected_release: &str,
     snapshot_leases: &mut Vec<String>,
+    scrub_storage: bool,
 ) -> Result<VerifiedSystemImageCatalog> {
     let mut expected = BTreeMap::<String, ExpectedImageObject>::new();
     let mut catalog_artifacts = BTreeMap::<String, ExpectedImageObject>::new();
@@ -662,8 +665,15 @@ pub(super) async fn verify_system_image_objects(
         refs_digest,
     )
     .await?;
-    verify_system_image_cache_objects(db, fetch, publication.as_ref(), &images, snapshot_leases)
-        .await?;
+    verify_system_image_cache_objects(
+        db,
+        fetch,
+        publication.as_ref(),
+        &images,
+        snapshot_leases,
+        scrub_storage,
+    )
+    .await?;
 
     if expected.is_empty() {
         return Ok(VerifiedSystemImageCatalog {
@@ -679,34 +689,35 @@ pub(super) async fn verify_system_image_objects(
     verify_image_publication_receipt(fetch, commit, registry_identity, &catalog_artifacts).await?;
     let digest = image_catalog_digest(registry_identity, &catalog_artifacts)?;
 
-    let mut verified = Vec::with_capacity(expected.len());
-    for (object_key, identity) in expected {
-        let object = match &publication {
-            Some((publication_id, placement_id)) => {
-                verify_published_system_image_object(
-                    db,
-                    fetch,
-                    publication_id,
-                    *placement_id,
-                    object_key,
-                    identity.sha256,
-                    identity.byte_size,
-                )
-                .await?
+    let verified = match &publication {
+        Some((publication_id, placement_id)) => {
+            verify_published_system_image_objects(
+                db,
+                fetch,
+                publication_id,
+                *placement_id,
+                &expected,
+                scrub_storage,
+            )
+            .await?
+        }
+        None => {
+            let mut verified = Vec::with_capacity(expected.len());
+            for (object_key, identity) in expected {
+                verified.push(
+                    verify_system_image_object(
+                        fetch,
+                        object_key,
+                        identity.sha256,
+                        identity.byte_size,
+                        snapshot_leases,
+                    )
+                    .await?,
+                );
             }
-            None => {
-                verify_system_image_object(
-                    fetch,
-                    object_key,
-                    identity.sha256,
-                    identity.byte_size,
-                    snapshot_leases,
-                )
-                .await?
-            }
-        };
-        verified.push(object);
-    }
+            verified
+        }
+    };
     Ok(VerifiedSystemImageCatalog {
         digest,
         images,
@@ -783,6 +794,7 @@ pub(super) async fn verify_system_image_cache_objects(
     publication: Option<&(String, i64)>,
     images: &[aos_hub_db::db::IndexedSystemImage],
     snapshot_leases: &mut Vec<String>,
+    scrub_storage: bool,
 ) -> Result<()> {
     let mut verified_store_paths = std::collections::BTreeSet::new();
     for image in images {
@@ -866,6 +878,7 @@ pub(super) async fn verify_system_image_cache_objects(
                     narinfo_key,
                     narinfo_hash,
                     narinfo_size,
+                    scrub_storage,
                 )
                 .await?;
                 verify_published_system_image_object(
@@ -876,6 +889,7 @@ pub(super) async fn verify_system_image_cache_objects(
                     narinfo.url,
                     file_hash,
                     file_size,
+                    scrub_storage,
                 )
                 .await?;
             } else {
@@ -931,7 +945,15 @@ pub(super) async fn current_verified_publication(
     Ok(Some((publication_id, placement_id)))
 }
 
-/// Revalidates a Hub-published image from durable upload evidence and version.
+/// Revalidates a Hub-published image from durable `registry_publication_objects`
+/// upload evidence in SQL.
+///
+/// When `scrub_storage` is `false`, the committed `ready` publication row in
+/// SQL already attests `(object_key, sha256, byte_size, strong_etag)` at
+/// `placement_id`, avoiding redundant remote storage-work probes. When
+/// `scrub_storage` is `true`, the physical backend's current strong ETag is
+/// also probed to detect out-of-band storage drift.
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn verify_published_system_image_object(
     db: &Database,
     fetch: &dyn SurfaceFetch,
@@ -940,6 +962,7 @@ pub(super) async fn verify_published_system_image_object(
     object_key: String,
     sha256: String,
     byte_size: i64,
+    scrub_storage: bool,
 ) -> Result<aos_hub_db::db::VerifiedRegistryImageObject> {
     let evidence = db
         .registry_publication_verified_object_at_placement(
@@ -955,19 +978,70 @@ pub(super) async fn verify_published_system_image_object(
         evidence.sha256 == sha256 && evidence.byte_size == byte_size,
         "signed image object '{object_key}' publication evidence does not match the catalog"
     );
-    let current_etag = fetch
-        .inventory_strong_etag(&object_key)
-        .await?
-        .with_context(|| {
-            format!("signed image object '{object_key}' backend does not expose a strong version")
-        })?;
-    let current_etag = aos_hub_model::delivery_http::strong_if_match_etag(&current_etag)?;
-    let published_etag = aos_hub_model::delivery_http::strong_if_match_etag(&evidence.strong_etag)?;
-    anyhow::ensure!(
-        current_etag == published_etag,
-        "signed image object '{object_key}' changed after publication verification"
-    );
+    if scrub_storage {
+        let current_etag = fetch
+            .inventory_strong_etag(&object_key)
+            .await?
+            .with_context(|| {
+                format!(
+                    "signed image object '{object_key}' backend does not expose a strong version"
+                )
+            })?;
+        let current_etag = aos_hub_model::delivery_http::strong_if_match_etag(&current_etag)?;
+        let published_etag =
+            aos_hub_model::delivery_http::strong_if_match_etag(&evidence.strong_etag)?;
+        anyhow::ensure!(
+            current_etag == published_etag,
+            "signed image object '{object_key}' changed after publication verification"
+        );
+    }
     Ok(evidence)
+}
+
+/// Batch-verifies a set of Hub-published image objects against committed
+/// `registry_publication_objects` evidence in SQL, probing physical strong
+/// ETags only when `scrub_storage` is `true`.
+pub(super) async fn verify_published_system_image_objects(
+    db: &Database,
+    fetch: &dyn SurfaceFetch,
+    publication_id: &str,
+    placement_id: i64,
+    expected: &BTreeMap<String, ExpectedImageObject>,
+    scrub_storage: bool,
+) -> Result<Vec<aos_hub_db::db::VerifiedRegistryImageObject>> {
+    let keys = expected.keys().cloned().collect::<Vec<_>>();
+    let mut evidence_map = db
+        .registry_publication_verified_objects_at_placement(publication_id, placement_id, &keys)
+        .await?;
+    let mut verified = Vec::with_capacity(expected.len());
+    for (object_key, identity) in expected {
+        let evidence = evidence_map.remove(object_key).with_context(|| {
+            format!("signed image object '{object_key}' has no exact publication evidence")
+        })?;
+        anyhow::ensure!(
+            evidence.sha256 == identity.sha256 && evidence.byte_size == identity.byte_size,
+            "signed image object '{object_key}' publication evidence does not match the catalog"
+        );
+        if scrub_storage {
+            let current_etag = fetch
+                .inventory_strong_etag(object_key)
+                .await?
+                .with_context(|| {
+                    format!(
+                        "signed image object '{object_key}' backend does not expose a strong version"
+                    )
+                })?;
+            let current_etag = aos_hub_model::delivery_http::strong_if_match_etag(&current_etag)?;
+            let published_etag =
+                aos_hub_model::delivery_http::strong_if_match_etag(&evidence.strong_etag)?;
+            anyhow::ensure!(
+                current_etag == published_etag,
+                "signed image object '{object_key}' changed after publication verification"
+            );
+        }
+        verified.push(evidence);
+    }
+    Ok(verified)
 }
 
 const MAX_IMAGE_PUBLICATION_RECEIPT_BYTES: usize = 1024 * 1024;

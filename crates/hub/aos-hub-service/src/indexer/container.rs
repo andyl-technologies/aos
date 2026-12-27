@@ -267,18 +267,22 @@ fn reconcile_zstd_content_size(bytes: &[u8]) -> Option<u64> {
 }
 
 /// Returns whether immutable graph reuse can safely inspect mutable channels.
+///
+/// Image-bearing and container-bearing registries reuse their already-verified
+/// immutable projections identically to package-only registries whenever
+/// `info/refs`, `HEAD`, and `current_publication_id` are unchanged. Physical
+/// storage scrubbing is decoupled into [`super::audit_registry_storage`] and
+/// [`super::IndexOptions::scrub_storage`].
 pub(super) fn incremental_preconditions(
     state: Option<&str>,
     last_indexed_commit: Option<&str>,
     refs_digest_matches: bool,
-    has_images: bool,
     release_documentation_complete: bool,
     advertised_commit: &str,
 ) -> bool {
     state == Some("fresh")
         && last_indexed_commit == Some(advertised_commit)
         && refs_digest_matches
-        && !has_images
         && release_documentation_complete
 }
 

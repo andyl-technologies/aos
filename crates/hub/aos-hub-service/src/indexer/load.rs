@@ -407,13 +407,7 @@ impl<'a> ObjectReader<'a> {
     }
 
     /// Reads only the immutable container sidecar of a retained release commit.
-    ///
-    /// This lets package-only releases reuse verified snapshots even when a
-    /// different release in the registry has a signed container root.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error for missing or malformed Git objects or sidecar data.
+    #[cfg(test)]
     pub(crate) async fn retained_container_release(
         &self,
         commit_oid: Oid,

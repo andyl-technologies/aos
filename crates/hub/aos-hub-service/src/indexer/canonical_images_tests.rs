@@ -20,7 +20,7 @@ use aos_registry_format::tag::render_tag_payload;
 use ed25519_dalek::SigningKey;
 use sha2::{Digest as _, Sha256};
 
-use super::index_registry;
+use super::{IndexOptions, index_registry, index_registry_with_options};
 use crate::fetch::{StreamedRead, SurfaceFetch, SurfaceProvider};
 use crate::lease::InMemoryLease;
 use crate::ratelimit::CoordinatorRateLimiter;
@@ -998,9 +998,19 @@ async fn canonical_release_images_fail_closed_on_tampering_or_missing_objects() 
         surface
             .etags
             .insert(qcow2_key, "\"mutated-after-publish\"".into());
-        let err = index_registry(&db, &surface, &registry, Some(placement_id))
-            .await
-            .unwrap_err();
+        let err = index_registry_with_options(
+            &db,
+            &surface,
+            &registry,
+            Some(placement_id),
+            None,
+            IndexOptions {
+                scrub_storage: true,
+                ..IndexOptions::default()
+            },
+        )
+        .await
+        .unwrap_err();
         assert!(
             format!("{err:#}").contains("changed after publication verification"),
             "{err:#}"

@@ -14,7 +14,7 @@ use crate::fetch::SurfaceFetch;
 use super::channels::{commit_message, sshsig_signer};
 use super::images::{
     ExpectedImageObject, ImageObjectRole, insert_expected_image_artifact,
-    verify_published_system_image_object, verify_system_image_cache_objects,
+    verify_published_system_image_objects, verify_system_image_cache_objects,
 };
 
 pub(super) fn release_snapshot_artifacts(
@@ -326,6 +326,7 @@ pub(super) async fn indexed_roster_matches(
 pub(super) async fn reusable_release_snapshots(
     db: &Database,
     registry_id: i64,
+    indexed_placement_id: Option<i64>,
 ) -> Result<BTreeMap<String, ReusableReleaseSnapshot>> {
     let releases = db
         .list_releases(registry_id)
@@ -342,6 +343,9 @@ pub(super) async fn reusable_release_snapshots(
     if !db.release_browse_projection_complete(registry_id).await? {
         return Ok(BTreeMap::new());
     }
+    let (container_tags, mut container_snapshots) = db
+        .list_reusable_container_release_snapshots(registry_id, indexed_placement_id)
+        .await?;
     let mut reusable = BTreeMap::new();
     for snapshot in db.list_retention_release_snapshots(registry_id).await? {
         let Some(release) = releases.get(&snapshot.tag) else {
@@ -350,6 +354,17 @@ pub(super) async fn reusable_release_snapshots(
         if release.tag_oid != snapshot.verified_tag_oid {
             continue;
         }
+        let container_release = if container_tags.contains(&snapshot.tag) {
+            // A container-bearing release can only be reused when its exact
+            // placement-fenced OCI projection was reconstructed from SQL;
+            // otherwise fall back to full signed validation.
+            let Some(container) = container_snapshots.remove(&snapshot.tag) else {
+                continue;
+            };
+            Some(container)
+        } else {
+            None
+        };
         let image = images.remove(&snapshot.tag);
         if image.as_ref().is_some_and(|image| {
             image.source_commit != release.commit_oid || image.verified_tag_oid != release.tag_oid
@@ -367,7 +382,7 @@ pub(super) async fn reusable_release_snapshots(
                     verified_tag_oid: snapshot.verified_tag_oid,
                     manifest_digest: snapshot.manifest_digest,
                     artifacts: snapshot.artifacts,
-                    container_release: None,
+                    container_release,
                 },
                 image,
             },
@@ -382,22 +397,26 @@ pub(super) async fn revalidate_reused_release_images(
     publication: Option<&(String, i64)>,
     catalog: &ReleaseImageSnapshot,
     snapshot_leases: &mut Vec<String>,
+    scrub_storage: bool,
 ) -> Result<Vec<aos_hub_db::db::VerifiedRegistryImageObject>> {
     let publication = publication
         .context("reusing a signed image catalog requires an exact current publication")?;
+
+    // Always verify store-backed image cache `.narinfo` AND underlying `nar/...`
+    // identities against the current committed publication (skipping canonical
+    // schema v3 release-surface direct images, which have no store-backed NARs).
+    // When `scrub_storage` is `false`, `verify_system_image_cache_objects`
+    // verifies both `.narinfo` and `nar/...` `(sha256, byte_size)` strictly
+    // against `registry_publication_objects` in SQL with zero remote ETag probes.
     verify_system_image_cache_objects(
         db,
         fetch,
         Some(publication),
         &catalog.images,
         snapshot_leases,
+        scrub_storage,
     )
     .await?;
-    tracing::debug!(
-        release = %catalog.release_tag,
-        images = catalog.images.len(),
-        "revalidated reusable release cache objects"
-    );
 
     let mut expected = BTreeMap::<String, ExpectedImageObject>::new();
     for image in &catalog.images {
@@ -436,25 +455,20 @@ pub(super) async fn revalidate_reused_release_images(
         }
     }
 
-    let mut verified = Vec::with_capacity(expected.len());
-    for (object_key, identity) in expected {
-        verified.push(
-            verify_published_system_image_object(
-                db,
-                fetch,
-                &publication.0,
-                publication.1,
-                object_key,
-                identity.sha256,
-                identity.byte_size,
-            )
-            .await?,
-        );
-    }
+    let verified = verify_published_system_image_objects(
+        db,
+        fetch,
+        &publication.0,
+        publication.1,
+        &expected,
+        scrub_storage,
+    )
+    .await?;
     tracing::debug!(
         release = %catalog.release_tag,
         objects = verified.len(),
-        "revalidated reusable release direct objects"
+        scrub_storage,
+        "revalidated reusable release image objects against publication evidence"
     );
     Ok(verified)
 }

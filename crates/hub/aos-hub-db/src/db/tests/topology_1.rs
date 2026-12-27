@@ -1918,6 +1918,138 @@ async fn canonical_release_images_deduplicate_shared_metadata_roots_and_resolve_
     assert_canonical_release_images_deduplicate_and_resolve(&db).await;
 }
 
+#[tokio::test]
+async fn registry_publication_verified_objects_at_placement_merges_multi_chunk_batches() {
+    let db = Database::open_in_memory().await.unwrap();
+    let org_id = db
+        .create_org("batch-chunk-org", "Batch Chunk Org")
+        .await
+        .unwrap();
+    let binding_id =
+        create_test_binding(&db, org_id, "batch-chunk-binding", "/tmp/batch-chunk").await;
+    let registry_id = db
+        .create_managed_registry(org_id, "", "batch-chunk-reg", "public", &[], false)
+        .await
+        .unwrap();
+    let mut placement_spec = topology_placement(
+        SurfaceTarget::Registry(registry_id),
+        "primary",
+        "primary",
+        0,
+    );
+    placement_spec.binding_id = binding_id;
+    let placement = db.create_surface_placement(&placement_spec).await.unwrap();
+    db.observe_surface_placement(placement.id, "ready", "complete", 1)
+        .await
+        .unwrap();
+
+    let pub_id = "pub-chunk-105";
+    db.create_registry_publication(&NewRegistryPublication {
+        publication_id: pub_id.into(),
+        registry_id,
+        generation: "gen-chunk-1".into(),
+        manifest_digest: "e".repeat(64),
+        refs_digest: "f".repeat(64),
+        default_commit: Some("a".repeat(64)),
+        parent_publication_id: None,
+    })
+    .await
+    .unwrap();
+    db.set_registry_publication_placement(&SetRegistryPublicationPlacement {
+        publication_id: pub_id.into(),
+        placement_id: placement.id,
+        required: true,
+        state: "preparing".into(),
+        observed_at: 1,
+    })
+    .await
+    .unwrap();
+
+    // Admit 105 distinct immutable objects (> MAX_BIND_KEYS = 98) so the query
+    // exercises at least 2 SQL chunks while staying <= 100 bind params per query.
+    let manifest_objects: Vec<RegistryPublicationManifestObject> = (0..105)
+        .map(|idx| RegistryPublicationManifestObject {
+            object_key: format!("objects/chunk/{idx:03}.bin"),
+            expected_hash: format!("{idx:064x}"),
+            expected_size: 100 + idx as i64,
+            object_kind: "immutable".into(),
+        })
+        .collect();
+    db.admit_registry_publication_manifest_objects(registry_id, pub_id, &manifest_objects)
+        .await
+        .unwrap();
+    for entry in &manifest_objects {
+        let obj = db
+            .surface_object_named(SurfaceTarget::Registry(registry_id), &entry.object_key)
+            .await
+            .unwrap()
+            .unwrap();
+        db.record_registry_publication_object_presence(
+            pub_id,
+            obj.id,
+            placement.id,
+            &entry.expected_hash,
+            entry.expected_size,
+            Some("\"etag-chunk\""),
+            2,
+        )
+        .await
+        .unwrap();
+    }
+    db.advance_registry_publication(pub_id, "preparing", "writing_pointers", 3)
+        .await
+        .unwrap();
+    let updated = db.surface_placement(placement.id).await.unwrap().unwrap();
+    let updated = db
+        .begin_registry_pointer_advance(
+            pub_id,
+            updated.id,
+            updated.resource_version,
+            updated.watermark_resource_version.unwrap(),
+            4,
+        )
+        .await
+        .unwrap();
+    db.finalize_registry_pointer_advance(
+        pub_id,
+        updated.id,
+        updated.resource_version,
+        updated.watermark_resource_version.unwrap(),
+        5,
+    )
+    .await
+    .unwrap();
+    let state = db
+        .registry_publication_state(registry_id)
+        .await
+        .unwrap()
+        .unwrap();
+    db.commit_ready_registry_publication(registry_id, pub_id, state.resource_version, 6)
+        .await
+        .unwrap();
+
+    // Request all 105 committed keys (plus a duplicate and an absent key).
+    let mut query_keys: Vec<String> = manifest_objects
+        .iter()
+        .map(|entry| entry.object_key.clone())
+        .collect();
+    query_keys.push(manifest_objects[0].object_key.clone());
+    query_keys.push("objects/chunk/absent.bin".into());
+
+    let result = db
+        .registry_publication_verified_objects_at_placement(pub_id, placement.id, &query_keys)
+        .await
+        .unwrap();
+    assert_eq!(result.len(), 105);
+    assert!(!result.contains_key("objects/chunk/absent.bin"));
+    for entry in &manifest_objects {
+        let verified = &result[&entry.object_key];
+        assert_eq!(verified.sha256, entry.expected_hash);
+        assert_eq!(verified.byte_size, entry.expected_size);
+        assert_eq!(verified.strong_etag, "\"etag-chunk\"");
+    }
+}
+
 #[cfg(feature = "postgres")]
 #[tokio::test]
 async fn postgres_canonical_release_images_deduplicate_shared_metadata_roots_and_presence() {

@@ -1621,7 +1621,7 @@ fn oci_release_placement_fence_statements(
     ])
 }
 
-fn validate_container_release_descriptor_snapshot(
+pub(crate) fn validate_container_release_descriptor_snapshot(
     root: &ContainerReleaseRootSnapshot,
     placement_id: i64,
 ) -> Result<()> {

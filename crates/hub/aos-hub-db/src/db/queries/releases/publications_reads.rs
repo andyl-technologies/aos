@@ -256,9 +256,6 @@ impl Database {
 
     /// Returns whether the last good index contains a signed container root.
     ///
-    /// The indexer uses this to force exact placement revalidation on every
-    /// refresh of a container-bearing registry.
-    ///
     /// # Errors
     ///
     /// Returns an error on database failure.
@@ -375,5 +372,410 @@ impl Database {
             }
         }
         Ok(releases)
+    }
+
+    /// Lists every release tag that owns an `oci_release_roots` row together
+    /// with any complete container-release snapshots whose descriptor placement
+    /// fences are still satisfied at `placement_id`.
+    ///
+    /// Returning the full set of container-bearing release tags separately from
+    /// the verified snapshot map lets callers reuse verified container releases
+    /// in O(1) SQL while forcing a full signed validation whenever placement
+    /// evidence is incomplete or drifted.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error on database failure or malformed persisted OCI digests.
+    pub async fn list_reusable_container_release_snapshots(
+        &self,
+        registry_id: i64,
+        placement_id: Option<i64>,
+    ) -> Result<(
+        std::collections::BTreeSet<String>,
+        std::collections::BTreeMap<String, ContainerReleaseRootSnapshot>,
+    )> {
+        let tag_rows = self
+            .backend
+            .query(
+                "SELECT DISTINCT release_tag FROM oci_release_roots WHERE registry_id = ?1",
+                &vals![registry_id],
+            )
+            .await?;
+        let mut all_container_tags = std::collections::BTreeSet::new();
+        for row in tag_rows {
+            all_container_tags.insert(row.get::<String>(0)?);
+        }
+        let Some(placement_id) = placement_id else {
+            return Ok((all_container_tags, std::collections::BTreeMap::new()));
+        };
+        if all_container_tags.is_empty() {
+            return Ok((all_container_tags, std::collections::BTreeMap::new()));
+        }
+
+        let root_rows = self
+            .backend
+            .query(
+                "SELECT root.release_tag, root.repository_id, repository.name,
+                        root.container_name, root.index_digest, manifest.media_type,
+                        manifest.byte_size, root.catalog_digest, provenance.package_name,
+                        root.verified_tag_oid, provenance.signed_release_root,
+                        provenance.catalog_digest
+                 FROM oci_release_roots root
+                 JOIN releases rel
+                   ON rel.id = root.release_id
+                  AND rel.registry_id = root.registry_id
+                  AND rel.semver = root.release_tag
+                  AND rel.commit_oid = root.source_commit
+                  AND rel.tag_oid = root.verified_tag_oid
+                 JOIN oci_repositories repository
+                   ON repository.id = root.repository_id
+                  AND repository.registry_id = root.registry_id
+                  AND repository.lifecycle_state = 'active'
+                 JOIN oci_manifests manifest
+                   ON manifest.registry_id = root.registry_id
+                  AND manifest.digest = root.index_digest
+                 JOIN oci_release_provenance provenance
+                   ON provenance.registry_id = root.registry_id
+                  AND provenance.repository_id = root.repository_id
+                  AND provenance.root_digest = root.index_digest
+                  AND provenance.release_tag = root.release_tag
+                  AND provenance.verification = 'verified'
+                 WHERE root.registry_id = ?1
+                 ORDER BY root.release_tag",
+                &vals![registry_id],
+            )
+            .await?;
+
+        // Disqualify any release_tag with more than one root row so we never
+        // silently overwrite one container root with another during reuse.
+        let mut tag_counts = std::collections::BTreeMap::<String, usize>::new();
+        for row in &root_rows {
+            let tag: String = row.get(0)?;
+            *tag_counts.entry(tag).or_default() += 1;
+        }
+
+        let mut reusable = std::collections::BTreeMap::new();
+        for row in root_rows {
+            let release_tag: String = row.get(0)?;
+            if tag_counts.get(&release_tag).copied().unwrap_or_default() != 1 {
+                continue;
+            }
+            let repository_id: i64 = row.get(1)?;
+            let repository: String = row.get(2)?;
+            let container_name: String = row.get(3)?;
+            let index_digest_str: String = row.get(4)?;
+            let index_media_type_str: String = row.get(5)?;
+            let index_size_i64: i64 = row.get(6)?;
+            let catalog_digest: String = row.get(7)?;
+            let package_name: String = row.get(8)?;
+            let verified_tag_oid: String = row.get(9)?;
+            let signed_release_root: String = row.get(10)?;
+            let provenance_catalog_digest: String = row.get(11)?;
+
+            if signed_release_root != verified_tag_oid
+                || provenance_catalog_digest != format!("sha256:{catalog_digest}")
+            {
+                continue;
+            }
+
+            let Ok(index_digest) = aos_oci_types::Sha256Digest::parse(&index_digest_str) else {
+                continue;
+            };
+            let Ok(index_media_type) = aos_oci_types::MediaType::parse(&index_media_type_str)
+            else {
+                continue;
+            };
+            if index_media_type != aos_oci_types::MediaType::OciImageIndex {
+                continue;
+            }
+            let Ok(index_size) = u64::try_from(index_size_i64) else {
+                continue;
+            };
+            if index_size == 0 {
+                continue;
+            }
+
+            let index_descriptor = aos_oci_types::Descriptor {
+                media_type: index_media_type,
+                digest: index_digest,
+                size: index_size,
+                urls: Vec::new(),
+                annotations: aos_oci_types::Annotations::new(),
+                data: None,
+                artifact_type: None,
+                platform: None,
+            };
+            let Some(verified_index) = self
+                .oci_release_descriptor_placement(
+                    repository_id,
+                    placement_id,
+                    ContainerReleaseDescriptorRole::Index,
+                    &index_descriptor,
+                )
+                .await?
+            else {
+                continue;
+            };
+            let mut required_descriptors = vec![verified_index];
+
+            let child_edges = self
+                .oci_descriptor_edges(repository_id, index_digest)
+                .await?
+                .into_iter()
+                .filter(|edge| edge.role == "child")
+                .collect::<Vec<_>>();
+            if !(1..=aos_oci_types::limits::MAX_PLATFORMS_PER_INDEX).contains(&child_edges.len()) {
+                continue;
+            }
+            let mut descriptors_complete = true;
+            for edge in &child_edges {
+                let Some(verified) = self
+                    .oci_release_descriptor_placement(
+                        repository_id,
+                        placement_id,
+                        ContainerReleaseDescriptorRole::PlatformManifest,
+                        &edge.descriptor,
+                    )
+                    .await?
+                else {
+                    descriptors_complete = false;
+                    break;
+                };
+                required_descriptors.push(verified);
+            }
+            if !descriptors_complete {
+                continue;
+            }
+
+            let evidence_rows = self
+                .backend
+                .query(
+                    "SELECT evidence_kind, digest, media_type, referrer_digest
+                     FROM oci_release_evidence
+                     WHERE registry_id = ?1 AND repository_id = ?2
+                       AND root_digest = ?3 AND release_tag = ?4
+                       AND verification = 'verified'
+                     ORDER BY evidence_kind, referrer_digest",
+                    &vals![registry_id, repository_id, index_digest_str, release_tag],
+                )
+                .await?;
+            let mut evidence = Vec::with_capacity(evidence_rows.len());
+            for ev_row in evidence_rows {
+                let kind: String = ev_row.get(0)?;
+                let digest: String = ev_row.get(1)?;
+                let media_type: String = ev_row.get(2)?;
+                let referrer_digest_str: String = ev_row.get(3)?;
+                let Some(role) = container_evidence_role(&kind) else {
+                    descriptors_complete = false;
+                    break;
+                };
+                let Ok(expected_payload_digest) = aos_oci_types::Sha256Digest::parse(&digest)
+                else {
+                    descriptors_complete = false;
+                    break;
+                };
+                let Ok(expected_payload_media_type) = aos_oci_types::MediaType::parse(&media_type)
+                else {
+                    descriptors_complete = false;
+                    break;
+                };
+                let Ok(referrer_digest) = aos_oci_types::Sha256Digest::parse(&referrer_digest_str)
+                else {
+                    descriptors_complete = false;
+                    break;
+                };
+                let Some(manifest) = self
+                    .oci_manifest_for_repository(
+                        repository_id,
+                        &aos_oci_types::ManifestReference::Digest(referrer_digest),
+                    )
+                    .await?
+                else {
+                    descriptors_complete = false;
+                    break;
+                };
+                if manifest.subject_digest != Some(index_digest) {
+                    descriptors_complete = false;
+                    break;
+                }
+                let payload_media_type = if role == ContainerReleaseDescriptorRole::Signature {
+                    aos_oci_types::MediaType::DsseEnvelope
+                } else {
+                    let Some(artifact_type) = manifest.artifact_type else {
+                        descriptors_complete = false;
+                        break;
+                    };
+                    artifact_type
+                };
+                if payload_media_type != expected_payload_media_type {
+                    descriptors_complete = false;
+                    break;
+                }
+                let edges = self
+                    .oci_descriptor_edges(repository_id, referrer_digest)
+                    .await?;
+                let payloads = edges
+                    .iter()
+                    .filter(|edge| {
+                        edge.role == "payload" && edge.descriptor.media_type == payload_media_type
+                    })
+                    .collect::<Vec<_>>();
+                if payloads.len() != 1
+                    || (role == ContainerReleaseDescriptorRole::Signature
+                        && edges.iter().filter(|edge| edge.role == "payload").count() != 1)
+                {
+                    descriptors_complete = false;
+                    break;
+                }
+                let payload = &payloads[0].descriptor;
+                if payload.digest != expected_payload_digest
+                    || !self
+                        .oci_repository_object_has_placement(
+                            repository_id,
+                            payload.digest,
+                            placement_id,
+                            payload.size,
+                            payload.media_type,
+                        )
+                        .await?
+                {
+                    descriptors_complete = false;
+                    break;
+                }
+
+                let referrer_descriptor = aos_oci_types::Descriptor {
+                    media_type: manifest.media_type,
+                    digest: manifest.digest,
+                    size: manifest.byte_size,
+                    urls: Vec::new(),
+                    annotations: manifest.annotations,
+                    data: None,
+                    artifact_type: manifest.artifact_type,
+                    platform: manifest.platform,
+                };
+                let Some(verified) = self
+                    .oci_release_descriptor_placement(
+                        repository_id,
+                        placement_id,
+                        role,
+                        &referrer_descriptor,
+                    )
+                    .await?
+                else {
+                    descriptors_complete = false;
+                    break;
+                };
+                required_descriptors.push(verified);
+                evidence.push(ContainerReleaseEvidenceSnapshot {
+                    kind,
+                    digest,
+                    media_type,
+                    referrer_digest: referrer_digest_str,
+                });
+            }
+            if !descriptors_complete {
+                continue;
+            }
+
+            let closure_rows = self
+                .backend
+                .query(
+                    "SELECT store_path, nar_hash, nar_size, layer_digest, is_direct
+                     FROM oci_release_closure_members
+                     WHERE registry_id = ?1 AND repository_id = ?2
+                       AND root_digest = ?3 AND release_tag = ?4
+                     ORDER BY store_path",
+                    &vals![registry_id, repository_id, index_digest_str, release_tag],
+                )
+                .await?;
+            let mut closure_members = Vec::with_capacity(closure_rows.len());
+            for member_row in closure_rows {
+                let nar_size_i64: i64 = member_row.get(2)?;
+                let Ok(nar_size) = u64::try_from(nar_size_i64) else {
+                    descriptors_complete = false;
+                    break;
+                };
+                closure_members.push(ContainerReleaseClosureMemberSnapshot {
+                    store_path: member_row.get(0)?,
+                    nar_hash: member_row.get(1)?,
+                    nar_size,
+                    layer_digest: member_row.get(3)?,
+                    direct: member_row.get(4)?,
+                });
+            }
+            if !descriptors_complete {
+                continue;
+            }
+
+            let layer_rows = self
+                .backend
+                .query(
+                    "SELECT DISTINCT closure_group, digest, diff_id,
+                                     compressed_byte_size, unpacked_byte_size
+                     FROM oci_release_layers
+                     WHERE registry_id = ?1 AND repository_id = ?2
+                       AND root_digest = ?3
+                     ORDER BY digest, closure_group",
+                    &vals![registry_id, repository_id, index_digest_str],
+                )
+                .await?;
+            let mut layers = Vec::with_capacity(layer_rows.len());
+            for layer_row in layer_rows {
+                let compressed_i64: i64 = layer_row.get(3)?;
+                let unpacked_i64: i64 = layer_row.get(4)?;
+                let (Ok(compressed_size), Ok(uncompressed_size)) =
+                    (u64::try_from(compressed_i64), u64::try_from(unpacked_i64))
+                else {
+                    descriptors_complete = false;
+                    break;
+                };
+                layers.push(ContainerReleaseLayerSnapshot {
+                    name: layer_row.get(0)?,
+                    digest: layer_row.get(1)?,
+                    diff_id: layer_row.get(2)?,
+                    compressed_size,
+                    uncompressed_size,
+                });
+            }
+            if !descriptors_complete {
+                continue;
+            }
+
+            let snapshot = ContainerReleaseRootSnapshot {
+                repository,
+                container_name,
+                index_digest: index_digest_str,
+                index_media_type: index_media_type_str,
+                index_size,
+                catalog_digest,
+                package_name,
+                closure_members,
+                layers,
+                evidence,
+                required_descriptors,
+            };
+            if crate::db::validate_container_release_descriptor_snapshot(&snapshot, placement_id)
+                .is_err()
+            {
+                continue;
+            }
+            reusable.insert(release_tag, snapshot);
+        }
+
+        Ok((all_container_tags, reusable))
+    }
+}
+
+fn container_evidence_role(kind: &str) -> Option<ContainerReleaseDescriptorRole> {
+    match kind {
+        "closure" => Some(ContainerReleaseDescriptorRole::NixClosure),
+        "abilities" => Some(ContainerReleaseDescriptorRole::Abilities),
+        "sbom" => Some(ContainerReleaseDescriptorRole::Sbom),
+        "source" => Some(ContainerReleaseDescriptorRole::Source),
+        "license" => Some(ContainerReleaseDescriptorRole::License),
+        "provenance" => Some(ContainerReleaseDescriptorRole::Provenance),
+        "deployment" => Some(ContainerReleaseDescriptorRole::Deployment),
+        "signature" => Some(ContainerReleaseDescriptorRole::Signature),
+        _ => None,
     }
 }

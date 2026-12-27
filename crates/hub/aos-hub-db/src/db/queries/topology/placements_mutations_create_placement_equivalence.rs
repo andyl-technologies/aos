@@ -709,6 +709,97 @@ impl Database {
             .await?
             .is_some())
     }
+
+    /// Returns publication-verified identity evidence for a batch of object keys
+    /// at one exact required placement in bounded SQL chunks.
+    ///
+    /// Only objects declared in the ready `publication_id` whose required
+    /// `placement_id` reached `ready` and whose durable publication receipt
+    /// matches the declared hash and byte size with a strong ETag are returned.
+    /// Keys absent from the returned map lack exact publication evidence.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for malformed keys or a database failure.
+    pub async fn registry_publication_verified_objects_at_placement(
+        &self,
+        publication_id: &str,
+        placement_id: i64,
+        object_keys: &[String],
+    ) -> Result<std::collections::BTreeMap<String, VerifiedRegistryImageObject>> {
+        // Keep total bound parameters per query <= 100 (2 fixed + 98 keys) for
+        // Cloudflare Durable Object SQLite bind-parameter compatibility.
+        const MAX_BIND_KEYS: usize = 98;
+
+        validate_key_bytes(publication_id, "publication id", 64)?;
+        if object_keys.is_empty() {
+            return Ok(std::collections::BTreeMap::new());
+        }
+
+        let mut unique_keys = Vec::with_capacity(object_keys.len());
+        let mut seen = std::collections::BTreeSet::new();
+        for key in object_keys {
+            validate_key_bytes(key, "surface object key", 512)?;
+            if seen.insert(key.as_str()) {
+                unique_keys.push(key.as_str());
+            }
+        }
+
+        let mut verified = std::collections::BTreeMap::new();
+        for chunk in unique_keys.chunks(MAX_BIND_KEYS) {
+            let mut placeholders = String::with_capacity(chunk.len().saturating_mul(5));
+            for offset in 0..chunk.len() {
+                if offset > 0 {
+                    placeholders.push_str(", ");
+                }
+                placeholders.push('?');
+                placeholders.push_str(&(3 + offset).to_string());
+            }
+            let mut params = Vec::with_capacity(2 + chunk.len());
+            params.push(Value::Text(publication_id.to_string()));
+            params.push(Value::Int(placement_id));
+            for key in chunk {
+                params.push(Value::Text((*key).to_string()));
+            }
+            let sql = format!(
+                "SELECT object.object_key, declared.expected_hash,
+                        declared.expected_size, evidence.strong_etag
+                 FROM registry_publications publication
+                 JOIN registry_publication_objects declared
+                   ON declared.publication_id = publication.publication_id
+                 JOIN surface_objects object
+                   ON object.id = declared.surface_object_id
+                  AND object.registry_id = publication.registry_id
+                 JOIN registry_publication_placements required
+                   ON required.publication_id = publication.publication_id
+                  AND required.placement_id = ?2
+                  AND required.required = 1 AND required.state = 'ready'
+                 JOIN registry_publication_object_evidence evidence
+                   ON evidence.publication_id = publication.publication_id
+                  AND evidence.surface_object_id = object.id
+                  AND evidence.placement_id = required.placement_id
+                 WHERE publication.publication_id = ?1
+                   AND publication.state = 'ready'
+                   AND object.object_key IN ({placeholders})
+                   AND evidence.observed_hash = declared.expected_hash
+                   AND evidence.observed_size = declared.expected_size
+                   AND evidence.strong_etag IS NOT NULL"
+            );
+            for row in self.backend.query(&sql, &params).await? {
+                let object_key: String = row.get(0)?;
+                verified.insert(
+                    object_key.clone(),
+                    VerifiedRegistryImageObject {
+                        object_key,
+                        sha256: row.get(1)?,
+                        byte_size: row.get(2)?,
+                        strong_etag: row.get(3)?,
+                    },
+                );
+            }
+        }
+        Ok(verified)
+    }
 }
 
 impl Database {
