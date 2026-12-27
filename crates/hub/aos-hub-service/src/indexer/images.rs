@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{Context, Result, bail};
 use aos_hub_db::db::Database;
+use aos_hub_db::storage_work::MAX_CANONICAL_IMAGE_METADATA_BYTES;
 use aos_registry_format::manifest::{
     ImageArtifactContractDocumentReference, ImageArtifactContractReference, ImageCompression,
     ImageDelivery, ImageTarget, canonical_release_image_object_key,
@@ -17,10 +18,6 @@ use crate::fetch::SurfaceFetch;
 
 /// Delegated TUF release classes that may host canonical release-surface images.
 const CANONICAL_RELEASE_CLASSES: [&str; 3] = ["stable", "candidate", "edge"];
-
-/// Upper bound on one canonical `aos.image.metadata/v2` document read from the
-/// surface during indexing.
-const MAX_CANONICAL_IMAGE_METADATA_BYTES: usize = 4 * 1024 * 1024;
 #[derive(Debug)]
 pub(super) struct VerifiedSystemImageCatalog {
     pub(super) digest: String,
@@ -59,38 +56,16 @@ pub(super) async fn has_canonical_release_image_metadata(
     Ok(false)
 }
 
-#[derive(Debug, Deserialize)]
-struct CanonicalImageMetadata {
-    schema_version: String,
-    version: String,
-    platform: String,
-    system_variant: String,
-    disk: CanonicalImageDiskMetadata,
-    formats: Vec<CanonicalImageArtifactFact>,
-}
-
-#[derive(Debug, Deserialize)]
-struct CanonicalImageDiskMetadata {
-    logical: CanonicalImageArtifactFact,
-}
-
-#[derive(Debug, Deserialize)]
-struct CanonicalImageArtifactFact {
-    id: String,
-    path: String,
-    size_bytes: u64,
-    sha256: String,
-}
-
 /// Discovers and fail-closed verifies canonical release-surface system images
 /// published under `releases/<class>/<release>/images/<variant>/<platform>/`.
 ///
 /// Only objects declared in the current committed (`ready`) publication and
 /// backed by durable placement evidence with matching strong ETags are
 /// admitted. Multi-gigabyte disk encodings are never streamed during indexing:
-/// only the bounded `metadata` JSON document (`<= 4 MiB`) is fetched and hashed
-/// against its committed publication identity, while every disk encoding is
-/// verified via [`verify_published_system_image_object`].
+/// only the bounded `metadata` JSON document (`<= 4 MiB`) is hashed and
+/// projected via [`SurfaceFetch::inspect_canonical_image_metadata`] against its
+/// committed publication identity, while every disk encoding is verified via
+/// [`verify_published_system_image_object`].
 pub(super) async fn verify_canonical_release_system_images(
     db: &Database,
     fetch: &dyn SurfaceFetch,
@@ -163,20 +138,18 @@ pub(super) async fn verify_canonical_release_system_images(
         .await
         .with_context(|| format!("verifying canonical image metadata '{metadata_key}'"))?;
 
-        let meta_bytes = fetch
-            .fetch_bounded(&metadata_key, MAX_CANONICAL_IMAGE_METADATA_BYTES)
+        let inspected = fetch
+            .inspect_canonical_image_metadata(&metadata_key, MAX_CANONICAL_IMAGE_METADATA_BYTES)
             .await?
             .with_context(|| format!("canonical image metadata '{metadata_key}' is unavailable"))?;
-        let actual_meta_size = i64::try_from(meta_bytes.len())
+        let actual_meta_size = i64::try_from(inspected.size)
             .context("canonical image metadata length exceeds database range")?;
-        let actual_meta_hash = hex::encode(Sha256::digest(&meta_bytes));
         anyhow::ensure!(
-            actual_meta_size == expected_meta_size && actual_meta_hash == expected_meta_hash,
+            actual_meta_size == expected_meta_size && inspected.sha256 == expected_meta_hash,
             "canonical image metadata '{metadata_key}' bytes disagree with committed publication identity"
         );
 
-        let metadata: CanonicalImageMetadata = serde_json::from_slice(&meta_bytes)
-            .with_context(|| format!("parsing canonical image metadata '{metadata_key}'"))?;
+        let metadata = inspected.metadata;
         anyhow::ensure!(
             matches!(
                 metadata.schema_version.as_str(),

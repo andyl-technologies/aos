@@ -2,12 +2,14 @@
 
 use anyhow::{Context as _, Result};
 use base64::Engine as _;
+use sha2::{Digest as _, Sha256};
 
 use aos_hub_db::storage_work::{
-    MAX_GIT_INSPECTION_CONTENT_BYTES, MAX_METADATA_BYTES, MAX_OCI_HASH_RANGE_BYTES,
-    MAX_OCI_RANGE_BYTES, StorageDocumentationBatchCursor, StorageDocumentationItem,
-    StorageDocumentationPage, StorageGitObjectProjection, StorageObjectIdentity,
-    StorageWorkOutcome, StorageWorkPlan, StorageWorkResult, paged_documentation_result,
+    MAX_CANONICAL_IMAGE_METADATA_BYTES, MAX_GIT_INSPECTION_CONTENT_BYTES, MAX_METADATA_BYTES,
+    MAX_OCI_HASH_RANGE_BYTES, MAX_OCI_RANGE_BYTES, StorageDocumentationBatchCursor,
+    StorageDocumentationItem, StorageDocumentationPage, StorageGitObjectProjection,
+    StorageObjectIdentity, StorageWorkOutcome, StorageWorkPlan, StorageWorkResult,
+    paged_documentation_result, project_canonical_image_metadata,
 };
 use aos_hub_model::storage::DocumentationInspection;
 use aos_hub_service::fetch::SurfaceFetch;
@@ -210,6 +212,29 @@ fn project_git_loose(
         object_kind: kind.as_str().into(),
         content_base64: base64::engine::general_purpose::STANDARD.encode(content),
     })
+}
+
+pub(crate) async fn inspect_canonical_image_metadata(
+    fetcher: &dyn SurfaceFetch,
+    plan: &StorageWorkPlan,
+    path: &str,
+) -> Result<(StorageWorkOutcome, u64)> {
+    let Some((bytes, source)) =
+        read_bounded_source(fetcher, plan, path, MAX_CANONICAL_IMAGE_METADATA_BYTES).await?
+    else {
+        return Ok((StorageWorkOutcome::NotFound, 0));
+    };
+    let source_bytes = source.size;
+    let sha256 = hex::encode(Sha256::digest(&bytes));
+    let metadata = project_canonical_image_metadata(&bytes)?;
+    Ok((
+        StorageWorkOutcome::CanonicalImageMetadata {
+            source,
+            sha256,
+            metadata,
+        },
+        source_bytes,
+    ))
 }
 
 pub(crate) async fn read_bounded_source(
@@ -826,6 +851,210 @@ mod documentation_batch_tests {
                 .unwrap_or(0),
             0,
             "mid-item continuation that fills a page must not re-fetch trailing batch items"
+        );
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod canonical_image_metadata_tests {
+    use super::*;
+    use aos_hub_db::storage_work::{MAX_RESULT_BYTES, StorageWorkOperation};
+    use aos_hub_service::fetch::StreamedRead;
+    use std::collections::BTreeMap;
+
+    struct StreamSurface {
+        objects: BTreeMap<String, Vec<u8>>,
+        oversized_declared: Option<(String, u64)>,
+    }
+
+    #[async_trait::async_trait]
+    impl SurfaceFetch for StreamSurface {
+        async fn fetch(&self, path: &str) -> Result<Option<Vec<u8>>> {
+            panic!("canonical image metadata inspection must stream bounded source for {path}")
+        }
+
+        async fn fetch_stream(
+            &self,
+            path: &str,
+            range: Option<(u64, u64)>,
+        ) -> Result<Option<StreamedRead>> {
+            assert!(range.is_none());
+            if let Some((oversized_path, total)) = &self.oversized_declared
+                && oversized_path == path
+            {
+                return Ok(Some(StreamedRead {
+                    body: axum::body::Body::empty(),
+                    total: *total,
+                    range: None,
+                    strong_etag: Some("\"etag-oversized\"".into()),
+                    snapshot_lease_id: None,
+                }));
+            }
+            let Some(bytes) = self.objects.get(path) else {
+                return Ok(None);
+            };
+            Ok(Some(StreamedRead {
+                body: axum::body::Body::from(bytes.clone()),
+                total: bytes.len() as u64,
+                range: None,
+                strong_etag: Some("\"etag-canonical-meta\"".into()),
+                snapshot_lease_id: None,
+            }))
+        }
+
+        fn describe(&self) -> String {
+            "worker-canonical-image-meta-test".into()
+        }
+    }
+
+    fn metadata_plan(path: &str) -> StorageWorkPlan {
+        StorageWorkPlan {
+            version: 1,
+            plan_id: "b".repeat(32),
+            operation_id: None,
+            deployment_id: "worker-meta-test".into(),
+            issued_at: 100,
+            expires_at: 130,
+            placement_id: 2,
+            placement_resource_version: 3,
+            binding_id: 4,
+            binding_resource_version: 5,
+            binding_kind: "deployment_r2".into(),
+            binding_snapshot_revision: None,
+            credential_references: Vec::new(),
+            placement_prefix: "tenant/main".into(),
+            operation: StorageWorkOperation::InspectCanonicalImageMetadata { path: path.into() },
+        }
+    }
+
+    fn large_canonical_metadata(extra_bytes: usize) -> Vec<u8> {
+        let sha = format!("sha256:{}", "c".repeat(64));
+        serde_json::to_vec(&serde_json::json!({
+            "schema_version": "aos.image.metadata/v2",
+            "version": "2026.9.0",
+            "release_id": "2026.9.0",
+            "platform": "x86_64-linux",
+            "system_variant": "server",
+            "capabilities": {
+                "embedded_manifest_blob": "a".repeat(extra_bytes),
+            },
+            "disk": {
+                "disk_guid": "11111111-1111-1111-1111-111111111111",
+                "logical": {
+                    "id": "logical-disk",
+                    "path": "image.logical.raw",
+                    "size_bytes": 10_000_000_u64,
+                    "sha256": sha,
+                }
+            },
+            "formats": [
+                {
+                    "id": "raw",
+                    "path": "aos.raw.zst",
+                    "size_bytes": 2_000_000_u64,
+                    "sha256": sha,
+                },
+                {
+                    "id": "qcow2",
+                    "path": "aos.qcow2",
+                    "size_bytes": 3_000_000_u64,
+                    "sha256": sha,
+                }
+            ]
+        }))
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn inspect_canonical_image_metadata_projects_large_document_and_validates_bounds() {
+        let path = "releases/edge/2026.9.0/images/server/x86_64-linux/metadata";
+        let raw = large_canonical_metadata(512 * 1024);
+        assert!(raw.len() > 512 * 1024);
+        let expected_sha256 = hex::encode(Sha256::digest(&raw));
+
+        let mut objects = BTreeMap::new();
+        objects.insert(path.to_owned(), raw.clone());
+        let surface = StreamSurface {
+            objects,
+            oversized_declared: None,
+        };
+        let plan = metadata_plan(path);
+
+        let (outcome, source_bytes) = inspect_canonical_image_metadata(&surface, &plan, path)
+            .await
+            .unwrap();
+        assert_eq!(source_bytes, raw.len() as u64);
+
+        let result = StorageWorkResult {
+            plan_id: plan.plan_id.clone(),
+            placement_id: plan.placement_id,
+            placement_resource_version: plan.placement_resource_version,
+            binding_id: plan.binding_id,
+            binding_resource_version: plan.binding_resource_version,
+            source_bytes,
+            versioned_sources: Vec::new(),
+            outcome,
+        };
+        let wire = serde_json::to_vec(&result).unwrap();
+        assert!(
+            wire.len() < 4096 && wire.len() <= MAX_RESULT_BYTES,
+            "projected response must remain compact ({} bytes)",
+            wire.len()
+        );
+        aos_hub_native::storage_work::validate_result_for_test(&plan, &result).unwrap();
+
+        let StorageWorkOutcome::CanonicalImageMetadata {
+            source,
+            sha256,
+            metadata,
+        } = result.outcome
+        else {
+            panic!("expected CanonicalImageMetadata outcome");
+        };
+        assert_eq!(source.size, raw.len() as u64);
+        assert_eq!(source.key, format!("tenant/main/{path}"));
+        assert_eq!(sha256, expected_sha256);
+        assert_eq!(metadata.version, "2026.9.0");
+        assert_eq!(metadata.platform, "x86_64-linux");
+        assert_eq!(metadata.system_variant, "server");
+        assert_eq!(metadata.formats.len(), 2);
+
+        // Missing object returns NotFound with zero source bytes.
+        let missing = StreamSurface {
+            objects: BTreeMap::new(),
+            oversized_declared: None,
+        };
+        let (outcome, missing_bytes) = inspect_canonical_image_metadata(&missing, &plan, path)
+            .await
+            .unwrap();
+        assert_eq!(outcome, StorageWorkOutcome::NotFound);
+        assert_eq!(missing_bytes, 0);
+
+        // Object declared larger than 4 MiB fails closed before buffering.
+        let oversized = StreamSurface {
+            objects: BTreeMap::new(),
+            oversized_declared: Some((
+                path.to_owned(),
+                MAX_CANONICAL_IMAGE_METADATA_BYTES as u64 + 1,
+            )),
+        };
+        assert!(
+            inspect_canonical_image_metadata(&oversized, &plan, path)
+                .await
+                .is_err()
+        );
+
+        // Malformed JSON fails closed.
+        let mut malformed_objects = BTreeMap::new();
+        malformed_objects.insert(path.to_owned(), b"{not valid json".to_vec());
+        let malformed = StreamSurface {
+            objects: malformed_objects,
+            oversized_declared: None,
+        };
+        assert!(
+            inspect_canonical_image_metadata(&malformed, &plan, path)
+                .await
+                .is_err()
         );
     }
 }

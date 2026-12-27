@@ -225,6 +225,7 @@ pub(super) async fn validate_current(
     if !matches!(
         plan.operation,
         StorageWorkOperation::InspectMetadata { .. }
+            | StorageWorkOperation::InspectCanonicalImageMetadata { .. }
             | StorageWorkOperation::VerifyPreparedGitIndex { .. }
             | StorageWorkOperation::PutPreparedControl { .. }
             | StorageWorkOperation::InspectMetadataObjects { .. }
@@ -418,6 +419,30 @@ pub(super) async fn validate_current(
             }
         }
         (
+            StorageWorkOperation::InspectCanonicalImageMetadata { path },
+            StorageWorkOutcome::CanonicalImageMetadata { source, sha256, .. },
+        ) => {
+            if source.provider_version.is_some() {
+                validate_source_observed(
+                    plan,
+                    path,
+                    source,
+                    None,
+                    profile,
+                    &result.versioned_sources,
+                )?;
+                let evidence = result
+                    .versioned_sources
+                    .iter()
+                    .find(|evidence| evidence.source == *source)
+                    .context("versioned canonical image metadata lacks completed-read evidence")?;
+                ensure!(
+                    !evidence.metadata_only && evidence.sha256 == *sha256,
+                    "versioned canonical image metadata digest differs from its completed read"
+                );
+            }
+        }
+        (
             StorageWorkOperation::InspectMetadataObjects { .. },
             StorageWorkOutcome::MetadataObjects { page },
         ) => {
@@ -549,7 +574,8 @@ fn validate_versioned_selection(
             );
             selected == path
         }
-        Op::InspectMetadata { path: selected } => selected == path,
+        Op::InspectMetadata { path: selected }
+        | Op::InspectCanonicalImageMetadata { path: selected } => selected == path,
         Op::InspectMetadataObjects { paths, cursor } => paths
             .get(*cursor..)
             .is_some_and(|paths| paths.iter().any(|selected| selected == path)),

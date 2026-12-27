@@ -19,6 +19,7 @@ use aos_hub_db::db::OciUploadChunkRecord;
 use aos_hub_db::db::SurfacePlacementRecord;
 use aos_hub_db::storage_work::LEGACY_MAX_GIT_INSPECTION_BATCH;
 use aos_hub_db::storage_work::MAX_BINDING_CONTROL_BYTES;
+use aos_hub_db::storage_work::MAX_CANONICAL_IMAGE_METADATA_BYTES;
 use aos_hub_db::storage_work::MAX_DOCUMENTATION_INSPECTION_BATCH;
 use aos_hub_db::storage_work::MAX_DOCUMENTATION_ROWS;
 use aos_hub_db::storage_work::MAX_GIT_INSPECTION_BATCH;
@@ -81,6 +82,8 @@ use zeroize::Zeroizing;
 
 mod binding_cohorts;
 mod binding_custody;
+#[cfg(test)]
+mod canonical_image_metadata_tests;
 mod control;
 mod fetch;
 mod frozen;
@@ -252,6 +255,7 @@ pub(crate) fn is_background_storage_operation(operation: &StorageWorkOperation) 
                 | StorageWorkOperation::FilterGitTreeEntries { .. }
                 | StorageWorkOperation::InspectMetadata { .. }
                 | StorageWorkOperation::InspectMetadataObjects { .. }
+                | StorageWorkOperation::InspectCanonicalImageMetadata { .. }
                 | StorageWorkOperation::InspectDocumentation { .. }
                 | StorageWorkOperation::InspectDocumentationObjects { .. }
                 | StorageWorkOperation::InspectDocumentationContent { .. }
@@ -272,6 +276,7 @@ fn retryable_read_operation(operation: &StorageWorkOperation) -> bool {
             | StorageWorkOperation::FilterGitTreeEntries { .. }
             | StorageWorkOperation::InspectMetadata { .. }
             | StorageWorkOperation::InspectMetadataObjects { .. }
+            | StorageWorkOperation::InspectCanonicalImageMetadata { .. }
             | StorageWorkOperation::InspectDocumentation { .. }
             | StorageWorkOperation::InspectDocumentationObjects { .. }
             | StorageWorkOperation::InspectDocumentationContent { .. }
@@ -291,6 +296,7 @@ fn cacheable_read_fence_operation(plan: &StorageWorkPlan) -> bool {
                 | StorageWorkOperation::FilterGitTreeEntries { .. }
                 | StorageWorkOperation::InspectMetadata { .. }
                 | StorageWorkOperation::InspectMetadataObjects { .. }
+                | StorageWorkOperation::InspectCanonicalImageMetadata { .. }
                 | StorageWorkOperation::InspectDocumentation { .. }
                 | StorageWorkOperation::InspectDocumentationObjects { .. }
                 | StorageWorkOperation::InspectDocumentationContent { .. }
@@ -1345,6 +1351,7 @@ fn validate_capabilities(deployment_id: &str, capabilities: &StorageCapabilities
                 "filter_git_tree_entries_v1",
                 "inspect_metadata",
                 "inspect_metadata_objects",
+                "inspect_canonical_image_metadata",
                 "inspect_documentation",
                 "inspect_documentation_content",
                 "inspect_oci_range",
@@ -1436,6 +1443,7 @@ fn validate_result(plan: &StorageWorkPlan, result: &StorageWorkResult) -> Result
             StorageWorkOperation::Head { .. }
             | StorageWorkOperation::InspectSha256 { .. }
             | StorageWorkOperation::InspectMetadata { .. }
+            | StorageWorkOperation::InspectCanonicalImageMetadata { .. }
             | StorageWorkOperation::InspectOciRange { .. }
             | StorageWorkOperation::InspectReleaseCatalogRange { .. }
             | StorageWorkOperation::HashOciRange { .. },
@@ -1752,6 +1760,27 @@ fn validate_result(plan: &StorageWorkPlan, result: &StorageWorkResult) -> Result
                 bytes.len() as u64 == source.size,
                 "storage Worker metadata body does not match its source size"
             );
+        }
+        (
+            StorageWorkOperation::InspectCanonicalImageMetadata { path },
+            StorageWorkOutcome::CanonicalImageMetadata {
+                source,
+                sha256,
+                metadata,
+            },
+        ) => {
+            aos_hub_model::delivery_http::strong_if_match_etag(&source.etag)?;
+            anyhow::ensure!(
+                source.key == plan.object_key(path)?
+                    && source.size > 0
+                    && source.size <= MAX_CANONICAL_IMAGE_METADATA_BYTES as u64
+                    && result.source_bytes == source.size
+                    && aos_core::digest::is_lower_hex_len(sha256, 64),
+                "storage Worker canonical image metadata result names another, invalid, or oversized object"
+            );
+            metadata
+                .validate()
+                .context("validating Worker canonical image metadata projection")?;
         }
         (
             StorageWorkOperation::InspectDocumentation {
@@ -2512,6 +2541,51 @@ impl SurfaceFetch for HybridSurfaceFetch {
 
     async fn fetch_bounded(&self, path: &str, max_bytes: usize) -> Result<Option<Vec<u8>>> {
         control::fetch_bounded(self, path, max_bytes).await
+    }
+
+    async fn inspect_canonical_image_metadata(
+        &self,
+        path: &str,
+        max_bytes: usize,
+    ) -> Result<Option<aos_hub_service::fetch::CanonicalImageMetadataInspection>> {
+        anyhow::ensure!(
+            aos_hub_db::storage_work::admitted_canonical_image_metadata_path(path),
+            "hybrid canonical image metadata inspection requires a canonical release metadata path"
+        );
+        let effective_max = max_bytes.min(MAX_CANONICAL_IMAGE_METADATA_BYTES);
+        let plan = self.work.plan_for_placement(
+            &self.placement,
+            &self.binding,
+            StorageWorkOperation::InspectCanonicalImageMetadata { path: path.into() },
+            aos_hub_model::clock::now_unix_secs(),
+        )?;
+        let result = self.execute(&plan).await?;
+        match result.outcome {
+            StorageWorkOutcome::NotFound => Ok(None),
+            StorageWorkOutcome::CanonicalImageMetadata {
+                source,
+                sha256,
+                metadata,
+            } => {
+                anyhow::ensure!(
+                    source.size <= effective_max as u64,
+                    "canonical image metadata '{path}' exceeds its {effective_max}-byte limit"
+                );
+                anyhow::ensure!(
+                    aos_core::digest::is_lower_hex_len(&sha256, 64),
+                    "storage Worker returned a malformed canonical image metadata SHA-256"
+                );
+                metadata.validate()?;
+                Ok(Some(
+                    aos_hub_service::fetch::CanonicalImageMetadataInspection {
+                        size: source.size,
+                        sha256,
+                        metadata,
+                    },
+                ))
+            }
+            _ => bail!("storage Worker returned an unexpected canonical image metadata result"),
+        }
     }
 
     fn storage_local_git_inspection(&self) -> bool {
@@ -4221,6 +4295,7 @@ mod tests {
                 "filter_git_tree_entries_v1".into(),
                 "inspect_metadata".into(),
                 "inspect_metadata_objects".into(),
+                "inspect_canonical_image_metadata".into(),
                 "inspect_documentation".into(),
                 "inspect_documentation_content".into(),
                 "inspect_oci_range".into(),
@@ -4267,6 +4342,11 @@ mod tests {
             .operations
             .retain(|operation| operation != "inspect_metadata_objects");
         assert!(validate_capabilities("deployment-1", &older).is_err());
+        let mut without_canonical_image_meta = capabilities.clone();
+        without_canonical_image_meta
+            .operations
+            .retain(|operation| operation != "inspect_canonical_image_metadata");
+        assert!(validate_capabilities("deployment-1", &without_canonical_image_meta).is_err());
         let mut without_manifest_staging = capabilities.clone();
         without_manifest_staging
             .operations
@@ -4867,6 +4947,7 @@ mod tests {
             "filter_git_tree_entries_v1",
             "inspect_metadata",
             "inspect_metadata_objects",
+            "inspect_canonical_image_metadata",
             "inspect_documentation",
             "inspect_documentation_content",
             "inspect_oci_range",

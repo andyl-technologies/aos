@@ -20,8 +20,9 @@ use crate::keymap;
 use crate::r2_adapter::{R2Contract, R2HeadObject};
 
 use super::inspect::{
-    hash_oci_range, inspect_documentation, inspect_documentation_objects, inspect_git_object,
-    inspect_git_objects, inspect_oci_range, inspect_release_catalog_range, read_bounded_source,
+    hash_oci_range, inspect_canonical_image_metadata, inspect_documentation,
+    inspect_documentation_objects, inspect_git_object, inspect_git_objects, inspect_oci_range,
+    inspect_release_catalog_range, read_bounded_source,
 };
 use super::metadata_batch;
 use super::r2::{R2SurfaceFetch, WorkerR2BucketAdapter, r2_copy_stream};
@@ -54,6 +55,7 @@ pub(crate) async fn execute_external_storage_work(
         | StorageWorkOperation::InspectSha256 { .. }
         | StorageWorkOperation::InspectMetadata { .. }
         | StorageWorkOperation::InspectMetadataObjects { .. }
+        | StorageWorkOperation::InspectCanonicalImageMetadata { .. }
         | StorageWorkOperation::InspectGitObject { .. }
         | StorageWorkOperation::InspectGitObjects { .. }
         | StorageWorkOperation::FilterGitTreeEntries { .. }
@@ -334,6 +336,9 @@ pub(crate) async fn execute_external_storage_work(
                 metadata_batch::inspect(&fetcher, plan, paths, *cursor).await?,
             ));
         }
+        StorageWorkOperation::InspectCanonicalImageMetadata { path } => {
+            inspect_canonical_image_metadata(&fetcher, plan, path).await?
+        }
         StorageWorkOperation::InspectGitObject { oid } => {
             let (projection, source_bytes) = inspect_git_object(&fetcher, plan, oid).await?;
             let Some(projection) = projection else {
@@ -594,6 +599,9 @@ pub(crate) async fn execute_r2_storage_work(
         }
         StorageWorkOperation::InspectMetadataObjects { paths, cursor } => {
             return metadata_batch::inspect(&fetcher, plan, paths, *cursor).await;
+        }
+        StorageWorkOperation::InspectCanonicalImageMetadata { path } => {
+            inspect_canonical_image_metadata(&fetcher, plan, path).await?
         }
         StorageWorkOperation::InspectDocumentationContent {
             package_name,

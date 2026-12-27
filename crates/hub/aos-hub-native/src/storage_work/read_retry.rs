@@ -30,6 +30,7 @@ impl HybridSurfaceFetch {
                 original.operation,
                 StorageWorkOperation::Head { .. }
                     | StorageWorkOperation::InspectMetadata { .. }
+                    | StorageWorkOperation::InspectCanonicalImageMetadata { .. }
                     | StorageWorkOperation::InspectSha256 { .. }
             )
         {

@@ -86,11 +86,18 @@ pub struct StorageCapabilities {
 
 pub mod binding_custody;
 mod binding_snapshot;
+mod canonical_image_metadata;
 mod documentation_batch;
 mod frozen_cleanup;
 mod metadata_batch;
 pub mod prepared_control;
 pub mod protected_inspection;
+
+pub use canonical_image_metadata::{
+    MAX_CANONICAL_IMAGE_METADATA_BYTES, ProjectedCanonicalImageArtifactFact,
+    ProjectedCanonicalImageDiskMetadata, ProjectedCanonicalImageMetadata,
+    admitted_canonical_image_metadata_path, project_canonical_image_metadata,
+};
 
 pub use documentation_batch::{
     StorageDocumentationBatchCursor, StorageDocumentationBatchEntry, StorageDocumentationBatchPage,
@@ -194,6 +201,13 @@ pub enum StorageWorkOperation {
         paths: Vec<String>,
         /// Zero-based first path requested in this response page.
         cursor: usize,
+    },
+    /// Reads, hashes, and projects one canonical release-surface OS image
+    /// metadata document (`releases/<class>/<release>/images/<variant>/<platform>/metadata`)
+    /// beside storage without transferring the raw multi-hundred-KiB JSON.
+    InspectCanonicalImageMetadata {
+        /// Canonical release-surface image metadata path.
+        path: String,
     },
     /// Verifies a signed documentation NAR and returns only index fields.
     InspectDocumentation {
@@ -536,6 +550,7 @@ impl StorageWorkOperation {
             | Self::InspectSha256 { .. }
             | Self::InspectMetadata { .. }
             | Self::InspectMetadataObjects { .. }
+            | Self::InspectCanonicalImageMetadata { .. }
             | Self::InspectGitObject { .. }
             | Self::InspectGitObjects { .. }
             | Self::FilterGitTreeEntries { .. }
@@ -572,6 +587,7 @@ impl StorageWorkOperation {
             | Self::FilterGitTreeEntries { .. }
             | Self::InspectMetadata { .. }
             | Self::InspectMetadataObjects { .. }
+            | Self::InspectCanonicalImageMetadata { .. }
             | Self::InspectDocumentation { .. }
             | Self::InspectDocumentationObjects { .. }
             | Self::InspectDocumentationContent { .. }
@@ -612,6 +628,7 @@ impl StorageWorkOperation {
             Self::FilterGitTreeEntries { .. } => "filter_git_tree_entries_v1",
             Self::InspectMetadata { .. } => "inspect_metadata",
             Self::InspectMetadataObjects { .. } => "inspect_metadata_objects",
+            Self::InspectCanonicalImageMetadata { .. } => "inspect_canonical_image_metadata",
             Self::InspectDocumentation { .. } => "inspect_documentation",
             Self::InspectDocumentationObjects { .. } => "inspect_documentation_objects",
             Self::InspectDocumentationContent { .. } => "inspect_documentation_content",
@@ -842,6 +859,16 @@ pub enum StorageWorkOutcome {
     MetadataObjects {
         /// One observation per requested path in the returned prefix.
         page: StorageMetadataPage,
+    },
+    /// Compact projection and exact raw SHA-256 of one canonical
+    /// release-surface OS image metadata document verified beside storage.
+    CanonicalImageMetadata {
+        /// Source object identity observed on the body snapshot.
+        source: StorageObjectIdentity,
+        /// Lowercase 64-hex SHA-256 of the complete raw metadata object bytes.
+        sha256: String,
+        /// Compact projected metadata fields needed by the image indexer.
+        metadata: ProjectedCanonicalImageMetadata,
     },
     /// Verified documentation identity and bounded index fields.
     Documentation {
@@ -1316,6 +1343,11 @@ impl StorageWorkPlan {
                     })
                     || paths.windows(2).any(|pair| pair[0] >= pair[1])
                 {
+                    return Err(StorageWorkError::InvalidPlan);
+                }
+            }
+            StorageWorkOperation::InspectCanonicalImageMetadata { path } => {
+                if !admitted_canonical_image_metadata_path(path) {
                     return Err(StorageWorkError::InvalidPlan);
                 }
             }

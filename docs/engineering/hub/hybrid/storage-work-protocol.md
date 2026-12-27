@@ -26,7 +26,11 @@ arbitrary remote execution:
 - **Metadata and bounded inspection:** `Head`, `ListPrefix` (paginated),
   `ReadBounded` (small verified metadata files such as narinfo, manifests, and
   index files), `InspectMetadataObjects` (executed concurrently across 32-path
-  chunks during channel partition refresh), `InspectGitObject` /
+  chunks during channel partition refresh), `InspectCanonicalImageMetadata`
+  (reads and hashes canonical release-surface `aos.image.metadata/v2`
+  documents up to 4 MiB beside storage and returns only the compact indexer
+  projection plus exact raw SHA-256 so multi-hundred-KiB image metadata never
+  crosses the Native-Worker boundary raw), `InspectGitObject` /
   `InspectGitObjects` (up to 32 sorted OIDs per plan with automatic fallback to
   the legacy 8-OID limit during rolling deploys and bisection on 256 KiB
   response caps; stage-wide OID preloading coalesces reads by 2-hex bundle
@@ -34,8 +38,8 @@ arbitrary remote execution:
   paginated native documentation index-field verification with automatic
   fallback to per-artifact `InspectDocumentation` on older Workers during
   rolling deploys), `InspectDocumentationContent`, `InspectSha256`,
-  `InspectOciRange`, `InspectOciInventoryHash`, and `InspectGitTreeEntries` /
-  pack-index tree projection.
+  `InspectOciRange`, `InspectReleaseCatalogRange`, `InspectOciInventoryHash`,
+  and `InspectGitTreeEntries` / pack-index tree projection.
 - **Guarded writes and composition:** `PutBounded`, `CreateMultipart`,
   `CompleteMultipart`, `AbortMultipart`, `ComposeOciBlob`, `CopyPlacementObject`,
   and `DeleteObject` / `DeleteStagingObject` (each routed through
