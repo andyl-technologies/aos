@@ -76,8 +76,10 @@ pub(super) async fn connect_with_direct_upload(
 
 /// Connects to `role`'s planned surface with optional `--hub` and direct-upload overrides.
 ///
-/// When `hub` is given for [`SurfaceRole::Production`], it must equal the
-/// frozen plan's Hub origin (never silently redirecting a frozen plan).
+/// Whenever `hub` is given, it is validated against the frozen plan's
+/// production Hub surface regardless of `role` (matching
+/// `Session::from_work_with_hub` so a mismatched `--hub` never silently passes
+/// through on a staging step).
 pub(super) async fn connect_with_direct_upload_and_hub(
     plan: &ReleasePlan,
     role: SurfaceRole,
@@ -93,16 +95,15 @@ pub(super) async fn connect_with_direct_upload_and_hub(
         .filter(|value| !value.is_empty())
         .map(aos_release_coordinator::config::normalize_hub_origin)
         .transpose()?;
-    if let Some(hub_origin) = hub.as_deref()
-        && role == SurfaceRole::Production
-    {
-        if planned.kind != SurfaceKind::Hub {
+    if let Some(hub_origin) = hub.as_deref() {
+        let production = plan.surface(SurfaceRole::Production)?;
+        if production.kind != SurfaceKind::Hub {
             bail!("--hub applies only to a Hub production surface");
         }
-        if planned.origin != hub_origin {
+        if production.origin != hub_origin {
             bail!(
                 "--hub origin {hub_origin} differs from the frozen plan's production Hub origin {}",
-                planned.origin
+                production.origin
             );
         }
     }
@@ -111,8 +112,10 @@ pub(super) async fn connect_with_direct_upload_and_hub(
             SurfaceKind::Static,
             SignerNeed::Credentials | SignerNeed::Receipts | SignerNeed::Channels,
             path,
-        ) => Some(MaintainerConfig::load(path)?.1),
-        (_, _, Some(path)) => Some(MaintainerConfig::load(Some(path))?.1),
+        ) => Some(MaintainerConfig::load_with_tier(path, plan.registry_tier)?.1),
+        (_, _, Some(path)) => {
+            Some(MaintainerConfig::load_with_tier(Some(path), plan.registry_tier)?.1)
+        }
         _ => None,
     };
     let config = match (config, hub.as_deref(), role) {

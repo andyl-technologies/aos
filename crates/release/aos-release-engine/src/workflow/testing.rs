@@ -9,18 +9,18 @@ use aos_release_format::qualification::QualificationContract;
 use super::super::config::MaintainerConfig;
 
 /// A maintainer configuration whose referenced files live in a temporary directory.
-pub(super) struct ConfigFixture {
+pub(crate) struct ConfigFixture {
     /// Owns every referenced file.
-    pub(super) directory: tempfile::TempDir,
+    pub(crate) directory: tempfile::TempDir,
     /// Path of the written configuration.
-    pub(super) path: PathBuf,
+    pub(crate) path: PathBuf,
     /// Parsed configuration.
-    pub(super) config: MaintainerConfig,
+    pub(crate) config: MaintainerConfig,
 }
 
 /// Writes a complete `andyl/experimental` configuration with a Hub staging
 /// surface and a static production surface.
-pub(super) fn config_fixture() -> Result<ConfigFixture> {
+pub(crate) fn config_fixture() -> Result<ConfigFixture> {
     let directory = tempfile::tempdir()?;
     let root = directory.path();
     fs::create_dir_all(root.join("keys"))?;

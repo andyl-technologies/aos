@@ -1,25 +1,30 @@
 //! `aos maintain release new`: derive the plan request and freeze the plan.
 //!
 //! The request (`aos.release.plan-request/v1`) comes from the maintainer
-//! configuration plus live state behind [`LiveState`]:
+//! configuration (plus optional `--hub` and `--tier` CLI flags) and live state
+//! behind [`LiveState`]:
 //!
 //! - the exported qualification contract (the `step contract` leaf over Nix);
-//! - both surfaces' identities (Hub `/.well-known/aos-deployment`, or a
-//!   static surface's `.aos-surface`);
-//! - the registry base read from the staging surface: the current ready
-//!   publication through Hub RPC, or `<readback>/HEAD` resolved through
-//!   `info/refs` on a static surface (static surfaces always plan
-//!   generation 0 and compare-and-swap on the commit alone).
+//! - every configured surface's identity (Hub `/.well-known/aos-deployment`,
+//!   or a static surface's `.aos-surface`); `[surfaces.staging]` is required
+//!   for `production`-tier registries and optional for `testing`-tier
+//!   registries publishing directly to `[surfaces.production]`;
+//! - the registry base read from `[surfaces.staging]` when configured, or from
+//!   `[surfaces.production]` for a single-surface `testing`-tier configuration:
+//!   the current ready publication through Hub RPC, or `<readback>/HEAD`
+//!   resolved through `info/refs` on a static surface (static surfaces always
+//!   plan generation 0 and compare-and-swap on the commit alone).
 //!
 //! A registry's first release has no publication to read. With
 //! `--first-release --source-registry <clone>`, `new` instead plans the root
 //! commit of the clean, single-commit authoring clone at generation 0 and
-//! records `first_release` in the request, after confirming that the staging
-//! surface holds no publication at all. `advance` then refuses to publish to
-//! a surface until `step bootstrap` has installed that base there. Without
-//! the flag, a staging surface without a publication is an error, and with it
-//! a staging surface that already has one is an error, so neither path can
-//! substitute for the other.
+//! records `first_release` in the request, after confirming that the base
+//! surface (`[surfaces.staging]` when configured, otherwise
+//! `[surfaces.production]`) holds no publication at all. `advance` then refuses
+//! to publish to a surface until `step bootstrap` has installed that base
+//! there. Without the flag, an empty base surface is an error, and with it a
+//! base surface that already holds a publication is an error, so neither path
+//! can substitute for the other.
 //!
 //! Hub reads authenticate with the surface's `token_credential`, else
 //! `AOS_TOKEN`, else the active `aos hub login` profile for the surface
@@ -81,7 +86,13 @@ pub(super) async fn run(args: &ReleaseNewArgs, nix: &NixRunner, printer: &Printe
     // A plan frozen by a development build would bind no tooling closure;
     // refuse before reading anything else.
     let tooling = ToolingEnvironment::require()?;
-    let (config_path, config) = MaintainerConfig::load(args.config.as_deref())?;
+    let explicit_tier = args
+        .tier
+        .as_deref()
+        .map(str::parse::<aos_release_format::registry::RegistryTier>)
+        .transpose()?;
+    let (config_path, config) =
+        MaintainerConfig::load_with_tier(args.config.as_deref(), explicit_tier)?;
     // Suppress inner leaf JSON emission when `--json` is active so stdout
     // carries exactly one `aos.release.porcelain-new/v1` document.
     let quiet_printer = Printer::new(0, true, false);

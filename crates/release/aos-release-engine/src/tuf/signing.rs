@@ -17,8 +17,8 @@ use aos_release_format::signing::{
     TrustedEd25519Key,
 };
 use aos_release_format::tuf::{
-    ImmutableTufSetV1, TufEnvelopeV1, TufReleaseExpectation, TufRole, TufRootTrust,
-    TufSignatureV1, immutable_snapshot_metadata, metadata_signing_digest, verify_immutable_set,
+    ImmutableTufSetV1, TufEnvelopeV1, TufReleaseExpectation, TufRole, TufRootTrust, TufSignatureV1,
+    immutable_snapshot_metadata, metadata_signing_digest, verify_immutable_set_with_tier,
 };
 use serde::Serialize;
 
@@ -111,7 +111,7 @@ pub(super) async fn run_local_signing(
         keys: &ctx.trusted_root_keys,
         threshold: args.trusted_root_threshold,
     };
-    verify_immutable_set(
+    verify_immutable_set_with_tier(
         &set,
         &root_trust,
         ctx.previous_root.as_ref(),
@@ -122,6 +122,7 @@ pub(super) async fn run_local_signing(
             release_class: ctx.plan.release_class,
             manifest_digest: ctx.manifest_envelope_digest,
         },
+        ctx.plan.registry_tier,
     )?;
 
     persist_set(&args.output, &ctx.root_bytes, &set)?;

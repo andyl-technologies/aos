@@ -14,7 +14,7 @@ use aos_release_format::digest::Sha256Digest;
 use aos_release_format::tuf::{
     DelegatedTargetsMetadataV1, ImmutableTufSetV1, RootMetadataV1, SnapshotMetadataV1,
     TargetsMetadataV1, TimestampMetadataV1, TufEnvelopeV1, TufReleaseExpectation, TufRole,
-    TufRootTrust, verify_immutable_set, verify_timestamp,
+    TufRootTrust, verify_immutable_set_with_tier, verify_timestamp,
 };
 use aos_release_format::verify::CapturedFile;
 use serde::de::DeserializeOwned;
@@ -84,7 +84,7 @@ pub(super) fn verify_overlay(
     }
     let trusted = verify::load_trusted_keys(&args.trusted_root_keys)?;
     let now = std::time::SystemTime::now();
-    verify_immutable_set(
+    verify_immutable_set_with_tier(
         &set,
         &TufRootTrust {
             keys: &trusted,
@@ -98,6 +98,7 @@ pub(super) fn verify_overlay(
             release_class: plan.release_class,
             manifest_digest: Sha256Digest::of_bytes(&bundle.captured.manifest_bytes),
         },
+        plan.registry_tier,
     )?;
     if let Some(timestamp) = &timestamp {
         verify_timestamp(timestamp, &set.root.signed, &set.snapshot, None, now)?;

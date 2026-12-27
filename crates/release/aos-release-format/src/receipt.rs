@@ -436,9 +436,11 @@ mod tests {
         wrong_channel.channel = "candidate".into();
         assert!(wrong_channel.validate().is_err());
 
-        // Single-surface testing-tier production/edge publishes directly with
-        // no predecessor receipt, while rejecting a forged staging predecessor.
-        let (mut direct_plan, _) = crate::verify::tests::testing_fixture()?;
+        // Two-surface and single-surface testing-tier production/edge publish
+        // directly with no predecessor receipt, and BOTH reject a spurious
+        // staging predecessor because `production/testing/edge` has `after = []`.
+        let (two_surface_testing, _) = crate::verify::tests::testing_fixture()?;
+        let mut direct_plan = two_surface_testing.clone();
         direct_plan
             .surfaces
             .retain(|surface| surface.role == crate::plan::SurfaceRole::Production);
@@ -462,8 +464,10 @@ mod tests {
             committed_at: "2026-09-03T00:00:00Z".into(),
         };
         direct_receipt.validate_for(&direct_plan)?;
+        direct_receipt.validate_for(&two_surface_testing)?;
         direct_receipt.predecessor_receipt_digest = Some(Sha256Digest::of_bytes("forged-staging"));
         assert!(direct_receipt.validate_for(&direct_plan).is_err());
+        assert!(direct_receipt.validate_for(&two_surface_testing).is_err());
         Ok(())
     }
 }

@@ -220,11 +220,16 @@ impl SurfaceClient for HubSurface {
     async fn receipt(&self, request: &PublicationRequest<'_>) -> Result<SignedReceipt> {
         let plan = request.plan;
         let requires_staging = plan.destination_requires_staging(request.destination)?;
-        let staging_deployment_id = match plan.surface(SurfaceRole::Staging) {
-            Ok(staging) => staging.identity.clone(),
-            Err(_) if !requires_staging => self.planned.identity.clone(),
-            Err(error) => return Err(error),
-        };
+        // Direct `production/edge` publications (where the contract `after`
+        // list is empty) bind both deployment columns to this production Hub
+        // so the Hub enforces single-surface direct admission distinctly from
+        // two-surface staging-to-production promotions.
+        let staging_deployment_id =
+            if self.planned.role == SurfaceRole::Production && !requires_staging {
+                self.planned.identity.clone()
+            } else {
+                plan.surface(SurfaceRole::Staging)?.identity.clone()
+            };
         let hub = self.authenticated().await?;
         hub.call_topology(
             hub_rpc::BeginReleasePublication,

@@ -184,11 +184,7 @@ fn canonical_delegations_are_disjoint_and_terminating() {
 #[test]
 fn authoring_constructors_bind_exact_predecessor_envelopes() -> Result<()> {
     let targets = TufEnvelopeV1 {
-        signed: canonical_targets_metadata(
-            MAIN_REGISTRY,
-            4,
-            "2030-01-01T00:00:00Z".to_owned(),
-        )?,
+        signed: canonical_targets_metadata(MAIN_REGISTRY, 4, "2030-01-01T00:00:00Z".to_owned())?,
         signatures: vec![],
     };
     let root = TufEnvelopeV1 {
@@ -316,10 +312,9 @@ fn timestamp_at(
     snapshot: &TufEnvelopeV1<SnapshotMetadataV1>,
 ) -> Result<TimestampMetadataV1> {
     let issued = humantime::parse_rfc3339(issued_at)?;
-    let expires = humantime::format_rfc3339_seconds(
-        issued + std::time::Duration::from_secs(24 * 60 * 60),
-    )
-    .to_string();
+    let expires =
+        humantime::format_rfc3339_seconds(issued + std::time::Duration::from_secs(24 * 60 * 60))
+            .to_string();
     timestamp_metadata(
         MAIN_REGISTRY,
         version,
@@ -423,5 +418,26 @@ fn timestamp_window_cannot_exceed_forty_eight_hours() -> Result<()> {
     assert!(validate_timestamp_freshness(&timestamp, now).is_ok());
     timestamp.expires = "2026-09-05T00:00:01Z".to_owned();
     assert!(validate_timestamp_freshness(&timestamp, now).is_err());
+    Ok(())
+}
+
+#[test]
+fn self_hosted_production_root_enforces_production_quorum_with_explicit_tier() -> Result<()> {
+    use crate::registry::RegistryTier;
+
+    let mut single_key = testing_root();
+    single_key.registry = "acme/main".to_owned();
+
+    // Testing tier admits a role-separated (1, 1) root; explicit production
+    // tier enforces full (3, 2) / (2, 1) production quorum.
+    super::verify::validate_root_with_tier(&single_key, Some(RegistryTier::Testing))?;
+    assert!(
+        super::verify::validate_root_with_tier(&single_key, Some(RegistryTier::Production))
+            .is_err()
+    );
+
+    let mut strong = production_root();
+    strong.registry = "acme/main".to_owned();
+    super::verify::validate_root_with_tier(&strong, Some(RegistryTier::Production))?;
     Ok(())
 }

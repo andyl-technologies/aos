@@ -1,0 +1,20 @@
+# Generation-thirty-four direct single-surface testing-tier production/edge release publications and channel advances.
+release_direct_publications	retain	bundle_digest	text	no	1	retain
+release_direct_publications	retain	registry_id	integer	no	0	retain
+release_direct_publications	retain	publication_id	text	no	0	retain
+release_direct_publications	retain	deployment_id	text	no	0	retain
+release_direct_publications	retain	destination	text	no	0	retain
+release_direct_publications	retain	receipt_digest	text	no	0	retain
+release_direct_publications	retain	receipt_json	text	no	0	private_json
+release_direct_publications	retain	committed_at	integer	no	0	retain
+release_direct_channel_advances	retain	registry_id	integer	no	1	retain
+release_direct_channel_advances	retain	channel	text	no	2	retain
+release_direct_channel_advances	retain	prior_generation	integer	no	0	retain
+release_direct_channel_advances	retain	new_generation	integer	no	3	retain
+release_direct_channel_advances	retain	first_partition	integer	no	0	retain
+release_direct_channel_advances	retain	last_partition	integer	no	0	retain
+release_direct_channel_advances	retain	manifest_digest	text	no	0	retain
+release_direct_channel_advances	retain	publication_receipt_digest	text	no	0	retain
+release_direct_channel_advances	retain	operation_digest	text	no	0	retain
+release_direct_channel_advances	retain	receipt_json	text	no	0	private_json
+release_direct_channel_advances	retain	committed_at	integer	no	0	retain

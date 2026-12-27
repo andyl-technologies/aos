@@ -809,7 +809,8 @@ impl Database {
             ));
         }
 
-        // Preserve ledger-advanced channels recorded in `release_channel_advances`
+        // Preserve ledger-advanced channels recorded in
+        // `release_channel_advances` or `release_direct_channel_advances`
         // so an indexer snapshot that omits them or carries a null frontier
         // cannot deactivate or rewind an authorized channel advance.
         stmts.push(Statement::new(
@@ -819,6 +820,11 @@ impl Database {
                  SELECT 1 FROM release_channel_advances advance
                  WHERE advance.registry_id = channels.registry_id
                    AND advance.channel = channels.name
+               )
+               AND NOT EXISTS (
+                 SELECT 1 FROM release_direct_channel_advances direct_advance
+                 WHERE direct_advance.registry_id = channels.registry_id
+                   AND direct_advance.channel = channels.name
                )",
             vals![registry_id].to_vec(),
         ));
@@ -841,6 +847,9 @@ impl Database {
                 self.backend
                     .query(
                         "SELECT DISTINCT channel FROM release_channel_advances
+                         WHERE registry_id = ?1
+                         UNION
+                         SELECT DISTINCT channel FROM release_direct_channel_advances
                          WHERE registry_id = ?1",
                         &vals![registry_id],
                     )

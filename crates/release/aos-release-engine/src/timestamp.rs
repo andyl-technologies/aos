@@ -27,8 +27,8 @@ use aos_release_format::signing::{
 use aos_release_format::tuf::{
     RootMetadataV1, SnapshotMetadataV1, TimestampContinuity, TimestampMetadataV1, TufEnvelopeV1,
     TufRole, TufRootTrust, TufSignatureV1, metadata_signing_digest, timestamp_metadata,
-    verify_prior_timestamp_for_continuity, verify_root_envelope, verify_snapshot_envelope,
-    verify_timestamp, verify_timestamp_succession,
+    verify_prior_timestamp_for_continuity, verify_root_envelope_with_tier,
+    verify_snapshot_envelope_with_tier, verify_timestamp, verify_timestamp_succession,
 };
 
 use crate::options::{
@@ -65,7 +65,7 @@ async fn publish(args: &ReleaseTimestampPublishArgs, printer: &Printer) -> Resul
         read_canonical(&args.timestamp, "TUF timestamp")?;
     let bootstrap_keys = verify::load_trusted_keys(&args.trusted_root_keys)?;
     let now = SystemTime::now();
-    verify_root_envelope(
+    verify_root_envelope_with_tier(
         &root,
         &TufRootTrust {
             keys: &bootstrap_keys,
@@ -73,11 +73,12 @@ async fn publish(args: &ReleaseTimestampPublishArgs, printer: &Printer) -> Resul
         },
         None,
         now,
+        plan.registry_tier,
     )?;
     if root.signed.registry != plan.registry {
         bail!("TUF root registry differs from the release plan");
     }
-    verify_snapshot_envelope(&snapshot, &root.signed, now)?;
+    verify_snapshot_envelope_with_tier(&snapshot, &root.signed, now, plan.registry_tier)?;
     verify_timestamp(
         &timestamp,
         &root.signed,
@@ -286,7 +287,7 @@ fn load_and_verify_refresh_inputs(
     let _ =
         aos_release_format::validation::parse_utc_rfc3339(&args.issued_at, "timestamp issuance")?;
     let now = SystemTime::now();
-    verify_root_envelope(
+    verify_root_envelope_with_tier(
         &root,
         &TufRootTrust {
             keys: &bootstrap_keys,
@@ -294,11 +295,12 @@ fn load_and_verify_refresh_inputs(
         },
         None,
         now,
+        plan.registry_tier,
     )?;
     if root.signed.registry != plan.registry {
         bail!("TUF root registry differs from the release plan");
     }
-    verify_snapshot_envelope(&snapshot, &root.signed, now)?;
+    verify_snapshot_envelope_with_tier(&snapshot, &root.signed, now, plan.registry_tier)?;
 
     let previous: Option<TufEnvelopeV1<TimestampMetadataV1>> = args
         .previous_timestamp

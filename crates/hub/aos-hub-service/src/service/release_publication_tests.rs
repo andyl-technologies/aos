@@ -499,3 +499,496 @@ async fn advance_release_channel_rpc_updates_oci_tags_for_canonical_release_at_f
         assert_eq!(entry.1, expected_kind);
     }
 }
+
+#[tokio::test]
+async fn direct_production_edge_commit_and_channel_advance_work_and_fail_closed() {
+    let (service, db, auth) = super::cache_upload_tests::release_test_service().await;
+    let service = service.with_release_evidence(authority(PRODUCTION));
+
+    let andyl_org = db.create_org("andyl", "Andyl").await.unwrap();
+    db.create_managed_registry(andyl_org, "", "experimental", "public", &[], true)
+        .await
+        .unwrap();
+    db.create_managed_registry(andyl_org, "", "main", "public", &[], true)
+        .await
+        .unwrap();
+    let acme_org = db.create_org("acme", "Acme").await.unwrap();
+    db.create_managed_registry(acme_org, "", "dev", "public", &[], true)
+        .await
+        .unwrap();
+
+    // 1. Direct single-surface `production/edge` succeeds end-to-end through real
+    //    `RpcService` + real `Database` for both `andyl/experimental` and self-hosted `acme/dev`.
+    for (idx, slug) in [(1_u8, "andyl/experimental"), (2_u8, "acme/dev")] {
+        let reg = db.registry_by_slug(slug).await.unwrap().unwrap();
+        let base_pub = format!("rpc-direct-base-{idx}");
+        let rel_pub = format!("rpc-direct-pub-{idx}");
+        ready_publication(&db, reg.id, &base_pub, '3').await;
+        ready_publication(&db, reg.id, &rel_pub, '4').await;
+
+        let bundle_digest = Sha256Digest::of_bytes([idx + 40; 16]).to_string();
+        let manifest_digest = Sha256Digest::of_bytes([idx + 50; 16]).to_string();
+        let release_id = format!("release-2026.9.0-dev.20260929.{idx}");
+
+        service
+            .begin_release_publication(
+                Some(&auth),
+                pb::BeginReleasePublicationRequest {
+                    registry: slug.into(),
+                    bundle_digest: bundle_digest.clone(),
+                    release_id: release_id.clone(),
+                    manifest_digest: manifest_digest.clone(),
+                    registry_base_commit: BASE_COMMIT.into(),
+                    staging_deployment_id: PRODUCTION.into(),
+                    production_deployment_id: PRODUCTION.into(),
+                    backing_publication_id: base_pub,
+                },
+            )
+            .await
+            .unwrap();
+
+        // Direct production commits for candidate/stable must fail closed.
+        for forbidden in ["production/candidate", "production/stable"] {
+            let rejected = service
+                .commit_release_publication(
+                    Some(&auth),
+                    pb::CommitReleasePublicationRequest {
+                        registry: slug.into(),
+                        bundle_digest: bundle_digest.clone(),
+                        environment: "production".into(),
+                        publication_id: rel_pub.clone(),
+                        expected_deployment_id: PRODUCTION.into(),
+                        staging_receipt_digest: String::new(),
+                        destination: forbidden.into(),
+                    },
+                )
+                .await;
+            assert!(
+                matches!(rejected, Err(RpcError::InvalidArgument(_))),
+                "expected InvalidArgument for {forbidden}, got {rejected:?}"
+            );
+        }
+
+        let committed = service
+            .commit_release_publication(
+                Some(&auth),
+                pb::CommitReleasePublicationRequest {
+                    registry: slug.into(),
+                    bundle_digest: bundle_digest.clone(),
+                    environment: "production".into(),
+                    publication_id: rel_pub.clone(),
+                    expected_deployment_id: PRODUCTION.into(),
+                    staging_receipt_digest: String::new(),
+                    destination: "production/edge".into(),
+                },
+            )
+            .await
+            .unwrap();
+        let receipt: serde_json::Value =
+            serde_json::from_str(&committed.signed_receipt_json).unwrap();
+        assert_eq!(receipt["payload"]["destination"], "production/edge");
+        assert_eq!(receipt["payload"]["surface_role"], "production");
+        assert_eq!(receipt["payload"]["surface_identity"], PRODUCTION);
+        assert!(receipt["payload"]["predecessor_receipt_digest"].is_null());
+
+        // Anonymous receipt read-back returns the exact direct production receipt.
+        let read_back = service
+            .get_release_receipt(
+                None,
+                pb::GetReleaseReceiptRequest {
+                    bundle_digest: bundle_digest.clone(),
+                    environment: "production".into(),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(read_back, committed);
+
+        // Idempotent retry returns the same receipt; conflicting publication id fails closed.
+        let retried = service
+            .commit_release_publication(
+                Some(&auth),
+                pb::CommitReleasePublicationRequest {
+                    registry: slug.into(),
+                    bundle_digest: bundle_digest.clone(),
+                    environment: "production".into(),
+                    publication_id: rel_pub,
+                    expected_deployment_id: PRODUCTION.into(),
+                    staging_receipt_digest: String::new(),
+                    destination: "production/edge".into(),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(retried, committed);
+
+        let conflict = service
+            .commit_release_publication(
+                Some(&auth),
+                pb::CommitReleasePublicationRequest {
+                    registry: slug.into(),
+                    bundle_digest: bundle_digest.clone(),
+                    environment: "production".into(),
+                    publication_id: "conflicting-pub-id".into(),
+                    expected_deployment_id: PRODUCTION.into(),
+                    staging_receipt_digest: String::new(),
+                    destination: "production/edge".into(),
+                },
+            )
+            .await;
+        assert!(matches!(conflict, Err(RpcError::FailedPrecondition(_))));
+
+        // Advancing `candidate` or `stable` with a direct `production/edge` receipt fails closed.
+        for forbidden_channel in ["candidate", "stable"] {
+            let denied = service
+                .advance_release_channel(
+                    Some(&auth),
+                    pb::AdvanceReleaseChannelRequest {
+                        registry: slug.into(),
+                        channel: forbidden_channel.into(),
+                        prior_generation: 0,
+                        first_partition: 0,
+                        last_partition: 255,
+                        manifest_digest: manifest_digest.clone(),
+                        publication_receipt_digest: committed.receipt_digest.clone(),
+                        destination: format!("production/{forbidden_channel}"),
+                        ring: 1,
+                    },
+                )
+                .await;
+            assert!(
+                matches!(denied, Err(RpcError::FailedPrecondition(_))),
+                "direct receipt must not advance {forbidden_channel}: {denied:?}"
+            );
+        }
+
+        // Advancing `edge` succeeds and verifies via `get_channel`.
+        let advanced = service
+            .advance_release_channel(
+                Some(&auth),
+                pb::AdvanceReleaseChannelRequest {
+                    registry: slug.into(),
+                    channel: "edge".into(),
+                    prior_generation: 0,
+                    first_partition: 0,
+                    last_partition: 255,
+                    manifest_digest,
+                    publication_receipt_digest: committed.receipt_digest.clone(),
+                    destination: "production/edge".into(),
+                    ring: 1,
+                },
+            )
+            .await
+            .unwrap();
+        let chan_env: serde_json::Value =
+            serde_json::from_str(&advanced.signed_receipt_json).unwrap();
+        assert_eq!(chan_env["payload"]["destination"], "production/edge");
+        assert_eq!(chan_env["payload"]["channel"], "edge");
+        assert_eq!(chan_env["payload"]["new_generation"], 1);
+        assert_eq!(
+            chan_env["payload"]["publication_receipt_digest"],
+            committed.receipt_digest.as_str()
+        );
+
+        let channel_resp = service
+            .get_channel(
+                None,
+                pb::GetChannelRequest {
+                    slug: slug.into(),
+                    name: "edge".into(),
+                },
+            )
+            .await
+            .unwrap();
+        let channel = channel_resp.channel.expect("channel must exist");
+        assert_eq!(channel.frontier, release_id);
+        assert_eq!(channel.partitions.len(), 256);
+    }
+
+    // 2. `andyl/main` MUST ALWAYS fail closed on direct `production/edge` commit.
+    let main = db.registry_by_slug("andyl/main").await.unwrap().unwrap();
+    ready_publication(&db, main.id, "rpc-main-base", '5').await;
+    ready_publication(&db, main.id, "rpc-main-pub", '6').await;
+    let main_bundle = Sha256Digest::of_bytes(b"rpc-main-bundle").to_string();
+    service
+        .begin_release_publication(
+            Some(&auth),
+            pb::BeginReleasePublicationRequest {
+                registry: "andyl/main".into(),
+                bundle_digest: main_bundle.clone(),
+                release_id: "release-2026.9.0-dev.20260929.9".into(),
+                manifest_digest: Sha256Digest::of_bytes(b"rpc-main-manifest").to_string(),
+                registry_base_commit: BASE_COMMIT.into(),
+                staging_deployment_id: PRODUCTION.into(),
+                production_deployment_id: PRODUCTION.into(),
+                backing_publication_id: "rpc-main-base".into(),
+            },
+        )
+        .await
+        .unwrap();
+    let main_denied = service
+        .commit_release_publication(
+            Some(&auth),
+            pb::CommitReleasePublicationRequest {
+                registry: "andyl/main".into(),
+                bundle_digest: main_bundle,
+                environment: "production".into(),
+                publication_id: "rpc-main-pub".into(),
+                expected_deployment_id: PRODUCTION.into(),
+                staging_receipt_digest: String::new(),
+                destination: "production/edge".into(),
+            },
+        )
+        .await;
+    assert!(
+        matches!(main_denied, Err(RpcError::FailedPrecondition(_))),
+        "andyl/main direct production commit must fail closed: {main_denied:?}"
+    );
+
+    // 3. Two-surface bundle (`STAGING != PRODUCTION`) MUST fail closed on direct production commit.
+    let exp = db
+        .registry_by_slug("andyl/experimental")
+        .await
+        .unwrap()
+        .unwrap();
+    ready_publication(&db, exp.id, "rpc-two-base", '7').await;
+    ready_publication(&db, exp.id, "rpc-two-pub", '8').await;
+    let two_bundle = Sha256Digest::of_bytes(b"rpc-two-bundle").to_string();
+    service
+        .begin_release_publication(
+            Some(&auth),
+            pb::BeginReleasePublicationRequest {
+                registry: "andyl/experimental".into(),
+                bundle_digest: two_bundle.clone(),
+                release_id: "release-2026.9.0-dev.20260929.8".into(),
+                manifest_digest: Sha256Digest::of_bytes(b"rpc-two-manifest").to_string(),
+                registry_base_commit: BASE_COMMIT.into(),
+                staging_deployment_id: STAGING.into(),
+                production_deployment_id: PRODUCTION.into(),
+                backing_publication_id: "rpc-two-base".into(),
+            },
+        )
+        .await
+        .unwrap();
+    let two_denied = service
+        .commit_release_publication(
+            Some(&auth),
+            pb::CommitReleasePublicationRequest {
+                registry: "andyl/experimental".into(),
+                bundle_digest: two_bundle,
+                environment: "production".into(),
+                publication_id: "rpc-two-pub".into(),
+                expected_deployment_id: PRODUCTION.into(),
+                staging_receipt_digest: String::new(),
+                destination: "production/edge".into(),
+            },
+        )
+        .await;
+    assert!(
+        matches!(two_denied, Err(RpcError::FailedPrecondition(_))),
+        "two-surface direct production commit must fail closed: {two_denied:?}"
+    );
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn connect_http_direct_production_edge_commit_and_channel_advance_e2e() {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    async fn connect_post(
+        addr: std::net::SocketAddr,
+        path: &str,
+        auth: Option<&str>,
+        body: &serde_json::Value,
+    ) -> (u16, serde_json::Value) {
+        let payload = serde_json::to_vec(body).unwrap();
+        let auth_header = auth
+            .map(|value| format!("Authorization: {value}\r\n"))
+            .unwrap_or_default();
+        let raw = format!(
+            "POST {path} HTTP/1.1\r\n\
+             Host: {addr}\r\n\
+             Content-Type: application/json\r\n\
+             Connect-Protocol-Version: 1\r\n\
+             {auth_header}\
+             Content-Length: {}\r\n\
+             Connection: close\r\n\r\n",
+            payload.len()
+        );
+        let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        stream.write_all(raw.as_bytes()).await.unwrap();
+        stream.write_all(&payload).await.unwrap();
+        stream.flush().await.unwrap();
+        let mut response = Vec::new();
+        stream.read_to_end(&mut response).await.unwrap();
+        let text = String::from_utf8(response).unwrap();
+        let (head, body) = text.split_once("\r\n\r\n").unwrap();
+        let status: u16 = head
+            .lines()
+            .next()
+            .unwrap()
+            .split_whitespace()
+            .nth(1)
+            .unwrap()
+            .parse()
+            .unwrap();
+        let json = serde_json::from_str(body).unwrap_or_else(|err| {
+            panic!("invalid JSON for {path} (status {status}): {err}; head={head}; body={body:?}")
+        });
+        (status, json)
+    }
+
+    let (service, db, auth) = super::cache_upload_tests::release_test_service().await;
+    let service = Arc::new(service.with_release_evidence(authority(PRODUCTION)));
+
+    let acme_org = db.create_org("acme", "Acme").await.unwrap();
+    db.create_managed_registry(acme_org, "", "dev", "public", &[], true)
+        .await
+        .unwrap();
+    let acme = db.registry_by_slug("acme/dev").await.unwrap().unwrap();
+    ready_publication(&db, acme.id, "http-direct-base", '9').await;
+    ready_publication(&db, acme.id, "http-direct-pub", 'a').await;
+
+    let andyl_org = db.create_org("andyl", "Andyl").await.unwrap();
+    db.create_managed_registry(andyl_org, "", "main", "public", &[], true)
+        .await
+        .unwrap();
+    let main = db.registry_by_slug("andyl/main").await.unwrap().unwrap();
+    ready_publication(&db, main.id, "http-main-base", 'b').await;
+    ready_publication(&db, main.id, "http-main-pub", 'c').await;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app = crate::connect::rpc_router(Arc::clone(&service));
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let bundle_digest = Sha256Digest::of_bytes(b"http-direct-bundle").to_string();
+    let manifest_digest = Sha256Digest::of_bytes(b"http-direct-manifest").to_string();
+    let release_id = "release-2026.9.0-dev.20260929.7";
+
+    let (status, _) = connect_post(
+        addr,
+        "/aos.hub.v1.PublishService/BeginReleasePublication",
+        Some(&auth),
+        &serde_json::json!({
+            "registry": "acme/dev",
+            "bundleDigest": bundle_digest,
+            "releaseId": release_id,
+            "manifestDigest": manifest_digest,
+            "registryBaseCommit": BASE_COMMIT,
+            "stagingDeploymentId": PRODUCTION,
+            "productionDeploymentId": PRODUCTION,
+            "backingPublicationId": "http-direct-base",
+        }),
+    )
+    .await;
+    assert_eq!(status, 200);
+
+    let (status, commit_resp) = connect_post(
+        addr,
+        "/aos.hub.v1.PublishService/CommitReleasePublication",
+        Some(&auth),
+        &serde_json::json!({
+            "registry": "acme/dev",
+            "bundleDigest": bundle_digest,
+            "environment": "production",
+            "publicationId": "http-direct-pub",
+            "expectedDeploymentId": PRODUCTION,
+            "stagingReceiptDigest": "",
+            "destination": "production/edge",
+        }),
+    )
+    .await;
+    assert_eq!(status, 200, "{commit_resp}");
+    let receipt_digest = commit_resp["receiptDigest"].as_str().unwrap().to_owned();
+
+    let (status, read_resp) = connect_post(
+        addr,
+        "/aos.hub.v1.PublishService/GetReleaseReceipt",
+        None,
+        &serde_json::json!({
+            "bundleDigest": bundle_digest,
+            "environment": "production",
+        }),
+    )
+    .await;
+    assert_eq!(status, 200, "{read_resp}");
+    assert_eq!(read_resp["receiptDigest"], receipt_digest);
+
+    let (status, adv_resp) = connect_post(
+        addr,
+        "/aos.hub.v1.PublishService/AdvanceReleaseChannel",
+        Some(&auth),
+        &serde_json::json!({
+            "registry": "acme/dev",
+            "channel": "edge",
+            "priorGeneration": 0,
+            "firstPartition": 0,
+            "lastPartition": 255,
+            "manifestDigest": manifest_digest,
+            "publicationReceiptDigest": receipt_digest,
+            "destination": "production/edge",
+            "ring": 1,
+        }),
+    )
+    .await;
+    assert_eq!(status, 200, "{adv_resp}");
+
+    let (status, chan_resp) = connect_post(
+        addr,
+        "/aos.hub.v1.ChannelService/GetChannel",
+        None,
+        &serde_json::json!({
+            "slug": "acme/dev",
+            "name": "edge",
+        }),
+    )
+    .await;
+    assert_eq!(status, 200, "{chan_resp}");
+    assert_eq!(chan_resp["channel"]["frontier"], release_id);
+
+    // Over live Connect HTTP, `andyl/main` direct production commit MUST fail closed.
+    let main_bundle = Sha256Digest::of_bytes(b"http-main-bundle").to_string();
+    let (status, _) = connect_post(
+        addr,
+        "/aos.hub.v1.PublishService/BeginReleasePublication",
+        Some(&auth),
+        &serde_json::json!({
+            "registry": "andyl/main",
+            "bundleDigest": main_bundle,
+            "releaseId": "release-2026.9.0-dev.20260929.9",
+            "manifestDigest": Sha256Digest::of_bytes(b"http-main-manifest").to_string(),
+            "registryBaseCommit": BASE_COMMIT,
+            "stagingDeploymentId": PRODUCTION,
+            "productionDeploymentId": PRODUCTION,
+            "backingPublicationId": "http-main-base",
+        }),
+    )
+    .await;
+    assert_eq!(status, 200);
+
+    let (status, denied) = connect_post(
+        addr,
+        "/aos.hub.v1.PublishService/CommitReleasePublication",
+        Some(&auth),
+        &serde_json::json!({
+            "registry": "andyl/main",
+            "bundleDigest": main_bundle,
+            "environment": "production",
+            "publicationId": "http-main-pub",
+            "expectedDeploymentId": PRODUCTION,
+            "stagingReceiptDigest": "",
+            "destination": "production/edge",
+        }),
+    )
+    .await;
+    assert_eq!(
+        status, 400,
+        "andyl/main must fail closed over HTTP: {denied}"
+    );
+    assert_eq!(denied["code"], "failed_precondition");
+
+    server.abort();
+}

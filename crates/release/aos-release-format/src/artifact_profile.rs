@@ -33,7 +33,7 @@
 use anyhow::{Context as _, Result, bail};
 use serde::Deserialize;
 
-use crate::registry::{RegistryTier, channel_kind, registry_policy};
+use crate::registry::{MAIN_REGISTRY, RegistryTier, channel_kind, registry_policy_with_tier};
 
 /// Coordinator-module projection nested under `aos.release.coordinator`.
 ///
@@ -90,20 +90,44 @@ pub struct ArtifactProfile {
 impl ArtifactProfile {
     /// Requires this artifact's client configuration to match its release destination.
     ///
+    /// Built-in registries (`andyl/main`, `andyl/experimental[-vN]`) derive
+    /// their tier automatically. For self-hosted `<org>/<registry>` slugs, use
+    /// [`ArtifactProfile::require_release_with_tier`] with the plan's explicit
+    /// [`RegistryTier`].
+    ///
+    /// # Errors
+    /// Returns an error for any failure reported by
+    /// [`ArtifactProfile::require_release_with_tier`].
+    pub fn require_release(&self, registry: &str) -> Result<()> {
+        self.require_release_with_tier(registry, None)
+    }
+
+    /// Requires this artifact's client configuration to match its release
+    /// destination and explicit registry tier.
+    ///
     /// The baked default channel must have a kind the registry tier carries:
-    /// `edge` only for testing registries, any kind for `andyl/main`. Testing
-    /// artifacts and `edge` artifacts on any registry must carry a lifecycle
-    /// warning, because neither comes with a support promise. Public release
-    /// artifacts must also leave the private maintainer release coordinator
-    /// disabled.
+    /// `edge` only for testing registries, any kind for production registries.
+    /// Testing artifacts and `edge` artifacts on any registry must carry a
+    /// lifecycle warning, because neither comes with a support promise. Public
+    /// release artifacts must also leave the private maintainer release
+    /// coordinator disabled.
+    ///
+    /// Consistent with the Nix `aos.release` module, `andyl/main` uses the
+    /// `"andyl"` client alias; every other registry (including
+    /// `andyl/experimental[-vN]` and self-hosted `<org>/<registry>` slugs) uses
+    /// `registry.replace('/', "-")`.
     ///
     /// # Errors
     /// Returns an error for a disabled profile, an enabled maintainer release
-    /// coordinator, a registry or tier crossover, a channel kind outside the
-    /// tier, a different root epoch, a different client URL or alias, absent or
-    /// malformed trust keys, or an absent warning on a testing or `edge`
-    /// artifact.
-    pub fn require_release(&self, registry: &str) -> Result<()> {
+    /// coordinator, a registry or tier crossover, a missing or conflicting
+    /// explicit tier, a channel kind outside the tier, a different root epoch,
+    /// a different client URL or alias, absent or malformed trust keys, or an
+    /// absent warning on a testing or `edge` artifact.
+    pub fn require_release_with_tier(
+        &self,
+        registry: &str,
+        explicit_tier: Option<RegistryTier>,
+    ) -> Result<()> {
         if !self.enabled {
             bail!("selected system does not enable a public release artifact profile");
         }
@@ -118,7 +142,7 @@ impl ArtifactProfile {
             bail!("artifact client registry differs from the release destination");
         }
 
-        let policy = registry_policy(registry)?;
+        let policy = registry_policy_with_tier(registry, explicit_tier)?;
         let expected_tier = match policy.tier() {
             RegistryTier::Production => "production",
             RegistryTier::Testing => "testing",
@@ -128,9 +152,10 @@ impl ArtifactProfile {
         }
         policy.require_release(std::slice::from_ref(&self.channel))?;
 
-        let expected_alias = match policy.tier() {
-            RegistryTier::Production => "andyl".to_owned(),
-            RegistryTier::Testing => registry.replace('/', "-"),
+        let expected_alias = if registry == MAIN_REGISTRY {
+            "andyl".to_owned()
+        } else {
+            registry.replace('/', "-")
         };
         if self.client_name != expected_alias
             || self.url != format!("{}/{registry}/", self.registry_origin)
@@ -225,6 +250,7 @@ fn require_https_origin(origin: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::registry::registry_policy;
 
     fn profile(registry: &str) -> ArtifactProfile {
         let testing = registry != "andyl/main";
@@ -459,5 +485,78 @@ mod tests {
             change(&mut invalid);
             assert!(invalid.require_release("andyl/experimental").is_err());
         }
+    }
+
+    #[test]
+    fn self_hosted_registries_validate_with_explicit_tier_and_slug_alias() {
+        let key = ed25519_dalek::SigningKey::from_bytes(&[43; 32]).verifying_key();
+
+        let testing = ArtifactProfile {
+            enabled: true,
+            tier: "testing".into(),
+            registry: "acme/dev".into(),
+            root_epoch: 1,
+            client_name: "acme-dev".into(),
+            registry_origin: "https://cdn.acme.example".into(),
+            hub_url: "https://hub.acme.example".into(),
+            url: "https://cdn.acme.example/acme/dev/".into(),
+            channel: "edge".into(),
+            trust_keys: vec![aos_registry_format::sshsig::trusted_key_line(
+                "acme-dev", &key,
+            )],
+            root_owner_signers: vec!["acme-dev-provenance-v1".into()],
+            warning: "Experimental self-hosted build.".into(),
+            coordinator: None,
+        };
+        assert!(testing.require_release("acme/dev").is_err());
+        assert!(
+            testing
+                .require_release_with_tier("acme/dev", Some(RegistryTier::Testing))
+                .is_ok()
+        );
+        assert!(
+            testing
+                .require_release_with_tier("acme/dev", Some(RegistryTier::Production))
+                .is_err()
+        );
+
+        let production = ArtifactProfile {
+            enabled: true,
+            tier: "production".into(),
+            registry: "acme/main".into(),
+            root_epoch: 1,
+            client_name: "acme-main".into(),
+            registry_origin: "https://cdn.acme.example".into(),
+            hub_url: "https://hub.acme.example".into(),
+            url: "https://cdn.acme.example/acme/main/".into(),
+            channel: "stable".into(),
+            trust_keys: vec![aos_registry_format::sshsig::trusted_key_line(
+                "acme-main",
+                &key,
+            )],
+            root_owner_signers: vec!["acme-main-provenance-v1".into()],
+            warning: String::new(),
+            coordinator: None,
+        };
+        assert!(
+            production
+                .require_release_with_tier("acme/main", Some(RegistryTier::Production))
+                .is_ok()
+        );
+        let mut wrong_alias = production;
+        wrong_alias.client_name = "andyl".into();
+        wrong_alias.trust_keys = vec![aos_registry_format::sshsig::trusted_key_line("andyl", &key)];
+        assert!(
+            wrong_alias
+                .require_release_with_tier("acme/main", Some(RegistryTier::Production))
+                .is_err()
+        );
+
+        // Built-in `andyl/main` can never be downgraded by an explicit tier.
+        let main = profile("andyl/main");
+        assert!(
+            main.require_release_with_tier("andyl/main", Some(RegistryTier::Testing))
+                .is_err()
+        );
     }
 }

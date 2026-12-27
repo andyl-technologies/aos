@@ -154,10 +154,17 @@ static GENERATION32_CONTRACT: LazyLock<String> = LazyLock::new(|| {
     ]
     .concat()
 });
-static CONTRACT: LazyLock<String> = LazyLock::new(|| {
+static GENERATION33_CONTRACT: LazyLock<String> = LazyLock::new(|| {
     [
         GENERATION32_CONTRACT.as_str(),
         include_str!("schema-v33-delta.tsv"),
+    ]
+    .concat()
+});
+static CONTRACT: LazyLock<String> = LazyLock::new(|| {
+    [
+        GENERATION33_CONTRACT.as_str(),
+        include_str!("schema-v34-delta.tsv"),
     ]
     .concat()
 });
@@ -348,9 +355,15 @@ static GENERATION32_MIGRATION_DIGESTS: LazyLock<Vec<&'static str>> = LazyLock::n
     digests
 });
 
-static CONTRACT_MIGRATION_DIGESTS: LazyLock<Vec<&'static str>> = LazyLock::new(|| {
+static GENERATION33_MIGRATION_DIGESTS: LazyLock<Vec<&'static str>> = LazyLock::new(|| {
     let mut digests = GENERATION32_MIGRATION_DIGESTS.clone();
     digests.push("e9feb134deae2e4e78dd6144e81323542cd93d7b99ba4211f2f4d1eed755cb61");
+    digests
+});
+
+static CONTRACT_MIGRATION_DIGESTS: LazyLock<Vec<&'static str>> = LazyLock::new(|| {
+    let mut digests = GENERATION33_MIGRATION_DIGESTS.clone();
+    digests.push("ffbd34c1f68f642ff216c3b36140a18c3e70202e5db1001a2f68ed45c09b2f0c");
     digests
 });
 
@@ -769,7 +782,11 @@ fn generation_contract(version: usize) -> Result<(&'static str, &'static [&'stat
             GENERATION32_CONTRACT.as_str(),
             GENERATION32_MIGRATION_DIGESTS.as_slice(),
         )),
-        33 => Ok((CONTRACT.as_str(), CONTRACT_MIGRATION_DIGESTS.as_slice())),
+        33 => Ok((
+            GENERATION33_CONTRACT.as_str(),
+            GENERATION33_MIGRATION_DIGESTS.as_slice(),
+        )),
+        34 => Ok((CONTRACT.as_str(), CONTRACT_MIGRATION_DIGESTS.as_slice())),
         _ => anyhow::bail!("snapshot generation is unsupported"),
     }
 }
@@ -923,7 +940,9 @@ fn classify_cell(
                 && matches!(
                     (table_name, column.name.as_str()),
                     ("release_channel_advances", "receipt_json")
+                        | ("release_direct_channel_advances", "receipt_json")
                         | ("release_bundle_publications", "receipt_json")
+                        | ("release_direct_publications", "receipt_json")
                         | ("release_qualifications", "staging_receipt_json")
                 ) {
                 json::validate_current_release_receipt(table_name, text(value)?)?;

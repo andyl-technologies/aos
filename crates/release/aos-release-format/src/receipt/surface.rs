@@ -122,8 +122,11 @@ impl PublicationReceipt {
                 self.destination
             );
         }
-        if !plan.has_surface(SurfaceRole::Staging) && self.predecessor_receipt_digest.is_some() {
-            bail!("single-surface publication receipt cannot claim a staging predecessor");
+        if !requires_staging && self.predecessor_receipt_digest.is_some() {
+            bail!(
+                "publication receipt for {} cannot claim a staging predecessor",
+                self.destination
+            );
         }
         let surface = plan.surface(self.surface_role)?;
         if surface.kind != self.surface_kind || surface.identity != self.surface_identity {

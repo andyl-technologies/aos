@@ -386,9 +386,28 @@ fn testing_tier_allows_single_surface_config_while_production_tier_requires_stag
     // Static production surface fails closed on with_hub_origin.
     assert!(parsed.with_hub_origin("https://hub.acme.internal").is_err());
 
-    // Self-hosted registry without registry_tier fails closed.
+    // Self-hosted registry without registry_tier fails closed, unless --tier supplies it.
     let missing_tier = self_hosted_hub.replace("registry_tier = \"testing\"\n", "");
     assert!(MaintainerConfig::parse(missing_tier.as_bytes()).is_err());
+    let supplied_via_cli =
+        MaintainerConfig::parse_with_tier(missing_tier.as_bytes(), Some(RegistryTier::Testing))?;
+    assert_eq!(
+        supplied_via_cli.registry_policy()?.tier(),
+        RegistryTier::Testing
+    );
+    // Conflicting CLI --tier against TOML registry_tier fails closed.
+    assert!(
+        MaintainerConfig::parse_with_tier(
+            self_hosted_hub.as_bytes(),
+            Some(RegistryTier::Production)
+        )
+        .is_err()
+    );
+    // CLI --tier can never downgrade built-in andyl/main.
+    assert!(
+        MaintainerConfig::parse_with_tier(prod_two_surface.as_bytes(), Some(RegistryTier::Testing))
+            .is_err()
+    );
 
     // Self-hosted production-tier registry without staging fails closed.
     let self_hosted_prod_no_staging = self_hosted_hub.replace(

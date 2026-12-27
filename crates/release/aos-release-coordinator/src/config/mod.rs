@@ -245,12 +245,31 @@ impl MaintainerConfig {
     /// Returns an error when configuration discovery, bounded file reading,
     /// TOML decoding, or policy validation fails.
     pub fn load(explicit: Option<&Path>) -> Result<(PathBuf, Self)> {
+        Self::load_with_tier(explicit, None)
+    }
+
+    /// Loads and validates the configuration, applying an optional CLI
+    /// `explicit_tier` before validation so self-hosted configs can omit
+    /// `registry_tier` in TOML when `--tier` is passed.
+    ///
+    /// Fails closed when both the configuration file and `explicit_tier`
+    /// specify conflicting tiers, or when `explicit_tier` conflicts with a
+    /// built-in `andyl/*` registry's fixed tier.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when configuration discovery, bounded file reading,
+    /// TOML decoding, tier consistency checks, or policy validation fails.
+    pub fn load_with_tier(
+        explicit: Option<&Path>,
+        explicit_tier: Option<RegistryTier>,
+    ) -> Result<(PathBuf, Self)> {
         let path = match explicit {
             Some(path) => path.to_path_buf(),
             None => default_path()?,
         };
         let bytes = capture::control_file(&path, "maintainer configuration")?;
-        let config = Self::parse(&bytes)
+        let config = Self::parse_with_tier(&bytes, explicit_tier)
             .with_context(|| format!("reading maintainer configuration {}", path.display()))?;
         Ok((path, config))
     }
@@ -262,8 +281,29 @@ impl MaintainerConfig {
     /// Returns an error for non-UTF-8 input, malformed TOML, or invalid
     /// configuration schema, registry, surface, or signer policy.
     pub fn parse(bytes: &[u8]) -> Result<Self> {
+        Self::parse_with_tier(bytes, None)
+    }
+
+    /// Parses and validates configuration bytes with an optional CLI tier.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for non-UTF-8 input, malformed TOML, conflicting
+    /// configured and explicit tiers, or invalid schema, registry, surface, or
+    /// signer policy.
+    pub fn parse_with_tier(bytes: &[u8], explicit_tier: Option<RegistryTier>) -> Result<Self> {
         let text = std::str::from_utf8(bytes).context("maintainer configuration is not UTF-8")?;
-        let config: Self = toml::from_str(text).context("parsing maintainer configuration")?;
+        let mut config: Self = toml::from_str(text).context("parsing maintainer configuration")?;
+        if let Some(cli_tier) = explicit_tier {
+            if let Some(configured) = config.registry_tier
+                && configured != cli_tier
+            {
+                bail!(
+                    "explicit registry tier '{cli_tier}' conflicts with configured registry_tier '{configured}'"
+                );
+            }
+            config.registry_tier = Some(cli_tier);
+        }
         config.validate()?;
         Ok(config)
     }

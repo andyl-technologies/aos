@@ -176,6 +176,11 @@ run_pg_test hub_db_oci_parallel AOS_HUB_OCI_UPLOAD_TEST_PG_URL \
     parallel_managed_chunks_follow_authorized_upload_quota_lock_order \
     -- --ignored --nocapture
 
+run_pg_test hub_db_direct_release AOS_HUB_TEST_PG_URL \
+  cargo test --frozen --offline -p aos-hub-db --features postgres --lib \
+    postgres_direct_production_edge_publication_and_channel_advance_fail_closed \
+    -- --nocapture
+
 # Socket-connected and admin-endpoint PostgreSQL lock, pool, provenance,
 # migration, and OCI root tests.
 for socket_test in \

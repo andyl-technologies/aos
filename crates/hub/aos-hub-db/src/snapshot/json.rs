@@ -225,6 +225,7 @@ pub(super) fn validate_private(
                 .map_err(|_| anyhow::anyhow!("snapshot OCI config summary is invalid"))?;
         }
         ("release_bundle_publications", "receipt_json")
+        | ("release_direct_publications", "receipt_json")
         | ("release_channel_operations", "receipt_json")
         | ("release_qualifications", "receipt_json" | "staging_receipt_json") => {
             validate_receipt(value, table, column)?;
@@ -510,7 +511,9 @@ pub(super) fn validate_current_release_receipt(table: &str, text: &str) -> Resul
         // Current producers use the complete surface-neutral shape. Mixed or
         // partial historical fields fail its deny_unknown_fields decoder.
         let validation = match table {
-            "release_channel_advances" => closed::<ChannelReceipt>(envelope.payload)?.validate(),
+            "release_channel_advances" | "release_direct_channel_advances" => {
+                closed::<ChannelReceipt>(envelope.payload)?.validate()
+            }
             _ => closed::<PublicationReceipt>(envelope.payload)?.validate(),
         };
         return validation
@@ -520,7 +523,9 @@ pub(super) fn validate_current_release_receipt(table: &str, text: &str) -> Resul
     // Append008 copies old channel evidence byte for byte. Its closed original
     // shape is preserved as evidence, never upgraded to current signing rights.
     let historical = match table {
-        "release_channel_advances" => "release_channel_operations",
+        "release_channel_advances" | "release_direct_channel_advances" => {
+            "release_channel_operations"
+        }
         _ => "release_bundle_publications",
     };
     validate_receipt(parse(text)?, historical, "receipt_json")

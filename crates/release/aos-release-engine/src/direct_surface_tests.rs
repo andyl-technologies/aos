@@ -849,6 +849,42 @@ async fn connect_with_hub_enforces_frozen_plan_origin_fail_closed() -> Result<()
     )
     .await?;
 
+    // A self-hosted maintainer config that omits `registry_tier` in TOML still
+    // loads cleanly when the frozen plan carries `plan.registry_tier`.
+    let fixture = crate::workflow::testing::config_fixture()?;
+    let root = fixture.directory.path();
+    let mut text = fs::read_to_string(&fixture.path)?;
+    text = text.replace(
+        "registry = \"andyl/experimental\"",
+        "registry = \"acme/dev\"",
+    );
+    let staging_start = text
+        .find("[surfaces.staging]")
+        .context("fixture lacks staging block")?;
+    let signer_start = text
+        .find("[signer]")
+        .context("fixture lacks signer block")?;
+    let production_block = format!(
+        "[surfaces.production]\nkind = \"hub\"\norigin = \"https://hub.acme.example\"\n\
+         identity = \"hub-prod-direct-v1\"\n\
+         receipt_keys = [\"prod-receipt-v1={root}/keys/prod-receipt-v1.pub\"]\n\
+         token_credential = \"{root}/keys/prod-token\"\n\n",
+        root = root.display()
+    );
+    text.replace_range(staging_start..signer_start, &production_block);
+    let config_path = root.join("self-hosted.toml");
+    fs::write(&config_path, text)?;
+    access::connect_with_direct_upload_and_hub(
+        &plan,
+        SurfaceRole::Production,
+        Some("test-token"),
+        Some(&config_path),
+        Some("https://hub.acme.example"),
+        SignerNeed::None,
+        DirectUploadOptions::default(),
+    )
+    .await?;
+
     // Different Hub origin must fail closed — never silently redirect a frozen plan.
     let mismatch = access::connect_with_direct_upload_and_hub(
         &plan,
@@ -867,6 +903,38 @@ async fn connect_with_hub_enforces_frozen_plan_origin_fail_closed() -> Result<()
             .to_string()
             .contains("differs from the frozen plan's production Hub origin"),
         "unexpected error: {mismatch:#}"
+    );
+
+    // Passing --hub on a staging step ALSO validates against the frozen plan's
+    // production Hub origin (never silently ignoring a mismatched --hub).
+    let two_surface = two_surface_production_edge_plan("https://aos.andyl.example")?;
+    access::connect_with_direct_upload_and_hub(
+        &two_surface,
+        SurfaceRole::Staging,
+        Some("test-token"),
+        None,
+        Some("https://aos.andyl.example"),
+        SignerNeed::None,
+        DirectUploadOptions::default(),
+    )
+    .await?;
+    let staging_mismatch = access::connect_with_direct_upload_and_hub(
+        &two_surface,
+        SurfaceRole::Staging,
+        Some("test-token"),
+        None,
+        Some("https://evil.hub.example"),
+        SignerNeed::None,
+        DirectUploadOptions::default(),
+    )
+    .await
+    .err()
+    .context("mismatched --hub on staging step must fail closed")?;
+    ensure!(
+        staging_mismatch
+            .to_string()
+            .contains("differs from the frozen plan's production Hub origin"),
+        "unexpected error: {staging_mismatch:#}"
     );
 
     // Passing --hub against a static production surface fails closed.
