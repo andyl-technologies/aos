@@ -45,6 +45,7 @@ pub mod input;
 pub(crate) mod io_util;
 pub mod metadata;
 pub mod module_signature;
+pub(crate) mod nar;
 pub mod pcr;
 pub mod pipeline;
 pub mod recovery;

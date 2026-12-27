@@ -33,6 +33,7 @@
       # the immutable /usr tree used by boot guards and the system profile.
       symlinkFarmPkgs = config.environment.systemPackages;
       kernelModulePackages = config.aos.kernel.modulePackages;
+      materializeKernelModules = externalFinalization;
       firmwarePackages = lib.optionals config.aos.kernel.includeFirmware config.aos.kernel.firmwarePackages;
       postPopulate = ''
         ${lib.optionalString sb.enable ''

@@ -91,6 +91,7 @@
   secureBootKey ? null,
   secureBootCert ? null,
   kernelModulePackages ? [],
+  materializeKernelModules ? false,
   firmwarePackages ? [],
   runtimeClosureAudit ? null,
 }: let
@@ -373,9 +374,14 @@ in
               # kmod looks up modules at /lib/modules/$(uname -r); the
               # /lib → usr/lib symlink preserves that layout. The selected
               # module tree already names the release directory itself.
+              # External finalization signs runtime modules after image build,
+              # so materialize /usr/lib/modules/$KERNEL_RELEASE as a real
+              # directory rather than a symlink into /nix/store; otherwise
+              # signing would mutate the immutable linux store object and
+              # break its boot-time NAR identity.
               mkdir -p rootfs/usr/lib/modules
               ln -sfn "$KERNEL_MODULE_TREE" "rootfs/usr/lib/modules/$KERNEL_RELEASE"
-              ${lib.optionalString (kernelModulePackages != []) ''
+              ${lib.optionalString (materializeKernelModules || kernelModulePackages != []) ''
                 rm "rootfs/usr/lib/modules/$KERNEL_RELEASE"
                 mkdir -p "rootfs/usr/lib/modules/$KERNEL_RELEASE"
                 cp -a --no-preserve=links "$KERNEL_MODULE_TREE/." "rootfs/usr/lib/modules/$KERNEL_RELEASE/"
@@ -390,7 +396,9 @@ in
                   # directory's read-only store mode while merging modules.
                   chmod u+w rootfs/usr/lib/modules "$module_dir"
                   rm -f "$module_dir/build" "$module_dir/source"
+                  ${lib.optionalString (kernelModulePackages != []) ''
                   ${pkgs.kmod}/sbin/depmod -b rootfs "$(basename "$module_dir")"
+                ''}
                 done
               ''}
 

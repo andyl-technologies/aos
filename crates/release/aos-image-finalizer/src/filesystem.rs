@@ -1,13 +1,14 @@
 //! Deterministic reconstruction of module-bearing filesystems.
 
+use std::collections::VecDeque;
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::Write as _;
 use std::os::unix::ffi::OsStrExt as _;
-use std::os::unix::fs::PermissionsExt as _;
-use std::path::{Path, PathBuf};
+use std::os::unix::fs::{PermissionsExt as _, symlink};
+use std::path::{Component, Path, PathBuf};
 
-use anyhow::{Context as _, Result, bail};
+use anyhow::{Context as _, Result, bail, ensure};
 use rustix::fs::{AtFlags, CWD, Timespec, Timestamps, utimensat};
 
 use crate::assembly::ImageLayoutV1;
@@ -225,26 +226,281 @@ pub async fn rebuild_initrd(
     Ok(())
 }
 
-/// Lists regular `.ko` files below a reconstructed tree without following
-/// symbolic links.
+/// Ensures a stage's runtime module directory is materialized outside its
+/// immutable Nix store and lists every regular `.ko` file beneath it without
+/// following symbolic links.
+///
+/// External module signing must only replace runtime module paths under
+/// `/usr/lib/modules/<release>` (root) or `/lib/modules/<release>` (initrds).
+/// Mutating files inside `backing_store` (`/usr/lib/aos/nix/store` or
+/// `/nix/store`) would change the NAR hash of the admitted `linux` store object
+/// and fail boot-time verification in `aos-package-runtime`.
+///
+/// If `tree.join(module_directory)` is a symbolic link into the stage's backing
+/// store (as produced when no external kernel module packages are overlaid),
+/// this function replaces the link with an independent copy of the target
+/// directory so subsequent signing leaves the backing store untouched.
 ///
 /// # Errors
 ///
-/// Returns an error when traversal fails or encounters a special file.
-pub fn kernel_modules(tree: &Path) -> Result<Vec<PathBuf>> {
+/// Returns an error if `module_directory` or `backing_store` is non-normalized
+/// or overlaps the Nix store, if an ancestor directory is a symbolic link, if a
+/// symlink escapes `tree`, if traversal encounters a special file, or if
+/// materialization fails.
+pub fn prepare_runtime_kernel_modules(
+    tree: &Path,
+    module_directory: &Path,
+    backing_store: &Path,
+) -> Result<Vec<PathBuf>> {
+    validate_relative_directory(module_directory, "runtime module directory")?;
+    validate_relative_directory(backing_store, "backing store directory")?;
+    ensure!(
+        !module_directory.starts_with(backing_store)
+            && !module_directory.starts_with(Path::new("nix/store")),
+        "runtime module directory {} must be outside the immutable Nix store",
+        module_directory.display()
+    );
+
+    // Reject any symlinked parent component above the module release directory.
+    let parent_relative = module_directory
+        .parent()
+        .context("runtime module directory has no parent")?;
+    let mut ancestor = tree.to_path_buf();
+    for component in parent_relative.components() {
+        ancestor.push(component);
+        let metadata = fs::symlink_metadata(&ancestor).with_context(|| {
+            format!("inspecting runtime module ancestor {}", ancestor.display())
+        })?;
+        ensure!(
+            metadata.file_type().is_dir(),
+            "runtime module ancestor is not a real directory: {}",
+            ancestor.display()
+        );
+    }
+
+    let module_root = tree.join(module_directory);
+    let root_metadata = fs::symlink_metadata(&module_root).with_context(|| {
+        format!(
+            "inspecting runtime module directory {}",
+            module_root.display()
+        )
+    })?;
+    if root_metadata.file_type().is_symlink() {
+        materialize_symlinked_module_directory(tree, module_directory, backing_store)?;
+    } else if !root_metadata.file_type().is_dir() {
+        bail!(
+            "runtime module path is neither a directory nor a symlink: {}",
+            module_root.display()
+        );
+    }
+
     let mut entries = Vec::new();
-    collect_entries(tree, Path::new(""), &mut entries)?;
-    let mut modules = entries
-        .into_iter()
-        .filter(|relative| relative.extension() == Some(OsStr::new("ko")))
-        .map(|relative| tree.join(relative))
-        .collect::<Vec<_>>();
+    collect_entries(tree, module_directory, &mut entries)?;
+
+    let store_prefix = tree.join(backing_store);
+    let direct_store_prefix = tree.join("nix/store");
+    let mut modules = Vec::new();
+    for relative in entries {
+        if relative.extension() != Some(OsStr::new("ko")) {
+            continue;
+        }
+        let full = tree.join(&relative);
+        let metadata = fs::symlink_metadata(&full)?;
+        if !metadata.file_type().is_file() {
+            continue;
+        }
+        ensure!(
+            full.starts_with(&module_root)
+                && !full.starts_with(&store_prefix)
+                && !full.starts_with(&direct_store_prefix),
+            "enumerated kernel module escapes runtime module directory: {}",
+            full.display()
+        );
+        modules.push(full);
+    }
     modules.sort_by(|left, right| {
         left.as_os_str()
             .as_bytes()
             .cmp(right.as_os_str().as_bytes())
     });
     Ok(modules)
+}
+
+fn validate_relative_directory(path: &Path, label: &str) -> Result<()> {
+    ensure!(
+        !path.as_os_str().is_empty()
+            && path
+                .components()
+                .all(|component| matches!(component, Component::Normal(_))),
+        "{label} must be a normalized relative path: {}",
+        path.display()
+    );
+    Ok(())
+}
+
+fn materialize_symlinked_module_directory(
+    tree: &Path,
+    module_directory: &Path,
+    backing_store: &Path,
+) -> Result<()> {
+    let resolved_target = resolve_in_tree_store_directory(tree, module_directory, backing_store)?;
+    let module_root = tree.join(module_directory);
+    let parent = module_root
+        .parent()
+        .context("runtime module directory has no parent")?;
+    let parent_permissions = fs::metadata(parent)?.permissions();
+    let parent_was_readonly = parent_permissions.mode() & 0o200 == 0;
+    if parent_was_readonly {
+        fs::set_permissions(
+            parent,
+            fs::Permissions::from_mode(parent_permissions.mode() | 0o200),
+        )?;
+    }
+
+    let materialize = (|| -> Result<()> {
+        fs::remove_file(&module_root).with_context(|| {
+            format!("removing runtime module symlink {}", module_root.display())
+        })?;
+        copy_directory_tree_nofollow(&resolved_target, &module_root)
+    })();
+
+    let restore = if parent_was_readonly {
+        fs::set_permissions(parent, parent_permissions)
+    } else {
+        Ok(())
+    };
+    materialize?;
+    restore.with_context(|| format!("restoring permissions on {}", parent.display()))?;
+    Ok(())
+}
+
+/// Resolves a symlinked module directory strictly inside `tree`, mapping
+/// `/nix/store/...` targets to `tree.join(backing_store)`.
+fn resolve_in_tree_store_directory(
+    tree: &Path,
+    relative: &Path,
+    backing_store: &Path,
+) -> Result<PathBuf> {
+    let mut remaining: VecDeque<OsString> = relative
+        .components()
+        .map(|part| part.as_os_str().to_owned())
+        .collect();
+    let mut resolved = PathBuf::new();
+    let mut links = 0usize;
+
+    while let Some(part) = remaining.pop_front() {
+        match Path::new(&part).components().next() {
+            Some(Component::RootDir) => resolved.clear(),
+            Some(Component::CurDir) => {}
+            Some(Component::ParentDir) => {
+                ensure!(
+                    resolved.pop(),
+                    "runtime module symlink escapes extracted image tree"
+                );
+            }
+            Some(Component::Normal(name)) => {
+                // Rootfs images mount their immutable lower store at /nix/store
+                // only at boot; map /nix/store/... into the extracted backing
+                // store even when no empty /nix mountpoint exists in the tree.
+                if resolved.as_os_str().is_empty()
+                    && name == "nix"
+                    && remaining.front().is_some_and(|next| next == "store")
+                    && fs::symlink_metadata(tree.join("nix/store"))
+                        .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+                    && fs::symlink_metadata(tree.join(backing_store))
+                        .is_ok_and(|metadata| metadata.file_type().is_dir())
+                {
+                    let _ = remaining.pop_front();
+                    resolved = backing_store.to_path_buf();
+                    continue;
+                }
+                let candidate = tree.join(&resolved).join(name);
+                let metadata = fs::symlink_metadata(&candidate).with_context(|| {
+                    format!(
+                        "resolving runtime module link component {}",
+                        candidate.display()
+                    )
+                })?;
+                if metadata.file_type().is_symlink() {
+                    links += 1;
+                    ensure!(links <= 40, "excessive runtime module symlink chain");
+                    let target = fs::read_link(&candidate)?;
+                    for target_part in target.components().rev() {
+                        remaining.push_front(target_part.as_os_str().to_owned());
+                    }
+                } else {
+                    resolved.push(name);
+                }
+            }
+            _ => bail!("invalid component in runtime module symlink target"),
+        }
+    }
+
+    let target = tree.join(&resolved);
+    let metadata = fs::symlink_metadata(&target)?;
+    ensure!(
+        metadata.file_type().is_dir(),
+        "resolved runtime module target is not a directory: {}",
+        target.display()
+    );
+    Ok(target)
+}
+
+/// Copies a directory tree into a newly created destination with fresh inodes
+/// and preserved modes, never following symbolic links.
+fn copy_directory_tree_nofollow(source: &Path, destination: &Path) -> Result<()> {
+    let source_meta = fs::symlink_metadata(source)?;
+    ensure!(
+        source_meta.file_type().is_dir(),
+        "expected directory when copying {}",
+        source.display()
+    );
+    fs::create_dir(destination)
+        .with_context(|| format!("creating materialized directory {}", destination.display()))?;
+    // Keep the directory owner-writable while populating children, then restore
+    // its exact source mode once all entries are in place.
+    let target_mode = source_meta.permissions().mode() & 0o7777;
+    fs::set_permissions(destination, fs::Permissions::from_mode(target_mode | 0o700))?;
+
+    let mut children = fs::read_dir(source)?
+        .map(|entry| entry.map(|entry| entry.file_name()))
+        .collect::<std::io::Result<Vec<OsString>>>()?;
+    children.sort_by(|left, right| left.as_bytes().cmp(right.as_bytes()));
+
+    for name in children {
+        let src_child = source.join(&name);
+        let dst_child = destination.join(&name);
+        let meta = fs::symlink_metadata(&src_child)?;
+        let file_type = meta.file_type();
+        if file_type.is_dir() {
+            copy_directory_tree_nofollow(&src_child, &dst_child)?;
+        } else if file_type.is_file() {
+            fs::copy(&src_child, &dst_child).with_context(|| {
+                format!(
+                    "materializing module tree file {} -> {}",
+                    src_child.display(),
+                    dst_child.display()
+                )
+            })?;
+            fs::set_permissions(
+                &dst_child,
+                fs::Permissions::from_mode(meta.permissions().mode() & 0o7777),
+            )?;
+        } else if file_type.is_symlink() {
+            let link_target = fs::read_link(&src_child)?;
+            symlink(&link_target, &dst_child).with_context(|| {
+                format!("materializing module tree symlink {}", dst_child.display())
+            })?;
+        } else {
+            bail!(
+                "module tree contains unsupported special file {}",
+                src_child.display()
+            );
+        }
+    }
+
+    fs::set_permissions(destination, fs::Permissions::from_mode(target_mode))?;
+    Ok(())
 }
 
 fn write_sorted_file_list(root: &Path, output: &Path) -> Result<()> {
@@ -416,16 +672,121 @@ mod tests {
     use super::*;
 
     #[test]
-    fn module_walk_is_sorted_and_does_not_follow_links() -> Result<()> {
+    fn runtime_module_walk_is_sorted_scoped_and_ignores_nix_store() -> Result<()> {
         let temporary = tempfile::tempdir()?;
-        fs::create_dir_all(temporary.path().join("lib/modules"))?;
-        fs::write(temporary.path().join("lib/modules/z.ko"), b"z")?;
-        fs::write(temporary.path().join("lib/modules/a.ko"), b"a")?;
-        std::os::unix::fs::symlink("/outside.ko", temporary.path().join("lib/modules/link"))?;
-        let modules = kernel_modules(temporary.path())?;
-        assert!(modules[0].ends_with("a.ko"));
-        assert!(modules[1].ends_with("z.ko"));
-        assert_eq!(modules.len(), 2);
+        let runtime = temporary.path().join("lib/modules/7.2.3/kernel");
+        let store = temporary.path().join(
+            "nix/store/00000000000000000000000000000000-linux-7.2.3/lib/modules/7.2.3/kernel",
+        );
+        fs::create_dir_all(&runtime)?;
+        fs::create_dir_all(&store)?;
+        fs::write(runtime.join("z.ko"), b"z")?;
+        fs::write(runtime.join("a.ko"), b"a")?;
+        fs::write(store.join("store_only.ko"), b"immutable")?;
+        fs::hard_link(store.join("store_only.ko"), runtime.join("shared.ko"))?;
+        std::os::unix::fs::symlink("/outside.ko", runtime.join("link.ko"))?;
+
+        let modules = prepare_runtime_kernel_modules(
+            temporary.path(),
+            Path::new("lib/modules/7.2.3"),
+            Path::new("nix/store"),
+        )?;
+
+        assert_eq!(
+            modules,
+            vec![
+                runtime.join("a.ko"),
+                runtime.join("shared.ko"),
+                runtime.join("z.ko"),
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn materializes_symlinked_root_module_directory_without_touching_store() -> Result<()> {
+        let temporary = tempfile::tempdir()?;
+        let store_object = "00000000000000000000000000000000-linux-7.2.3";
+        let store_modules = temporary
+            .path()
+            .join("usr/lib/aos/nix/store")
+            .join(store_object)
+            .join("lib/modules/7.2.3");
+        let store_kernel = store_modules.join("kernel/net");
+        fs::create_dir_all(&store_kernel)?;
+        fs::write(store_kernel.join("gve.ko"), b"unsigned gve")?;
+        fs::write(store_modules.join("modules.dep"), b"kernel/net/gve.ko:\n")?;
+        fs::set_permissions(
+            store_kernel.join("gve.ko"),
+            fs::Permissions::from_mode(0o444),
+        )?;
+        fs::set_permissions(&store_kernel, fs::Permissions::from_mode(0o555))?;
+        fs::set_permissions(&store_modules, fs::Permissions::from_mode(0o555))?;
+
+        let modules_parent = temporary.path().join("usr/lib/modules");
+        fs::create_dir_all(&modules_parent)?;
+        symlink(
+            format!("/nix/store/{store_object}/lib/modules/7.2.3"),
+            modules_parent.join("7.2.3"),
+        )?;
+        fs::set_permissions(&modules_parent, fs::Permissions::from_mode(0o555))?;
+
+        let modules = prepare_runtime_kernel_modules(
+            temporary.path(),
+            Path::new("usr/lib/modules/7.2.3"),
+            Path::new("usr/lib/aos/nix/store"),
+        )?;
+
+        let materialized_root = modules_parent.join("7.2.3");
+        assert!(
+            fs::symlink_metadata(&materialized_root)?
+                .file_type()
+                .is_dir()
+        );
+        assert_eq!(modules, vec![materialized_root.join("kernel/net/gve.ko")]);
+        assert_eq!(
+            fs::read(materialized_root.join("modules.dep"))?,
+            b"kernel/net/gve.ko:\n"
+        );
+        assert_eq!(
+            fs::metadata(&modules_parent)?.permissions().mode() & 0o7777,
+            0o555
+        );
+
+        // Replacing the materialized module must leave the immutable store untouched.
+        let replacement = temporary.path().join("signed.ko");
+        fs::write(&replacement, b"signed gve")?;
+        let materialized_dir = materialized_root.join("kernel/net");
+        fs::set_permissions(&materialized_dir, fs::Permissions::from_mode(0o755))?;
+        fs::rename(&replacement, materialized_root.join("kernel/net/gve.ko"))?;
+        assert_eq!(fs::read(store_kernel.join("gve.ko"))?, b"unsigned gve");
+
+        // Restore write permissions so TempDir cleanup succeeds cleanly.
+        make_tree_owner_writable(temporary.path())?;
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_runtime_module_symlink_escaping_image_tree() -> Result<()> {
+        let temporary = tempfile::tempdir()?;
+        let outside = tempfile::tempdir()?;
+        fs::create_dir_all(temporary.path().join("usr/lib/modules"))?;
+        symlink(
+            outside.path(),
+            temporary.path().join("usr/lib/modules/7.2.3"),
+        )?;
+
+        let error = prepare_runtime_kernel_modules(
+            temporary.path(),
+            Path::new("usr/lib/modules/7.2.3"),
+            Path::new("usr/lib/aos/nix/store"),
+        )
+        .expect_err("host symlink must fail closed");
+        assert!(
+            error
+                .to_string()
+                .contains("resolving runtime module link component")
+        );
         Ok(())
     }
 
