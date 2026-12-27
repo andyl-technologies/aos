@@ -11,7 +11,7 @@
   pkgs,
   lib,
 }: let
-  system = pkgs.linux.system or "x86_64-linux";
+  system = pkgs.stdenv.hostPlatform.system;
   isX86 = builtins.match "x86_64-.*" system != null;
   isAarch64 = builtins.match "aarch64-.*" system != null;
 
@@ -81,6 +81,7 @@
   # Symbols required to hold a specific value (CONFIG_<name>=<value>).
   valueCommon = {
     DEFAULT_MMAP_MIN_ADDR = "65536";
+    GVE = "m";
     LSM = "'\"landlock,yama,integrity,selinux,bpf\"'";
     PAHOLE_VERSION = "131";
   };
@@ -92,6 +93,7 @@
     "CFS_BANDWIDTH"
     "FS_VERITY"
     "FUSE_PASSTHROUGH"
+    "NET_VENDOR_GOOGLE"
     "NETFILTER_NETLINK_ACCT"
     "NFT_COMPAT"
   ];
@@ -147,11 +149,13 @@
   );
   disabledLines = builtins.concatStringsSep "\n" (builtins.map (s: "assert_disabled ${s}") disabledCommon);
 in
-  pkgs.mkDerivation {
+  pkgs.buildPackages.mkDerivation {
     pname = "kernel-config-check";
     version = "0";
     src = null;
-    buildDeps = [pkgs.linux];
+    # Inspect the target kernel's installed config and module tree on the build
+    # host so this check works identically for native and cross-compiled kernels.
+    buildDeps = [];
     phases = [
       {
         name = "check";
@@ -162,6 +166,7 @@ in
           (
             ''
               cfg=${lib.escapeShellArg configFile}
+              module_root=${lib.escapeShellArg "${pkgs.linux}/lib/modules/${pkgs.linux.version}"}
               system=${lib.escapeShellArg system}
             ''
             + builtins.readFile ./_kernel-config-check.sh
