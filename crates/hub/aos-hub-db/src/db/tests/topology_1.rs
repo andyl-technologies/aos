@@ -1626,3 +1626,305 @@ async fn retiring_a_placement_commits_its_update_and_operation_together() {
     assert_eq!(retired.desired_state, "draining");
     assert_eq!(retired.resource_version, placement.resource_version + 1);
 }
+
+async fn assert_canonical_release_images_deduplicate_and_resolve(db: &Database) {
+    use aos_registry_format::manifest::{
+        ImageArtifactContractDocumentReference, ImageArtifactContractReference, ImageCompression,
+        ImageDelivery, ImageTarget, canonical_release_image_metadata_object_key,
+        canonical_release_image_object_key,
+    };
+
+    let org_id = db.create_org("acme", "Acme").await.unwrap();
+    let registry_id = db
+        .create_managed_registry(org_id, "", "canonical-images", "public", &[], false)
+        .await
+        .unwrap();
+    let binding_id = create_test_binding(db, org_id, "local-canonical", "/tmp/canonical").await;
+    let mut placement = topology_placement(
+        SurfaceTarget::Registry(registry_id),
+        "primary",
+        "canonical-images",
+        0,
+    );
+    placement.binding_id = binding_id;
+    let placement = db.create_surface_placement(&placement).await.unwrap();
+    let placement = db
+        .observe_surface_placement(placement.id, "ready", "complete", 1)
+        .await
+        .unwrap();
+
+    let release = "2026.9.0-dev.1";
+    let publication_id = "pub-canonical-images";
+    db.create_registry_publication(&NewRegistryPublication {
+        publication_id: publication_id.into(),
+        registry_id,
+        generation: "canonical-gen-1".into(),
+        default_commit: Some("a".repeat(64)),
+        refs_digest: "b".repeat(64),
+        manifest_digest: "c".repeat(64),
+        parent_publication_id: None,
+    })
+    .await
+    .unwrap();
+    db.set_registry_publication_placement(&SetRegistryPublicationPlacement {
+        publication_id: publication_id.into(),
+        placement_id: placement.id,
+        required: true,
+        state: "preparing".into(),
+        observed_at: unix_now(),
+    })
+    .await
+    .unwrap();
+
+    let meta_key =
+        canonical_release_image_metadata_object_key("edge", release, "server", "x86_64-linux")
+            .unwrap();
+    let meta_hash = "1".repeat(64);
+    let logical_hash = "2".repeat(64);
+    let mut images = Vec::new();
+    let mut presence = vec![VerifiedRegistryImageObject {
+        object_key: meta_key.clone(),
+        sha256: meta_hash.clone(),
+        byte_size: 256,
+        strong_etag: "\"etag-meta\"".into(),
+    }];
+
+    for (format, filename, media_type, compression, targets, digest_ch, size) in [
+        (
+            "raw",
+            "aos.raw.zst",
+            "application/vnd.aos.disk-image.raw+zstd",
+            ImageCompression::Zstd,
+            vec![ImageTarget::BareMetal],
+            "3",
+            1024_u64,
+        ),
+        (
+            "qcow2",
+            "aos.qcow2",
+            "application/vnd.aos.disk-image.qcow2",
+            ImageCompression::None,
+            vec![ImageTarget::QemuKvm, ImageTarget::Openstack],
+            "4",
+            2048_u64,
+        ),
+        (
+            "vmdk",
+            "aos.vmdk",
+            "application/x-vmdk",
+            ImageCompression::None,
+            vec![ImageTarget::Vmware],
+            "5",
+            3072_u64,
+        ),
+        (
+            "vhd",
+            "aos.vhd",
+            "application/vnd.aos.disk-image.vhd",
+            ImageCompression::None,
+            vec![ImageTarget::HyperV],
+            "6",
+            4096_u64,
+        ),
+    ] {
+        let disk_key =
+            canonical_release_image_object_key("edge", release, "server", "x86_64-linux", format)
+                .unwrap();
+        let disk_hash = digest_ch.repeat(64);
+        presence.push(VerifiedRegistryImageObject {
+            object_key: disk_key.clone(),
+            sha256: disk_hash.clone(),
+            byte_size: size as i64,
+            strong_etag: format!("\"etag-{format}\""),
+        });
+        images.push(IndexedSystemImage {
+            package: "server".into(),
+            release: release.into(),
+            platform: "x86_64-linux".into(),
+            format: format.into(),
+            store_path: String::new(),
+            nar_hash: String::new(),
+            nar_size: 0,
+            delivery: ImageDelivery {
+                schema_version: 3,
+                release: release.into(),
+                platform: "x86_64-linux".into(),
+                architecture: "x86_64".into(),
+                logical_image_id: logical_hash.clone(),
+                logical_disk_sha256: logical_hash.clone(),
+                filename: filename.into(),
+                object_key: disk_key,
+                media_type: media_type.into(),
+                compression,
+                byte_size: size,
+                sha256: disk_hash,
+                compatible_targets: targets,
+                artifact_contract: ImageArtifactContractReference {
+                    schema: "aos.image.metadata/v2".into(),
+                    document: ImageArtifactContractDocumentReference {
+                        filename: "image-info.json".into(),
+                        object_key: meta_key.clone(),
+                        store_path: String::new(),
+                        nar_hash: String::new(),
+                        nar_size: 0,
+                        media_type: "application/vnd.aos.image-info+json".into(),
+                        byte_size: 256,
+                        sha256: meta_hash.clone(),
+                    },
+                    artifacts: None,
+                },
+            },
+        });
+    }
+
+    db.admit_registry_publication_manifest_objects(
+        registry_id,
+        publication_id,
+        &presence
+            .iter()
+            .map(|object| RegistryPublicationManifestObject {
+                object_key: object.object_key.clone(),
+                expected_hash: object.sha256.clone(),
+                expected_size: object.byte_size,
+                object_kind: "immutable".into(),
+            })
+            .collect::<Vec<_>>(),
+    )
+    .await
+    .unwrap();
+    for object in &presence {
+        let surface_obj = db
+            .surface_object_named(SurfaceTarget::Registry(registry_id), &object.object_key)
+            .await
+            .unwrap()
+            .unwrap();
+        db.record_registry_publication_object_presence(
+            publication_id,
+            surface_obj.id,
+            placement.id,
+            &object.sha256,
+            object.byte_size,
+            Some(&object.strong_etag),
+            unix_now(),
+        )
+        .await
+        .unwrap();
+    }
+    db.backend
+        .checked_batch(&[
+            Statement::new(
+                "UPDATE registry_publications
+                     SET state = 'ready', completed_at = ?2
+                     WHERE publication_id = ?1",
+                vals![publication_id, unix_now()],
+            )
+            .expecting(1),
+            Statement::new(
+                "UPDATE registry_publication_placements
+                     SET state = 'ready', observed_at = ?3
+                     WHERE publication_id = ?1 AND placement_id = ?2",
+                vals![publication_id, placement.id, unix_now()],
+            )
+            .expecting(1),
+        ])
+        .await
+        .unwrap();
+
+    assert!(
+        db.registry_publication_has_canonical_release_images(publication_id)
+            .await
+            .unwrap()
+    );
+    let prefix_objects = db
+        .registry_publication_objects_by_prefix(
+            publication_id,
+            &format!("releases/edge/{release}/images/"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(prefix_objects.len(), 5);
+
+    let snapshot = IndexSnapshot {
+        commit: "a".repeat(64),
+        name: "Canonical".into(),
+        releases: vec![ReleaseRow {
+            semver: release.into(),
+            tag_oid: "9".repeat(64),
+            commit_oid: "a".repeat(64),
+            signer: Some("signer".into()),
+            tagged_at: Some(100),
+            pack_present: false,
+        }],
+        release_images: vec![ReleaseImageSnapshot {
+            release_tag: release.into(),
+            source_commit: "a".repeat(64),
+            verified_tag_oid: "9".repeat(64),
+            catalog_digest: "8".repeat(64),
+            images,
+        }],
+        refs_digest: Some("b".repeat(64)),
+        ..Default::default()
+    };
+    db.apply_snapshot_with_image_presence(
+        registry_id,
+        &snapshot,
+        placement.id,
+        &presence,
+        unix_now(),
+    )
+    .await
+    .unwrap();
+
+    let visible = db.list_system_images(registry_id).await.unwrap();
+    assert_eq!(visible.len(), 4);
+    assert!(visible.iter().all(|img| img.store_path.is_empty()));
+    assert!(
+        visible
+            .iter()
+            .all(|img| img.delivery.is_release_surface_direct())
+    );
+
+    // Sibling formats share one immutable metadata object; looking it up by key
+    // must resolve cleanly without falsely reporting ambiguity.
+    match db
+        .system_image_object_by_key(registry_id, &meta_key)
+        .await
+        .unwrap()
+    {
+        Some(IndexedSystemImageObject::ImageInfo(image)) => {
+            assert_eq!(image.delivery.artifact_contract.document.sha256, meta_hash);
+        }
+        other => panic!("expected shared ImageInfo object, got {other:?}"),
+    }
+    let qcow2_key =
+        canonical_release_image_object_key("edge", release, "server", "x86_64-linux", "qcow2")
+            .unwrap();
+    match db
+        .system_image_object_by_key(registry_id, &qcow2_key)
+        .await
+        .unwrap()
+    {
+        Some(IndexedSystemImageObject::Disk(image)) => {
+            assert_eq!(image.format, "qcow2");
+            assert_eq!(image.delivery.filename, "aos.qcow2");
+        }
+        other => panic!("expected Disk object, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn canonical_release_images_deduplicate_shared_metadata_roots_and_resolve_cleanly() {
+    let db = Database::open_in_memory().await.unwrap();
+    assert_canonical_release_images_deduplicate_and_resolve(&db).await;
+}
+
+#[cfg(feature = "postgres")]
+#[tokio::test]
+async fn postgres_canonical_release_images_deduplicate_shared_metadata_roots_and_presence() {
+    let Ok(url) = std::env::var("AOS_HUB_TEST_PG_URL") else {
+        eprintln!("live PostgreSQL canonical release image test was not run");
+        return;
+    };
+    let db = Database::connect(&url).await.unwrap();
+    assert_canonical_release_images_deduplicate_and_resolve(&db).await;
+}

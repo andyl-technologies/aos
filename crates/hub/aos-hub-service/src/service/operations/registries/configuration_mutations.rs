@@ -423,6 +423,36 @@ impl RpcService {
             .await
     }
 
+    /// Serves one verified signed system image (legacy `images/sha256/...` or
+    /// canonical release-surface `releases/<class>/<release>/images/...`)
+    /// through the Hub control origin (`/-/images/{registry_id}/{*path}`).
+    ///
+    /// Always enforces exact signed-release lookup, integrity metadata headers,
+    /// and registry read authorization.
+    ///
+    /// # Errors
+    ///
+    /// Returns authorization, invalid-request, or surface-read errors.
+    pub(crate) async fn serve_control_signed_image(
+        &self,
+        auth: ReadAuthorization<'_>,
+        registry: &RegistryRecord,
+        path: &str,
+        image_request: crate::image_http::ImageHttpRequest<'_>,
+    ) -> Result<RegistryServeOutcome, RpcError> {
+        let registry = self
+            .db
+            .registry_by_id(registry.id)
+            .await
+            .map_err(RpcError::internal)?
+            .ok_or_else(|| RpcError::not_found("registry"))?;
+        self.require_registry_stream_read(auth, &registry).await?;
+        let cacheable = registry.visibility == "public"
+            && matches!(auth, ReadAuthorization::AuthorizationHeader(None));
+        self.serve_signed_image_object(&registry, path, image_request, cacheable, None)
+            .await
+    }
+
     /// Serves one registry machine object with an explicit route-level shared
     /// cacheability decision and optional route placement selection.
     ///

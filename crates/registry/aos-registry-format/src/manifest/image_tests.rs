@@ -338,3 +338,161 @@ fn filename_policy_rejects_header_and_url_ambiguity() {
         assert!(contract.validate("raw", "2026.08", "x86_64-linux").is_err());
     }
 }
+
+fn canonical_release_delivery(format: &str) -> ImageDelivery {
+    let image_sha256 = "a".repeat(64);
+    let info_sha256 = "b".repeat(64);
+    let (filename, media_type, targets) = match format {
+        "raw" => (
+            "aos.raw.zst",
+            "application/vnd.aos.disk-image.raw+zstd",
+            vec![ImageTarget::BareMetal],
+        ),
+        "qcow2" => (
+            "aos.qcow2",
+            "application/vnd.aos.disk-image.qcow2",
+            vec![ImageTarget::QemuKvm, ImageTarget::Openstack],
+        ),
+        "vmdk" => ("aos.vmdk", "application/x-vmdk", vec![ImageTarget::Vmware]),
+        "vhd" => (
+            "aos.vhd",
+            "application/vnd.aos.disk-image.vhd",
+            vec![ImageTarget::HyperV],
+        ),
+        other => panic!("unsupported fixture format {other}"),
+    };
+    ImageDelivery {
+        schema_version: 3,
+        release: "2026.9.0-dev.20260929.1".to_string(),
+        platform: "x86_64-linux".to_string(),
+        architecture: "x86_64".to_string(),
+        logical_image_id: "c".repeat(64),
+        logical_disk_sha256: "c".repeat(64),
+        filename: filename.to_string(),
+        object_key: canonical_release_image_object_key(
+            "edge",
+            "2026.9.0-dev.20260929.1",
+            "server",
+            "x86_64-linux",
+            format,
+        )
+        .unwrap(),
+        media_type: media_type.to_string(),
+        compression: if format == "raw" {
+            ImageCompression::Zstd
+        } else {
+            ImageCompression::None
+        },
+        byte_size: 4096,
+        sha256: image_sha256,
+        compatible_targets: targets,
+        artifact_contract: ImageArtifactContractReference {
+            schema: "aos.image.metadata/v2".to_string(),
+            document: ImageArtifactContractDocumentReference {
+                filename: "image-info.json".to_string(),
+                object_key: canonical_release_image_metadata_object_key(
+                    "edge",
+                    "2026.9.0-dev.20260929.1",
+                    "server",
+                    "x86_64-linux",
+                )
+                .unwrap(),
+                store_path: String::new(),
+                nar_hash: String::new(),
+                nar_size: 0,
+                media_type: "application/vnd.aos.image-info+json".to_string(),
+                byte_size: 512,
+                sha256: info_sha256,
+            },
+            artifacts: None,
+        },
+    }
+}
+
+#[test]
+fn canonical_release_surface_delivery_validates_all_formats() {
+    for format in ["raw", "qcow2", "vmdk", "vhd"] {
+        let delivery = canonical_release_delivery(format);
+        assert!(delivery.is_release_surface_direct());
+        assert!(!delivery.is_store_backed());
+        assert!(!delivery.is_store_only());
+        delivery
+            .validate(format, "2026.9.0-dev.20260929.1", "x86_64-linux")
+            .unwrap();
+    }
+    let mut raw_img_ext = canonical_release_delivery("raw");
+    raw_img_ext.filename = "aos.img.zst".to_string();
+    raw_img_ext
+        .validate("raw", "2026.9.0-dev.20260929.1", "x86_64-linux")
+        .unwrap();
+}
+
+#[test]
+fn canonical_release_surface_delivery_rejects_traversal_and_path_drift() {
+    for bad_key in [
+        "releases/nightly/2026.9.0/images/server/x86_64-linux/raw",
+        "releases/stable/../2026.9.0/images/server/x86_64-linux/raw",
+        "releases/stable/2026.9.0/images/server/x86_64-linux/raw/extra",
+        "releases/stable/2026.9.0/images/server/x86_64-linux/logical-disk",
+        "releases/stable/2026.9.0/images/server/x86_64/raw",
+        "images/sha256/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/aos.raw.zst",
+    ] {
+        assert!(
+            parse_canonical_release_image_object_key(bad_key).is_err(),
+            "{bad_key}"
+        );
+    }
+
+    let mut mismatched_meta = canonical_release_delivery("qcow2");
+    mismatched_meta.artifact_contract.document.object_key =
+        canonical_release_image_metadata_object_key(
+            "stable",
+            "2026.9.0-dev.20260929.1",
+            "server",
+            "x86_64-linux",
+        )
+        .unwrap();
+    assert!(
+        mismatched_meta
+            .validate("qcow2", "2026.9.0-dev.20260929.1", "x86_64-linux")
+            .is_err()
+    );
+
+    let mut wrong_format_leaf = canonical_release_delivery("qcow2");
+    wrong_format_leaf.object_key = canonical_release_image_object_key(
+        "edge",
+        "2026.9.0-dev.20260929.1",
+        "server",
+        "x86_64-linux",
+        "vmdk",
+    )
+    .unwrap();
+    assert!(
+        wrong_format_leaf
+            .validate("qcow2", "2026.9.0-dev.20260929.1", "x86_64-linux")
+            .is_err()
+    );
+
+    let mut with_store = canonical_release_delivery("qcow2");
+    with_store.artifact_contract.document.store_path =
+        "/nix/store/11111111111111111111111111111111-meta".to_string();
+    assert!(
+        with_store
+            .validate("qcow2", "2026.9.0-dev.20260929.1", "x86_64-linux")
+            .is_err()
+    );
+
+    let entry = ImageEntry {
+        format: "qcow2".to_string(),
+        store_path: "/nix/store/00000000000000000000000000000000-server-qcow2".to_string(),
+        nar_hash: format!("sha256:{}", "0".repeat(52)),
+        nar_size: 4096,
+        delivery: canonical_release_delivery("qcow2"),
+    };
+    assert!(
+        entry
+            .validate_delivery("2026.9.0-dev.20260929.1", "x86_64-linux")
+            .is_err(),
+        "PackageToml ImageEntry must reject schema v3 release-surface delivery"
+    );
+}

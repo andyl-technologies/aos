@@ -74,18 +74,19 @@ impl Database {
                   state, observed_hash, observed_size, etag,
                   observed_inventory_generation, observed_at,
                   catalog_object_resource_version)
-                 SELECT root.surface_object_id, NULL, root.registry_id, placement.id,
+                 SELECT object.id, NULL, object.registry_id, placement.id,
                         'present', ?4, ?5, ?6, ?7, ?7,
                         object.resource_version
-                 FROM registry_image_roots root
-                 JOIN surface_objects object
-                   ON object.id = root.surface_object_id
-                  AND object.registry_id = root.registry_id
+                 FROM surface_objects object
                  JOIN surface_placements placement
-                   ON placement.id = ?2 AND placement.registry_id = root.registry_id
-                 WHERE root.registry_id = ?1 AND object.object_key = ?3
-                   AND root.expected_hash = ?4 AND root.expected_size = ?5
+                   ON placement.id = ?2 AND placement.registry_id = object.registry_id
+                 WHERE object.registry_id = ?1 AND object.object_key = ?3
                    AND object.content_hash = ?4 AND object.size = ?5
+                   AND EXISTS (
+                     SELECT 1 FROM registry_image_roots root
+                     WHERE root.registry_id = object.registry_id
+                       AND root.surface_object_id = object.id
+                       AND root.expected_hash = ?4 AND root.expected_size = ?5)
                    AND (?8 = 0 OR EXISTS (
                      SELECT 1 FROM image_snapshot_references reference
                      WHERE reference.digest = ?4 AND reference.registry_id = ?1

@@ -463,9 +463,20 @@ OCI container release tags (`:<version>`, `:<channel>`, and `:latest` for
 `stable`) in the exact same database transaction.
 
 The signed sysroot catalog and every referenced `image-info.json` and disk
-encoding participate in this transaction. Image discovery therefore cannot
-lead publication: raw, QCOW2, VMDK, and VHD bytes become visible only after the
-signed release metadata and all required placement copies are available.
+encoding participate in this transaction. Canonical releases built by
+`aos-release-engine` also publish direct-delivery system disk images and
+`aos.image.metadata/v2` documents under
+`releases/<stable|candidate|edge>/<release>/images/<variant>/<platform>/<format|metadata>`
+(`ImageDelivery` schema v3). During indexing of each signed release tag, the
+indexer discovers canonical `metadata` objects from the committed publication's
+`registry_publication_objects`, verifies the bounded metadata JSON digest and
+schema fields against the release identity, and attests every `raw`, `qcow2`,
+`vmdk`, and `vhd` encoding against exact committed publication evidence and
+strong ETags without re-streaming multi-gigabyte disk bytes. Image discovery
+therefore cannot lead publication: raw, QCOW2, VMDK, and VHD bytes become
+visible on `/{slug}/-/images`, `/{slug}/-/releases`, and `ImageService` only
+after the signed release metadata and all required placement copies are
+available.
 
 ### Cache object uploads
 

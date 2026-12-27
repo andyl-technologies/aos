@@ -237,7 +237,17 @@ mod tests {
 
     #[test]
     fn filename_policy_is_portable_and_header_safe() {
-        assert!(validate_filename("aos-server.qcow2").is_ok());
+        for filename in [
+            "aos-server.qcow2",
+            "aos.raw.zst",
+            "aos.img.zst",
+            "aos.qcow2",
+            "aos.vmdk",
+            "aos.vhd",
+            "image-info.json",
+        ] {
+            assert!(validate_filename(filename).is_ok(), "{filename}");
+        }
         for filename in [
             "../server.img",
             "server/image.img",

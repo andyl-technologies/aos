@@ -153,7 +153,8 @@ impl Database {
         let mut next_package = self.max_id("packages").await?;
         let mut next_version = self.max_id("package_versions").await?;
         let mut next_channel = self.max_id("channels").await?;
-        let mut image_roots: Vec<(String, String, String, i64, String)> = Vec::new();
+        let mut image_roots: std::collections::BTreeMap<(String, String, String), (String, i64)> =
+            std::collections::BTreeMap::new();
 
         let mut stmts: Vec<Statement> = Vec::new();
         for table in [
@@ -459,6 +460,8 @@ impl Database {
         }
 
         let mut image_catalog_rows = std::collections::BTreeSet::new();
+        let mut seen_surface_objects: std::collections::BTreeMap<String, (String, i64)> =
+            std::collections::BTreeMap::new();
         let mut surface_object_rows = Vec::new();
         let mut system_image_rows = Vec::new();
         for catalog in &snapshot.release_images {
@@ -547,25 +550,49 @@ impl Database {
                                 key
                             );
                         }
-                        surface_object_rows.push(vals![
-                            registry_id,
-                            Value::Null,
-                            key,
-                            "immutable",
-                            sha2::Sha256::digest(key.as_bytes()).to_vec(),
-                            hash,
-                            size,
-                            Value::Null,
-                            indexed_at,
-                            indexed_at
-                        ]);
-                        image_roots.push((
+                        match seen_surface_objects.entry(key.to_string()) {
+                            std::collections::btree_map::Entry::Vacant(entry) => {
+                                entry.insert((hash.to_string(), size));
+                                surface_object_rows.push(vals![
+                                    registry_id,
+                                    Value::Null,
+                                    key,
+                                    "immutable",
+                                    sha2::Sha256::digest(key.as_bytes()).to_vec(),
+                                    hash,
+                                    size,
+                                    Value::Null,
+                                    indexed_at,
+                                    indexed_at
+                                ]);
+                            }
+                            std::collections::btree_map::Entry::Occupied(entry) => {
+                                if entry.get() != &(hash.to_string(), size) {
+                                    bail!(
+                                        "signed image object key '{}' has conflicting identities within snapshot",
+                                        key
+                                    );
+                                }
+                            }
+                        }
+                        match image_roots.entry((
                             catalog.release_tag.clone(),
                             key.to_string(),
-                            hash.to_string(),
-                            size,
                             role.to_string(),
-                        ));
+                        )) {
+                            std::collections::btree_map::Entry::Vacant(entry) => {
+                                entry.insert((hash.to_string(), size));
+                            }
+                            std::collections::btree_map::Entry::Occupied(entry) => {
+                                if entry.get() != &(hash.to_string(), size) {
+                                    bail!(
+                                        "signed image root '{}' for release '{}' has conflicting identities",
+                                        key,
+                                        catalog.release_tag
+                                    );
+                                }
+                            }
+                        }
                     }
                 }
                 system_image_rows.push(vals![
@@ -599,7 +626,7 @@ impl Database {
             "",
         )?;
 
-        for (release, object_key, expected_hash, expected_size, role) in image_roots {
+        for ((release, object_key, role), (expected_hash, expected_size)) in image_roots {
             stmts.push(Statement::new(
                 "INSERT INTO registry_image_roots
                  (registry_id, release, surface_object_id, object_role,

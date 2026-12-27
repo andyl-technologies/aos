@@ -1689,7 +1689,9 @@ pub(super) async fn serve_control_image(
     registry_id: i64,
     path: String,
 ) -> Response {
-    if !path.starts_with("images/") {
+    let is_canonical_release_image =
+        aos_registry_format::manifest::parse_canonical_release_image_object_key(&path).is_ok();
+    if !path.starts_with("images/") && !is_canonical_release_image {
         return private_control_response(StatusCode::NOT_FOUND.into_response());
     }
     let registry = match svc.db.registry_by_id(registry_id).await {
@@ -1741,7 +1743,7 @@ pub(super) async fn serve_control_image(
         now,
     };
     let response = match svc
-        .registry_serve(authorization, &registry, &path, request)
+        .serve_control_signed_image(authorization, &registry, &path, request)
         .await
     {
         Ok(RegistryServeOutcome::Response(response)) => response,

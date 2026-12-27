@@ -41,6 +41,8 @@
 //! native hub's.
 
 #[cfg(test)]
+mod canonical_images_tests;
+#[cfg(test)]
 mod catalog_tests;
 mod channels;
 mod container;

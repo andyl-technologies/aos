@@ -622,6 +622,93 @@ impl Database {
             })
             .transpose()
     }
+
+    /// Lists declared immutable active objects under a `/`-terminated key prefix
+    /// for one committed (`ready`) registry publication.
+    ///
+    /// Uses an exact B-tree range predicate (`>= prefix` and `< upper_bound`)
+    /// rather than `LIKE` so semver or path characters never require dialect-
+    /// specific escaping.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for a malformed publication id or prefix, or on
+    /// database failure.
+    pub async fn registry_publication_objects_by_prefix(
+        &self,
+        publication_id: &str,
+        prefix: &str,
+    ) -> Result<Vec<(String, String, i64)>> {
+        validate_key_bytes(publication_id, "publication id", 64)?;
+        validate_key_bytes(prefix, "surface object prefix", 512)?;
+        let Some(stem) = prefix.strip_suffix('/') else {
+            bail!("surface object prefix '{prefix}' must end with '/'");
+        };
+        let upper_bound = format!("{stem}0");
+        self.backend
+            .query(
+                "SELECT object.object_key, declared.expected_hash, declared.expected_size
+                 FROM registry_publications publication
+                 JOIN registry_publication_objects declared
+                   ON declared.publication_id = publication.publication_id
+                  AND declared.registry_id = publication.registry_id
+                 JOIN surface_objects object
+                   ON object.id = declared.surface_object_id
+                  AND object.registry_id = publication.registry_id
+                 WHERE publication.publication_id = ?1
+                   AND publication.state = 'ready'
+                   AND declared.object_kind = 'immutable'
+                   AND object.lifecycle_state = 'active'
+                   AND object.object_key >= ?2
+                   AND object.object_key < ?3
+                 ORDER BY object.object_key",
+                &vals![publication_id, prefix, upper_bound],
+            )
+            .await?
+            .iter()
+            .map(|row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+            .collect()
+    }
+
+    /// Reports whether one committed (`ready`) registry publication declares any
+    /// canonical release-surface image metadata object under
+    /// `releases/<stable|candidate|edge>/<release>/images/<variant>/<platform>/metadata`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for a malformed publication id or on database failure.
+    pub async fn registry_publication_has_canonical_release_images(
+        &self,
+        publication_id: &str,
+    ) -> Result<bool> {
+        validate_key_bytes(publication_id, "publication id", 64)?;
+        Ok(self
+            .backend
+            .query_opt(
+                "SELECT 1
+                 FROM registry_publications publication
+                 JOIN registry_publication_objects declared
+                   ON declared.publication_id = publication.publication_id
+                  AND declared.registry_id = publication.registry_id
+                 JOIN surface_objects object
+                   ON object.id = declared.surface_object_id
+                  AND object.registry_id = publication.registry_id
+                 WHERE publication.publication_id = ?1
+                   AND publication.state = 'ready'
+                   AND declared.object_kind = 'immutable'
+                   AND object.lifecycle_state = 'active'
+                   AND (
+                     (object.object_key >= 'releases/stable/' AND object.object_key < 'releases/stable0')
+                     OR (object.object_key >= 'releases/candidate/' AND object.object_key < 'releases/candidate0')
+                     OR (object.object_key >= 'releases/edge/' AND object.object_key < 'releases/edge0')
+                   )
+                   AND object.object_key LIKE '%/images/%/metadata'
+                 LIMIT 1",
+                &vals![publication_id],
+            )
+            .await?
+            .is_some())
+    }
 }
 
 impl Database {

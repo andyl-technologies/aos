@@ -350,7 +350,7 @@ fn validate_image_identity(value: JsonValue) -> Result<()> {
         closed::<aos_registry_format::manifest::ImageDelivery>(value)?
     };
     ensure!(
-        matches!(delivery.schema_version, 0..=2),
+        matches!(delivery.schema_version, 0..=3),
         "snapshot image delivery version is unknown"
     );
     ensure!(

@@ -46,6 +46,10 @@ impl ImageEntry {
             !delivery.is_store_only(),
             "legacy store-only image has no direct-delivery contract"
         );
+        anyhow::ensure!(
+            !delivery.is_release_surface_direct(),
+            "package manifest image entry cannot use release-surface direct schema v3"
+        );
         delivery.validate(&self.format, release, platform)?;
         Ok(())
     }
@@ -72,9 +76,12 @@ pub struct ImageDelivery {
     pub logical_image_id: String,
     /// SHA-256 of the canonical raw logical disk shared by all encodings.
     pub logical_disk_sha256: String,
-    /// Exact useful filename assigned when the restored store output is copied.
+    /// Exact useful filename assigned when the restored store output is copied
+    /// or downloaded directly from a release surface.
     pub filename: String,
-    /// Legacy content-addressed object key for direct disk bytes.
+    /// Immutable object key for direct disk bytes (`images/sha256/...` for
+    /// schema v1, `releases/<class>/<version>/images/<variant>/<platform>/<format>`
+    /// for schema v3).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub object_key: String,
     /// Media type of the encoded disk-image bytes.
@@ -127,6 +134,12 @@ impl ImageDelivery {
     pub fn is_store_backed(&self) -> bool {
         self.schema_version == 2
     }
+
+    /// Returns whether the artifact uses canonical release-surface direct delivery.
+    #[must_use]
+    pub fn is_release_surface_direct(&self) -> bool {
+        self.schema_version == 3
+    }
 }
 
 impl ImageDelivery {
@@ -140,7 +153,7 @@ impl ImageDelivery {
         use anyhow::{bail, ensure};
 
         ensure!(
-            matches!(self.schema_version, 1 | 2),
+            matches!(self.schema_version, 1 | 2 | 3),
             "unsupported image delivery schema"
         );
         ensure!(
@@ -165,31 +178,51 @@ impl ImageDelivery {
         validate_sha256(&self.logical_disk_sha256, "logical disk")?;
         validate_sha256(&self.sha256, "image")?;
         ensure!(self.byte_size > 0, "image byte size must be non-zero");
-        if self.schema_version == 1 {
-            ensure!(
-                self.object_key == immutable_image_object_key(&self.sha256, &self.filename),
-                "image object key is not the canonical content-addressed key"
-            );
-        } else {
-            ensure!(
-                self.object_key.is_empty(),
-                "store-backed image must not declare a direct object key"
-            );
+        match self.schema_version {
+            1 => {
+                ensure!(
+                    self.object_key == immutable_image_object_key(&self.sha256, &self.filename),
+                    "image object key is not the canonical content-addressed key"
+                );
+            }
+            2 => {
+                ensure!(
+                    self.object_key.is_empty(),
+                    "store-backed image must not declare a direct object key"
+                );
+            }
+            3 => {
+                let parsed = parse_canonical_release_image_object_key(&self.object_key)
+                    .context("validating canonical release image object key")?;
+                ensure!(
+                    parsed.release == release,
+                    "canonical release image object key release does not match containing version"
+                );
+                ensure!(
+                    parsed.platform == platform,
+                    "canonical release image object key platform does not match containing platform"
+                );
+                ensure!(
+                    parsed.artifact == format,
+                    "canonical release image object key format does not match image format"
+                );
+            }
+            _ => bail!("unsupported image delivery schema"),
         }
-        let (extension, media_type, targets): (&str, &str, &[ImageTarget]) = match format {
+        let (extensions, media_type, targets): (&[&str], &str, &[ImageTarget]) = match format {
             "raw" => (
-                "img.zst",
+                &["img.zst", "raw.zst"],
                 "application/vnd.aos.disk-image.raw+zstd",
                 &[ImageTarget::BareMetal],
             ),
             "qcow2" => (
-                "qcow2",
+                &["qcow2"],
                 "application/vnd.aos.disk-image.qcow2",
                 &[ImageTarget::QemuKvm, ImageTarget::Openstack],
             ),
-            "vmdk" => ("vmdk", "application/x-vmdk", &[ImageTarget::Vmware]),
+            "vmdk" => (&["vmdk"], "application/x-vmdk", &[ImageTarget::Vmware]),
             "vhd" => (
-                "vhd",
+                &["vhd"],
                 "application/vnd.aos.disk-image.vhd",
                 &[ImageTarget::HyperV],
             ),
@@ -207,7 +240,9 @@ impl ImageDelivery {
             );
         }
         ensure!(
-            self.filename.ends_with(&format!(".{extension}")),
+            extensions
+                .iter()
+                .any(|extension| self.filename.ends_with(&format!(".{extension}"))),
             "image filename extension does not match format"
         );
         ensure!(
@@ -219,7 +254,7 @@ impl ImageDelivery {
             "image compatible targets do not match format"
         );
         self.artifact_contract
-            .validate(self.schema_version, &self.sha256)?;
+            .validate(self.schema_version, &self.sha256, &self.object_key)?;
         Ok(())
     }
 }
@@ -255,7 +290,12 @@ impl ImageArtifactContractReference {
         }
     }
 
-    fn validate(&self, delivery_schema: u32, image_sha256: &str) -> anyhow::Result<()> {
+    fn validate(
+        &self,
+        delivery_schema: u32,
+        image_sha256: &str,
+        disk_object_key: &str,
+    ) -> anyhow::Result<()> {
         anyhow::ensure!(
             !self.schema.is_empty()
                 && self.schema.len() <= 128
@@ -264,7 +304,8 @@ impl ImageArtifactContractReference {
                 }),
             "image artifact contract schema is not a bounded portable identifier"
         );
-        self.document.validate(delivery_schema, image_sha256)?;
+        self.document
+            .validate(delivery_schema, image_sha256, disk_object_key)?;
         if delivery_schema == 2 {
             self.artifacts
                 .as_ref()
@@ -340,7 +381,9 @@ pub enum ImageTarget {
 pub struct ImageArtifactContractDocumentReference {
     /// Exact metadata filename.
     pub filename: String,
-    /// Legacy content-addressed object key for direct metadata bytes.
+    /// Immutable object key for direct metadata bytes (`images/sha256/...` for
+    /// schema v1, `releases/<class>/<version>/images/<variant>/<platform>/metadata`
+    /// for schema v3).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub object_key: String,
     /// Canonical Nix store path containing the metadata as one regular file.
@@ -361,8 +404,13 @@ pub struct ImageArtifactContractDocumentReference {
 }
 
 impl ImageArtifactContractDocumentReference {
-    fn validate(&self, schema_version: u32, image_sha256: &str) -> anyhow::Result<()> {
-        use anyhow::ensure;
+    fn validate(
+        &self,
+        schema_version: u32,
+        image_sha256: &str,
+        disk_object_key: &str,
+    ) -> anyhow::Result<()> {
+        use anyhow::{bail, ensure};
 
         validate_image_filename(&self.filename)?;
         ensure!(
@@ -381,36 +429,194 @@ impl ImageArtifactContractDocumentReference {
             "image artifact contract byte size must be non-zero"
         );
         validate_sha256(&self.sha256, "image artifact contract")?;
-        if schema_version == 1 {
-            ensure!(
-                self.object_key
-                    == immutable_image_contract_object_key(
-                        image_sha256,
-                        &self.sha256,
-                        &self.filename,
-                    ),
-                "image artifact contract object key is not canonical"
-            );
-            ensure!(
-                self.store_path.is_empty() && self.nar_hash.is_empty() && self.nar_size == 0,
-                "direct image artifact contract must not declare store delivery"
-            );
-        } else {
-            ensure!(
-                self.object_key.is_empty(),
-                "store-backed image artifact contract must not declare a direct object key"
-            );
-            crate::store::store_path_hash(&self.store_path)
-                .context("validating image artifact contract store path")?;
-            ensure!(
-                self.nar_size > 0,
-                "image artifact contract NAR size must be non-zero"
-            );
-            crate::store::NarBytes::from_hash(&self.nar_hash, self.nar_size)
-                .context("validating image artifact contract NAR identity")?;
+        match schema_version {
+            1 => {
+                ensure!(
+                    self.object_key
+                        == immutable_image_contract_object_key(
+                            image_sha256,
+                            &self.sha256,
+                            &self.filename,
+                        ),
+                    "image artifact contract object key is not canonical"
+                );
+                ensure!(
+                    self.store_path.is_empty() && self.nar_hash.is_empty() && self.nar_size == 0,
+                    "direct image artifact contract must not declare store delivery"
+                );
+            }
+            2 => {
+                ensure!(
+                    self.object_key.is_empty(),
+                    "store-backed image artifact contract must not declare a direct object key"
+                );
+                crate::store::store_path_hash(&self.store_path)
+                    .context("validating image artifact contract store path")?;
+                ensure!(
+                    self.nar_size > 0,
+                    "image artifact contract NAR size must be non-zero"
+                );
+                crate::store::NarBytes::from_hash(&self.nar_hash, self.nar_size)
+                    .context("validating image artifact contract NAR identity")?;
+            }
+            3 => {
+                let disk = parse_canonical_release_image_object_key(disk_object_key)
+                    .context("validating canonical release disk object key")?;
+                let document = parse_canonical_release_image_object_key(&self.object_key)
+                    .context("validating canonical release metadata object key")?;
+                ensure!(
+                    document.artifact == "metadata",
+                    "canonical release image contract document must address metadata"
+                );
+                ensure!(
+                    document.release_class == disk.release_class
+                        && document.release == disk.release
+                        && document.variant == disk.variant
+                        && document.platform == disk.platform,
+                    "canonical release image metadata path does not match disk path"
+                );
+                ensure!(
+                    self.store_path.is_empty() && self.nar_hash.is_empty() && self.nar_size == 0,
+                    "direct image artifact contract must not declare store delivery"
+                );
+            }
+            _ => bail!("unsupported image delivery schema"),
         }
         Ok(())
     }
+}
+
+/// Parsed components of a canonical release-surface image object key:
+/// `releases/<class>/<release>/images/<variant>/<platform>/<artifact>`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CanonicalReleaseImagePath<'a> {
+    /// Delegated TUF release class (`stable`, `candidate`, or `edge`).
+    pub release_class: &'a str,
+    /// Immutable release version string.
+    pub release: &'a str,
+    /// System policy variant (for example `server` or `workstation`).
+    pub variant: &'a str,
+    /// Complete target platform triple (for example `x86_64-linux`).
+    pub platform: &'a str,
+    /// Artifact leaf (`raw`, `qcow2`, `vmdk`, `vhd`, or `metadata`).
+    pub artifact: &'a str,
+}
+
+/// Returns the canonical release-surface object key for one direct disk encoding.
+///
+/// # Errors
+///
+/// Returns an error when any path component violates the canonical release
+/// image path contract or names an unsupported format.
+pub fn canonical_release_image_object_key(
+    release_class: &str,
+    release: &str,
+    variant: &str,
+    platform: &str,
+    format: &str,
+) -> anyhow::Result<String> {
+    anyhow::ensure!(
+        matches!(format, "raw" | "qcow2" | "vmdk" | "vhd"),
+        "unsupported direct image format '{format}'"
+    );
+    let key = format!("releases/{release_class}/{release}/images/{variant}/{platform}/{format}");
+    parse_canonical_release_image_object_key(&key)?;
+    Ok(key)
+}
+
+/// Returns the canonical release-surface object key for one image metadata document.
+///
+/// # Errors
+///
+/// Returns an error when any path component violates the canonical release
+/// image path contract.
+pub fn canonical_release_image_metadata_object_key(
+    release_class: &str,
+    release: &str,
+    variant: &str,
+    platform: &str,
+) -> anyhow::Result<String> {
+    let key = format!("releases/{release_class}/{release}/images/{variant}/{platform}/metadata");
+    parse_canonical_release_image_object_key(&key)?;
+    Ok(key)
+}
+
+/// Parses and validates a canonical release-surface image object key.
+///
+/// The accepted shape is strictly:
+/// `releases/<stable|candidate|edge>/<release>/images/<variant>/<platform>/<raw|qcow2|vmdk|vhd|metadata>`.
+///
+/// # Errors
+///
+/// Returns an error when the key does not match the exact 7-segment layout,
+/// uses an unknown release class or artifact leaf, contains path traversal, or
+/// carries non-portable segment characters.
+pub fn parse_canonical_release_image_object_key(
+    object_key: &str,
+) -> anyhow::Result<CanonicalReleaseImagePath<'_>> {
+    let parts = object_key.split('/').collect::<Vec<_>>();
+    let [
+        "releases",
+        release_class,
+        release,
+        "images",
+        variant,
+        platform,
+        artifact,
+    ] = parts.as_slice()
+    else {
+        anyhow::bail!("non-canonical release image object key '{object_key}'");
+    };
+    anyhow::ensure!(
+        matches!(*release_class, "stable" | "candidate" | "edge"),
+        "unsupported release class '{release_class}' in release image object key"
+    );
+    validate_canonical_path_segment(release, "release", true)?;
+    validate_canonical_path_segment(variant, "system variant", false)?;
+    validate_canonical_path_segment(platform, "platform", false)?;
+    anyhow::ensure!(
+        platform
+            .split_once('-')
+            .is_some_and(|(arch, os)| !arch.is_empty() && !os.is_empty()),
+        "release image platform '{platform}' must include architecture and OS"
+    );
+    anyhow::ensure!(
+        matches!(*artifact, "raw" | "qcow2" | "vmdk" | "vhd" | "metadata"),
+        "unsupported release image artifact '{artifact}'"
+    );
+    Ok(CanonicalReleaseImagePath {
+        release_class,
+        release,
+        variant,
+        platform,
+        artifact,
+    })
+}
+
+fn validate_canonical_path_segment(
+    segment: &str,
+    label: &str,
+    allow_plus: bool,
+) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        !segment.is_empty() && segment.len() <= 128,
+        "release image {label} segment must contain between 1 and 128 ASCII bytes"
+    );
+    anyhow::ensure!(
+        segment.is_ascii()
+            && segment
+                .as_bytes()
+                .first()
+                .is_some_and(u8::is_ascii_alphanumeric)
+            && !segment.contains("..")
+            && segment.bytes().all(|byte| {
+                byte.is_ascii_alphanumeric()
+                    || matches!(byte, b'.' | b'_' | b'-')
+                    || (allow_plus && byte == b'+')
+            }),
+        "release image {label} segment '{segment}' is not a portable path component"
+    );
+    Ok(())
 }
 
 /// Returns the canonical immutable object key for direct disk-image bytes.
