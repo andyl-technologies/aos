@@ -83,9 +83,21 @@ pub fn is_mutable_path(path: &str) -> bool {
 /// Returns the HTTP media type for a machine path.
 #[must_use]
 pub fn content_type(path: &str) -> &'static str {
+    if let Ok(parsed) = crate::manifest::parse_canonical_release_image_object_key(path) {
+        return match parsed.artifact {
+            "raw" => "application/vnd.aos.disk-image.raw+zstd",
+            "qcow2" => "application/vnd.aos.disk-image.qcow2",
+            "vmdk" => "application/x-vmdk",
+            "vhd" => "application/vnd.aos.disk-image.vhd",
+            "metadata" => "application/vnd.aos.image-info+json",
+            _ => "application/octet-stream",
+        };
+    }
     if path.ends_with(".narinfo") {
         "text/x-nix-narinfo"
-    } else if path.starts_with("images/") && path.ends_with(".img.zst") {
+    } else if path.starts_with("images/")
+        && (path.ends_with(".img.zst") || path.ends_with(".raw.zst"))
+    {
         "application/vnd.aos.disk-image.raw+zstd"
     } else if path.ends_with(".nar.zst") || path.ends_with(".zst") {
         "application/zstd"
@@ -305,5 +317,22 @@ mod tests {
     fn dumb_git_advertisement_uses_the_exact_fallback_media_type() {
         assert_eq!(content_type("info/refs"), "text/plain");
         assert_eq!(content_type("HEAD"), "text/plain; charset=utf-8");
+    }
+
+    #[test]
+    fn canonical_release_image_paths_are_immutable_with_exact_media_types() {
+        for (leaf, expected_ct) in [
+            ("raw", "application/vnd.aos.disk-image.raw+zstd"),
+            ("qcow2", "application/vnd.aos.disk-image.qcow2"),
+            ("vmdk", "application/x-vmdk"),
+            ("vhd", "application/vnd.aos.disk-image.vhd"),
+            ("metadata", "application/vnd.aos.image-info+json"),
+        ] {
+            let path = format!("releases/edge/2026.9.0-dev.1/images/server/x86_64-linux/{leaf}");
+            assert!(is_machine_path(&path), "{path}");
+            assert!(!is_mutable_path(&path), "{path}");
+            assert_eq!(cache_control(&path), IMMUTABLE_CACHE_CONTROL, "{path}");
+            assert_eq!(content_type(&path), expected_ct, "{path}");
+        }
     }
 }

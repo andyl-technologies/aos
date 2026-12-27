@@ -735,7 +735,7 @@ impl Database {
         registry_id: i64,
         object_key: &str,
     ) -> Result<Option<IndexedSystemImageObject>> {
-        let mut matches = self
+        let matches = self
             .list_system_images(registry_id)
             .await?
             .into_iter()
@@ -750,9 +750,20 @@ impl Database {
                     None
                 }
             });
-        let found = matches.next();
-        if matches.next().is_some() {
-            bail!("signed image object key is ambiguous");
+        // Sibling disk formats of one canonical release cell share one
+        // immutable metadata document; permit identical `ImageInfo` matches
+        // while failing closed on any conflicting document or disk ambiguity.
+        let mut found: Option<IndexedSystemImageObject> = None;
+        for candidate in matches {
+            match (&found, &candidate) {
+                (None, _) => found = Some(candidate),
+                (
+                    Some(IndexedSystemImageObject::ImageInfo(existing)),
+                    IndexedSystemImageObject::ImageInfo(other),
+                ) if existing.delivery.artifact_contract.document
+                    == other.delivery.artifact_contract.document => {}
+                _ => bail!("signed image object key is ambiguous"),
+            }
         }
         Ok(found)
     }

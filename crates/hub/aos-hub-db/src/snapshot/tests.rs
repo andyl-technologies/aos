@@ -866,6 +866,20 @@ fn typed_permissions_and_image_delivery_reject_unknown_contract_extensions() {
         )
         .is_ok()
     );
+    let mut schema_v3 = current.clone();
+    schema_v3["store_path"] = serde_json::json!("");
+    schema_v3["nar_hash"] = serde_json::json!("");
+    schema_v3["nar_size"] = serde_json::json!(0);
+    schema_v3["delivery"]["schema_version"] = serde_json::json!(3);
+    assert!(
+        json::validate_private(
+            "registry_system_images",
+            "delivery",
+            &schema_v3.to_string(),
+            None
+        )
+        .is_ok()
+    );
     let mut future = current.clone();
     future["delivery"]["schema_version"] = serde_json::json!(99);
     assert!(

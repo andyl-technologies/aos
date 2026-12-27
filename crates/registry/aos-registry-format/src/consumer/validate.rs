@@ -84,8 +84,7 @@ pub fn validate_channel_name(name: &str) -> Result<()> {
 ///
 /// Returns an error when `hash` is not exactly 40 or 64 lowercase hexadecimal digits.
 pub fn validate_commit_hash(hash: &str) -> Result<()> {
-    if aos_core::digest::is_lower_hex_len(hash, 40)
-        || aos_core::digest::is_lower_hex_len(hash, 64)
+    if aos_core::digest::is_lower_hex_len(hash, 40) || aos_core::digest::is_lower_hex_len(hash, 64)
     {
         return Ok(());
     }
@@ -491,6 +490,9 @@ pub(super) fn validate_image_entry(
     if !(image.nar_hash.starts_with("sha256:") || image.nar_hash.starts_with("sha256-")) {
         bail!("image '{}' has invalid NAR hash", image.store_path);
     }
+    if image.delivery.is_release_surface_direct() {
+        bail!("package manifest image entry cannot use release-surface direct schema v3");
+    }
     image.delivery.validate(&image.format, release, platform)?;
     Ok(())
 }
@@ -510,8 +512,7 @@ mod tests {
         "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
     const DIGEST_B: &str =
         "sha256:fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
-    const VALID_NIX_NAR_HASH: &str =
-        "sha256:0000000000000000000000000000000000000000000000000000";
+    const VALID_NIX_NAR_HASH: &str = "sha256:0000000000000000000000000000000000000000000000000000";
 
     fn sample_package_meta() -> PackageMeta {
         PackageMeta {
@@ -623,8 +624,14 @@ mod tests {
             "dir/branch.lock",
             "bad space",
         ] {
-            assert!(validate_git_ref_name(bad).is_err(), "git ref accepted {bad:?}");
-            assert!(validate_branch_name(bad).is_err(), "branch accepted {bad:?}");
+            assert!(
+                validate_git_ref_name(bad).is_err(),
+                "git ref accepted {bad:?}"
+            );
+            assert!(
+                validate_branch_name(bad).is_err(),
+                "branch accepted {bad:?}"
+            );
         }
 
         // Branch names reject '+' while git ref names allow semver build metadata '+'.

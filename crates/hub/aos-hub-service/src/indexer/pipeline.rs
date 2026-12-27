@@ -28,7 +28,11 @@ use super::container::{
     incremental_preconditions, reconcile_legacy_oci_admin_projections, release_requires_signature,
     validate_container_release,
 };
-use super::images::{current_verified_publication, verify_system_image_objects};
+use super::images::{
+    current_verified_publication, has_canonical_release_image_metadata,
+    merge_verified_system_image_catalogs, verify_canonical_release_system_images,
+    verify_system_image_objects,
+};
 use super::load::{
     LoadedTree, ObjectReader, load_registry_tree_with_reader, load_release_tree_with_reader,
 };
@@ -218,8 +222,16 @@ pub(super) async fn index_registry_inner(
             .and_then(|name| refs.branches.get(name))
     {
         let advertised_commit = commit_oid.to_hex();
+        let has_canonical_pub_images = match starting_publication_id.as_deref() {
+            Some(publication_id) => {
+                db.registry_publication_has_canonical_release_images(publication_id)
+                    .await?
+            }
+            None => false,
+        };
         let has_images = db.has_system_image_catalog(registry.id).await?
-            || db.has_container_release_catalog(registry.id).await?;
+            || db.has_container_release_catalog(registry.id).await?
+            || has_canonical_pub_images;
         let projection_complete = db.release_browse_projection_complete(registry.id).await?;
         let publication_pin_matches =
             db.registry_index_publication_id(registry.id).await? == starting_publication_id;
@@ -489,10 +501,14 @@ pub(super) async fn index_registry_inner(
                         // package-only releases; container-bearing releases
                         // still take the complete signed validation path.
                         let commit_oid = Oid::from_hex(&snapshot.release.commit_oid)?;
-                        if reader
-                            .retained_container_release(commit_oid)
-                            .await?
-                            .is_none()
+                        let missing_canonical_images = snapshot.image.is_none()
+                            && has_canonical_release_image_metadata(db, publication, tag_name)
+                                .await?;
+                        if !missing_canonical_images
+                            && reader
+                                .retained_container_release(commit_oid)
+                                .await?
+                                .is_none()
                         {
                             Some(snapshot)
                         } else {
@@ -579,7 +595,7 @@ pub(super) async fn index_registry_inner(
                             })?,
                     )
                 };
-                let has_image_catalog = release_tree.packages.iter().any(|package| {
+                let has_legacy_image_catalog = release_tree.packages.iter().any(|package| {
                     package.package.sysroot
                         && package.versions.iter().any(|version| {
                             version.platforms.values().any(|platform| {
@@ -590,6 +606,9 @@ pub(super) async fn index_registry_inner(
                             })
                         })
                 });
+                let has_canonical_image_catalog =
+                    has_canonical_release_image_metadata(db, publication, tag_name).await?;
+                let has_image_catalog = has_legacy_image_catalog || has_canonical_image_catalog;
                 let has_container_release = release_tree.container_release.is_some();
                 let (signed, signer) = if release_requires_signature(
                     registry.require_signatures,
@@ -648,50 +667,87 @@ pub(super) async fn index_registry_inner(
                 let mut release_presence = Vec::new();
                 let mut image_tag_oid = None;
                 if has_image_catalog {
-                    let catalog = verify_system_image_objects(
-                        db,
-                        fetch,
-                        registry.id,
-                        indexed_placement_id,
-                        advertised_commit,
-                        refs_digest,
-                        &source_commit,
+                    let legacy_catalog = if has_legacy_image_catalog {
+                        Some(
+                            verify_system_image_objects(
+                                db,
+                                fetch,
+                                registry.id,
+                                indexed_placement_id,
+                                advertised_commit,
+                                refs_digest,
+                                &source_commit,
+                                &release_tree.root.registry.name,
+                                &release_tree.packages,
+                                tag_name,
+                                &mut release_leases,
+                            )
+                            .await
+                            .with_context(|| {
+                                format!("verifying signed image release '{tag_name}'")
+                            })?,
+                        )
+                    } else {
+                        None
+                    };
+                    let canonical_catalog = if has_canonical_image_catalog {
+                        let publication = publication.context(
+                            "canonical release-surface images require an exact current publication",
+                        )?;
+                        verify_canonical_release_system_images(
+                            db,
+                            fetch,
+                            publication,
+                            &release_tree.root.registry.name,
+                            tag_name,
+                        )
+                        .await
+                        .with_context(|| {
+                            format!("verifying canonical release-surface images for '{tag_name}'")
+                        })?
+                    } else {
+                        None
+                    };
+                    if let Some(catalog) = merge_verified_system_image_catalogs(
                         &release_tree.root.registry.name,
-                        &release_tree.packages,
-                        tag_name,
-                        &mut release_leases,
-                    )
-                    .await
-                    .with_context(|| format!("verifying signed image release '{tag_name}'"))?;
-                    let images = catalog
-                        .images
-                        .into_iter()
-                        .filter(|image| image.release == tag_name.as_str())
-                        .collect::<Vec<_>>();
-                    if !images.is_empty() {
-                        let selected_keys = images
-                            .iter()
-                            .filter(|image| !image.delivery.is_store_backed())
-                            .flat_map(|image| {
-                                [
-                                    image.delivery.object_key.clone(),
-                                    image.delivery.artifact_contract.document.object_key.clone(),
-                                ]
-                            })
-                            .collect::<std::collections::BTreeSet<_>>();
-                        image_tag_oid = Some(tag_oid.to_hex());
-                        release_image = Some(ReleaseImageSnapshot {
-                            release_tag: tag_name.clone(),
-                            source_commit: source_commit.clone(),
-                            verified_tag_oid: tag_oid.to_hex(),
-                            catalog_digest: catalog.digest,
-                            images,
-                        });
-                        release_presence.extend(
-                            catalog.objects.into_iter().filter(|object| {
-                                selected_keys.contains(object.object_key.as_str())
-                            }),
-                        );
+                        legacy_catalog,
+                        canonical_catalog,
+                    )? {
+                        let images = catalog
+                            .images
+                            .into_iter()
+                            .filter(|image| image.release == tag_name.as_str())
+                            .collect::<Vec<_>>();
+                        if !images.is_empty() {
+                            let selected_keys = images
+                                .iter()
+                                .filter(|image| !image.delivery.is_store_backed())
+                                .flat_map(|image| {
+                                    [
+                                        image.delivery.object_key.clone(),
+                                        image
+                                            .delivery
+                                            .artifact_contract
+                                            .document
+                                            .object_key
+                                            .clone(),
+                                    ]
+                                })
+                                .collect::<std::collections::BTreeSet<_>>();
+                            image_tag_oid = Some(tag_oid.to_hex());
+                            release_image = Some(ReleaseImageSnapshot {
+                                release_tag: tag_name.clone(),
+                                source_commit: source_commit.clone(),
+                                verified_tag_oid: tag_oid.to_hex(),
+                                catalog_digest: catalog.digest,
+                                images,
+                            });
+                            release_presence.extend(
+                                catalog.objects.into_iter().filter(|object| {
+                                    selected_keys.contains(object.object_key.as_str())
+                                }),
+                            );
+                        }
                     }
                 }
 

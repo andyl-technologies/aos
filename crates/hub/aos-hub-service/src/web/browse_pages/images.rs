@@ -412,10 +412,18 @@ fn checksum_command(sha256: &str, filename: &str) -> String {
 /// Renders the way to fetch one image.
 ///
 /// A store-backed image has no plain file to link, so it is downloaded with a
-/// command that also verifies it.
+/// command that also verifies it. Direct release-surface images link directly
+/// to the canonical registry surface for public registries, or through the
+/// same-origin Hub control-image route for private registries.
 fn download(image: &IndexedSystemImage, origin: &Origin<'_>) -> Html {
     if !image.store_path.is_empty() {
         return download_commands(image, origin);
+    }
+    if origin.registry.visibility != "public" {
+        return html! {
+            a href=(format!("/-/images/{}/{}", origin.registry.id, image.delivery.object_key))
+                download=(image.delivery.filename) { "Download" }
+        };
     }
     html! {
         @match origin.download_base {
@@ -792,5 +800,56 @@ mod tests {
             checksum_command("abc", "it's.img"),
             "echo 'abc  it'\"'\"'s.img' | sha256sum --check"
         );
+    }
+
+    #[test]
+    fn canonical_release_direct_images_link_public_cdn_and_private_control_routes() {
+        let mut image = indexed_image("raw", "2026.9.0-dev.1");
+        image.store_path.clear();
+        image.nar_hash.clear();
+        image.nar_size = 0;
+        image.delivery.schema_version = 3;
+        image.delivery.filename = "aos.raw.zst".into();
+        image.delivery.object_key =
+            "releases/edge/2026.9.0-dev.1/images/server/x86_64-linux/raw".into();
+        image.delivery.artifact_contract.schema = "aos.image.metadata/v2".into();
+        image.delivery.artifact_contract.document.object_key =
+            "releases/edge/2026.9.0-dev.1/images/server/x86_64-linux/metadata".into();
+
+        let public_html = images_page(
+            &registry(),
+            None,
+            std::slice::from_ref(&image),
+            &[],
+            Some("https://cdn.example/demo"),
+            "https://hub.example",
+            &ImageBrowse::default(),
+            &all_release_context(),
+            Instant::now(),
+            &anon(),
+        );
+        assert!(public_html.contains(
+            "href=\"https://cdn.example/demo/releases/edge/2026.9.0-dev.1/images/server/x86_64-linux/raw\""
+        ));
+        assert!(public_html.contains("download=\"aos.raw.zst\""));
+
+        let mut private = registry();
+        private.visibility = "private".into();
+        let private_html = images_page(
+            &private,
+            None,
+            &[image],
+            &[],
+            Some("https://cdn.example/demo"),
+            "https://hub.example",
+            &ImageBrowse::default(),
+            &all_release_context(),
+            Instant::now(),
+            &anon(),
+        );
+        assert!(private_html.contains(&format!(
+            "href=\"/-/images/{}/releases/edge/2026.9.0-dev.1/images/server/x86_64-linux/raw\"",
+            private.id
+        )));
     }
 }

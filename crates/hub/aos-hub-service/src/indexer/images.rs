@@ -1,22 +1,539 @@
 //! System image catalog, narinfo, and publication receipt verification.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{Context, Result, bail};
 use aos_hub_db::db::Database;
+use aos_registry_format::manifest::{
+    ImageArtifactContractDocumentReference, ImageArtifactContractReference, ImageCompression,
+    ImageDelivery, ImageTarget, canonical_release_image_object_key,
+    parse_canonical_release_image_object_key,
+};
 use futures_util::TryStreamExt as _;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
 use crate::fetch::SurfaceFetch;
 
-use super::native_documentation;
+/// Delegated TUF release classes that may host canonical release-surface images.
+const CANONICAL_RELEASE_CLASSES: [&str; 3] = ["stable", "candidate", "edge"];
+
+/// Upper bound on one canonical `aos.image.metadata/v2` document read from the
+/// surface during indexing.
+const MAX_CANONICAL_IMAGE_METADATA_BYTES: usize = 4 * 1024 * 1024;
 
 #[derive(Debug)]
 pub(super) struct VerifiedSystemImageCatalog {
     pub(super) digest: String,
     pub(super) images: Vec<aos_hub_db::db::IndexedSystemImage>,
     pub(super) objects: Vec<aos_hub_db::db::VerifiedRegistryImageObject>,
+}
+
+/// Reports whether the current committed publication declares any canonical
+/// release-surface image metadata object for `selected_release`.
+pub(super) async fn has_canonical_release_image_metadata(
+    db: &Database,
+    publication: Option<&(String, i64)>,
+    selected_release: &str,
+) -> Result<bool> {
+    if selected_release.len() > 128 {
+        return Ok(false);
+    }
+    let Some((publication_id, _placement_id)) = publication else {
+        return Ok(false);
+    };
+    for class in CANONICAL_RELEASE_CLASSES {
+        let prefix = format!("releases/{class}/{selected_release}/images/");
+        let objects = db
+            .registry_publication_objects_by_prefix(publication_id, &prefix)
+            .await?;
+        if objects.iter().any(|(key, _, _)| {
+            parse_canonical_release_image_object_key(key).is_ok_and(|parsed| {
+                parsed.release_class == class
+                    && parsed.release == selected_release
+                    && parsed.artifact == "metadata"
+            })
+        }) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+#[derive(Debug, Deserialize)]
+struct CanonicalImageMetadata {
+    schema_version: String,
+    version: String,
+    platform: String,
+    system_variant: String,
+    disk: CanonicalImageDiskMetadata,
+    formats: Vec<CanonicalImageArtifactFact>,
+}
+
+#[derive(Debug, Deserialize)]
+struct CanonicalImageDiskMetadata {
+    logical: CanonicalImageArtifactFact,
+}
+
+#[derive(Debug, Deserialize)]
+struct CanonicalImageArtifactFact {
+    id: String,
+    path: String,
+    size_bytes: u64,
+    sha256: String,
+}
+
+/// Discovers and fail-closed verifies canonical release-surface system images
+/// published under `releases/<class>/<release>/images/<variant>/<platform>/`.
+///
+/// Only objects declared in the current committed (`ready`) publication and
+/// backed by durable placement evidence with matching strong ETags are
+/// admitted. Multi-gigabyte disk encodings are never streamed during indexing:
+/// only the bounded `metadata` JSON document (`<= 4 MiB`) is fetched and hashed
+/// against its committed publication identity, while every disk encoding is
+/// verified via [`verify_published_system_image_object`].
+pub(super) async fn verify_canonical_release_system_images(
+    db: &Database,
+    fetch: &dyn SurfaceFetch,
+    publication: &(String, i64),
+    registry_identity: &str,
+    selected_release: &str,
+) -> Result<Option<VerifiedSystemImageCatalog>> {
+    let (publication_id, placement_id) = publication;
+    let mut published_objects = BTreeMap::<String, (String, i64)>::new();
+    let mut metadata_entries = Vec::<(String, String, i64, &'static str, String, String)>::new();
+    let mut seen_cells = BTreeSet::<(String, String)>::new();
+
+    for class in CANONICAL_RELEASE_CLASSES {
+        let prefix = format!("releases/{class}/{selected_release}/images/");
+        for (object_key, expected_hash, expected_size) in db
+            .registry_publication_objects_by_prefix(publication_id, &prefix)
+            .await?
+        {
+            if let Ok(parsed) = parse_canonical_release_image_object_key(&object_key)
+                && parsed.release_class == class
+                && parsed.release == selected_release
+                && parsed.artifact == "metadata"
+            {
+                let variant = parsed.variant.to_owned();
+                let platform = parsed.platform.to_owned();
+                anyhow::ensure!(
+                    seen_cells.insert((variant.clone(), platform.clone())),
+                    "canonical release '{selected_release}' declares duplicate image metadata for {variant}/{platform} across release classes"
+                );
+                metadata_entries.push((
+                    object_key.clone(),
+                    expected_hash.clone(),
+                    expected_size,
+                    class,
+                    variant,
+                    platform,
+                ));
+            }
+            published_objects.insert(object_key, (expected_hash, expected_size));
+        }
+    }
+
+    if metadata_entries.is_empty() {
+        return Ok(None);
+    }
+
+    let mut catalog_artifacts = BTreeMap::<String, ExpectedImageObject>::new();
+    let mut images = Vec::new();
+    let mut verified_objects = Vec::new();
+
+    for (metadata_key, expected_meta_hash, expected_meta_size, class, variant, platform) in
+        metadata_entries
+    {
+        anyhow::ensure!(
+            expected_meta_size > 0
+                && expected_meta_size <= MAX_CANONICAL_IMAGE_METADATA_BYTES as i64,
+            "canonical release image metadata '{metadata_key}' size {expected_meta_size} is outside the 4 MiB bound"
+        );
+        let verified_meta = verify_published_system_image_object(
+            db,
+            fetch,
+            publication_id,
+            *placement_id,
+            metadata_key.clone(),
+            expected_meta_hash.clone(),
+            expected_meta_size,
+        )
+        .await
+        .with_context(|| format!("verifying canonical image metadata '{metadata_key}'"))?;
+
+        let meta_bytes = fetch
+            .fetch_bounded(&metadata_key, MAX_CANONICAL_IMAGE_METADATA_BYTES)
+            .await?
+            .with_context(|| format!("canonical image metadata '{metadata_key}' is unavailable"))?;
+        let actual_meta_size = i64::try_from(meta_bytes.len())
+            .context("canonical image metadata length exceeds database range")?;
+        let actual_meta_hash = hex::encode(Sha256::digest(&meta_bytes));
+        anyhow::ensure!(
+            actual_meta_size == expected_meta_size && actual_meta_hash == expected_meta_hash,
+            "canonical image metadata '{metadata_key}' bytes disagree with committed publication identity"
+        );
+
+        let metadata: CanonicalImageMetadata = serde_json::from_slice(&meta_bytes)
+            .with_context(|| format!("parsing canonical image metadata '{metadata_key}'"))?;
+        anyhow::ensure!(
+            matches!(
+                metadata.schema_version.as_str(),
+                "aos.image.metadata/v2" | "aos.image.metadata/v1"
+            ),
+            "unsupported canonical image metadata schema '{}'",
+            metadata.schema_version
+        );
+        anyhow::ensure!(
+            metadata.version == selected_release,
+            "canonical image metadata '{metadata_key}' version '{}' does not match release '{selected_release}'",
+            metadata.version
+        );
+        anyhow::ensure!(
+            metadata.platform == platform,
+            "canonical image metadata '{metadata_key}' platform '{}' does not match path platform '{platform}'",
+            metadata.platform
+        );
+        let parsed_platform: aos_release_format::platform::Platform =
+            metadata.platform.parse().with_context(|| {
+                format!("invalid platform in canonical image metadata '{metadata_key}'")
+            })?;
+        anyhow::ensure!(
+            parsed_platform.supports_images(),
+            "canonical image metadata '{metadata_key}' targets non-image platform '{platform}'"
+        );
+        anyhow::ensure!(
+            metadata.system_variant == variant,
+            "canonical image metadata '{metadata_key}' system_variant '{}' does not match path variant '{variant}'",
+            metadata.system_variant
+        );
+        anyhow::ensure!(
+            metadata.disk.logical.id == "logical-disk" && metadata.disk.logical.size_bytes > 0,
+            "canonical image metadata '{metadata_key}' lacks a valid logical disk descriptor"
+        );
+        let logical_disk_sha256 =
+            aos_release_format::digest::Sha256Digest::parse(&metadata.disk.logical.sha256)
+                .with_context(|| {
+                    format!(
+                        "canonical image metadata '{metadata_key}' has invalid logical disk SHA-256"
+                    )
+                })?
+                .hex();
+        anyhow::ensure!(
+            !metadata.formats.is_empty(),
+            "canonical image metadata '{metadata_key}' declares no downloadable formats"
+        );
+
+        let architecture = platform
+            .split_once('-')
+            .map(|(arch, _)| arch)
+            .filter(|arch| !arch.is_empty())
+            .with_context(|| {
+                format!("canonical image platform '{platform}' has no architecture")
+            })?;
+        let meta_byte_size = u64::try_from(expected_meta_size)
+            .context("canonical image metadata size cannot be negative")?;
+
+        insert_expected_image_artifact(
+            &mut catalog_artifacts,
+            &metadata_key,
+            ExpectedImageObject {
+                sha256: expected_meta_hash.clone(),
+                byte_size: expected_meta_size,
+                role: ImageObjectRole::ImageInfo,
+            },
+        )?;
+        verified_objects.push(verified_meta);
+
+        let mut seen_formats = BTreeSet::new();
+        for format in &metadata.formats {
+            let format_id = format.id.as_str();
+            anyhow::ensure!(
+                seen_formats.insert(format_id),
+                "canonical image metadata '{metadata_key}' repeats format '{format_id}'"
+            );
+            let (media_type, compression, compatible_targets) = match format_id {
+                "raw" => (
+                    "application/vnd.aos.disk-image.raw+zstd",
+                    ImageCompression::Zstd,
+                    vec![ImageTarget::BareMetal],
+                ),
+                "qcow2" => (
+                    "application/vnd.aos.disk-image.qcow2",
+                    ImageCompression::None,
+                    vec![ImageTarget::QemuKvm, ImageTarget::Openstack],
+                ),
+                "vmdk" => (
+                    "application/x-vmdk",
+                    ImageCompression::None,
+                    vec![ImageTarget::Vmware],
+                ),
+                "vhd" => (
+                    "application/vnd.aos.disk-image.vhd",
+                    ImageCompression::None,
+                    vec![ImageTarget::HyperV],
+                ),
+                _ => bail!(
+                    "canonical image metadata '{metadata_key}' declares unsupported format '{format_id}'"
+                ),
+            };
+            anyhow::ensure!(
+                format.size_bytes > 0,
+                "canonical image metadata '{metadata_key}' format '{format_id}' has zero byte size"
+            );
+            let format_size = i64::try_from(format.size_bytes)
+                .context("canonical image format size exceeds database range")?;
+            let format_sha256 = aos_release_format::digest::Sha256Digest::parse(&format.sha256)
+                .with_context(|| {
+                    format!(
+                        "canonical image metadata '{metadata_key}' format '{format_id}' has invalid SHA-256"
+                    )
+                })?
+                .hex();
+            let disk_key = canonical_release_image_object_key(
+                class,
+                selected_release,
+                &variant,
+                &platform,
+                format_id,
+            )?;
+            let (published_hash, published_size) = published_objects
+                .get(&disk_key)
+                .with_context(|| {
+                    format!(
+                        "canonical release image object '{disk_key}' is missing from committed publication"
+                    )
+                })?;
+            anyhow::ensure!(
+                published_hash == &format_sha256 && *published_size == format_size,
+                "canonical release image object '{disk_key}' disagrees with committed publication identity"
+            );
+
+            let verified_disk = verify_published_system_image_object(
+                db,
+                fetch,
+                publication_id,
+                *placement_id,
+                disk_key.clone(),
+                format_sha256.clone(),
+                format_size,
+            )
+            .await
+            .with_context(|| format!("verifying canonical image object '{disk_key}'"))?;
+
+            let delivery = ImageDelivery {
+                schema_version: 3,
+                release: selected_release.to_owned(),
+                platform: platform.clone(),
+                architecture: architecture.to_owned(),
+                logical_image_id: logical_disk_sha256.clone(),
+                logical_disk_sha256: logical_disk_sha256.clone(),
+                filename: format.path.clone(),
+                object_key: disk_key.clone(),
+                media_type: media_type.to_owned(),
+                compression,
+                byte_size: format.size_bytes,
+                sha256: format_sha256.clone(),
+                compatible_targets,
+                artifact_contract: ImageArtifactContractReference {
+                    schema: metadata.schema_version.clone(),
+                    document: ImageArtifactContractDocumentReference {
+                        filename: "image-info.json".to_owned(),
+                        object_key: metadata_key.clone(),
+                        store_path: String::new(),
+                        nar_hash: String::new(),
+                        nar_size: 0,
+                        media_type: "application/vnd.aos.image-info+json".to_owned(),
+                        byte_size: meta_byte_size,
+                        sha256: expected_meta_hash.clone(),
+                    },
+                    artifacts: None,
+                },
+            };
+            delivery
+                .validate(format_id, selected_release, &platform)
+                .with_context(|| {
+                    format!("validating canonical image delivery contract for '{disk_key}'")
+                })?;
+
+            insert_expected_image_artifact(
+                &mut catalog_artifacts,
+                &disk_key,
+                ExpectedImageObject {
+                    sha256: format_sha256,
+                    byte_size: format_size,
+                    role: ImageObjectRole::Disk,
+                },
+            )?;
+            verified_objects.push(verified_disk);
+            images.push(aos_hub_db::db::IndexedSystemImage {
+                package: metadata.system_variant.clone(),
+                release: selected_release.to_owned(),
+                platform: platform.clone(),
+                format: format_id.to_owned(),
+                store_path: String::new(),
+                nar_hash: String::new(),
+                nar_size: 0,
+                delivery,
+            });
+        }
+    }
+
+    images.sort_by(|left, right| {
+        (&left.package, &left.release, &left.platform, &left.format).cmp(&(
+            &right.package,
+            &right.release,
+            &right.platform,
+            &right.format,
+        ))
+    });
+
+    Ok(Some(VerifiedSystemImageCatalog {
+        digest: image_catalog_digest(registry_identity, &catalog_artifacts)?,
+        images,
+        objects: verified_objects,
+    }))
+}
+
+/// Combines legacy `PackageToml` and canonical release-surface image catalogs
+/// for one release, rejecting any `(package, release, platform, format)` or
+/// object-identity collision fail-closed.
+pub(super) fn merge_verified_system_image_catalogs(
+    registry_identity: &str,
+    legacy: Option<VerifiedSystemImageCatalog>,
+    canonical: Option<VerifiedSystemImageCatalog>,
+) -> Result<Option<VerifiedSystemImageCatalog>> {
+    match (legacy, canonical) {
+        (None, None) => Ok(None),
+        (Some(catalog), None) | (None, Some(catalog)) => Ok(Some(catalog)),
+        (Some(mut legacy), Some(canonical)) => {
+            let mut seen = legacy
+                .images
+                .iter()
+                .map(|image| {
+                    (
+                        image.package.clone(),
+                        image.release.clone(),
+                        image.platform.clone(),
+                        image.format.clone(),
+                    )
+                })
+                .collect::<BTreeSet<_>>();
+            for image in canonical.images {
+                let identity = (
+                    image.package.clone(),
+                    image.release.clone(),
+                    image.platform.clone(),
+                    image.format.clone(),
+                );
+                anyhow::ensure!(
+                    seen.insert(identity),
+                    "release '{}' collides between legacy and canonical system image {}/{}/{}",
+                    image.release,
+                    image.package,
+                    image.platform,
+                    image.format
+                );
+                legacy.images.push(image);
+            }
+            let mut objects_by_key =
+                BTreeMap::<String, aos_hub_db::db::VerifiedRegistryImageObject>::new();
+            for object in legacy.objects.into_iter().chain(canonical.objects) {
+                match objects_by_key.entry(object.object_key.clone()) {
+                    std::collections::btree_map::Entry::Vacant(entry) => {
+                        entry.insert(object);
+                    }
+                    std::collections::btree_map::Entry::Occupied(entry) => {
+                        anyhow::ensure!(
+                            entry.get() == &object,
+                            "signed image object '{}' has conflicting identities",
+                            object.object_key
+                        );
+                    }
+                }
+            }
+            let mut combined_digest_input = BTreeMap::<String, ExpectedImageObject>::new();
+            for image in &legacy.images {
+                if image.delivery.is_store_backed() {
+                    let mut store_artifacts = vec![
+                        (
+                            image.store_path.as_str(),
+                            image.nar_hash.as_str(),
+                            image.nar_size,
+                            ImageObjectRole::Disk,
+                        ),
+                        (
+                            image
+                                .delivery
+                                .artifact_contract
+                                .document
+                                .store_path
+                                .as_str(),
+                            image.delivery.artifact_contract.document.nar_hash.as_str(),
+                            image.delivery.artifact_contract.document.nar_size,
+                            ImageObjectRole::ImageInfo,
+                        ),
+                    ];
+                    if let Some(payload) = &image.delivery.artifact_contract.artifacts {
+                        store_artifacts.push((
+                            payload.store_path.as_str(),
+                            payload.nar_hash.as_str(),
+                            payload.nar_size,
+                            ImageObjectRole::UpdatePayload,
+                        ));
+                    }
+                    for (path, hash, size, role) in store_artifacts {
+                        insert_expected_image_artifact(
+                            &mut combined_digest_input,
+                            path,
+                            ExpectedImageObject {
+                                sha256: aos_registry_format::store::normalize_digest(hash)?,
+                                byte_size: i64::try_from(size)
+                                    .context("signed image NAR size exceeds database range")?,
+                                role,
+                            },
+                        )?;
+                    }
+                } else {
+                    insert_expected_image_artifact(
+                        &mut combined_digest_input,
+                        &image.delivery.object_key,
+                        ExpectedImageObject {
+                            sha256: image.delivery.sha256.clone(),
+                            byte_size: i64::try_from(image.delivery.byte_size)
+                                .context("signed image size exceeds database range")?,
+                            role: ImageObjectRole::Disk,
+                        },
+                    )?;
+                    insert_expected_image_artifact(
+                        &mut combined_digest_input,
+                        &image.delivery.artifact_contract.document.object_key,
+                        ExpectedImageObject {
+                            sha256: image.delivery.artifact_contract.document.sha256.clone(),
+                            byte_size: i64::try_from(
+                                image.delivery.artifact_contract.document.byte_size,
+                            )
+                            .context("signed image metadata size exceeds database range")?,
+                            role: ImageObjectRole::ImageInfo,
+                        },
+                    )?;
+                }
+            }
+            legacy.images.sort_by(|left, right| {
+                (&left.package, &left.release, &left.platform, &left.format).cmp(&(
+                    &right.package,
+                    &right.release,
+                    &right.platform,
+                    &right.format,
+                ))
+            });
+            Ok(Some(VerifiedSystemImageCatalog {
+                digest: image_catalog_digest(registry_identity, &combined_digest_input)?,
+                images: legacy.images,
+                objects: objects_by_key.into_values().collect(),
+            }))
+        }
+    }
 }
 
 /// Proves that every signed direct-delivery object exists with its exact identity.
@@ -269,6 +786,13 @@ pub(super) async fn verify_system_image_cache_objects(
 ) -> Result<()> {
     let mut verified_store_paths = std::collections::BTreeSet::new();
     for image in images {
+        if image.delivery.is_release_surface_direct() {
+            anyhow::ensure!(
+                image.store_path.is_empty() && image.nar_hash.is_empty() && image.nar_size == 0,
+                "canonical release-surface image must not declare store-backed NAR metadata"
+            );
+            continue;
+        }
         let mut artifacts = vec![(
             image.store_path.as_str(),
             image.nar_hash.as_str(),
