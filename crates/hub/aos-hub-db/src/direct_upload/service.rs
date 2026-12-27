@@ -59,13 +59,18 @@ pub struct DirectBaselinePreparation {
     pub deadline: u64,
 }
 
-/// Exact metadata phases eligible for held-positive recovery after producer expiry.
+/// Exact metadata phases that advance or commit already-authorized provider work.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DirectPositiveMetadataPhase {
     /// Reads the already retained original Complete without new provider effects.
     Freeze,
-    /// Commits exact independently verified final receipts and logical accounting.
+    /// Commits exact independently verified final receipts and logical accounting
+    /// for a staged held-positive original.
     Commit,
+    /// Commits guard-authenticated receipts for an inline Visibility pointer
+    /// whose conditional write already happened, re-checking current IAM and
+    /// topology without charging a new provider effect.
+    InlineCommit,
 }
 
 /// Configured current target and independent receipt authority.

@@ -397,7 +397,32 @@ impl DirectUploadAuthority for NativeDirectUploadAuthority {
         metadata_phase: Option<DirectPositiveMetadataPhase>,
         now: i64,
     ) -> Result<()> {
-        if matches!(
+        if metadata_phase == Some(DirectPositiveMetadataPhase::InlineCommit) {
+            // An inline Visibility pointer has no staged session; require its
+            // exact projected shape before re-checking current IAM and topology.
+            ensure!(
+                action == DirectLogicalAction::Complete
+                    && record.state == DirectSessionState::Creating
+                    && record.owner == DirectSqlOwner::Publication
+                    && record.resource_version == WireInteger::new(1)
+                    && record.final_dependency_phase == Some(DirectDependencyPhase::Visibility)
+                    && matches!(
+                        record.admission.intent.target,
+                        DirectUploadTarget::PublicationObject { .. }
+                    )
+                    && record.admission.intent.dependency_phase
+                        == DirectDependencyPhase::Visibility
+                    && record.admission.intent.byte_size.get() <= MAX_DIRECT_INLINE_OBJECT_BYTES
+                    && record.complete_intent.is_none()
+                    && record.abort_intent.is_none()
+                    && record.stage_evidence.is_none()
+                    && record.baselines.is_empty()
+                    && record.completion_evidence.is_none()
+                    && record.final_guards.is_empty()
+                    && record.promotion_deadline.is_none(),
+                "direct inline commit original absent"
+            );
+        } else if matches!(
             record.state,
             DirectSessionState::Committed | DirectSessionState::Aborted
         ) || action == DirectLogicalAction::Abort

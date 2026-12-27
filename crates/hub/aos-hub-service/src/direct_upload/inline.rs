@@ -486,7 +486,7 @@ impl DirectUploadService {
                 request.context,
                 &record.session_record(),
                 DirectLogicalAction::Complete,
-                Some(DirectPositiveMetadataPhase::Commit),
+                Some(DirectPositiveMetadataPhase::InlineCommit),
                 request.now,
             )
             .await?;
@@ -673,9 +673,19 @@ fn empty_reply() -> DirectInlineLogicalReply {
 }
 
 fn push_inline_error(reply: &mut DirectInlineLogicalReply, item_id: &str, error: &anyhow::Error) {
-    let code = error
-        .downcast_ref::<DirectUploadRefusal>()
-        .map_or(DirectItemErrorCode::Unavailable, |refusal| refusal.code);
+    let code = match error.downcast_ref::<DirectUploadRefusal>() {
+        Some(refusal) => refusal.code,
+        None => {
+            let code = DirectItemErrorCode::Unavailable;
+            tracing::warn!(
+                item_id,
+                code = ?code,
+                error = %format!("{error:#}"),
+                "direct inline item failed with unexpected error"
+            );
+            code
+        }
+    };
     reply.errors.push(DirectItemError {
         item_id: item_id.to_owned(),
         code,
