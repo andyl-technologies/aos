@@ -58,6 +58,51 @@ impl HybridSurfaceFetch {
             _ => bail!("storage Worker returned an unexpected OCI range result"),
         }
     }
+
+    pub(super) async fn inspect_release_catalog_range_source(
+        &self,
+        path: &str,
+        (start, end): (u64, u64),
+    ) -> Result<Option<(StreamedRead, Option<ProtectedInspectionSource>)>> {
+        anyhow::ensure!(
+            aos_hub_db::storage_work::admitted_release_catalog_path(path),
+            "hybrid release catalog range reads require a canonical release-catalog.json path"
+        );
+        let plan = self.work.plan_for_placement(
+            &self.placement,
+            &self.binding,
+            StorageWorkOperation::InspectReleaseCatalogRange {
+                path: path.into(),
+                start,
+                end,
+            },
+            aos_hub_model::clock::now_unix_secs(),
+        )?;
+        let result = self.execute(&plan).await?;
+        match result.outcome {
+            StorageWorkOutcome::NotFound => Ok(None),
+            StorageWorkOutcome::ReleaseCatalogRange {
+                source,
+                content_base64,
+                guarded_source,
+                ..
+            } => Ok(Some((
+                StreamedRead {
+                    body: axum::body::Body::from(
+                        base64::engine::general_purpose::STANDARD
+                            .decode(content_base64)
+                            .context("decoding release catalog range from storage Worker")?,
+                    ),
+                    total: source.size,
+                    range: Some((start, end)),
+                    strong_etag: Some(source.etag),
+                    snapshot_lease_id: None,
+                },
+                guarded_source,
+            ))),
+            _ => bail!("storage Worker returned an unexpected release catalog range result"),
+        }
+    }
 }
 
 /// Reports whether `cursor` is a sealed HMAC-signed continuation token

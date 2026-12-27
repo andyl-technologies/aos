@@ -42,6 +42,8 @@ pub const MAX_METADATA_BYTES: usize = 128 * 1024;
 pub const MAX_METADATA_INSPECTION_BATCH: usize = 32;
 /// Maximum OCI blob range returned for legacy layer metadata inspection.
 pub const MAX_OCI_RANGE_BYTES: usize = 128 * 1024;
+/// Maximum canonical signed release catalog size fetched across the hybrid boundary (8 MiB).
+pub const MAX_RELEASE_CATALOG_BYTES: usize = 8 * 1024 * 1024;
 /// Maximum OCI bytes hashed beside storage in one resumable inventory step.
 pub const MAX_OCI_HASH_RANGE_BYTES: usize = 8 * 1024 * 1024;
 /// Maximum staged chunks admitted in one storage-local OCI composition.
@@ -228,6 +230,16 @@ pub enum StorageWorkOperation {
     /// Reads one bounded range from a canonical OCI content-addressed blob.
     InspectOciRange {
         /// Canonical OCI blob key.
+        path: String,
+        /// Inclusive first byte.
+        start: u64,
+        /// Inclusive last byte.
+        end: u64,
+    },
+    /// Reads one bounded range from a canonical signed release catalog
+    /// (`releases/<class>/<version>/release-catalog.json`).
+    InspectReleaseCatalogRange {
+        /// Canonical signed release catalog key.
         path: String,
         /// Inclusive first byte.
         start: u64,
@@ -531,6 +543,7 @@ impl StorageWorkOperation {
             | Self::InspectDocumentationObjects { .. }
             | Self::InspectDocumentationContent { .. }
             | Self::InspectOciRange { .. }
+            | Self::InspectReleaseCatalogRange { .. }
             | Self::HashOciRange { .. }
             | Self::VerifyPreparedGitIndex { .. }
             | Self::CreateMultipart { .. }
@@ -563,6 +576,7 @@ impl StorageWorkOperation {
             | Self::InspectDocumentationObjects { .. }
             | Self::InspectDocumentationContent { .. }
             | Self::InspectOciRange { .. }
+            | Self::InspectReleaseCatalogRange { .. }
             | Self::HashOciRange { .. } => &["read"],
             Self::ListPage { .. } => &["list"],
             Self::CopyObject { .. }
@@ -602,6 +616,7 @@ impl StorageWorkOperation {
             Self::InspectDocumentationObjects { .. } => "inspect_documentation_objects",
             Self::InspectDocumentationContent { .. } => "inspect_documentation_content",
             Self::InspectOciRange { .. } => "inspect_oci_range",
+            Self::InspectReleaseCatalogRange { .. } => "inspect_release_catalog_range",
             Self::HashOciRange { .. } => "hash_oci_range",
             Self::CopyObject { .. } => "copy_object",
             Self::ComposeOciBlob { .. } => "compose_oci_blob",
@@ -849,6 +864,19 @@ pub enum StorageWorkOutcome {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         guarded_source: Option<protected_inspection::ProtectedInspectionSource>,
         /// Source OCI blob identity and its total size.
+        source: StorageObjectIdentity,
+        /// Inclusive first and last bytes returned.
+        start: u64,
+        end: u64,
+        /// Standard-base64 exact range bytes.
+        content_base64: String,
+    },
+    /// One exact bounded release-catalog range from a versioned object snapshot.
+    ReleaseCatalogRange {
+        /// Existing permanent closure for a guarded partial read, never a recomputed whole hash.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        guarded_source: Option<protected_inspection::ProtectedInspectionSource>,
+        /// Source release-catalog identity and its total size.
         source: StorageObjectIdentity,
         /// Inclusive first and last bytes returned.
         start: u64,
@@ -1348,6 +1376,15 @@ impl StorageWorkPlan {
                     return Err(StorageWorkError::InvalidPlan);
                 }
             }
+            StorageWorkOperation::InspectReleaseCatalogRange { path, start, end } => {
+                if !admitted_release_catalog_path(path)
+                    || start > end
+                    || end.saturating_sub(*start).saturating_add(1) > MAX_OCI_RANGE_BYTES as u64
+                    || *end >= MAX_RELEASE_CATALOG_BYTES as u64
+                {
+                    return Err(StorageWorkError::InvalidPlan);
+                }
+            }
             StorageWorkOperation::HashOciRange {
                 path,
                 start,
@@ -1678,6 +1715,33 @@ pub fn admitted_narinfo_path(path: &str) -> bool {
 pub fn admitted_oci_blob_path(path: &str) -> bool {
     path.strip_prefix("oci/blobs/sha256/")
         .is_some_and(|digest| aos_core::digest::is_lower_hex_len(digest, 64))
+}
+
+/// Reports whether a path is one canonical signed release catalog
+/// (`releases/<stable|candidate|edge>/<version>/release-catalog.json`).
+#[must_use]
+pub fn admitted_release_catalog_path(path: &str) -> bool {
+    if !valid_relative_path(path, false) {
+        return false;
+    }
+    let Some(rest) = path.strip_prefix("releases/") else {
+        return false;
+    };
+    let mut parts = rest.split('/');
+    let (Some(class), Some(version), Some(filename), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return false;
+    };
+    matches!(class, "stable" | "candidate" | "edge")
+        && !version.is_empty()
+        && version.len() <= 128
+        && version != "."
+        && version != ".."
+        && version
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'+'))
+        && filename == "release-catalog.json"
 }
 
 /// Returns whether a path is an exact direct-upload staging key.

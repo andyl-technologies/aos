@@ -1,6 +1,6 @@
 //! Release-wide leaf invocations (build, image/registry/cache finalization, assembly, verification).
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, Result, bail};
 use aos_release_format::digest::Sha256Digest;
@@ -284,6 +284,13 @@ impl Driver<'_> {
         let work = &self.session.work;
         let registry = keys::single(config, SignerRole::Registry)?;
         let (container_release, container_signature_input) = self.container_inputs();
+        let cache_dir = work
+            .cache()
+            .is_dir()
+            .then(|| work.cache())
+            .or_else(|| config.predecessor_bundle.clone());
+        let predecessor_catalog =
+            find_predecessor_release_catalog(config.predecessor_bundle.as_deref());
         finalize_registry::finalize(
             &ReleaseFinalizeRegistryArgs {
                 plan: work.plan(),
@@ -302,6 +309,8 @@ impl Driver<'_> {
                 git_email: config.git.email.clone(),
                 git_unix_seconds: unix_seconds()?,
                 git_offset_minutes: 0,
+                cache_dir,
+                predecessor_catalog,
             },
             self.printer,
         )
@@ -573,6 +582,23 @@ impl Driver<'_> {
             },
         )
     }
+}
+
+fn find_predecessor_release_catalog(predecessor_bundle: Option<&Path>) -> Option<PathBuf> {
+    let releases_root = predecessor_bundle?.join("registry").join("releases");
+    for class in ["stable", "candidate", "edge"] {
+        let class_dir = releases_root.join(class);
+        let Ok(entries) = std::fs::read_dir(&class_dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let candidate = entry.path().join("release-catalog.json");
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
 }
 
 /// Runs independent image finalization targets concurrently under a bounded

@@ -59,6 +59,7 @@ pub(super) async fn storage_capabilities(mut request: Request, env: &Env) -> Res
             "inspect_documentation_objects".into(),
             "inspect_documentation_content".into(),
             "inspect_oci_range".into(),
+            "inspect_release_catalog_range".into(),
             "hash_oci_range".into(),
             "copy_object".into(),
             "compose_oci_blob".into(),

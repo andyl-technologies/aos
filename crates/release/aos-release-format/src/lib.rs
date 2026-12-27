@@ -12,6 +12,9 @@
 //! - [`platform`] defines the closed package and image matrix.
 //! - [`advisory`] defines the canonical release advisory-disposition contract.
 //! - [`artifact`] defines immutable bundle members and relationships.
+//! - [`catalog`] defines the canonical signed release catalog
+//!   (`aos.release.catalog/v1`) published at
+//!   `releases/<class>/<version>/release-catalog.json`.
 //! - [`registry`] classifies registry identities, tiers, and channel kinds.
 //! - [`pcr_policy`] defines measured-boot TPM PCR policy and `.pcrsig` wire contracts.
 //! - [`plan`] freezes release intent, publication surfaces, and destinations
@@ -68,6 +71,7 @@ pub mod advisory;
 pub mod artifact;
 pub mod artifact_profile;
 pub mod build;
+pub mod catalog;
 pub use aos_core::{digest, json as canonical, version};
 mod crypto;
 pub mod fitness;

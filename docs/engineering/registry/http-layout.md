@@ -143,6 +143,13 @@ decompress, and complete them with local libgit2 pack indexing
   targets a semver tag (`tag → tag → commit`), verified for both signature and
   name binding ([`signing-and-trust.md`](signing-and-trust.md),
   [`versioning-and-channels.md`](versioning-and-channels.md)).
+- A finalized release emits one canonical signed catalog at
+  `releases/<class>/<version>/release-catalog.json`
+  (`aos.release.catalog-envelope/v1` wrapping `aos.release.catalog/v1`,
+  SSHSIG-signed under namespace `aos-release-catalog-v1`), consolidating the
+  release's packages, pre-extracted native documentation search rows, container
+  release root, and system image delivery contracts for single-fetch Hub
+  indexing.
 - A qualified release may also serve
   `releases/<class>/<version>/release-record.json` (`aos.release-record/v1`),
   authorized by the same delegated TUF role, carrying qualification outcome,
@@ -170,7 +177,7 @@ assigns every path one of two `Cache-Control` values, applied by
 | `/objects/<xx>/<62-hex>` | Root loose objects (path names decompressed object, not zlib encoding) | low TTL |
 | `pack-<sha256>.idx` | Pack index (encoding may vary across Git versions) | low TTL |
 | `/channels/**` | 256 signed rollout partition tag objects per channel | low TTL |
-| `pack-<sha256>.pack`, `delta-*.pack.zst`, other `/releases/**` | Immutable pack, delta, and release-record payloads | immutable |
+| `pack-<sha256>.pack`, `delta-*.pack.zst`, other `/releases/**` | Immutable pack, delta, `release-catalog.json`, and release-record payloads | immutable |
 | `/objects/aos-index-v1/<xx>`, `/objects/aos-index-v1/all` | Optional loose-object transport bundles (`crates/registry/aos-registry-format/src/object_bundle.rs`); clients hash-check every object and fall back to loose paths | low TTL |
 | `/nar/**` | Compressed NAR blobs ([`nix-cache.md`](nix-cache.md)) | immutable |
 | `/<storehash>.narinfo`, `/nix-cache-info` | Static Nix binary-cache metadata | low TTL |

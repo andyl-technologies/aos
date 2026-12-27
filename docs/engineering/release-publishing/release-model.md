@@ -184,7 +184,13 @@ and exports one canonical `<work>/journal.jsonl`.
 Local build, image, container, registry, and cache outputs stage inside sibling
 `.tmp-*` directories and install atomically via `renameat_with(..., NOREPLACE)`
 plus parent `fsync`; interrupted runs automatically clean orphaned `.tmp-*`
-directories on resume without ever overwriting committed outputs.
+directories on resume without ever overwriting committed outputs. During
+registry finalization (`finalize_registry`), the engine also emits one signed
+canonical release catalog (`aos.release.catalog/v1` at
+`releases/<class>/<version>/release-catalog.json`) containing the release's
+packages, pre-extracted native documentation search rows, container release
+root, and system OS image delivery contracts so Hub indexers ingest the entire
+release in a single verified read without remote `.nar` decompression.
 
 When a cryptographically verified `qualification_predecessor` bundle is
 configured (and `--no-delta-reuse` is not set), planning evaluates per-platform

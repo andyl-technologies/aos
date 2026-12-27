@@ -82,12 +82,41 @@ The indexer reads each registry's committed surface with
 `aos-registry-format`, the same wasm-clean reader `apm` uses, verifies signed
 tags and the trust roster fail-closed with anti-rollback floors, and replaces
 the registry's derived SQL index only after verification succeeds. A failed
-index preserves the previous successful state. Across commits, the indexer uses
-incremental Git-tree diffing to reuse unchanged package buckets, manifests,
-store records, image declarations, container release indexes, and native
-documentation entries, falling back automatically to a full tree walk when a
-prior commit is absent, schemas differ, or diffing fails
-(`crates/hub/aos-hub-service/src/indexer/`).
+index preserves the previous successful state (`crates/hub/aos-hub-service/src/indexer/`).
+
+The indexer follows three fast-path invariants while preserving fail-closed
+cryptographic verification:
+
+1. **Single-fetch signed release catalog (`aos.release.catalog/v1`):** For any
+   new release tag, the indexer first fetches
+   `releases/<class>/<version>/release-catalog.json`, verifies its Ed25519
+   SSHSIG envelope against the registry's active trust roster under namespace
+   `aos-release-catalog-v1`, verifies `(registry, version, registry_commit,
+   release_class)` binding to the signed Git release tag, cross-checks
+   referenced artifact digests against committed `registry_publication_objects`
+   in SQL (or bounded surface checks when not publication-backed), and
+   bulk-upserts packages, pre-extracted native documentation search rows,
+   container release roots, and system OS images with zero remote `.nar`
+   decompression and zero Git tree walks for that release. Pre-catalog releases
+   without `release-catalog.json` fall back transparently to incremental
+   Git-tree diffing and verified `.nar` extraction.
+2. **O(1) immutable release reuse and SQL publication verification:** Immutable
+   signed release tags whose derived SQL projections (`release_artifact_snapshots`,
+   `release_native_documentation`, `release_browse_catalogs`,
+   `registry_system_images`, `oci_release_roots`) are already complete and
+   verified against the current committed `ready` publication are reused across
+   incremental channel ticks and subsequent releases without re-fetching
+   documentation NARs or probing remote object ETags. Object presence for the
+   current publication is verified in batch against `registry_publication_objects`
+   and `registry_publication_object_evidence` in SQL.
+3. **Decoupled storage scrubbing and transient-error isolation:** Periodic
+   background refreshes (`preserve_fresh_on_transient_error`) keep a healthy
+   `fresh` live browse projection intact when the advertised commit is
+   unchanged and a transient transport, timeout, or storage-work error occurs,
+   while still failing closed on real cryptographic/integrity mismatches,
+   new-commit failures, and explicit forced reindexes. Physical storage drift
+   detection is decoupled into non-destructive `audit_registry_storage` and
+   explicit fail-closed `IndexOptions::scrub_storage`.
 
 Post-publish indexing converges deterministically through durable
 `registry_index_jobs` rows: `CommitRegistryPublication` runs bounded

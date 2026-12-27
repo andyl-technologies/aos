@@ -362,11 +362,16 @@ fn sshsig_namespace(request: &SigningRequest) -> Result<&'static str> {
         {
             Ok(CONTAINER_DSSE_SIGNATURE_NAMESPACE)
         }
+        (SigningContext::Payload { artifact_kind }, SigningOperation::SignPayload)
+            if artifact_kind == "release-catalog" =>
+        {
+            Ok(aos_release_format::catalog::RELEASE_CATALOG_SIGNATURE_NAMESPACE)
+        }
         (SigningContext::Container { .. }, SigningOperation::SignPayload) => {
             Ok(CONTAINER_DSSE_SIGNATURE_NAMESPACE)
         }
         _ => bail!(
-            "SSHSIG signing requires Git, registry catalog metadata, container DSSE, or provenance DSSE context"
+            "SSHSIG signing requires Git, registry catalog metadata, release catalog, container DSSE, or provenance DSSE context"
         ),
     }
 }
@@ -776,5 +781,37 @@ mod tests {
             object_kind: "commit".into(),
         };
         assert!(sign_ed25519_batch(&config, &[exchange(&ssh_req, p1)]).is_err());
+    }
+
+    #[test]
+    fn release_catalog_sshsig_signs_under_dedicated_namespace() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = config(dir.path());
+        let payload = br#"{"schema_version":"aos.release.catalog/v1"}"#;
+        let mut req = request(SignerRole::Registry, "registry-v1", payload);
+        req.algorithm = SignatureAlgorithm::SshsigEd25519;
+        req.operation = SigningOperation::SignPayload;
+        req.context = SigningContext::Payload {
+            artifact_kind: "release-catalog".into(),
+        };
+
+        let signed = sign_exchange(&config, &exchange(&req, payload)).unwrap();
+        let armored = base64::engine::general_purpose::STANDARD
+            .decode(&signed.response.signature_base64)
+            .unwrap();
+        let signature = ssh_key::SshSig::from_pem(&armored).unwrap();
+        let KeyMaterial::OpensshEd25519 { trust_line, .. } = &config.keys[1].material else {
+            panic!("expected registry OpenSSH key");
+        };
+        let blob = trust_line.rsplit(':').next().unwrap();
+        let public = ssh_key::PublicKey::from_openssh(&format!("ssh-ed25519 {blob}")).unwrap();
+        public
+            .verify(
+                aos_release_format::catalog::RELEASE_CATALOG_SIGNATURE_NAMESPACE,
+                payload,
+                &signature,
+            )
+            .unwrap();
+        assert!(public.verify("git", payload, &signature).is_err());
     }
 }

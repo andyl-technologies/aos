@@ -19,6 +19,7 @@ aos-http.workspace = true
 aos-hub-api.workspace = true
 aos-hub-client.workspace = true
 aos-image-finalizer.workspace = true
+aos-module-docs.workspace = true
 aos-nar = { workspace = true, features = ["compression"] }
 aos-nix.workspace = true
 aos-nix-cache.workspace = true
@@ -51,6 +52,7 @@ toml.workspace = true
 url.workspace = true
 
 [dev-dependencies]
+aos-http = { workspace = true, features = ["test-support"] }
 aos-release-format = { workspace = true, features = ["test-support"] }
 ssh-key.workspace = true
 zstd.workspace = true

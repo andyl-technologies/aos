@@ -21,7 +21,7 @@ use crate::r2_adapter::{R2Contract, R2HeadObject};
 
 use super::inspect::{
     hash_oci_range, inspect_documentation, inspect_documentation_objects, inspect_git_object,
-    inspect_git_objects, inspect_oci_range, read_bounded_source,
+    inspect_git_objects, inspect_oci_range, inspect_release_catalog_range, read_bounded_source,
 };
 use super::metadata_batch;
 use super::r2::{R2SurfaceFetch, WorkerR2BucketAdapter, r2_copy_stream};
@@ -61,6 +61,7 @@ pub(crate) async fn execute_external_storage_work(
         | StorageWorkOperation::InspectDocumentationObjects { .. }
         | StorageWorkOperation::InspectDocumentationContent { .. }
         | StorageWorkOperation::InspectOciRange { .. }
+        | StorageWorkOperation::InspectReleaseCatalogRange { .. }
         | StorageWorkOperation::HashOciRange { .. } => "read",
         StorageWorkOperation::PutMetadata { .. }
         | StorageWorkOperation::PutProbe { .. }
@@ -399,6 +400,9 @@ pub(crate) async fn execute_external_storage_work(
         StorageWorkOperation::InspectOciRange { path, start, end } => {
             inspect_oci_range(&fetcher, plan, path, *start, *end).await?
         }
+        StorageWorkOperation::InspectReleaseCatalogRange { path, start, end } => {
+            inspect_release_catalog_range(&fetcher, plan, path, *start, *end).await?
+        }
         StorageWorkOperation::HashOciRange {
             path,
             start,
@@ -628,6 +632,9 @@ pub(crate) async fn execute_r2_storage_work(
         }
         StorageWorkOperation::InspectOciRange { path, start, end } => {
             inspect_oci_range(&fetcher, plan, path, *start, *end).await?
+        }
+        StorageWorkOperation::InspectReleaseCatalogRange { path, start, end } => {
+            inspect_release_catalog_range(&fetcher, plan, path, *start, *end).await?
         }
         StorageWorkOperation::HashOciRange {
             path,

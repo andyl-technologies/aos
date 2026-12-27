@@ -50,6 +50,7 @@ mod images;
 pub mod load;
 pub mod native_documentation;
 mod pipeline;
+mod release_catalog;
 mod releases;
 mod scrub;
 pub(crate) mod staging;

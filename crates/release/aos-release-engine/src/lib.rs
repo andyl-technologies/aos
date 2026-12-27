@@ -37,6 +37,7 @@ mod qualification_objects;
 mod qualification_run;
 mod qualification_transition;
 mod record;
+pub mod release_catalog;
 mod sign_share;
 mod signer;
 mod status;
