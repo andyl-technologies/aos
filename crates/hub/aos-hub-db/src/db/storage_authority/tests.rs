@@ -912,7 +912,7 @@ struct AdmissionReadPause {
 }
 
 struct PausingAdmissionBackend {
-    inner: Box<dyn crate::backend::Backend>,
+    inner: std::sync::Arc<dyn crate::backend::Backend>,
     pause: std::sync::Arc<AdmissionReadPause>,
 }
 

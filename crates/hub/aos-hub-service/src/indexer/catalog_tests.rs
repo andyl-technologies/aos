@@ -750,3 +750,150 @@ async fn auto_claimed_build_lease_lifecycle_handles_success_failure_busy_and_exp
         aos_hub_db::db::RegistryIndexBuildClaim::Acquired { .. }
     ));
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn index_build_lease_heartbeat_renews_lease_and_aborts_on_drop() {
+    let db = Database::open_in_memory().await.unwrap();
+    let reg_id = db
+        .register_registry("heartbeat-renew", &[], false)
+        .await
+        .unwrap();
+    let build_id = "1".repeat(32);
+    let now = aos_hub_model::clock::now_unix_secs();
+    let initial_now = now - 200;
+    let initial_expiry = initial_now + super::INDEX_BUILD_LEASE_SECONDS;
+
+    let aos_hub_db::db::RegistryIndexBuildClaim::Acquired { owner_token, .. } = db
+        .claim_registry_index_build(
+            reg_id,
+            &build_id,
+            initial_now,
+            super::INDEX_BUILD_LEASE_SECONDS,
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("expected initial build lease acquisition");
+    };
+
+    let read_expiry = || async {
+        let row = db
+            .fixture_backend()
+            .query_opt(
+                "SELECT lease_expires_at FROM registry_index_build_heads WHERE registry_id = ?1",
+                &[aos_hub_db::value::Value::Int(reg_id)],
+            )
+            .await
+            .unwrap()
+            .expect("build head row must exist");
+        row.get::<Option<i64>>(0).unwrap()
+    };
+    assert_eq!(read_expiry().await, Some(initial_expiry));
+
+    let guard = super::IndexBuildLeaseHeartbeatGuard::spawn(
+        &db,
+        reg_id,
+        build_id.clone(),
+        owner_token.clone(),
+        super::INDEX_BUILD_LEASE_SECONDS,
+        std::time::Duration::from_millis(25),
+    );
+
+    // Wait for the scoped heartbeat to renew the live lease well past its
+    // original deadline.
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+    let mut renewed_expiry = initial_expiry;
+    while tokio::time::Instant::now() < deadline {
+        if let Some(current) = read_expiry().await
+            && current > initial_expiry
+        {
+            renewed_expiry = current;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+    }
+    assert!(
+        renewed_expiry >= now + super::INDEX_BUILD_LEASE_SECONDS - 2,
+        "expected heartbeat to advance lease_expires_at past {initial_expiry}, got {renewed_expiry}"
+    );
+    assert!(
+        !guard.is_finished(),
+        "heartbeat task must stay alive while lease ownership holds"
+    );
+
+    // Competitor attempting to steal just past the original expiry is fenced.
+    assert_eq!(
+        db.claim_registry_index_build(reg_id, &"2".repeat(32), initial_expiry + 1, 60)
+            .await
+            .unwrap(),
+        aos_hub_db::db::RegistryIndexBuildClaim::Busy
+    );
+
+    // Dropping the guard must abort the renewal task immediately with zero
+    // further lease updates.
+    drop(guard);
+    tokio::task::yield_now().await;
+    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+
+    db.fixture_backend()
+        .execute(
+            "UPDATE registry_index_build_heads SET lease_expires_at = ?2 WHERE registry_id = ?1",
+            &[
+                aos_hub_db::value::Value::Int(reg_id),
+                aos_hub_db::value::Value::Int(initial_expiry),
+            ],
+        )
+        .await
+        .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+    assert_eq!(
+        read_expiry().await,
+        Some(initial_expiry),
+        "dropped heartbeat guard must not perform any further renewals"
+    );
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn index_build_lease_heartbeat_stops_when_lease_is_lost_or_finished() {
+    let db = Database::open_in_memory().await.unwrap();
+    let reg_id = db
+        .register_registry("heartbeat-stop", &[], false)
+        .await
+        .unwrap();
+    let build_id = "3".repeat(32);
+    let now = aos_hub_model::clock::now_unix_secs();
+
+    let aos_hub_db::db::RegistryIndexBuildClaim::Acquired { owner_token, .. } = db
+        .claim_registry_index_build(reg_id, &build_id, now, super::INDEX_BUILD_LEASE_SECONDS)
+        .await
+        .unwrap()
+    else {
+        panic!("expected initial build lease acquisition");
+    };
+
+    let guard = super::IndexBuildLeaseHeartbeatGuard::spawn(
+        &db,
+        reg_id,
+        build_id.clone(),
+        owner_token.clone(),
+        super::INDEX_BUILD_LEASE_SECONDS,
+        std::time::Duration::from_millis(25),
+    );
+
+    // Transition the build head out of `'building'` so the next heartbeat tick
+    // observes `Ok(false)` and exits its loop cleanly.
+    db.fail_registry_index_build(reg_id, &build_id, &owner_token, "aborted", now + 1)
+        .await
+        .unwrap();
+
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+    while !guard.is_finished() && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+    }
+    assert!(
+        guard.is_finished(),
+        "heartbeat task must exit cleanly once the build lease is lost or finished"
+    );
+}

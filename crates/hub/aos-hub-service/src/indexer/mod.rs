@@ -570,7 +570,95 @@ pub async fn index_registry_with_build_owner(
 
 /// Default cross-replica lease duration for unowned `registry_index_build_heads`
 /// claims acquired by [`index_registry_with_options`].
+///
+/// Keeping the lease window at 5 minutes bounds crash recovery when a replica
+/// dies mid-build; healthy long-running native builds stay fenced by renewing
+/// the lease every [`INDEX_BUILD_LEASE_RENEW_INTERVAL_SECONDS`].
 const INDEX_BUILD_LEASE_SECONDS: i64 = 300;
+
+/// Periodic heartbeat renewal interval for auto-claimed
+/// `registry_index_build_heads` leases on native targets.
+///
+/// Runs well below [`INDEX_BUILD_LEASE_SECONDS`] (300 s) to provide multiple
+/// renewal opportunities before expiry during cold legacy reindexes while
+/// keeping crash recovery fail-closed at 5 minutes.
+#[cfg(not(target_arch = "wasm32"))]
+const INDEX_BUILD_LEASE_RENEW_INTERVAL_SECONDS: u64 = 60;
+
+/// Deterministic drop guard for the background `registry_index_build_heads`
+/// lease renewal task.
+///
+/// Aborts the spawned Tokio task immediately on drop (normal completion,
+/// error, cancellation, or panic) so renewal loops never leak past an index
+/// pass.
+#[cfg(not(target_arch = "wasm32"))]
+struct IndexBuildLeaseHeartbeatGuard {
+    handle: tokio::task::JoinHandle<()>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl IndexBuildLeaseHeartbeatGuard {
+    fn spawn(
+        db: &Database,
+        registry_id: i64,
+        build_id: String,
+        owner_token: String,
+        lease_seconds: i64,
+        renew_interval: std::time::Duration,
+    ) -> Self {
+        let renewer = db.registry_index_build_lease_renewer();
+        let span = tracing::Span::current();
+        let handle = tokio::spawn(
+            async move {
+                let mut interval = tokio::time::interval(renew_interval);
+                interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                // `tokio::time::interval` fires immediately on the first tick;
+                // consume it so the first renewal occurs after `renew_interval`.
+                interval.tick().await;
+                loop {
+                    interval.tick().await;
+                    let now = aos_hub_model::clock::now_unix_secs();
+                    match renewer
+                        .renew(registry_id, &build_id, &owner_token, now, lease_seconds)
+                        .await
+                    {
+                        Ok(true) => {}
+                        Ok(false) => {
+                            tracing::warn!(
+                                registry_id,
+                                build_id = %build_id,
+                                "registry index build lease was lost or finished; stopping lease heartbeat"
+                            );
+                            break;
+                        }
+                        Err(err) => {
+                            tracing::warn!(
+                                registry_id,
+                                build_id = %build_id,
+                                error = %format!("{err:#}"),
+                                "renewing registry index build lease failed; retrying on next tick"
+                            );
+                        }
+                    }
+                }
+            }
+            .instrument(span),
+        );
+        Self { handle }
+    }
+
+    #[cfg(test)]
+    fn is_finished(&self) -> bool {
+        self.handle.is_finished()
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for IndexBuildLeaseHeartbeatGuard {
+    fn drop(&mut self) {
+        self.handle.abort();
+    }
+}
 
 /// Indexes one registry with explicit [`IndexOptions`] (for example, forcing a
 /// full tree walk instead of incremental Git-tree diffing).
@@ -580,7 +668,11 @@ const INDEX_BUILD_LEASE_SECONDS: i64 = 300;
 /// gate and coalesce duplicate triggers whose surface `info/refs` has not
 /// advanced. When `build_owner` is `None`, the leader also acquires a
 /// cross-process `registry_index_build_heads` lease so multi-replica Native
-/// deployments do not execute overlapping walks against the same registry.
+/// deployments do not execute overlapping walks against the same registry, and
+/// on non-wasm32 targets keeps that lease alive with a scoped background
+/// heartbeat while preserving the 300 s crash-recovery timeout. (Cloudflare
+/// Worker queue jobs supply an explicit `build_owner` under a 900 s
+/// isolate-bounded lease.)
 ///
 /// # Errors
 ///
@@ -688,6 +780,18 @@ async fn index_registry_with_options_observed(
             (None, None) => None,
         };
 
+        #[cfg(not(target_arch = "wasm32"))]
+        let heartbeat_guard = owned_claim.as_ref().map(|(build_id, owner_token, _, _)| {
+            IndexBuildLeaseHeartbeatGuard::spawn(
+                db,
+                registry.id,
+                build_id.clone(),
+                owner_token.clone(),
+                INDEX_BUILD_LEASE_SECONDS,
+                std::time::Duration::from_secs(INDEX_BUILD_LEASE_RENEW_INTERVAL_SECONDS),
+            )
+        });
+
         let fetch_started_seq = run_guard.mark_fetch_started();
         let outcome = index_registry_with_leases(
             db,
@@ -699,6 +803,12 @@ async fn index_registry_with_options_observed(
             observed_commit,
         )
         .await;
+
+        // Abort the heartbeat before transitioning the build head to its
+        // terminal state so a late tick cannot emit a spurious lease-lost
+        // warning after work completes.
+        #[cfg(not(target_arch = "wasm32"))]
+        drop(heartbeat_guard);
 
         match (&outcome, &owned_claim) {
             (Ok(_), Some((build_id, owner_token, base_generation, target_generation))) => {

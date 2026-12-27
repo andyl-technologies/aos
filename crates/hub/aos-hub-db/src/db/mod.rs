@@ -893,12 +893,12 @@ pub const MAX_PENDING_OIDC_FLOWS_TOTAL: i64 = 4_096;
 
 /// The hub database handle.
 pub struct Database {
-    pub(super) backend: Box<dyn Backend>,
+    pub(super) backend: std::sync::Arc<dyn Backend>,
     index_run_single_flight: IndexRunSingleFlight,
     #[cfg(not(target_arch = "wasm32"))]
     direct_dependency_plans: direct_target::plan_scope::PublicationPlanCache,
     #[cfg(not(target_arch = "wasm32"))]
-    _temp_sqlite: Option<crate::backend::TempSqliteFile>,
+    pub(super) _temp_sqlite: Option<std::sync::Arc<crate::backend::TempSqliteFile>>,
 }
 
 impl Database {

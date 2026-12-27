@@ -126,7 +126,11 @@ single declarative, secret-free configuration contract on Native:
   started reading storage) and coordinate across replicas via a
   `registry_index_build_heads` lease (periodic background ticks skip cleanly
   when busy, while explicit/post-publish callers surface retryable contention
-  without regressing index state). Content-verified `deployment_r2` inspection
+  without regressing index state). Native auto-claimed build leases keep a
+  300 s crash-recovery expiry and renew every 60 s from a scoped background
+  heartbeat task aborted on completion, error, cancellation, or panic so long
+  cold legacy reindexes remain fenced without weakening crashed-replica
+  recovery. Content-verified `deployment_r2` inspection
   bursts reuse the fetcher's post-execution verified placement/binding fence
   for a short TTL after an initial live SQL check, while external bindings,
   evidence-producing reads (`Head`, `InspectSha256`, OCI ranges, pack-index
