@@ -70,7 +70,42 @@ pub(super) async fn connect_with_direct_upload(
     need: SignerNeed,
     direct_upload: aos_hub_client::DirectUploadOptions,
 ) -> Result<Box<dyn SurfaceClient>> {
+    connect_with_direct_upload_and_hub(plan, role, token, config_path, None, need, direct_upload)
+        .await
+}
+
+/// Connects to `role`'s planned surface with optional `--hub` and direct-upload overrides.
+///
+/// When `hub` is given for [`SurfaceRole::Production`], it must equal the
+/// frozen plan's Hub origin (never silently redirecting a frozen plan).
+pub(super) async fn connect_with_direct_upload_and_hub(
+    plan: &ReleasePlan,
+    role: SurfaceRole,
+    token: Option<&str>,
+    config_path: Option<&Path>,
+    hub: Option<&str>,
+    need: SignerNeed,
+    direct_upload: aos_hub_client::DirectUploadOptions,
+) -> Result<Box<dyn SurfaceClient>> {
     let planned = plan.surface(role)?;
+    let hub = hub
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(aos_release_coordinator::config::normalize_hub_origin)
+        .transpose()?;
+    if let Some(hub_origin) = hub.as_deref()
+        && role == SurfaceRole::Production
+    {
+        if planned.kind != SurfaceKind::Hub {
+            bail!("--hub applies only to a Hub production surface");
+        }
+        if planned.origin != hub_origin {
+            bail!(
+                "--hub origin {hub_origin} differs from the frozen plan's production Hub origin {}",
+                planned.origin
+            );
+        }
+    }
     let config = match (planned.kind, need, config_path) {
         (
             SurfaceKind::Static,
@@ -80,25 +115,31 @@ pub(super) async fn connect_with_direct_upload(
         (_, _, Some(path)) => Some(MaintainerConfig::load(Some(path))?.1),
         _ => None,
     };
+    let config = match (config, hub.as_deref(), role) {
+        (Some(config), Some(hub_origin), SurfaceRole::Production) => {
+            Some(config.with_hub_origin(hub_origin)?)
+        }
+        (config, _, _) => config,
+    };
     if let Some(config) = &config {
         if config.registry != plan.registry {
             bail!("maintainer configuration serves a different registry");
         }
-        config.surface(role).require_matches(planned)?;
+        config.surface(role)?.require_matches(planned)?;
     }
 
     let credentials = match (&config, planned.kind) {
         (Some(config), SurfaceKind::Hub) => SurfaceCredentials {
             token: match token {
                 Some(token) => Some(token.to_owned()),
-                None => config.surface(role).token()?,
+                None => config.surface(role)?.token()?,
             },
             direct_upload,
             ..SurfaceCredentials::default()
         },
         (Some(config), SurfaceKind::Static) => SurfaceCredentials {
             token: None,
-            auth: config.surface(role).auth_options()?,
+            auth: config.surface(role)?.auth_options()?,
             direct_upload,
         },
         (None, _) => SurfaceCredentials {

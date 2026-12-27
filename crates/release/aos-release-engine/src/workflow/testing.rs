@@ -206,6 +206,7 @@ pub(crate) fn sample_plan(release_id: &str) -> Result<aos_release_format::plan::
         version,
         release_class,
         registry: "andyl/experimental".to_owned(),
+        registry_tier: None,
         registry_base_commit: "0".repeat(64),
         registry_base_generation: 1,
         first_release: false,

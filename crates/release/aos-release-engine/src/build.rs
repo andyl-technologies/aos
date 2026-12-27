@@ -23,7 +23,7 @@ use aos_release_format::canonical;
 use aos_release_format::digest::Sha256Digest;
 use aos_release_format::plan::{ImagePlan, PackagePlan, ReleasePlan};
 use aos_release_format::platform::{MatrixCell, Platform};
-use aos_release_format::registry::{RegistryTier, registry_policy};
+use aos_release_format::registry::RegistryTier;
 use aos_release_format::sbom::SpdxDocument;
 use aos_release_format::state::{JournalEntry, ReleaseState};
 use serde::Deserialize;
@@ -54,7 +54,7 @@ pub(super) fn run(args: &ReleaseBuildArgs, nix: &NixRunner, printer: &Printer) -
     let plan: ReleasePlan = canonical::from_slice(&plan_bytes, "release plan")?;
     plan.validate()?;
     super::artifact_profiles::require_plan(nix, &plan)?;
-    let tier = registry_policy(&plan.registry)?.tier();
+    let tier = plan.registry_tier()?;
     let plan_digest = Sha256Digest::of_bytes(&plan_bytes);
     let planned = planned_nix_outputs(&plan)?;
     let derivations = planned

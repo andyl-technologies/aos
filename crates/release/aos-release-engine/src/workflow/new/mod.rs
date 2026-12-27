@@ -207,14 +207,24 @@ pub(super) async fn run(args: &ReleaseNewArgs, nix: &NixRunner, printer: &Printe
         );
     }
     if prepared.request.first_release {
-        printer.info(&format!(
-            "First release: before advancing, install base {} on each surface with \
-             signed registry-bootstrap intents for this plan digest and \
-             aos maintain release step bootstrap --output {} (staging first, then {})",
-            plan.registry_base_commit,
-            work.bootstrap(SurfaceRole::Staging).display(),
-            work.bootstrap(SurfaceRole::Production).display(),
-        ));
+        if plan.has_surface(SurfaceRole::Staging) {
+            printer.info(&format!(
+                "First release: before advancing, install base {} on each surface with \
+                 signed registry-bootstrap intents for this plan digest and \
+                 aos maintain release step bootstrap --output {} (staging first, then {})",
+                plan.registry_base_commit,
+                work.bootstrap(SurfaceRole::Staging).display(),
+                work.bootstrap(SurfaceRole::Production).display(),
+            ));
+        } else {
+            printer.info(&format!(
+                "First release: before advancing, install base {} on the production surface with \
+                 signed registry-bootstrap intents for this plan digest and \
+                 aos maintain release step bootstrap --environment production --output {}",
+                plan.registry_base_commit,
+                work.bootstrap(SurfaceRole::Production).display(),
+            ));
+        }
     }
     printer.success(&format!(
         "Started {} in {}",

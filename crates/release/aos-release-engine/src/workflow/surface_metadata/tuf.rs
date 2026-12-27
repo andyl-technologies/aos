@@ -9,7 +9,7 @@ use std::time::SystemTime;
 use anyhow::{Context as _, Result};
 use aos_release_format::canonical;
 use aos_release_format::multiparty::ThresholdArtifactKind;
-use aos_release_format::plan::{PlannedDestination, SurfaceRole};
+use aos_release_format::plan::PlannedDestination;
 use aos_release_format::signing::SignerRole;
 use aos_release_format::tuf::{TimestampMetadataV1, TufRole};
 
@@ -95,13 +95,13 @@ impl Driver<'_> {
             prepared_at: format_time(now),
         };
 
+        let requires_staging = session.plan.destination_requires_staging(destination)?;
         let output = work.destination_signing(name);
         create_parent_async(&output).await?;
         tuf::run(
             &ReleaseTufArgs {
                 to: Some(name.to_owned()),
-                release_record: (destination.surface == SurfaceRole::Production)
-                    .then(|| work.release_record(name)),
+                release_record: requires_staging.then(|| work.release_record(name)),
                 plan: work.plan(),
                 bundle: work.bundle(),
                 manifest_keys: keys::trusted(config)?,
@@ -161,11 +161,11 @@ impl Driver<'_> {
             shares.extend(tally.verified_shares.into_iter().map(|(_, path)| path));
         }
 
+        let requires_staging = session.plan.destination_requires_staging(destination)?;
         tuf::run(
             &ReleaseTufArgs {
                 to: Some(name.to_owned()),
-                release_record: (destination.surface == SurfaceRole::Production)
-                    .then(|| work.release_record(name)),
+                release_record: requires_staging.then(|| work.release_record(name)),
                 plan: work.plan(),
                 bundle: work.bundle(),
                 manifest_keys: keys::trusted(config)?,
@@ -227,13 +227,13 @@ impl Driver<'_> {
                     })?;
                 shares.extend(tally.verified_shares.into_iter().map(|(_, path)| path));
             }
+            let requires_staging = session.plan.destination_requires_staging(destination)?;
             let output = work.tuf_metadata(name);
             create_parent_async(&output).await?;
             tuf::run(
                 &ReleaseTufArgs {
                     to: Some(name.to_owned()),
-                    release_record: (destination.surface == SurfaceRole::Production)
-                        .then(|| work.release_record(name)),
+                    release_record: requires_staging.then(|| work.release_record(name)),
                     plan: work.plan(),
                     bundle: work.bundle(),
                     manifest_keys: keys::trusted(config)?,
@@ -285,13 +285,13 @@ impl Driver<'_> {
         let version = state.next_metadata_version()?;
         let now = SystemTime::now();
 
+        let requires_staging = session.plan.destination_requires_staging(destination)?;
         let output = work.tuf_metadata(name);
         create_parent_async(&output).await?;
         tuf::run(
             &ReleaseTufArgs {
                 to: None,
-                release_record: (destination.surface == SurfaceRole::Production)
-                    .then(|| work.release_record(name)),
+                release_record: requires_staging.then(|| work.release_record(name)),
                 plan: work.plan(),
                 bundle: work.bundle(),
                 manifest_keys: keys::trusted(config)?,

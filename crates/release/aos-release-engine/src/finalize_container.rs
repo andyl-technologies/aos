@@ -874,6 +874,7 @@ mod tests {
             version: parsed_version.to_string(),
             release_class: ReleaseClass::from_release_version(&parsed_version),
             registry: "andyl/experimental".to_owned(),
+            registry_tier: None,
             registry_base_commit: "a".repeat(64),
             registry_base_generation: 0,
             first_release: true,

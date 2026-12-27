@@ -40,7 +40,7 @@ use std::time::SystemTime;
 use anyhow::Result;
 use aos_cli_ui::output::Printer;
 use aos_release_format::fitness::signer_roster_digest;
-use aos_release_format::plan::{PlannedDestination, SurfaceRole};
+use aos_release_format::plan::PlannedDestination;
 use aos_release_format::qualification::{
     ClaimSelection, QualificationContract, QualificationPhase,
 };
@@ -364,13 +364,16 @@ fn phase_satisfied(
     let complete = facts.state == Some(ReleaseState::Complete);
     match phase {
         Some(QualificationPhase::Build) => finalized,
-        Some(QualificationPhase::Staging) => match facts.surface {
-            SurfaceRole::Production => facts
-                .phases
-                .get(&Phase::Staging)
-                .is_some_and(|phase| phase.signed),
-            SurfaceRole::Staging => facts.state.is_some(),
-        },
+        Some(QualificationPhase::Staging) => {
+            if facts.requires_staging {
+                facts
+                    .phases
+                    .get(&Phase::Staging)
+                    .is_some_and(|phase| phase.signed)
+            } else {
+                facts.state.is_some()
+            }
+        }
         Some(QualificationPhase::Rollout) => {
             complete || facts.advanced.len() == facts.ring_observations.len()
         }

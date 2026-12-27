@@ -514,3 +514,94 @@ fn release_parsed_field_and_default_contracts_hold() {
                 && args.yes
     ));
 }
+
+#[test]
+fn release_commands_parse_hub_and_tier_flags() {
+    let new_cli = parse_str(
+        "maintain release new --registry acme/experimental --version 2026.9.0-dev.20260929.1 \
+         --hub https://hub.acme.example --tier testing",
+    )
+    .unwrap();
+    assert!(matches!(
+        release_cmd(new_cli),
+        ReleaseCommand::New(args)
+            if args.registry == "acme/experimental"
+                && args.hub.as_deref() == Some("https://hub.acme.example")
+                && args.tier.as_deref() == Some("testing")
+    ));
+
+    let run_cli = parse_str(
+        "maintain release run --registry acme/experimental --version 2026.9.0-dev.20260929.1 \
+         --hub https://hub.acme.example --tier testing --to production/edge",
+    )
+    .unwrap();
+    assert!(matches!(
+        release_cmd(run_cli),
+        ReleaseCommand::Run(args)
+            if args.hub.as_deref() == Some("https://hub.acme.example")
+                && args.tier.as_deref() == Some("testing")
+                && args.to.as_deref() == Some("production/edge")
+    ));
+
+    let advance_cli =
+        parse_str("maintain release advance --to production/edge --hub https://hub.acme.example")
+            .unwrap();
+    assert!(matches!(
+        release_cmd(advance_cli),
+        ReleaseCommand::Advance(args)
+            if args.hub.as_deref() == Some("https://hub.acme.example")
+    ));
+
+    let publish_cli =
+        parse_str("maintain release publish --to production/edge --hub https://hub.acme.example")
+            .unwrap();
+    assert!(matches!(
+        release_cmd(publish_cli),
+        ReleaseCommand::Publish(args)
+            if args.hub.as_deref() == Some("https://hub.acme.example")
+    ));
+
+    let step_publish_cli = parse_str(
+        "maintain release step publish --to production/edge --hub https://hub.acme.example \
+         --bundle bundle --journal journal.jsonl --trusted-key release=release.pub \
+         --receipt-key production=production.pub --output published",
+    )
+    .unwrap();
+    assert!(matches!(
+        release_cmd(step_publish_cli),
+        ReleaseCommand::Step(step) if matches!(
+            step.as_ref(),
+            ReleaseStepCommand::Publish(args)
+                if args.hub.as_deref() == Some("https://hub.acme.example")
+        )
+    ));
+
+    let contract_cli =
+        parse_str("maintain release step contract --registry acme/dev --tier testing").unwrap();
+    assert!(matches!(
+        release_cmd(contract_cli),
+        ReleaseCommand::Step(step) if matches!(
+            step.as_ref(),
+            ReleaseStepCommand::Contract(args)
+                if args.registry == "acme/dev"
+                    && args.tier.as_deref() == Some("testing")
+        )
+    ));
+
+    let template_cli =
+        parse_str("maintain release template images --registry acme/main --tier production")
+            .unwrap();
+    assert!(matches!(
+        release_cmd(template_cli),
+        ReleaseCommand::Template(ReleaseTemplateCommand::Images(args))
+            if args.registry == "acme/main" && args.tier.as_deref() == Some("production")
+    ));
+
+    assert!(
+        parse_str(
+            "maintain release new --registry acme/experimental --version 2026.9.0-dev.1 --tier invalid"
+        )
+        .is_err(),
+        "unknown --tier value must fail closed"
+    );
+}

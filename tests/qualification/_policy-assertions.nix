@@ -220,13 +220,15 @@ in
     != "edge"
     || row.profile
     == (
-      if row.surface == "staging"
-      then "build"
-      else "smoke"
+      if row.surface == "production" && row.registry_tier == "production"
+      then "smoke"
+      else "build"
     ))
   contract.destinations;
   assert builtins.all (row: builtins.hasAttr row.profile profiles) contract.destinations;
-  assert builtins.all (row: row.after == lib.optional (row.surface == "production") "staging") contract.destinations;
+  assert builtins.all (row:
+    row.after == lib.optional (row.surface == "production" && row.registry_tier == "production") "staging")
+  contract.destinations;
   assert rejects {qualification.profiles.build.requirements = lib.mkForce ["staging-delivery"];};
   assert rejects {qualification.profiles.soak.soak_seconds = lib.mkForce 1;};
   assert rejects {
@@ -257,4 +259,5 @@ in
     };
   };
   assert rejects {qualification.destinations."production/production/candidate".profile = lib.mkForce "smoke";};
-  assert rejects {qualification.destinations."production/production/edge".profile = lib.mkForce "build";}; true
+  assert rejects {qualification.destinations."production/production/edge".profile = lib.mkForce "build";};
+  assert rejects {qualification.destinations."production/production/edge".after = lib.mkForce [];}; true

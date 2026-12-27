@@ -71,7 +71,7 @@ fn shipped_contract_has_the_exact_destination_table() {
             "production/production/candidate=functional",
             "production/production/edge=smoke",
             "production/production/stable=soak",
-            "production/testing/edge=smoke",
+            "production/testing/edge=build",
             "staging/production/candidate=build",
             "staging/production/edge=build",
             "staging/production/stable=build",
@@ -83,17 +83,29 @@ fn shipped_contract_has_the_exact_destination_table() {
         contract.destinations_for(RegistryTier::Production).count(),
         6
     );
-    // The same channel kind selects the same profile on both tiers: the tier
-    // changes the infrastructure behind a release, not its obligations.
-    for tier in [RegistryTier::Testing, RegistryTier::Production] {
-        assert_eq!(
-            contract
-                .destination(tier, SurfaceRole::Production, "edge")
-                .unwrap()
-                .profile,
-            "smoke"
-        );
-    }
+    // Experimental testing tier publishes directly to production/edge with
+    // `build` and `after = []`; production tier keeps staging-gated `smoke`.
+    let testing_edge = contract
+        .destination(RegistryTier::Testing, SurfaceRole::Production, "edge")
+        .unwrap();
+    assert_eq!(testing_edge.profile, "build");
+    assert!(testing_edge.after.is_empty());
+    assert_eq!(
+        gate_ids(
+            &contract,
+            RegistryTier::Testing,
+            SurfaceRole::Production,
+            "edge",
+            None
+        ),
+        ["build-integrity"]
+    );
+
+    let production_edge = contract
+        .destination(RegistryTier::Production, SurfaceRole::Production, "edge")
+        .unwrap();
+    assert_eq!(production_edge.profile, "smoke");
+    assert_eq!(production_edge.after, [SurfaceRole::Staging]);
     assert_eq!(contract.profile("soak").unwrap().soak_seconds, 604_800);
     assert_eq!(contract.profile("soak").unwrap().rollout.rings.len(), 4);
     assert!(contract.profile("emergency").is_err());
@@ -155,7 +167,7 @@ fn gates_follow_the_destination_profile() {
 #[test]
 fn change_scope_narrows_smoke_claims() {
     let contract = contract();
-    let tier = RegistryTier::Testing;
+    let tier = RegistryTier::Production;
     let smoke = contract
         .destination(tier, SurfaceRole::Production, "edge")
         .unwrap();
@@ -332,6 +344,36 @@ fn contract_rejects_weakened_platform_and_profile_obligations() {
             "production without staging",
             weaken(|policy| {
                 policy.destinations[0].after.clear();
+            }),
+        ),
+        (
+            "production-tier edge weakened to build",
+            weaken(|policy| {
+                let edge = policy
+                    .destinations
+                    .iter_mut()
+                    .find(|d| {
+                        d.surface == SurfaceRole::Production
+                            && d.registry_tier == RegistryTier::Production
+                            && d.channel == "edge"
+                    })
+                    .unwrap();
+                edge.profile = "build".into();
+            }),
+        ),
+        (
+            "production-tier edge without staging",
+            weaken(|policy| {
+                let edge = policy
+                    .destinations
+                    .iter_mut()
+                    .find(|d| {
+                        d.surface == SurfaceRole::Production
+                            && d.registry_tier == RegistryTier::Production
+                            && d.channel == "edge"
+                    })
+                    .unwrap();
+                edge.after.clear();
             }),
         ),
         (

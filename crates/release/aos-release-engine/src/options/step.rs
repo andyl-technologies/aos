@@ -147,6 +147,12 @@ pub struct ReleaseContractArgs {
     /// Registry whose destination table is displayed
     #[cfg_attr(feature = "clap", arg(long, default_value = "andyl/main"))]
     pub registry: String,
+    /// Pipeline assurance tier (`production` or `testing`); required for self-hosted registries
+    #[cfg_attr(
+        feature = "clap",
+        arg(long, value_parser = ["production", "testing"])
+    )]
+    pub tier: Option<String>,
     /// Show one destination's profile and gates, such as production/stable
     #[cfg_attr(feature = "clap", arg(long))]
     pub to: Option<String>,

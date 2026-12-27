@@ -8,7 +8,7 @@ use serde::Serialize;
 use crate::crypto::decode_trusted_ed25519_key_base64;
 use crate::digest::Sha256Digest;
 use crate::plan::ReleaseClass;
-use crate::registry::registry_policy;
+use crate::registry::{RegistryPolicy, builtin_registry_policy, validate_registry_identity};
 use crate::signing::{
     SigningContext, SigningOperation, TrustedEd25519Key, validate_trusted_ed25519_keys,
     verify_ed25519_response,
@@ -194,7 +194,8 @@ pub(super) fn validate_root(root: &RootMetadataV1) -> Result<()> {
     if !root.consistent_snapshot {
         bail!("TUF root must require consistent snapshots");
     }
-    let production_assurance = registry_policy(&root.registry)?.requires_production_assurance();
+    let production_assurance = builtin_registry_policy(&root.registry)?
+        .is_some_and(RegistryPolicy::requires_production_assurance);
     let keys = root_keys(root)?;
     let policies = root_policies(root)?;
     if policies.len() != 7 {
@@ -334,7 +335,6 @@ pub(super) fn validate_snapshot(set: &ImmutableTufSetV1) -> Result<()> {
     Ok(())
 }
 
-
 pub(super) fn verify_root(
     root: &TufEnvelopeV1<RootMetadataV1>,
     trust: &TufRootTrust<'_>,
@@ -431,7 +431,10 @@ pub(super) fn verify_with_keys<T: SignedMetadata + Serialize>(
     Ok(())
 }
 
-pub(super) fn verify_declared_identities<T>(envelope: &TufEnvelopeV1<T>, root: &RootMetadataV1) -> Result<()> {
+pub(super) fn verify_declared_identities<T>(
+    envelope: &TufEnvelopeV1<T>,
+    root: &RootMetadataV1,
+) -> Result<()> {
     let identities = root
         .keys
         .iter()
@@ -454,7 +457,7 @@ pub(super) fn validate_common(metadata: &impl SignedMetadata, schema: &str) -> R
     {
         bail!("invalid TUF metadata identity");
     }
-    registry_policy(metadata.registry())?;
+    validate_registry_identity(metadata.registry())?;
     Ok(())
 }
 
@@ -508,4 +511,3 @@ pub(super) fn require_not_expired(value: &str, now: std::time::SystemTime) -> Re
     }
     Ok(())
 }
-

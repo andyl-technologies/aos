@@ -392,8 +392,7 @@ impl Driver<'_> {
             tokio::fs::create_dir_all(parent).await?;
         }
         let repo = self.nix()?.root();
-        let tier =
-            aos_release_format::registry::registry_policy(&self.session.plan.registry)?.tier();
+        let tier = self.session.plan.registry_tier()?;
         let today = aos_advisory::advisory::CalendarDate::today_utc()?;
         let reviewed_at = now();
         let report = aos_advisory::advisory::disposition::generate_disposition(

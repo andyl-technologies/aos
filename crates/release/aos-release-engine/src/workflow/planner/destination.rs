@@ -3,7 +3,6 @@
 use std::time::{Duration, SystemTime};
 
 use anyhow::{Result, bail};
-use aos_release_format::plan::SurfaceRole;
 use aos_release_format::state::ReleaseState;
 
 use crate::workflow::workdir::{Phase, destination_slug};
@@ -51,9 +50,10 @@ fn publication_step(destination: &DestinationFacts, options: &Options) -> Next {
     if let Some(instruction) = &destination.bootstrap_blocker {
         return Next::Wait(instruction.clone());
     }
-    if destination.surface == SurfaceRole::Production {
-        // Publication always admits a signed staging decision, even when the
-        // profile selects no staging case.
+    if destination.requires_staging {
+        // Publication always admits a signed staging decision when the
+        // destination follows staging, even when the profile selects no
+        // staging case.
         let mut staging = phase_facts(destination, Phase::Staging);
         staging.has_cases = true;
         if let Some(next) = phase_step(destination, Phase::Staging, staging) {

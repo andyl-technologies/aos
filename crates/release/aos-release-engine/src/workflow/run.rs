@@ -88,6 +88,8 @@ pub(super) async fn run(args: &ReleaseRunArgs, nix: &NixRunner, printer: &Printe
         new::run(
             &ReleaseNewArgs {
                 registry,
+                tier: args.tier.clone(),
+                hub: args.hub.clone(),
                 version,
                 release_id,
                 images: args.images.clone(),
@@ -105,7 +107,11 @@ pub(super) async fn run(args: &ReleaseRunArgs, nix: &NixRunner, printer: &Printe
         .await?;
     }
 
-    let mut session = Session::open(args.config.as_deref(), effective_work.as_deref())?;
+    let mut session = Session::open_with_hub(
+        args.config.as_deref(),
+        effective_work.as_deref(),
+        args.hub.as_deref(),
+    )?;
     session.direct_upload = args.direct_upload.options();
     session.read_back_policy = advance::read_back_policy(args.verify_all_objects);
     session.no_delta_reuse = args.no_delta_reuse;
@@ -142,7 +148,11 @@ pub(super) async fn run(args: &ReleaseRunArgs, nix: &NixRunner, printer: &Printe
         && session.plan.profile_overrides.is_empty()
     {
         advance::refreeze_with_override(&session, directory, nix, printer)?;
-        session = Session::open(args.config.as_deref(), effective_work.as_deref())?;
+        session = Session::open_with_hub(
+            args.config.as_deref(),
+            effective_work.as_deref(),
+            args.hub.as_deref(),
+        )?;
         session.direct_upload = args.direct_upload.options();
         session.read_back_policy = advance::read_back_policy(args.verify_all_objects);
         session.no_delta_reuse = args.no_delta_reuse;

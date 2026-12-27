@@ -62,7 +62,12 @@ const ROOT_COMMIT: &str = "22222222222222222222222222222222222222222222222222222
 
 #[async_trait(?Send)]
 impl LiveState for StubLive {
-    async fn contract(&self, _registry: &str, output: &Path) -> Result<QualificationContract> {
+    async fn contract(
+        &self,
+        _registry: &str,
+        _tier: Option<aos_release_format::registry::RegistryTier>,
+        output: &Path,
+    ) -> Result<QualificationContract> {
         let mut contract = contract()?;
         if !self.deferred_platforms.is_empty() {
             contract.deferred_platforms = self.deferred_platforms.clone();
@@ -77,7 +82,7 @@ impl LiveState for StubLive {
         Ok(())
     }
 
-    async fn staging_base(&self, _config: &MaintainerConfig) -> Result<Option<RegistryBase>> {
+    async fn served_base(&self, _config: &MaintainerConfig) -> Result<Option<RegistryBase>> {
         Ok(self.served.clone())
     }
 
@@ -121,6 +126,8 @@ fn args(fixture: &ConfigFixture, registry: &str) -> Result<ReleaseNewArgs> {
     }
     Ok(ReleaseNewArgs {
         registry: registry.to_owned(),
+        tier: None,
+        hub: None,
         version: "2026.9.0-dev.20260929.1".to_owned(),
         release_id: None,
         branch_prefix: None,
@@ -239,7 +246,7 @@ async fn new_derives_the_request_from_configuration_and_contract() -> Result<()>
     )));
     assert!(prepared.summary.contains(&(
         "Destination production/edge".to_owned(),
-        "profile smoke".to_owned()
+        "profile build".to_owned()
     )));
     Ok(())
 }
@@ -542,5 +549,83 @@ async fn omitting_images_respects_deferred_platforms_and_explicit_images_overrid
             .map_err(|_| anyhow::anyhow!("mutex poisoned"))?
             .is_empty()
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn single_surface_testing_tier_plans_only_production_edge_and_supports_arbitrary_hub()
+-> Result<()> {
+    let mut fixture = config_fixture()?;
+    fixture.config.surfaces.staging = None;
+    fixture.config.surfaces.production.kind = aos_release_format::plan::SurfaceKind::Hub;
+    fixture.config.surfaces.production.origin = "https://hub.example.org".to_owned();
+    fixture.config.surfaces.production.readback_origin = None;
+    fixture.config.surfaces.production.identity = "single-hub-v1".to_owned();
+    fixture.config.validate()?;
+
+    let prepared = prepare(
+        &args(&fixture, "andyl/experimental")?,
+        &fixture.path,
+        &fixture.config,
+        &StubLive::serving(),
+    )
+    .await?;
+    let request = &prepared.request;
+    assert_eq!(request.surfaces.len(), 1);
+    assert_eq!(request.surfaces[0].role, SurfaceRole::Production);
+    assert_eq!(request.surfaces[0].origin, "https://hub.example.org");
+    assert_eq!(request.destinations.len(), 1);
+    assert_eq!(request.destinations[0].surface, SurfaceRole::Production);
+    assert_eq!(request.destinations[0].channel, "edge");
+    assert_eq!(request.registry_tier, None);
+    assert!(prepared.summary.contains(&(
+        "Destination production/edge".to_owned(),
+        "profile build".to_owned()
+    )));
+
+    // Self-hosted single-Hub config with explicit `--hub` and `--tier testing`
+    // freezes the overridden Hub origin and `registry_tier = Some(Testing)`.
+    let mut self_hosted = config_fixture()?;
+    self_hosted.config.registry = "acme/experimental".to_owned();
+    self_hosted.config.registry_tier = Some(aos_release_format::registry::RegistryTier::Testing);
+    self_hosted.config.surfaces.staging = None;
+    self_hosted.config.surfaces.production.kind = aos_release_format::plan::SurfaceKind::Hub;
+    self_hosted.config.surfaces.production.origin = "https://hub.acme.internal".to_owned();
+    self_hosted.config.surfaces.production.readback_origin = None;
+    self_hosted.config.surfaces.production.identity = "acme-hub-v1".to_owned();
+    self_hosted.config.validate()?;
+
+    let mut hub_args = args(&self_hosted, "acme/experimental")?;
+    hub_args.tier = Some("testing".to_owned());
+    hub_args.hub = Some("https://hub-alt.acme.internal/".to_owned());
+    let prepared = prepare(
+        &hub_args,
+        &self_hosted.path,
+        &self_hosted.config,
+        &StubLive::serving(),
+    )
+    .await?;
+    assert_eq!(
+        prepared.request.registry_tier,
+        Some(aos_release_format::registry::RegistryTier::Testing)
+    );
+    assert_eq!(prepared.request.surfaces.len(), 1);
+    assert_eq!(
+        prepared.request.surfaces[0].origin,
+        "https://hub-alt.acme.internal"
+    );
+
+    // Conflicting --tier fails closed.
+    let mut bad_tier = args(&self_hosted, "acme/experimental")?;
+    bad_tier.tier = Some("production".to_owned());
+    let err = prepare_error(&bad_tier, &self_hosted, &StubLive::serving()).await;
+    assert!(err.contains("conflicts with registry_tier"), "{err}");
+
+    // --hub on a static production surface fails closed.
+    let static_fixture = config_fixture()?;
+    let mut static_hub_args = args(&static_fixture, "andyl/experimental")?;
+    static_hub_args.hub = Some("https://hub.acme.internal".to_owned());
+    let err = prepare_error(&static_hub_args, &static_fixture, &StubLive::serving()).await;
+    assert!(err.contains("Hub production surface"), "{err}");
     Ok(())
 }

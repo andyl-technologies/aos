@@ -39,8 +39,8 @@ fn production_tier_plans_edge_versions_on_its_own_edge_destinations() -> anyhow:
     // edge version: the class selects the edge cells and nothing else.
     assert!(plan.validate().is_err());
 
-    // The same edge release, with its edge signer and change scope, is valid
-    // on main and binds the same profiles that testing's edge binds.
+    // On main (production tier), edge uses staging-gated `smoke` on production
+    // and `build` on staging.
     let (mut plan, _) = testing_fixture()?;
     plan.registry = MAIN_REGISTRY.into();
     if let Some(predecessor) = &mut plan.qualification_predecessor {
@@ -161,5 +161,72 @@ fn surfaces_are_distinct_and_static_staging_cannot_feed_a_hub() -> anyhow::Resul
     s3_without_readback.surfaces[1] = static_surface(SurfaceRole::Production, "cdn");
     s3_without_readback.surfaces[1].readback_origin = None;
     assert!(s3_without_readback.validate().is_err());
+    Ok(())
+}
+
+#[test]
+fn single_surface_testing_tier_plans_only_production_edge_while_production_tier_fails_closed()
+-> anyhow::Result<()> {
+    // Two-surface testing-tier plan stays valid and binds build on both.
+    let (two_surface, _) = testing_fixture()?;
+    two_surface.validate()?;
+    assert_eq!(
+        two_surface
+            .destinations
+            .iter()
+            .map(|d| (d.name.as_str(), d.profile.as_str()))
+            .collect::<Vec<_>>(),
+        [("production/edge", "build"), ("staging/edge", "build")]
+    );
+    assert!(two_surface.planned_surfaces()?.staging.is_some());
+
+    // Single-surface testing-tier plan omits staging and plans only production/edge.
+    let (mut direct, _) = testing_fixture()?;
+    direct
+        .surfaces
+        .retain(|surface| surface.role == SurfaceRole::Production);
+    direct
+        .destinations
+        .retain(|destination| destination.surface == SurfaceRole::Production);
+    direct.change_scope = None;
+    direct.validate()?;
+    let resolved = direct.planned_surfaces()?;
+    assert!(resolved.staging.is_none());
+    assert_eq!(resolved.production.role, SurfaceRole::Production);
+    assert!(!direct.destination_requires_staging(direct.destination("production/edge")?)?);
+
+    // A single-surface testing plan targeting an arbitrary self-hosted slug works
+    // with an explicit testing tier, and fails closed without one.
+    let mut self_hosted = direct.clone();
+    self_hosted.registry = "acme/experimental".into();
+    self_hosted.qualification_predecessor = None;
+    self_hosted.first_release = true;
+    self_hosted.registry_base_generation = 0;
+    assert!(self_hosted.validate().is_err());
+    self_hosted.registry_tier = Some(RegistryTier::Testing);
+    self_hosted.validate()?;
+
+    // Production-tier plans fail closed when staging is omitted (both built-in
+    // and self-hosted).
+    let (mut prod_missing_staging, _) = qualification_fixture()?;
+    prod_missing_staging
+        .surfaces
+        .retain(|surface| surface.role == SurfaceRole::Production);
+    prod_missing_staging
+        .destinations
+        .retain(|destination| destination.surface == SurfaceRole::Production);
+    assert!(prod_missing_staging.validate().is_err());
+
+    let mut self_hosted_prod = direct.clone();
+    self_hosted_prod.registry = "acme/main".into();
+    self_hosted_prod.registry_tier = Some(RegistryTier::Production);
+    assert!(self_hosted_prod.validate().is_err());
+
+    // Built-in `andyl/main` cannot be downgraded to testing tier.
+    let mut downgraded = direct;
+    downgraded.registry = MAIN_REGISTRY.into();
+    downgraded.registry_tier = Some(RegistryTier::Testing);
+    assert!(downgraded.validate().is_err());
+
     Ok(())
 }

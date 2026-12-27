@@ -16,7 +16,7 @@ use crate::plan::{PlatformCell, ReleaseClass, ReleasePlan};
 use crate::platform::{
     MatrixCell, require_complete_image_platforms, require_complete_package_platforms,
 };
-use crate::registry::registry_policy;
+use crate::registry::validate_registry_identity;
 use crate::signing::{SignatureResponse, SigningRequest};
 
 /// Signature domain for the final manifest payload.
@@ -101,7 +101,7 @@ impl ReleaseManifestV1 {
                 self.schema_version
             );
         }
-        registry_policy(&self.registry)?;
+        validate_registry_identity(&self.registry)?;
         if self.registry != plan.registry
             || self.release_id != plan.release_id
             || self.version != plan.version

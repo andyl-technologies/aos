@@ -72,7 +72,8 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, Result, bail};
 use aos_release_format::digest::Sha256Digest;
-use aos_release_format::plan::SurfaceRole;
+use aos_release_format::plan::{SurfaceKind, SurfaceRole};
+use aos_release_format::registry::{RegistryPolicy, RegistryTier, registry_policy_with_tier};
 use aos_release_format::signing::SignerRole;
 use serde::{Deserialize, Serialize};
 
@@ -119,6 +120,13 @@ pub struct MaintainerConfig {
     pub fitness_root: PathBuf,
     /// The single registry this configuration serves.
     pub registry: String,
+    /// Explicit pipeline assurance tier (`production` or `testing`).
+    ///
+    /// Optional for built-in ANDYL registries (`andyl/main`, `andyl/experimental*`),
+    /// where a conflicting value is rejected; required for self-hosted
+    /// `<org>/<registry>` slugs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub registry_tier: Option<RegistryTier>,
     /// Protected source branch planned releases must build from.
     pub protected_branch: String,
     /// Maintainer branch prefix for overridden hotfix branches (for example `alice/`).
@@ -264,8 +272,10 @@ impl MaintainerConfig {
     ///
     /// # Errors
     ///
-    /// Returns an error for an unsupported schema, invalid registry or Git
-    /// identity, conflicting surfaces, or malformed signer roles.
+    /// Returns an error for an unsupported schema, invalid registry or tier,
+    /// malformed Git identity, missing `[surfaces.staging]` on a
+    /// production-tier registry, conflicting surface identities, or malformed
+    /// signer roles.
     pub fn validate(&self) -> Result<()> {
         if self.schema_version != MAINTAINER_CONFIG {
             bail!(
@@ -273,16 +283,29 @@ impl MaintainerConfig {
                 self.schema_version
             );
         }
-        aos_release_format::registry::registry_policy(&self.registry)?;
+        let policy = self.registry_policy()?;
         if let Some(prefix) = &self.branch_prefix {
             normalize_branch_prefix(prefix)?;
         }
         self.git.validate()?;
-        for role in [SurfaceRole::Staging, SurfaceRole::Production] {
-            self.surface(role).planned(role).validate()?;
-        }
-        if self.surfaces.staging.identity == self.surfaces.production.identity {
-            bail!("staging and production surfaces must have different identities");
+        self.surfaces
+            .production
+            .planned(SurfaceRole::Production)
+            .validate()?;
+        match (&self.surfaces.staging, policy.tier()) {
+            (Some(staging), _) => {
+                staging.planned(SurfaceRole::Staging).validate()?;
+                if staging.identity == self.surfaces.production.identity {
+                    bail!("staging and production surfaces must have different identities");
+                }
+            }
+            (None, RegistryTier::Testing) => {}
+            (None, RegistryTier::Production) => {
+                bail!(
+                    "production-tier registry {} requires [surfaces.staging] in maintainer configuration",
+                    self.registry
+                );
+            }
         }
         self.signer.validate()?;
         if let (Some(top), Some(nested)) = (self.signing_mode, self.signer.signing_mode)
@@ -301,6 +324,17 @@ impl MaintainerConfig {
         Ok(())
     }
 
+    /// Returns the validated registry policy for this configuration.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for a malformed registry identity, a conflicting
+    /// explicit `registry_tier` on a built-in registry, or a self-hosted
+    /// registry without `registry_tier`.
+    pub fn registry_policy(&self) -> Result<RegistryPolicy> {
+        registry_policy_with_tier(&self.registry, self.registry_tier)
+    }
+
     /// Returns the active threshold signing workflow mode (defaults to [`SigningMode::Local`]).
     #[must_use]
     pub fn effective_signing_mode(&self) -> SigningMode {
@@ -309,12 +343,63 @@ impl MaintainerConfig {
             .unwrap_or(SigningMode::Local)
     }
 
-    /// Returns the configured surface for `role`.
-    pub fn surface(&self, role: SurfaceRole) -> &SurfaceConfig {
-        match role {
-            SurfaceRole::Staging => &self.surfaces.staging,
-            SurfaceRole::Production => &self.surfaces.production,
+    /// Returns whether this configuration includes `[surfaces.staging]`.
+    #[must_use]
+    pub fn has_staging_surface(&self) -> bool {
+        self.surfaces.staging.is_some()
+    }
+
+    /// Returns every configured publication surface in canonical order
+    /// (staging when present, then production).
+    #[must_use]
+    pub fn configured_surfaces(&self) -> Vec<(SurfaceRole, &SurfaceConfig)> {
+        let mut surfaces = Vec::with_capacity(usize::from(self.surfaces.staging.is_some()) + 1);
+        if let Some(staging) = &self.surfaces.staging {
+            surfaces.push((SurfaceRole::Staging, staging));
         }
+        surfaces.push((SurfaceRole::Production, &self.surfaces.production));
+        surfaces
+    }
+
+    /// Returns the configured surface for `role`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when `role` is [`SurfaceRole::Staging`] and the
+    /// configuration omits `[surfaces.staging]`.
+    pub fn surface(&self, role: SurfaceRole) -> Result<&SurfaceConfig> {
+        match role {
+            SurfaceRole::Staging => self
+                .surfaces
+                .staging
+                .as_ref()
+                .context("maintainer configuration has no [surfaces.staging]"),
+            SurfaceRole::Production => Ok(&self.surfaces.production),
+        }
+    }
+
+    /// Returns a clone with `[surfaces.production]` bound to `hub` origin URL.
+    ///
+    /// Only Hub production surfaces accept a `--hub` origin override; static
+    /// production surfaces fail closed.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when `[surfaces.production]` is not a Hub surface, when
+    /// `hub` is not a valid bare `https://` Hub origin, or when the resulting
+    /// configuration fails validation.
+    pub fn with_hub_origin(&self, hub: &str) -> Result<Self> {
+        if self.surfaces.production.kind != SurfaceKind::Hub {
+            bail!(
+                "--hub applies only to a Hub production surface, not {:?}",
+                self.surfaces.production.kind
+            );
+        }
+        let origin = normalize_hub_origin(hub)?;
+        let mut updated = self.clone();
+        updated.surfaces.production.origin = origin;
+        updated.validate()?;
+        Ok(updated)
     }
 
     /// Returns the normalized keys of one signer role.
@@ -368,6 +453,20 @@ impl MaintainerConfig {
             .map(|alert| Sha256Digest::of_canonical(ALERT_DOMAIN, alert))
             .transpose()
     }
+}
+
+/// Normalizes a CLI or `AOS_HUB` Hub origin URL by trimming whitespace and
+/// trailing slashes.
+///
+/// # Errors
+///
+/// Returns an error when `raw` is empty after trimming.
+pub fn normalize_hub_origin(raw: &str) -> Result<String> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        bail!("--hub URL cannot be empty");
+    }
+    Ok(trimmed.to_owned())
 }
 
 /// Normalizes and validates a maintainer hotfix branch prefix.

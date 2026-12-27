@@ -282,6 +282,7 @@ mod tests {
             version: plan.version.clone(),
             release_class: plan.release_class,
             registry: plan.registry.clone(),
+            registry_tier: plan.registry_tier,
             registry_base_commit: plan.registry_base_commit.clone(),
             registry_base_generation: plan.registry_base_generation,
             first_release: plan.first_release,

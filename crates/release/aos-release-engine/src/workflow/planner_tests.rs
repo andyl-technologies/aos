@@ -49,6 +49,7 @@ fn staging() -> DestinationFacts {
     DestinationFacts {
         name: "staging/edge".to_owned(),
         surface: SurfaceRole::Staging,
+        requires_staging: false,
         state: None,
         halt_blocker: None,
         uploaded_candidate: None,
@@ -72,6 +73,7 @@ fn stable() -> DestinationFacts {
     DestinationFacts {
         name: "production/stable".to_owned(),
         surface: SurfaceRole::Production,
+        requires_staging: true,
         review_threshold: 1,
         ring_observations: vec![86_400, 172_800, 0],
         soak_seconds: 604_800,
@@ -277,6 +279,55 @@ fn staging_destinations_publish_then_advance_their_single_ring() -> anyhow::Resu
         committed_at: now(),
     }];
     assert!(next(&release, &destination, &options()).is_err());
+    Ok(())
+}
+
+#[test]
+fn direct_testing_production_edge_publishes_without_staging_qualification_or_release_record()
+-> anyhow::Result<()> {
+    let release = finalized_release();
+    let mut destination = DestinationFacts {
+        name: "production/edge".to_owned(),
+        surface: SurfaceRole::Production,
+        requires_staging: false,
+        surface_metadata: owns_metadata(false),
+        ..staging()
+    };
+
+    // Skips Phase::Staging qualification and Step::Record; goes straight to TUF.
+    assert_eq!(next(&release, &destination, &options())?, run(Step::Tuf));
+    metadata(&mut destination).tuf = true;
+    assert_eq!(
+        next(&release, &destination, &options())?,
+        run(Step::RefreshTimestamp)
+    );
+    metadata(&mut destination).timestamp_expires = Some(now() + 47 * HOUR);
+    assert_eq!(
+        next(&release, &destination, &options())?,
+        run(Step::ComposeSurface)
+    );
+    metadata(&mut destination).composed = true;
+    assert_eq!(
+        next(&release, &destination, &options())?,
+        run(Step::Publish)
+    );
+
+    destination.state = Some(ReleaseState::Published);
+    destination.published_at = Some(now());
+    assert_eq!(
+        next(&release, &destination, &options())?,
+        run(Step::PublishTimestamp)
+    );
+    metadata(&mut destination).timestamp_published = true;
+    assert_eq!(
+        next(&release, &destination, &options())?,
+        run(Step::AdvanceRing(1))
+    );
+    destination.state = Some(ReleaseState::Complete);
+    assert!(matches!(
+        next(&release, &destination, &options())?,
+        Next::Done(_)
+    ));
     Ok(())
 }
 

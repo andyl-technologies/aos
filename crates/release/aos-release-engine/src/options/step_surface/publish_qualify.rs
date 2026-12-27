@@ -78,7 +78,7 @@ pub struct ReleasePublishArgs {
         arg(long = "receipt-key", value_name = "KEY_ID=PATH", required = true)
     )]
     pub receipt_keys: Vec<String>,
-    /// Staging publication receipt, required for production destinations
+    /// Staging publication receipt, required when the destination follows staging
     #[cfg_attr(feature = "clap", arg(long))]
     pub predecessor_receipt: Option<PathBuf>,
     /// Staging surface receipt key as KEY_ID=PATH
@@ -99,6 +99,9 @@ pub struct ReleasePublishArgs {
     /// Environment fitness gate inputs.
     #[cfg_attr(feature = "clap", command(flatten))]
     pub fitness: ReleaseFitnessInputArgs,
+    /// Production Hub origin URL; must match the frozen plan's Hub origin [env: AOS_HUB]
+    #[cfg_attr(feature = "clap", arg(long, env = "AOS_HUB", value_name = "URL"))]
+    pub hub: Option<String>,
     /// Short-lived access token for a Hub surface
     #[cfg_attr(feature = "clap", arg(long, env = "AOS_TOKEN", hide_env_values = true))]
     pub token: Option<String>,
@@ -327,6 +330,9 @@ pub struct ReleaseChannelAdvanceArgs {
     /// Environment fitness gate inputs.
     #[cfg_attr(feature = "clap", command(flatten))]
     pub fitness: ReleaseFitnessInputArgs,
+    /// Production Hub origin URL; must match the frozen plan's Hub origin [env: AOS_HUB]
+    #[cfg_attr(feature = "clap", arg(long, env = "AOS_HUB", value_name = "URL"))]
+    pub hub: Option<String>,
     /// Short-lived access token for a Hub surface
     #[cfg_attr(feature = "clap", arg(long, env = "AOS_TOKEN", hide_env_values = true))]
     pub token: Option<String>,

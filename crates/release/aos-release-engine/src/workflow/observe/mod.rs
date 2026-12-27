@@ -18,7 +18,7 @@ use anyhow::{Context as _, Result, bail};
 use aos_registry_format::staging::{StageRecord, StageState};
 use aos_release_format::digest::Sha256Digest;
 use aos_release_format::manifest::ManifestEnvelopeV1;
-use aos_release_format::plan::{PlannedDestination, SurfaceRole};
+use aos_release_format::plan::PlannedDestination;
 use aos_release_format::platform::MatrixCell;
 use aos_release_format::qualification::{ClaimSelection, TargetKind};
 use aos_release_format::signing::SignerRole;
@@ -198,9 +198,10 @@ pub(super) fn destination(
     let state = observation.state_of(name);
     let requires_completion = profile.claims == ClaimSelection::Qualified;
 
+    let requires_staging = plan.destination_requires_staging(destination)?;
     let mut phases = BTreeMap::new();
     let mut hold_points = Vec::new();
-    if destination.surface == SurfaceRole::Production {
+    if requires_staging {
         hold_points.push(Phase::Staging);
     }
     for ring in 1..=destination.rings.len() {
@@ -283,6 +284,7 @@ pub(super) fn destination(
     Ok(DestinationFacts {
         name: name.to_owned(),
         surface: destination.surface,
+        requires_staging,
         state,
         halt_blocker,
         uploaded_candidate,

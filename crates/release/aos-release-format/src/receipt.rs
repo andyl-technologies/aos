@@ -15,7 +15,7 @@ use crate::artifact::require_identifier;
 use crate::crypto::verify_domain_ed25519_base64;
 use crate::digest::Sha256Digest;
 use crate::evidence::Outcome;
-use crate::registry::registry_policy;
+use crate::registry::validate_registry_identity;
 use crate::validation::{
     require_lowercase_hex_bytes, require_schema, require_strictly_sorted_unique,
     require_utc_rfc3339,
@@ -147,7 +147,7 @@ impl RegistryBootstrapIntent {
         )?;
         require_identifier(&self.deployment_id, "bootstrap deployment id")?;
         require_identifier(&self.authority_id, "bootstrap authority id")?;
-        registry_policy(&self.registry)?;
+        validate_registry_identity(&self.registry)?;
         if !matches!(self.base_commit.len(), 40 | 64)
             || !self
                 .base_commit
@@ -198,7 +198,11 @@ impl StagingTestApproval {
     /// Returns an error for an unsupported schema, malformed identity or
     /// nonce, a non-passing gate, or a non-UTC timestamp.
     pub fn validate(&self) -> Result<()> {
-        require_schema(&self.schema_version, QUALIFICATION_RECEIPT, "qualification receipt")?;
+        require_schema(
+            &self.schema_version,
+            QUALIFICATION_RECEIPT,
+            "qualification receipt",
+        )?;
         require_identifier(&self.policy_id, "qualification policy id")?;
         require_identifier(&self.authority_id, "qualification authority id")?;
         require_lowercase_hex_bytes(&self.nonce, 32, "qualification nonce")?;
@@ -431,6 +435,35 @@ mod tests {
         let mut wrong_channel = channel;
         wrong_channel.channel = "candidate".into();
         assert!(wrong_channel.validate().is_err());
+
+        // Single-surface testing-tier production/edge publishes directly with
+        // no predecessor receipt, while rejecting a forged staging predecessor.
+        let (mut direct_plan, _) = crate::verify::tests::testing_fixture()?;
+        direct_plan
+            .surfaces
+            .retain(|surface| surface.role == crate::plan::SurfaceRole::Production);
+        direct_plan
+            .destinations
+            .retain(|destination| destination.surface == crate::plan::SurfaceRole::Production);
+        direct_plan.validate()?;
+
+        let mut direct_receipt = PublicationReceipt {
+            schema_version: PUBLICATION_RECEIPT.into(),
+            destination: "production/edge".into(),
+            surface_role: crate::plan::SurfaceRole::Production,
+            surface_kind: crate::plan::SurfaceKind::Hub,
+            surface_identity: "hub-production-v1".into(),
+            registry: direct_plan.registry.clone(),
+            release_id: direct_plan.release_id.clone(),
+            manifest_digest: Sha256Digest::of_bytes("manifest"),
+            bundle_digest: Sha256Digest::of_bytes("bundle"),
+            operation_id: "publish-direct-1".into(),
+            predecessor_receipt_digest: None,
+            committed_at: "2026-09-03T00:00:00Z".into(),
+        };
+        direct_receipt.validate_for(&direct_plan)?;
+        direct_receipt.predecessor_receipt_digest = Some(Sha256Digest::of_bytes("forged-staging"));
+        assert!(direct_receipt.validate_for(&direct_plan).is_err());
         Ok(())
     }
 }

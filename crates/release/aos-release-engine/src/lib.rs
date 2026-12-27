@@ -48,6 +48,8 @@ mod verify;
 pub mod workflow;
 
 #[cfg(test)]
+mod direct_surface_tests;
+#[cfg(test)]
 mod pipeline_tests;
 
 use std::path::Path;

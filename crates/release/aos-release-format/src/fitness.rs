@@ -27,10 +27,10 @@ use crate::artifact::require_identifier;
 use crate::digest::Sha256Digest;
 use crate::plan::{ReleasePlan, SurfaceKind};
 use crate::qualification::{FitnessBinding, FitnessKind, QualificationProfile};
-use crate::registry::registry_policy;
-use crate::validation::{require_exact_key_set, require_schema, require_utc_rfc3339};
+use crate::registry::validate_registry_identity;
 use crate::release_tests::CheckResult;
 use crate::signing::{SignerRole, TrustedEd25519Key, validate_trusted_ed25519_keys};
+use crate::validation::{require_exact_key_set, require_schema, require_utc_rfc3339};
 
 /// Exact fitness attestation schema identifier.
 pub const FITNESS_ATTESTATION: &str = "aos.release.fitness-attestation/v1";
@@ -213,7 +213,7 @@ impl FitnessAttestation {
                 kind.kind
             );
         }
-        registry_policy(&self.registry)?;
+        validate_registry_identity(&self.registry)?;
         require_identifier(&self.operator, "fitness operator")?;
         require_identifier(&self.authority_id, "fitness authority id")?;
         require_utc_rfc3339(&self.performed_at, "fitness attestation time")?;
@@ -234,7 +234,10 @@ impl FitnessAttestation {
         require_exact_key_set(
             kind.bindings.iter().map(|binding| binding.as_str()),
             self.bindings.keys().map(String::as_str),
-            &format!("fitness attestation bindings differ from kind {}", kind.kind),
+            &format!(
+                "fitness attestation bindings differ from kind {}",
+                kind.kind
+            ),
         )?;
         for (name, value) in &self.bindings {
             if value.is_none() && name != FitnessBinding::HubSchema.as_str() {

@@ -32,7 +32,9 @@ use crate::qualification::profiles::validate_rings;
 use crate::qualification::{
     EffectiveProfile, QualificationContract, QualificationProfile, RolloutRing,
 };
-use crate::registry::{channel_kind, registry_policy};
+use crate::registry::{
+    RegistryTier, channel_kind, registry_policy_with_tier, validate_registry_identity,
+};
 use crate::signing::{
     SignerRequirement, SignerRole, TrustedEd25519Key, validate_trusted_ed25519_keys,
 };
@@ -107,7 +109,7 @@ impl ProfileOverride {
             PROFILE_OVERRIDE,
             "profile override",
         )?;
-        registry_policy(&self.registry)?;
+        validate_registry_identity(&self.registry)?;
         require_identifier(&self.release_id, "override release id")?;
         require_identifier(&self.authority_id, "override authority id")?;
         parse_destination_name(&self.destination)?;
@@ -232,6 +234,27 @@ pub fn verify_overrides(
     envelopes: &[Vec<u8>],
     keys: &[TrustedEd25519Key],
 ) -> Result<AcceptedOverride> {
+    verify_overrides_with_tier(
+        contract, registry, None, release_id, signers, envelopes, keys,
+    )
+}
+
+/// Verifies threshold-signed approvals of one profile override using an
+/// optional explicit registry tier (required for self-hosted registries).
+///
+/// # Errors
+/// Returns the same errors as [`verify_overrides`], plus a tier-resolution
+/// error when `registry` is self-hosted and `explicit_tier` is `None` or
+/// contradicts a built-in registry's fixed tier.
+pub fn verify_overrides_with_tier(
+    contract: &QualificationContract,
+    registry: &str,
+    explicit_tier: Option<RegistryTier>,
+    release_id: &str,
+    signers: &[SignerRequirement],
+    envelopes: &[Vec<u8>],
+    keys: &[TrustedEd25519Key],
+) -> Result<AcceptedOverride> {
     validate_trusted_ed25519_keys(keys)?;
     let role = signers
         .iter()
@@ -269,7 +292,7 @@ pub fn verify_overrides(
     }
 
     let (surface, channel) = parse_destination_name(&first.destination)?;
-    let tier = registry_policy(registry)?.tier();
+    let tier = registry_policy_with_tier(registry, explicit_tier)?.tier();
     let cell = contract.destination(tier, surface, channel_kind(channel)?)?;
     let profile = contract.profile(&cell.profile)?;
     let effective = first.apply(profile)?;

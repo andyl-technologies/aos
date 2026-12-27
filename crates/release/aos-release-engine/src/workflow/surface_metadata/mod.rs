@@ -57,8 +57,8 @@ use aos_release_format::signing::SignerRole;
 use aos_release_format::tuf::{TimestampMetadataV1, TufEnvelopeV1, TufRole};
 use serde::{Deserialize, Serialize};
 
-pub(super) use self::facts::facts;
 use self::facts::SurfaceTufState;
+pub(super) use self::facts::facts;
 #[cfg(test)]
 use self::facts::{missing_config, next_timestamp_version};
 use super::super::access::{self, SignerNeed};
@@ -176,12 +176,14 @@ impl Driver<'_> {
     ) -> Result<ServedTuf> {
         let session = self.session;
         let planned = session.plan.surface(destination.surface)?;
-        let client = access::connect(
+        let client = access::connect_with_direct_upload_and_hub(
             &session.plan,
             destination.surface,
             None,
             Some(&session.config_path),
+            session.hub.as_deref(),
             SignerNeed::None,
+            aos_hub_client::DirectUploadOptions::default(),
         )
         .await?;
         client.verify_identity().await?;

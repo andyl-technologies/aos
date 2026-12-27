@@ -29,6 +29,9 @@ pub struct ReleaseBootstrapArgs {
         arg(long = "approval-key", value_name = "KEY_ID=PATH", required = true)
     )]
     pub approval_keys: Vec<String>,
+    /// Production Hub origin URL; must match the frozen plan's Hub origin [env: AOS_HUB]
+    #[cfg_attr(feature = "clap", arg(long, env = "AOS_HUB", value_name = "URL"))]
+    pub hub: Option<String>,
     /// Short-lived access token for a Hub surface
     #[cfg_attr(feature = "clap", arg(long, env = "AOS_TOKEN", hide_env_values = true))]
     pub token: Option<String>,
@@ -87,6 +90,9 @@ pub struct ReleaseTimestampPublishArgs {
     /// Complete registry surface containing the timestamp and snapshot paths
     #[cfg_attr(feature = "clap", arg(long))]
     pub registry_surface: PathBuf,
+    /// Production Hub origin URL; must match the frozen plan's Hub origin [env: AOS_HUB]
+    #[cfg_attr(feature = "clap", arg(long, env = "AOS_HUB", value_name = "URL"))]
+    pub hub: Option<String>,
     /// Short-lived access token for a Hub surface
     #[cfg_attr(feature = "clap", arg(long, env = "AOS_TOKEN", hide_env_values = true))]
     pub token: Option<String>,

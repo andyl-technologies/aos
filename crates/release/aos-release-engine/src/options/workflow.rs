@@ -62,6 +62,17 @@ pub struct ReleaseNewArgs {
     #[cfg_attr(feature = "clap", arg(long))]
     pub registry: String,
 
+    /// Pipeline assurance tier (`production` or `testing`); required for self-hosted registries
+    #[cfg_attr(
+        feature = "clap",
+        arg(long, value_parser = ["production", "testing"])
+    )]
+    pub tier: Option<String>,
+
+    /// Hub origin URL overriding [surfaces.production] when planning a Hub release [env: AOS_HUB]
+    #[cfg_attr(feature = "clap", arg(long, env = "AOS_HUB", value_name = "URL"))]
+    pub hub: Option<String>,
+
     /// Calendar release version, such as 2026.9.0-dev.20260929.1
     #[cfg_attr(feature = "clap", arg(long))]
     pub version: String,
@@ -154,6 +165,10 @@ pub struct ReleaseAdvanceArgs {
     #[cfg_attr(feature = "clap", arg(long))]
     pub config: Option<PathBuf>,
 
+    /// Production Hub origin URL; must match the frozen plan's Hub origin [env: AOS_HUB]
+    #[cfg_attr(feature = "clap", arg(long, env = "AOS_HUB", value_name = "URL"))]
+    pub hub: Option<String>,
+
     /// Optional Hub direct-upload policy and retry-journal overrides.
     #[cfg_attr(feature = "clap", command(flatten))]
     pub direct_upload: ReleaseDirectUploadArgs,
@@ -183,6 +198,10 @@ pub struct ReleaseDestinationArgs {
     /// Maintainer configuration [default: $AOS_RELEASE_CONFIG or the standard search]
     #[cfg_attr(feature = "clap", arg(long))]
     pub config: Option<PathBuf>,
+
+    /// Production Hub origin URL; must match the frozen plan's Hub origin [env: AOS_HUB]
+    #[cfg_attr(feature = "clap", arg(long, env = "AOS_HUB", value_name = "URL"))]
+    pub hub: Option<String>,
 
     /// Optional Hub direct-upload policy and retry-journal overrides.
     #[cfg_attr(feature = "clap", command(flatten))]
@@ -471,6 +490,13 @@ pub struct ReleaseTemplateImagesArgs {
     /// Target registry for the starter image matrix [default: andyl/experimental]
     #[cfg_attr(feature = "clap", arg(long, default_value = "andyl/experimental"))]
     pub registry: String,
+
+    /// Pipeline assurance tier (`production` or `testing`); required for self-hosted registries
+    #[cfg_attr(
+        feature = "clap",
+        arg(long, value_parser = ["production", "testing"])
+    )]
+    pub tier: Option<String>,
 }
 
 /// Relaxation kind for a profile-override template.
@@ -574,6 +600,17 @@ pub struct ReleaseRunArgs {
     /// Registry to plan when starting a new release [default: configured registry]
     #[cfg_attr(feature = "clap", arg(long))]
     pub registry: Option<String>,
+
+    /// Pipeline assurance tier (`production` or `testing`); required for self-hosted registries
+    #[cfg_attr(
+        feature = "clap",
+        arg(long, value_parser = ["production", "testing"])
+    )]
+    pub tier: Option<String>,
+
+    /// Production Hub origin URL (overrides [surfaces.production] when planning; must match frozen plan on resume) [env: AOS_HUB]
+    #[cfg_attr(feature = "clap", arg(long, env = "AOS_HUB", value_name = "URL"))]
+    pub hub: Option<String>,
 
     /// Calendar release version to start a new release before resuming stages
     #[cfg_attr(feature = "clap", arg(long))]

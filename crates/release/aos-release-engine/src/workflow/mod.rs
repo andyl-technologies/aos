@@ -157,6 +157,8 @@ struct Session {
     /// Whether the request planned a registry's first release, whose base
     /// `step bootstrap` must install on each surface before publication.
     first_release: bool,
+    /// Optional `--hub` origin validated against the frozen plan's production Hub surface.
+    hub: Option<String>,
     /// Optional Hub direct-upload policy/journal overrides for publication steps.
     direct_upload: aos_hub_client::DirectUploadOptions,
     /// Post-publish anonymous read-back policy (`Sampled` by default).
@@ -176,7 +178,24 @@ impl Session {
     /// read, multiple active releases exist, the plan is invalid, or the
     /// configuration, index, and plan name different registries or releases.
     fn open(config: Option<&Path>, work: Option<&Path>) -> Result<Self> {
-        Self::open_with_mode(config, work, SelectionMode::ActiveOnly)
+        Self::open_with_mode(config, work, None, SelectionMode::ActiveOnly)
+    }
+
+    /// Opens the configured release for a mutating command with an optional
+    /// `--hub` origin check.
+    ///
+    /// When `hub` is provided, it must equal the frozen plan's production Hub
+    /// origin (never silently redirecting a frozen plan).
+    ///
+    /// # Errors
+    /// Returns the same errors as [`Session::open`], or an error when `hub`
+    /// targets a non-Hub surface or differs from the frozen plan's origin.
+    fn open_with_hub(
+        config: Option<&Path>,
+        work: Option<&Path>,
+        hub: Option<&str>,
+    ) -> Result<Self> {
+        Self::open_with_mode(config, work, hub, SelectionMode::ActiveOnly)
     }
 
     /// Opens the configured release for a read-only command (`status`, `explain`,
@@ -190,21 +209,33 @@ impl Session {
     /// read, multiple active releases exist, no eligible release exists, or the
     /// plan is invalid or foreign.
     fn open_read_only(config: Option<&Path>, work: Option<&Path>) -> Result<Self> {
-        Self::open_with_mode(config, work, SelectionMode::ReadOnly)
+        Self::open_with_mode(config, work, None, SelectionMode::ReadOnly)
     }
 
     fn open_with_mode(
         config: Option<&Path>,
         work: Option<&Path>,
+        hub: Option<&str>,
         mode: SelectionMode,
     ) -> Result<Self> {
         let (config_path, config) = MaintainerConfig::load(config)?;
         let work = WorkDir::select_with_mode(&config, work, mode)?;
-        Self::from_work(config_path, config, work)
+        Self::from_work_with_hub(config_path, config, work, hub)
     }
 
     /// Opens a known `work` directory with an already loaded configuration.
     fn from_work(config_path: PathBuf, config: MaintainerConfig, work: WorkDir) -> Result<Self> {
+        Self::from_work_with_hub(config_path, config, work, None)
+    }
+
+    /// Opens a known `work` directory and validates any explicit `--hub` origin
+    /// against the frozen plan's production Hub surface.
+    fn from_work_with_hub(
+        config_path: PathBuf,
+        mut config: MaintainerConfig,
+        work: WorkDir,
+        hub: Option<&str>,
+    ) -> Result<Self> {
         let index = work.read_index()?;
         let plan_bytes = capture::control_file(&work.plan(), "release plan")
             .with_context(|| format!("{} has no frozen plan", work.root().display()))?;
@@ -222,6 +253,24 @@ impl Session {
         if plan.release_id != index.release_id || plan.version != index.version {
             bail!("release.toml and plan.json name different releases");
         }
+        let hub = hub
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(aos_release_coordinator::config::normalize_hub_origin)
+            .transpose()?;
+        if let Some(hub_origin) = hub.as_deref() {
+            let planned = plan.surface(aos_release_format::plan::SurfaceRole::Production)?;
+            if planned.kind != aos_release_format::plan::SurfaceKind::Hub {
+                bail!("--hub applies only to a Hub production surface");
+            }
+            if planned.origin != hub_origin {
+                bail!(
+                    "--hub origin {hub_origin} differs from the frozen plan's production Hub origin {}",
+                    planned.origin
+                );
+            }
+            config = config.with_hub_origin(hub_origin)?;
+        }
         let first_release = planned_first_release(&work, &plan)?;
         Ok(Self {
             config_path,
@@ -231,6 +280,7 @@ impl Session {
             plan_bytes,
             plan,
             first_release,
+            hub,
             direct_upload: aos_hub_client::DirectUploadOptions::default(),
             read_back_policy: aos_release_coordinator::readback::ReadBackPolicy::Sampled,
             no_delta_reuse: false,

@@ -15,7 +15,7 @@ use aos_release_format::inventory::{DerivationInventoryV1, PackageInventoryV1};
 use aos_release_format::manifest::ReleaseManifestV1;
 use aos_release_format::plan::{ReleasePlan, ReleasePlanRequest, SourceIdentity};
 use aos_release_format::platform::Platform;
-use aos_release_format::profile_override::{AcceptedOverride, verify_overrides};
+use aos_release_format::profile_override::{AcceptedOverride, verify_overrides_with_tier};
 use aos_release_format::qualification::{ChangeScope, QualificationContract};
 
 use crate::options::ReleasePlanArgs;
@@ -258,9 +258,10 @@ fn apply_overrides(
     let mut references = Vec::new();
     for directory in &args.overrides {
         let envelopes = override_envelopes(directory)?;
-        let approval = verify_overrides(
+        let approval = verify_overrides_with_tier(
             contract,
             &request.registry,
+            request.registry_tier,
             &request.release_id,
             &request.signers,
             &envelopes,

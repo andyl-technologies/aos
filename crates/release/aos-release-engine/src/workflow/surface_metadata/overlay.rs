@@ -10,7 +10,7 @@ use std::time::SystemTime;
 
 use anyhow::{Context as _, Result, bail};
 use aos_release_coordinator::surface_layout;
-use aos_release_format::plan::{PlannedDestination, ReleasePlan, SurfaceRole};
+use aos_release_format::plan::{PlannedDestination, ReleasePlan};
 use aos_release_format::tuf::TufRole;
 
 use super::super::super::{capture, compose_surface, timestamp, verify};
@@ -48,11 +48,11 @@ impl Driver<'_> {
             let bundle = verify::verified_bundle(&work.bundle(), &trusted_keys)?;
             let layout =
                 surface_layout::plan_surface_layout(&work.bundle(), &bundle.manifest.payload)?;
+            let requires_staging = session.plan.destination_requires_staging(destination)?;
             compose_surface::compose_from_verified(
                 &ReleaseComposeSurfaceArgs {
                     to: name.to_owned(),
-                    release_record: (destination.surface == SurfaceRole::Production)
-                        .then(|| work.release_record(name)),
+                    release_record: requires_staging.then(|| work.release_record(name)),
                     plan: work.plan(),
                     bundle: work.bundle(),
                     manifest_keys: trusted_keys,
@@ -134,6 +134,7 @@ impl Driver<'_> {
                 trusted_root_keys: trust.trusted_root_keys.clone(),
                 trusted_root_threshold: trust.trusted_root_threshold,
                 registry_surface: work.composed_surface(name),
+                hub: session.hub.clone(),
                 token: None,
                 config: Some(session.config_path.clone()),
                 output: work.timestamp_publication(name),

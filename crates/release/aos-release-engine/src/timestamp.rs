@@ -103,11 +103,12 @@ async fn publish(args: &ReleaseTimestampPublishArgs, printer: &Printer) -> Resul
     )?;
     require_surface_bytes(&args.registry_surface, &snapshot_path, &snapshot_bytes)?;
 
-    let client = access::connect_with_direct_upload(
+    let client = access::connect_with_direct_upload_and_hub(
         &plan,
         destination.surface,
         args.token.as_deref(),
         args.config.as_deref(),
+        args.hub.as_deref(),
         SignerNeed::Credentials,
         args.direct_upload.options(),
     )

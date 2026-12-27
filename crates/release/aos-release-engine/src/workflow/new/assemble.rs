@@ -11,7 +11,7 @@ use aos_release_format::plan::{
 };
 use aos_release_format::platform::MatrixCell;
 use aos_release_format::qualification::QualificationContract;
-use aos_release_format::registry::registry_policy;
+use aos_release_format::registry::{RegistryTier, builtin_registry_policy};
 use aos_release_format::release_tests::QualificationPredecessor;
 use aos_release_format::version::{ReleaseId, ReleaseVersion};
 
@@ -72,6 +72,8 @@ pub(in crate::workflow::new) async fn prepare(
             args.registry
         );
     }
+    let config = apply_cli_overrides(config, args)?;
+    let config = &config;
     let version = ReleaseVersion::parse(&args.version)
         .with_context(|| format!("validating release version '{}'", args.version))?;
     let class = ReleaseClass::from_release_version(&version);
@@ -121,7 +123,9 @@ pub(in crate::workflow::new) async fn prepare(
     .context("joining contributor-authorization reader worker")??;
     write_or_match(&work.contributor_authorization(), &authorization).await?;
 
-    let contract = live.contract(&config.registry, &work.contract()).await?;
+    let contract = live
+        .contract(&config.registry, config.registry_tier, &work.contract())
+        .await?;
     live.verify_surfaces(config).await?;
     let base = registry_base(args, config, live).await?;
     let images: Vec<ImagePlan> = match &args.images {
@@ -171,6 +175,32 @@ pub(in crate::workflow::new) async fn prepare(
     })
 }
 
+/// Applies `--tier` and `--hub` CLI overrides to the loaded configuration
+/// while enforcing fail-closed consistency with the configuration and built-in
+/// registry tiers.
+fn apply_cli_overrides(
+    config: &MaintainerConfig,
+    args: &ReleaseNewArgs,
+) -> Result<MaintainerConfig> {
+    let mut effective = config.clone();
+    if let Some(raw_tier) = args.tier.as_deref() {
+        let cli_tier: RegistryTier = raw_tier.parse()?;
+        if let Some(configured_tier) = effective.registry_tier
+            && configured_tier != cli_tier
+        {
+            bail!(
+                "--tier {cli_tier} conflicts with registry_tier = \"{configured_tier}\" in maintainer configuration"
+            );
+        }
+        effective.registry_tier = Some(cli_tier);
+        effective.validate()?;
+    }
+    if let Some(hub) = args.hub.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        effective = effective.with_hub_origin(hub)?;
+    }
+    Ok(effective)
+}
+
 /// Assembles the plan request from configuration, contract, and inputs.
 ///
 /// # Errors
@@ -182,16 +212,27 @@ fn assemble_request(
     inputs: &RequestInputs,
     authorization: &[u8],
 ) -> Result<ReleasePlanRequest> {
-    let tier = registry_policy(&config.registry)?.tier();
+    let policy = config.registry_policy()?;
+    let tier = policy.tier();
+    let has_staging = config.has_staging_surface();
     let destinations = contract
         .destinations_for(tier)
         .filter(|destination| class_allows_channel_kind(inputs.class, &destination.channel))
+        .filter(|destination| has_staging || destination.surface != SurfaceRole::Staging)
         .map(|destination| RequestedDestination {
             surface: destination.surface,
             channel: destination.channel.clone(),
             effective: None,
         })
         .collect();
+    // Omit `registry_tier` for built-in registries so canonical bytes of
+    // `andyl/main` and `andyl/experimental*` requests remain unchanged; freeze
+    // it explicitly for self-hosted `<org>/<registry>` slugs.
+    let registry_tier = if builtin_registry_policy(&config.registry)?.is_some() {
+        None
+    } else {
+        Some(tier)
+    };
     let retention = capture::control_file(&config.retention_policy, "retention policy")?;
     let operator = capture::control_file(
         &config.restricted_operator_policy,
@@ -211,6 +252,7 @@ fn assemble_request(
         version: inputs.version.clone(),
         release_class: inputs.class,
         registry: config.registry.clone(),
+        registry_tier,
         registry_base_commit: inputs.base.commit.clone(),
         registry_base_generation: inputs.base.generation,
         first_release: inputs.first_release,
@@ -224,9 +266,10 @@ fn assemble_request(
         images: inputs.images.clone(),
         containers: Vec::new(),
         signers: keys::signer_requirements(config)?,
-        surfaces: [SurfaceRole::Staging, SurfaceRole::Production]
+        surfaces: config
+            .configured_surfaces()
             .into_iter()
-            .map(|role| config.surface(role).planned(role))
+            .map(|(role, surface)| surface.planned(role))
             .collect(),
         destinations,
         change_scope: None,
@@ -250,7 +293,7 @@ fn summary(
     contract: &QualificationContract,
     override_dir: Option<&Path>,
 ) -> Result<Vec<(String, String)>> {
-    let tier = registry_policy(&request.registry)?.tier();
+    let tier = request.registry_policy()?.tier();
     let mut rows = vec![
         (
             "Release".to_owned(),
@@ -267,7 +310,11 @@ fn summary(
                 request.registry_base_commit,
                 request.registry_base_generation,
                 if request.first_release {
-                    " (first release: bootstrap both surfaces before publishing)"
+                    if request.surfaces.len() == 1 {
+                        " (first release: bootstrap the production surface before publishing)"
+                    } else {
+                        " (first release: bootstrap both surfaces before publishing)"
+                    }
                 } else {
                     ""
                 }

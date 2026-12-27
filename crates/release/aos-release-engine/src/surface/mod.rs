@@ -22,6 +22,9 @@ mod hub;
 mod static_;
 mod static_channel;
 
+#[cfg(test)]
+pub(crate) use hub::HubSurface;
+
 use std::collections::BTreeMap;
 use std::path::Path;
 

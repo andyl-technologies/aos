@@ -542,6 +542,7 @@ async fn native_companions_and_source_identity_flow_end_to_end() -> Result<()> {
         version: RELEASE_VERSION.to_owned(),
         release_class: ReleaseClass::Edge,
         registry: REGISTRY_NAME.to_owned(),
+        registry_tier: None,
         registry_base_commit: base_commit,
         registry_base_generation: 0,
         first_release: false,

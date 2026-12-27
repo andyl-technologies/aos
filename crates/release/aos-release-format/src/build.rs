@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use crate::digest::Sha256Digest;
 use crate::plan::ReleasePlan;
 use crate::platform::Platform;
-use crate::registry::{RegistryTier, registry_policy};
+use crate::registry::RegistryTier;
 
 /// Schema identifier for a complete build report.
 pub const BUILD_REPORT_V1: &str = "aos.release.build-report/v1";
@@ -191,7 +191,7 @@ impl BuildReportV1 {
 
         // Every reader validates against the plan, so a production report
         // with an unreproduced output is rejected wherever it is consumed.
-        let tier = registry_policy(&plan.registry)?.tier();
+        let tier = plan.registry_tier()?;
         self.require_reproducibility_policy(tier)
     }
 

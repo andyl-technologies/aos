@@ -10,6 +10,7 @@ use crate::manifest::ReleaseManifestV1;
 use crate::plan::ReleasePlan;
 use crate::platform::{MatrixCell, Platform};
 use crate::qualification::{QualificationContract, QualificationPhase};
+use crate::registry::MAIN_REGISTRY;
 use crate::release_tests::cases;
 use crate::verify::tests::{
     EDGE, current_contract, qualification_fixture, rebind, testing_fixture,
@@ -44,8 +45,26 @@ fn blocked<T>() -> MatrixCell<T> {
 
 /// Returns the edge fixture with `aarch64-linux` deferred in plan and manifest.
 fn deferred_fixture() -> anyhow::Result<(ReleasePlan, ReleaseManifestV1)> {
-    let (mut plan, mut manifest) = testing_fixture()?;
+    let (plan, manifest) = testing_fixture()?;
+    apply_deferral(plan, manifest)
+}
 
+/// Returns a `production`-tier edge fixture on `andyl/main` (`smoke` profile)
+/// with `aarch64-linux` deferred in plan and manifest.
+fn production_edge_deferred_fixture() -> anyhow::Result<(ReleasePlan, ReleaseManifestV1)> {
+    let (mut plan, mut manifest) = testing_fixture()?;
+    plan.registry = MAIN_REGISTRY.into();
+    if let Some(predecessor) = &mut plan.qualification_predecessor {
+        predecessor.registry = MAIN_REGISTRY.into();
+    }
+    manifest.registry = MAIN_REGISTRY.into();
+    apply_deferral(plan, manifest)
+}
+
+fn apply_deferral(
+    mut plan: ReleasePlan,
+    mut manifest: ReleaseManifestV1,
+) -> anyhow::Result<(ReleasePlan, ReleaseManifestV1)> {
     defer(&mut plan.qualification);
     let planned_cells = plan
         .packages
@@ -236,7 +255,6 @@ fn complete_matrix_profiles_reject_a_deferral() -> anyhow::Result<()> {
 
 #[test]
 fn deferred_platforms_yield_no_qualification_case() -> anyhow::Result<()> {
-    let (plan, manifest) = deferred_fixture()?;
     let destinations = [None, Some("staging/edge"), Some(EDGE)];
     let phases = [
         QualificationPhase::Build,
@@ -245,6 +263,26 @@ fn deferred_platforms_yield_no_qualification_case() -> anyhow::Result<()> {
         QualificationPhase::Complete,
     ];
 
+    // Testing-tier direct `build` edge releases yield zero deferred cases.
+    let (testing_plan, testing_manifest) = deferred_fixture()?;
+    for destination in destinations {
+        for phase in phases {
+            for case in cases(&testing_plan, &testing_manifest, destination, phase)? {
+                assert_ne!(case.platform, Some(DEFERRED), "{}", case.id);
+                assert!(
+                    case.target
+                        .as_ref()
+                        .is_none_or(|target| target.platform != DEFERRED),
+                    "{}",
+                    case.id
+                );
+            }
+        }
+    }
+
+    // Production-tier `smoke` edge releases keep released-platform cases and
+    // yield no case for the deferred platform.
+    let (plan, manifest) = production_edge_deferred_fixture()?;
     let mut released_cases = 0;
     for destination in destinations {
         for phase in phases {

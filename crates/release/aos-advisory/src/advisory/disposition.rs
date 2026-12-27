@@ -9,7 +9,7 @@ use aos_fs::RegularReadOptions;
 use aos_release_format::canonical;
 use aos_release_format::digest::Sha256Digest;
 use aos_release_format::plan::ReleasePlan;
-use aos_release_format::registry::{RegistryTier, registry_policy};
+use aos_release_format::registry::RegistryTier;
 use aos_release_format::sbom::SpdxDocument;
 use serde::Serialize;
 
@@ -121,7 +121,7 @@ pub async fn generate_disposition(
     // Validate canonical release plan and SPDX SBOM identically to `release assemble`.
     let (plan, plan_digest) = load_canonical_plan(plan_path)?;
     let (_sbom, sbom_digest) = load_canonical_sbom(sbom_path)?;
-    let tier = registry_policy(&plan.registry)?.tier();
+    let tier = plan.registry_tier()?;
 
     // Enforce offline advisory preconditions (fresh snapshot, valid exceptions,
     // verified native versions and patch SHA-256 digests).
@@ -389,7 +389,7 @@ pub fn verify_disposition_files(
     let loaded = (|| -> Result<VerifyDispositionReport> {
         let (plan, plan_digest) = load_canonical_plan(plan_path)?;
         let (_sbom, sbom_digest) = load_canonical_sbom(sbom_path)?;
-        let tier = registry_policy(&plan.registry)?.tier();
+        let tier = plan.registry_tier()?;
 
         let disposition_bytes = aos_fs::read_regular(
             disposition_path,
