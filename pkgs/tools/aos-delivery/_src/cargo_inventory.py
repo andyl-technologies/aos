@@ -18,9 +18,19 @@ from transport import DeliveryError
 HUB_ROOT = r"nix/store/[0-9abcdfghijklmnpqrsvwxyz]{32}-aos-hub-[^/]+"
 MESSAGES = re.compile(rf"({HUB_ROOT})/nix-support/cargo-build-messages\.jsonl\Z")
 BINARY = re.compile(rf"({HUB_ROOT})/bin/aos-hub\Z")
+SEMVER_IDENT = r"[0-9A-Za-z](?:[0-9A-Za-z-]*[0-9A-Za-z])?"
+SEMVER = (
+    rf"[0-9]+\.[0-9]+\.[0-9]+"
+    rf"(?:-{SEMVER_IDENT}(?:\.{SEMVER_IDENT})*)?"
+    rf"(?:\+{SEMVER_IDENT}(?:\.{SEMVER_IDENT})*)?"
+)
+# Cargo emits `#<version>` when the directory matches the crate name and
+# `#<name>@<version>` when the package name is explicit.
+NATIVE_HUB_FRAGMENT = re.compile(rf"(?:aos-hub-native@)?{SEMVER}\Z")
+SAFE_PATH_SEGMENT = re.compile(r"[A-Za-z0-9._+-]+\Z")
 REGISTRY = re.compile(
     r"registry\+https://(?:github\.com/rust-lang/crates\.io-index|index\.crates\.io/?)"
-    r"#([A-Za-z0-9_-]+)@([0-9]+\.[0-9]+\.[0-9]+(?:[-+][A-Za-z0-9.+-]+)?)\Z"
+    rf"#([A-Za-z0-9_-]+)@({SEMVER})\Z"
 )
 MAX_METADATA_BYTES = 16 << 20
 MAX_LAYER_BYTES = 1 << 30
@@ -176,6 +186,29 @@ def source_messages(layout):
     return path, root, evidence[0], evidence[1], descriptor["digest"]
 
 
+def is_native_hub_package(package_id):
+    """Matches local or redacted Cargo path IDs for crates/hub/aos-hub-native."""
+    if package_id.startswith("path+file://./"):
+        remainder = package_id.removeprefix("path+file://./")
+    elif package_id.startswith("path+file:///"):
+        remainder = package_id.removeprefix("path+file:///")
+    else:
+        return False
+
+    path_part, sep, fragment = remainder.partition("#")
+    if not sep or not NATIVE_HUB_FRAGMENT.fullmatch(fragment):
+        return False
+
+    segments = path_part.split("/")
+    if segments[-3:] != ["crates", "hub", "aos-hub-native"]:
+        return False
+
+    return all(
+        segment not in {"", ".", ".."} and SAFE_PATH_SEGMENT.fullmatch(segment)
+        for segment in segments[:-3]
+    )
+
+
 def cargo_packages(payload):
     """Selects crates.io libraries and requires a real primary Hub build record."""
     packages = {}
@@ -209,7 +242,7 @@ def cargo_packages(payload):
             skipped["test"] += 1
             continue
         if kinds == ["bin"] and target.get("name") in {"aos-hub", "aos-hub-egress"}:
-            if package_id.startswith("path+file://") and "/aos-hub#" in package_id:
+            if is_native_hub_package(package_id):
                 native_targets.add(target["name"])
         if kinds != ["lib"] or not any(
             isinstance(path, str) and path.endswith(".rlib")

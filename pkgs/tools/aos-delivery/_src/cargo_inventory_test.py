@@ -216,6 +216,96 @@ class CargoInventoryTests(unittest.TestCase):
         with self.assertRaises(DeliveryError):
             self.enrich()
 
+    def test_accepts_explicit_package_name_fragment_and_egress_target(self):
+        records = [
+            record("path+file://./source/crates/hub/aos-hub-native#aos-hub-native@0.1.0", "bin", "aos-hub"),
+            record("path+file://./source/crates/hub/aos-hub-native#aos-hub-native@0.1.0", "bin", "aos-hub-egress"),
+            record("registry+https://github.com/rust-lang/crates.io-index#tokio@1.45.0"),
+        ]
+        payload = b"\n".join(json.dumps(value).encode() for value in records) + b"\n"
+        self.image(members=[
+            (MESSAGES, payload, "file"),
+            (ROOT + "/bin/aos-hub", b"ELF", "file"),
+        ])
+
+        _, _, coverage = self.enrich()
+
+        self.assertEqual(coverage["nativeBuildTargets"], ["aos-hub", "aos-hub-egress"])
+        self.assertEqual(coverage["cratesIoLibraryCandidates"], 1)
+
+    def test_accepts_absolute_path_and_prerelease_build_semver(self):
+        valid_ids = (
+            "path+file:///build/source/crates/hub/aos-hub-native#0.1.0",
+            "path+file://./source/crates/hub/aos-hub-native#0.1.0-rc.1+build.1",
+            "path+file:///build/source/crates/hub/aos-hub-native#aos-hub-native@0.1.0-rc.1+build.1",
+        )
+        for package_id in valid_ids:
+            with self.subTest(package_id=package_id):
+                records = [
+                    record(package_id, "bin", "aos-hub"),
+                    record("registry+https://github.com/rust-lang/crates.io-index#tokio@1.45.0"),
+                ]
+                payload = b"\n".join(json.dumps(value).encode() for value in records) + b"\n"
+                self.image(members=[
+                    (MESSAGES, payload, "file"),
+                    (ROOT + "/bin/aos-hub", b"ELF", "file"),
+                ])
+
+                _, _, coverage = self.enrich()
+
+                self.assertEqual(coverage["nativeBuildTargets"], ["aos-hub"])
+                self.assertEqual(coverage["cratesIoLibraryCandidates"], 1)
+
+    def test_egress_only_without_primary_hub_binary_is_rejected(self):
+        records = [
+            record("path+file://./source/crates/hub/aos-hub-native#0.1.0", "bin", "aos-hub-egress"),
+            record("registry+https://github.com/rust-lang/crates.io-index#tokio@1.45.0"),
+        ]
+        payload = b"\n".join(json.dumps(value).encode() for value in records) + b"\n"
+        self.image(members=[
+            (MESSAGES, payload, "file"),
+            (ROOT + "/bin/aos-hub", b"ELF", "file"),
+        ])
+
+        with self.assertRaisesRegex(DeliveryError, "Native Hub build"):
+            self.enrich()
+
+    def test_unrelated_and_malformed_native_package_ids_are_rejected(self):
+        rejected_ids = (
+            "path+file://./source/crates/hub/other-crate#0.1.0",
+            "path+file://./source/crates/hub/aos-hub-other#0.1.0",
+            "path+file://./source/crates/hub/aos-hub#0.1.0",
+            "path+file://./source/crates/other/aos-hub-native#0.1.0",
+            "path+file://./source/crates/hub/aos-hub-native/other#0.1.0",
+            "path+file://./source/crates/hub/aos-hub-native#other-crate@0.1.0",
+            "registry+https://github.com/rust-lang/crates.io-index#aos-hub-native@0.1.0",
+            "path+file://./source/other?q=/crates/hub/aos-hub-native#0.1.0",
+            "path+file://./other/../crates/hub/aos-hub-native#0.1.0",
+            "path+file://./source/%2e%2e/crates/hub/aos-hub-native#0.1.0",
+            "path+file://evil.example/crates/hub/aos-hub-native#0.1.0",
+            "path+file://./source/my dir/crates/hub/aos-hub-native#0.1.0",
+            "path+file://./source/crates/hub/aos-hub-native#0.1.0\n",
+            "path+file://./source/crates/hub/aos-hub-native#",
+            "path+file://./source/crates/hub/aos-hub-native#aos-hub-native",
+            "path+file://./source/crates/hub/aos-hub-native#0.1.0#extra",
+            "path+file://./source/crates/hub/aos-hub-native#0.1.0--",
+            "path+file://./source/crates/hub/aos-hub-native#0.1.0+a+b",
+        )
+        for package_id in rejected_ids:
+            with self.subTest(package_id=package_id):
+                records = [
+                    record(package_id, "bin", "aos-hub"),
+                    record("registry+https://github.com/rust-lang/crates.io-index#tokio@1.45.0"),
+                ]
+                payload = b"\n".join(json.dumps(value).encode() for value in records) + b"\n"
+                self.image(members=[
+                    (MESSAGES, payload, "file"),
+                    (ROOT + "/bin/aos-hub", b"ELF", "file"),
+                ])
+
+                with self.assertRaisesRegex(DeliveryError, "Native Hub build"):
+                    self.enrich()
+
     def test_malformed_artifact_filenames_are_rejected(self):
         value = record("registry+https://github.com/rust-lang/crates.io-index#tokio@1.45.0")
         value["filenames"] = None
