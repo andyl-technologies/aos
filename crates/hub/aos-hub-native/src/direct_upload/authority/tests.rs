@@ -18,6 +18,9 @@ mod declarative_tests;
 #[path = "empty_tests.rs"]
 mod empty_tests;
 
+#[path = "inline_tests.rs"]
+mod inline_tests;
+
 #[path = "recovery_tests.rs"]
 mod recovery_tests;
 
