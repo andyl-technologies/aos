@@ -38,6 +38,9 @@ echo "==> Kernel config checks ($system)"
 @VALUE_CHECKS@
 @DISABLED_CHECKS@
 
+[ -f "$module_root/kernel/drivers/net/ethernet/google/gve/gve.ko" ] || fail "missing gve.ko module in $module_root"
+echo "ok: gve.ko present"
+
 echo "==> All kernel config checks passed."
 mkdir -p "$out"
 echo "PASS" > "$out/result"
