@@ -670,3 +670,66 @@ async fn documentation_browser_caches_immutable_references_and_release_index() {
         assert!(html.contains("pkg-05"));
     }
 }
+
+#[tokio::test]
+async fn abilities_browse_paginates_filters_and_stays_compact_on_large_release() {
+    let op_indices: Vec<usize> = (0..60).collect();
+    let fixture =
+        seed_documented_release("abilities-paginate", 60, &op_indices, Duration::ZERO).await;
+    let headers = HeaderMap::new();
+
+    // Page 1 renders 25 compact summaries well below the 256 KiB budget.
+    let p1_query = BrowseQuery {
+        release: Some("1.0.0".into()),
+        platform: Some("x86_64-linux".into()),
+        ..BrowseQuery::default()
+    };
+    let Rendered::Html(p1) =
+        browse::abilities(&fixture.service, &headers, &fixture.slug, &p1_query).await
+    else {
+        panic!("expected HTML abilities page 1");
+    };
+    assert!(p1.len() < 256 * 1024);
+    assert!(p1.contains("Showing 1–25 of 60 packages."));
+    assert!(p1.contains("page 1 of 3"));
+    assert!(p1.contains("pkg-00"));
+    assert!(p1.contains("pkg-24"));
+    assert!(!p1.contains("pkg-25"));
+    assert!(!p1.contains("Full text reference"));
+    assert!(!p1.contains("Generated options"));
+    assert!(p1.contains("release=1.0.0&amp;platform=x86_64-linux&amp;page=2"));
+
+    // Page 3 renders the remaining 10 packages using the cached release graph.
+    let p3_query = BrowseQuery {
+        release: Some("1.0.0".into()),
+        platform: Some("x86_64-linux".into()),
+        page: Some(3),
+        ..BrowseQuery::default()
+    };
+    let Rendered::Html(p3) =
+        browse::abilities(&fixture.service, &headers, &fixture.slug, &p3_query).await
+    else {
+        panic!("expected HTML abilities page 3");
+    };
+    assert!(p3.contains("Showing 51–60 of 60 packages."));
+    assert!(p3.contains("page 3 of 3"));
+    assert!(p3.contains("pkg-50"));
+    assert!(p3.contains("pkg-59"));
+    assert!(!p3.contains("pkg-49"));
+
+    // `?q=` narrows to matching packages while preserving platform and release.
+    let filtered_query = BrowseQuery {
+        release: Some("1.0.0".into()),
+        platform: Some("x86_64-linux".into()),
+        q: Some("pkg-42".into()),
+        ..BrowseQuery::default()
+    };
+    let Rendered::Html(filtered) =
+        browse::abilities(&fixture.service, &headers, &fixture.slug, &filtered_query).await
+    else {
+        panic!("expected HTML filtered abilities page");
+    };
+    assert!(filtered.contains("Showing 1–1 of 1 matching packages (60 total)."));
+    assert!(filtered.contains("pkg-42"));
+    assert!(!filtered.contains("pkg-00"));
+}

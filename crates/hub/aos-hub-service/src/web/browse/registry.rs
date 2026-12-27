@@ -283,6 +283,8 @@ pub async fn abilities(
         &context,
         &bundle.graph,
         &bundle.platforms,
+        requested_platform,
+        query,
         &bundle.etag,
         started,
         &session,

@@ -242,3 +242,121 @@ fn checked_selection_shows_actual_inputs_revisions_and_composed_result_links() {
         json!([child_id, parent_id])
     );
 }
+
+#[test]
+fn abilities_summary_html_stays_compact_and_escapes_published_text() {
+    let source = |owner: &str| json!({"owner":owner,"file":"module.nix","priority":100,"provenance":"module"});
+    let field = json!({"description":"desc","type":{"kind":"string"}});
+    let doc = document(json!({
+        "schema":"aos.module.documentation",
+        "scope":["package","<demo>"],
+        "system":"x86_64-linux",
+        "packages":[{"name":"<demo>","version":"1.0.0"}],
+        "options":[{
+            "path":["aos","settings"],
+            "owner":"@base",
+            "description":"Verbose base option",
+            "type":{"kind":"string"},
+            "visibility":"public",
+            "readOnly":true,
+            "extensible":false
+        }],
+        "abilities":{"net<v1>":{"configure":{
+            "input":{"addr":field,"port":field},
+            "result":{"ok":{"description":"ok","type":{"kind":"bool"}}},
+            "inputType":{"kind":"record","fields":{"addr":{"kind":"string"},"port":{"kind":"string"}},"optional_fields":[]},
+            "resultType":{"kind":"record","fields":{"ok":{"kind":"bool"}},"optional_fields":[]},
+            "handlerAvailable":true,
+            "configuredEffects":["i1","i2","i3","i4","i5","i6","i7","i8","i9","<i10>"],
+            "sources":{
+                "input":[source("@base")],
+                "result":[source("iface<pkg>")],
+                "handler":[source("backend")],
+                "effects":[source("<demo>")]
+            }
+        }}}
+    }));
+
+    let summary = doc.render_abilities_summary_html();
+    assert!(summary.contains("<code>net&lt;v1&gt;.configure</code>"));
+    assert!(summary.contains("@base, iface&lt;pkg&gt;"));
+    assert!(summary.contains("backend"));
+    assert!(summary.contains("&lt;demo&gt;"));
+    assert!(summary.contains("i1, i2, i3, i4, i5, i6, i7, i8 (+2 more)"));
+    assert!(summary.contains("in: addr, port; out: ok"));
+    assert!(!summary.contains("<demo>"));
+    assert!(!summary.contains("Generated options"));
+    assert!(!summary.contains("Full text reference"));
+    assert!(!summary.contains("Complete input contract"));
+    assert!(
+        summary.len() < doc.render_html().len() / 2,
+        "summary ({}) should be dramatically smaller than full render_html ({})",
+        summary.len(),
+        doc.render_html().len()
+    );
+}
+
+#[test]
+fn abilities_summary_html_handles_empty_abilities_transactions_and_field_bounds() {
+    // Empty abilities and empty operation maps render the empty summary message.
+    for abilities in [json!({}), json!({"unused": {}})] {
+        let empty = document(json!({
+            "schema":"aos.module.documentation",
+            "scope":["package","empty"],
+            "system":"x86_64-linux",
+            "packages":[{"name":"empty","version":"1.0.0"}],
+            "options":[],
+            "abilities":abilities
+        }));
+        assert_eq!(
+            empty.render_abilities_summary_html(),
+            "<p class=\"dim\">No ability operations declared.</p>"
+        );
+    }
+
+    // Transaction documents return an empty string.
+    let transaction = document(json!({
+        "schema":"aos.package.transaction",
+        "scope":["host","main"],
+        "system":"x86_64-linux",
+        "retire":[],
+        "graph":{"schema":"aos.activation.graph","order":[],"nodes":{}}
+    }));
+    assert!(transaction.render_abilities_summary_html().is_empty());
+
+    // Operations with >6 input or result fields bound the inline list with (+N more).
+    let field = json!({"description":"desc","type":{"kind":"string"}});
+    let mut input_fields = serde_json::Map::new();
+    let mut result_fields = serde_json::Map::new();
+    let mut input_schema = serde_json::Map::new();
+    let mut result_schema = serde_json::Map::new();
+    for index in 0..8 {
+        let in_name = format!("in_{index}");
+        let out_name = format!("out_{index}");
+        input_fields.insert(in_name.clone(), field.clone());
+        result_fields.insert(out_name.clone(), field.clone());
+        input_schema.insert(in_name, json!({"kind":"string"}));
+        result_schema.insert(out_name, json!({"kind":"string"}));
+    }
+    let wide = document(json!({
+        "schema":"aos.module.documentation",
+        "scope":["package","wide"],
+        "system":"x86_64-linux",
+        "packages":[{"name":"wide","version":"1.0.0"}],
+        "options":[],
+        "abilities":{"wide":{"apply":{
+            "input":input_fields,
+            "result":result_fields,
+            "inputType":{"kind":"record","fields":input_schema,"optional_fields":[]},
+            "resultType":{"kind":"record","fields":result_schema,"optional_fields":[]},
+            "handlerAvailable":false,
+            "configuredEffects":[],
+            "sources":{"input":[],"result":[],"handler":[],"effects":[]}
+        }}}
+    }));
+    let summary = wide.render_abilities_summary_html();
+    assert!(summary.contains("in: in_0, in_1, in_2, in_3, in_4, in_5 (+2 more)"));
+    assert!(summary.contains("out: out_0, out_1, out_2, out_3, out_4, out_5 (+2 more)"));
+    assert!(!summary.contains("in_6"));
+    assert!(!summary.contains("out_6"));
+}
