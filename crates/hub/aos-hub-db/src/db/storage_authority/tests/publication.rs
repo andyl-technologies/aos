@@ -283,7 +283,7 @@ async fn publication_refuses_stale_coordinates_scope_expiry_and_after_transport_
 }
 
 struct PausingAcknowledgementBackend {
-    inner: Box<dyn crate::backend::Backend>,
+    inner: std::sync::Arc<dyn crate::backend::Backend>,
     pause: std::sync::Arc<AdmissionReadPause>,
 }
 

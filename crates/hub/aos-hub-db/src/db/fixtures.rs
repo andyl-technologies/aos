@@ -134,7 +134,7 @@ pub async fn route_fixture() -> (Database, i64, RouteSpec, String, [u8; 32]) {
 }
 
 struct CountingBackend {
-    inner: Box<dyn Backend>,
+    inner: Arc<dyn Backend>,
     queries: Arc<AtomicUsize>,
 }
 
@@ -171,7 +171,7 @@ impl Backend for CountingBackend {
 /// Wraps a database backend with an atomic read-query counter.
 pub fn count_queries(mut db: Database) -> (Database, Arc<AtomicUsize>) {
     let queries = Arc::new(AtomicUsize::new(0));
-    db.backend = Box::new(CountingBackend {
+    db.backend = Arc::new(CountingBackend {
         inner: db.backend,
         queries: queries.clone(),
     });

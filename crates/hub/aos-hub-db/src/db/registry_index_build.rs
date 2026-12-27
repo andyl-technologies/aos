@@ -5,11 +5,59 @@
 //! reads begin, preventing periodic and publication-triggered jobs from walking
 //! the same registry concurrently.
 
+use std::sync::Arc;
+
 use anyhow::{Context as _, Result, bail};
 
-use crate::backend::CheckedStatement;
+use crate::backend::{Backend, CheckedStatement};
 
 use super::Database;
+
+/// Cloneable handle for renewing an active `registry_index_build_heads` lease
+/// from a scoped background heartbeat task.
+///
+/// Shares the underlying [`Backend`] connection pool with the originating
+/// [`Database`] without exposing unrelated single-flight or query state.
+#[derive(Clone)]
+pub struct RegistryIndexBuildLeaseRenewer {
+    backend: Arc<dyn Backend>,
+    #[cfg(not(target_arch = "wasm32"))]
+    _temp_sqlite: Option<Arc<crate::backend::TempSqliteFile>>,
+}
+
+impl RegistryIndexBuildLeaseRenewer {
+    /// Extends an active `registry_index_build_heads` lease held by
+    /// `(build_id, owner_token)`.
+    ///
+    /// Executes the same atomic fenced SQL update as
+    /// [`Database::renew_registry_index_build_lease`]. Returns `Ok(true)` when
+    /// the caller still owns an unexpired `'building'` lease and `Ok(false)`
+    /// when the lease expired, was stolen, reached a terminal state, or the
+    /// database is restore-quarantined.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for malformed identifiers, non-positive `lease_seconds`,
+    /// invalid `registry_id` or `now`, or database failure.
+    pub async fn renew(
+        &self,
+        registry_id: i64,
+        build_id: &str,
+        owner_token: &str,
+        now: i64,
+        lease_seconds: i64,
+    ) -> Result<bool> {
+        renew_registry_index_build_lease_on_backend(
+            self.backend.as_ref(),
+            registry_id,
+            build_id,
+            owner_token,
+            now,
+            lease_seconds,
+        )
+        .await
+    }
+}
 
 /// Active build-lease identity verified inside an index install transaction
 /// (`PUB-I1`).
@@ -224,6 +272,53 @@ impl Database {
         })
     }
 
+    /// Returns a cloneable handle that can renew active
+    /// `registry_index_build_heads` leases from a background heartbeat task.
+    #[must_use]
+    pub fn registry_index_build_lease_renewer(&self) -> RegistryIndexBuildLeaseRenewer {
+        RegistryIndexBuildLeaseRenewer {
+            backend: Arc::clone(&self.backend),
+            #[cfg(not(target_arch = "wasm32"))]
+            _temp_sqlite: self._temp_sqlite.as_ref().map(Arc::clone),
+        }
+    }
+
+    /// Extends an active `registry_index_build_heads` lease held by
+    /// `(build_id, owner_token)`.
+    ///
+    /// Computes `lease_expires_at = now.saturating_add(lease_seconds)` and
+    /// atomically updates the row only when `(registry_id, build_id, owner_token)`
+    /// still matches an unexpired `'building'` lease (`lease_expires_at > now`)
+    /// and the database is not restore-quarantined. Existing deadlines further
+    /// in the future are never shortened.
+    ///
+    /// Returns `Ok(true)` if the caller's active lease was renewed, or
+    /// `Ok(false)` if the lease already expired, was stolen by another replica,
+    /// or transitioned out of `'building'`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for malformed `build_id` or `owner_token`, non-positive
+    /// `registry_id` or `lease_seconds`, negative `now`, or database failure.
+    pub async fn renew_registry_index_build_lease(
+        &self,
+        registry_id: i64,
+        build_id: &str,
+        owner_token: &str,
+        now: i64,
+        lease_seconds: i64,
+    ) -> Result<bool> {
+        renew_registry_index_build_lease_on_backend(
+            self.backend.as_ref(),
+            registry_id,
+            build_id,
+            owner_token,
+            now,
+            lease_seconds,
+        )
+        .await
+    }
+
     /// Completes a build against the generation it exclusively claimed.
     ///
     /// A successful no-op is terminal when the visible generation remains at
@@ -342,6 +437,48 @@ impl Database {
     }
 }
 
+async fn renew_registry_index_build_lease_on_backend(
+    backend: &dyn Backend,
+    registry_id: i64,
+    build_id: &str,
+    owner_token: &str,
+    now: i64,
+    lease_seconds: i64,
+) -> Result<bool> {
+    validate_hex(build_id, "registry index build id", &[32, 64])?;
+    validate_hex(owner_token, "registry index build owner token", &[32])?;
+    if registry_id <= 0 || now < 0 || lease_seconds <= 0 {
+        bail!("registry index build lease renewal is invalid");
+    }
+
+    let lease_expires_at = now.saturating_add(lease_seconds);
+    let affected = backend
+        .execute(
+            "UPDATE registry_index_build_heads
+                SET lease_expires_at = CASE
+                        WHEN lease_expires_at > ?5 THEN lease_expires_at
+                        ELSE ?5
+                    END,
+                    resource_version = resource_version + 1
+              WHERE registry_id = ?1
+                AND build_id = ?2
+                AND owner_token = ?3
+                AND state = 'building'
+                AND lease_expires_at > ?4
+                AND NOT EXISTS (
+                    SELECT 1 FROM instance_config
+                     WHERE config_key = 'restore_reconciliation_pending'
+                       AND value IN ('1', 'true', 'on')
+                )",
+            &vals![registry_id, build_id, owner_token, now, lease_expires_at],
+        )
+        .await?;
+    if affected > 1 {
+        bail!("registry index build lease renewal changed an unexpected number of rows");
+    }
+    Ok(affected == 1)
+}
+
 pub(in crate::db) fn validate_registry_index_build_hex(
     value: &str,
     label: &str,
@@ -436,5 +573,204 @@ mod tests {
                 .unwrap(),
             RegistryIndexBuildClaim::Acquired { .. }
         ));
+    }
+
+    async fn read_lease_expires_at(db: &Database, registry_id: i64) -> Option<i64> {
+        let row = db
+            .backend
+            .query_opt(
+                "SELECT lease_expires_at FROM registry_index_build_heads WHERE registry_id = ?1",
+                &vals![registry_id],
+            )
+            .await
+            .unwrap()
+            .expect("build head row must exist");
+        row.get(0).unwrap()
+    }
+
+    async fn assert_registry_index_build_lease_renewal(db: &Database) {
+        let slug = format!("build-renew-{}", uuid::Uuid::new_v4().simple());
+        let registry_id = db.register_registry(&slug, &[], false).await.unwrap();
+        let build = "d".repeat(32);
+        let other_build = "e".repeat(32);
+        let wrong_token = "f".repeat(32);
+
+        let RegistryIndexBuildClaim::Acquired {
+            owner_token,
+            base_generation,
+            target_generation,
+        } = db
+            .claim_registry_index_build(registry_id, &build, 1_000, 300)
+            .await
+            .unwrap()
+        else {
+            panic!("initial build claim did not acquire");
+        };
+        assert_eq!(read_lease_expires_at(db, registry_id).await, Some(1_300));
+
+        // Non-positive lease_seconds and invalid parameters fail closed.
+        for bad_lease in [0, -1, -300] {
+            assert!(
+                db.renew_registry_index_build_lease(
+                    registry_id,
+                    &build,
+                    &owner_token,
+                    1_100,
+                    bad_lease
+                )
+                .await
+                .is_err()
+            );
+        }
+        assert!(
+            db.renew_registry_index_build_lease(0, &build, &owner_token, 1_100, 300)
+                .await
+                .is_err()
+        );
+        assert!(
+            db.renew_registry_index_build_lease(registry_id, &build, &owner_token, -1, 300)
+                .await
+                .is_err()
+        );
+        assert!(
+            db.renew_registry_index_build_lease(registry_id, "not-hex", &owner_token, 1_100, 300)
+                .await
+                .is_err()
+        );
+        assert!(
+            db.renew_registry_index_build_lease(registry_id, &build, "short", 1_100, 300)
+                .await
+                .is_err()
+        );
+
+        // Wrong owner_token or build_id returns false and never extends the lease.
+        assert!(
+            !db.renew_registry_index_build_lease(registry_id, &build, &wrong_token, 1_100, 300)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !db.renew_registry_index_build_lease(
+                registry_id,
+                &other_build,
+                &owner_token,
+                1_100,
+                300
+            )
+            .await
+            .unwrap()
+        );
+        assert_eq!(read_lease_expires_at(db, registry_id).await, Some(1_300));
+
+        // Active owner renewing before expiry advances lease_expires_at and
+        // blocks a competitor past the original expiry (1_300).
+        assert!(
+            db.renew_registry_index_build_lease(registry_id, &build, &owner_token, 1_240, 300)
+                .await
+                .unwrap()
+        );
+        assert_eq!(read_lease_expires_at(db, registry_id).await, Some(1_540));
+        assert_eq!(
+            db.claim_registry_index_build(registry_id, &other_build, 1_350, 300)
+                .await
+                .unwrap(),
+            RegistryIndexBuildClaim::Busy
+        );
+
+        // Background renewer handle shares the same fenced update and never
+        // shortens an existing further-out deadline on small clock skew.
+        let renewer = db.registry_index_build_lease_renewer();
+        assert!(
+            renewer
+                .renew(registry_id, &build, &owner_token, 1_200, 300)
+                .await
+                .unwrap()
+        );
+        assert_eq!(read_lease_expires_at(db, registry_id).await, Some(1_540));
+        assert!(
+            renewer
+                .renew(registry_id, &build, &owner_token, 1_400, 300)
+                .await
+                .unwrap()
+        );
+        assert_eq!(read_lease_expires_at(db, registry_id).await, Some(1_700));
+
+        // Exact expiry boundary (`now == lease_expires_at`) and past expiry
+        // return false and leave the lease stealable by another replica.
+        assert!(
+            !db.renew_registry_index_build_lease(registry_id, &build, &owner_token, 1_700, 300)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !db.renew_registry_index_build_lease(registry_id, &build, &owner_token, 1_701, 300)
+                .await
+                .unwrap()
+        );
+        assert_eq!(read_lease_expires_at(db, registry_id).await, Some(1_700));
+
+        // A completed (`no_change`) build head refuses further renewals.
+        db.complete_registry_index_build(
+            registry_id,
+            &build,
+            &owner_token,
+            base_generation,
+            target_generation,
+            base_generation,
+            None,
+            1_650,
+        )
+        .await
+        .unwrap();
+        assert!(
+            !db.renew_registry_index_build_lease(registry_id, &build, &owner_token, 1_651, 300)
+                .await
+                .unwrap()
+        );
+        assert_eq!(read_lease_expires_at(db, registry_id).await, None);
+
+        // A failed build head also refuses further renewals.
+        let RegistryIndexBuildClaim::Acquired {
+            owner_token: second_token,
+            ..
+        } = db
+            .claim_registry_index_build(registry_id, &other_build, 2_000, 300)
+            .await
+            .unwrap()
+        else {
+            panic!("second build claim did not acquire");
+        };
+        db.fail_registry_index_build(registry_id, &other_build, &second_token, "aborted", 2_010)
+            .await
+            .unwrap();
+        assert!(
+            !db.renew_registry_index_build_lease(
+                registry_id,
+                &other_build,
+                &second_token,
+                2_011,
+                300
+            )
+            .await
+            .unwrap()
+        );
+        assert_eq!(read_lease_expires_at(db, registry_id).await, None);
+    }
+
+    #[tokio::test]
+    async fn registry_index_build_lease_renewal_fences_expiry_and_ownership() {
+        let db = Database::open_in_memory().await.unwrap();
+        assert_registry_index_build_lease_renewal(&db).await;
+    }
+
+    #[cfg(feature = "postgres")]
+    #[tokio::test]
+    async fn postgres_registry_index_build_lease_renewal_fences_expiry_and_ownership() {
+        let Ok(url) = std::env::var("AOS_HUB_TEST_PG_URL") else {
+            eprintln!("live PostgreSQL registry index build lease renewal test was not run");
+            return;
+        };
+        let db = Database::connect(&url).await.unwrap();
+        assert_registry_index_build_lease_renewal(&db).await;
     }
 }

@@ -2946,7 +2946,7 @@ mod tests {
     use crate::db::PlanOciManualTagMutation;
 
     struct CountedClaimBackend {
-        inner: Box<dyn crate::backend::Backend>,
+        inner: Arc<dyn crate::backend::Backend>,
         transactions: Arc<AtomicUsize>,
     }
 
@@ -4378,7 +4378,7 @@ mod tests {
     async fn concurrent_uploads_charge_one_shared_digest_once() {
         let (mut db, registry_id, placement_id) = catalog_database().await;
         let transactions = Arc::new(AtomicUsize::new(0));
-        db.backend = Box::new(CountedClaimBackend {
+        db.backend = Arc::new(CountedClaimBackend {
             inner: db.backend,
             transactions: Arc::clone(&transactions),
         });

@@ -131,6 +131,10 @@ run_pg_test hub_db_canonical_images AOS_HUB_TEST_PG_URL \
   cargo test --frozen --offline -p aos-hub-db --features postgres --lib \
     postgres_canonical_release_images_deduplicate_shared_metadata_roots_and_presence \
     -- --nocapture
+run_pg_test hub_db_index_build_lease AOS_HUB_TEST_PG_URL \
+  cargo test --frozen --offline -p aos-hub-db --features postgres --lib \
+    postgres_registry_index_build_lease_renewal_fences_expiry_and_ownership \
+    -- --nocapture
 run_pg_test hub_db_auth_policy AOS_HUB_AUTHENTICATION_POLICY_TEST_PG_URL \
   cargo test --frozen --offline -p aos-hub-db --features postgres --lib \
     postgres_instance_owner_recovery_authority \
