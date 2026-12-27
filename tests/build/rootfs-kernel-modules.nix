@@ -67,7 +67,11 @@
       };
     };
   };
-  population = merged: let
+  population = {
+    name,
+    merged ? false,
+    materialize ? false,
+  }: let
     rootfs = import ../../pkgs/system/_systemd-abilities/platform/_rootfs-builder.nix {
       inherit pkgs lib system;
       closureInfoFor = lib.build.closureInfo {inherit pkgs;};
@@ -75,35 +79,34 @@
         package = kernelPackage;
         configuration = {inherit release moduleTree;};
       };
-      pname = "rootfs-module-${
-        if merged
-        then "merged"
-        else "ordinary"
-      }-population";
+      pname = "rootfs-module-${name}-population";
       kernelModulePackages = lib.optional merged externalPackage;
+      materializeKernelModules = materialize;
       postPopulate = ''
         test -d rootfs/usr/lib/modules
         test ! -L rootfs/usr/lib/modules
         ${
-          if merged
+          if merged || materialize
           then ''
             test -d rootfs/usr/lib/modules/${release}
             test ! -L rootfs/usr/lib/modules/${release}
-            cmp rootfs/lib/modules/${release}/kernel/qualification/external.ko \
-              ${externalPackage}/lib/modules/${release}/kernel/qualification/external.ko
             test ! -e rootfs/lib/modules/${release}/build
             test ! -L rootfs/lib/modules/${release}/build
             test ! -e rootfs/lib/modules/${release}/source
             test ! -L rootfs/lib/modules/${release}/source
-            ${pkgs.kmod}/sbin/modprobe --dirname rootfs --set-version ${release} \
-              --show-depends external > external-dependencies
-            grep -F 'kernel/qualification/external.ko' external-dependencies
           ''
           else ''
             test -L rootfs/usr/lib/modules/${release}
             test "$(readlink rootfs/usr/lib/modules/${release})" = ${lib.escapeShellArg moduleTree}
           ''
         }
+        ${lib.optionalString merged ''
+          cmp rootfs/lib/modules/${release}/kernel/qualification/external.ko \
+            ${externalPackage}/lib/modules/${release}/kernel/qualification/external.ko
+          ${pkgs.kmod}/sbin/modprobe --dirname rootfs --set-version ${release} \
+            --show-depends external > external-dependencies
+          grep -F 'kernel/qualification/external.ko' external-dependencies
+        ''}
         cmp rootfs/lib/modules/${release}/kernel/qualification/base.ko \
           ${moduleTree}/kernel/qualification/base.ko
         test -s rootfs/lib/modules/${release}/modules.dep.bin
@@ -121,8 +124,15 @@
       outputChecks = {};
       buildDeps = previous.buildDeps ++ [pkgs.kmod pkgs.grep pkgs.diffutils];
     });
-  ordinary = population false;
-  merged = population true;
+  ordinary = population {name = "ordinary";};
+  materialized = population {
+    name = "materialized";
+    materialize = true;
+  };
+  merged = population {
+    name = "merged";
+    merged = true;
+  };
 in
   pkgs.mkDerivation {
     pname = "rootfs-kernel-modules-check";
@@ -136,6 +146,7 @@ in
         script = ''
           set -eu
           test "$(cat ${ordinary}/result)" = PASS
+          test "$(cat ${materialized}/result)" = PASS
           test "$(cat ${merged}/result)" = PASS
           mkdir -p "$out"
           printf '%s\n' PASS > "$out/result"

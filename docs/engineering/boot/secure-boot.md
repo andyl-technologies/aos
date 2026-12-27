@@ -146,6 +146,17 @@ The module-signing key is distinct from the db key. In local mode
 under external finalization the kernel embeds `lockdown.moduleSigningCert`
 and the finalizer signs every shipped module.
 
+Under external finalization, kernel modules are signed exclusively inside
+each stage's runtime module directory (`/lib/modules/<release>` in initrds
+and `/usr/lib/modules/<release>` in the root filesystem), never inside the
+immutable Nix store (`/nix/store/` or `/usr/lib/aos/nix/store/`). The root
+filesystem builder materializes `/usr/lib/modules/<release>` as a directory
+for externally finalized images, and `aos-image-finalizer` also materializes
+a symlinked runtime module tree before signing and verifies every admitted
+store object's canonical NAR identity against `admission.json` afterward so
+boot-time verification in `aos-package-runtime` cannot observe mutated store
+paths.
+
 ## Key roles
 
 | Key | Signs | Must never sign |

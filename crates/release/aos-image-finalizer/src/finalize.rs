@@ -18,14 +18,15 @@ use aos_release_format::signing::{
 
 use crate::assembly::{AssemblyFileKind, ImageCommandLinesV1, UnsignedImageAssemblyV1};
 use crate::filesystem::{
-    extract_erofs, extract_initrd, kernel_modules, make_tree_owner_writable, rebuild_erofs,
-    rebuild_initrd, remove_staging_tree,
+    extract_erofs, extract_initrd, make_tree_owner_writable, prepare_runtime_kernel_modules,
+    rebuild_erofs, rebuild_initrd, remove_staging_tree,
 };
 use crate::input::{
     VerifiedInput, VerifiedTool, digest_native_document_beneath, digest_regular_file, verified_tool,
 };
 use crate::io_util::path_text;
 use crate::module_signature::verify_signed_module;
+use crate::nar::verify_stage_admitted_store_roots;
 use crate::request::{ImageRequestAuthorizer, ImageSigningIntent, verify_intent};
 use crate::signer::ImageSigner;
 use crate::tools::PinnedTool;
@@ -150,6 +151,8 @@ pub async fn prepare_filesystems(
             authorizer,
         )
         .await?;
+
+        verify_v3_admitted_store_roots(assembly, &stages.input, &trees).await?;
 
         let rebuilt =
             rebuild_prepared_artifacts(&tools, assembly, &stages, &trees, initrd_budget).await?;
@@ -325,6 +328,9 @@ async fn sign_all_tree_modules(
     signer: &dyn ImageSigner,
     authorizer: &dyn ImageRequestAuthorizer,
 ) -> Result<Vec<SignatureResponse>> {
+    let release = validated_kernel_release(&assembly.kernel_release)?;
+    let root_module_dir = PathBuf::from("usr/lib/modules").join(release);
+    let initrd_module_dir = PathBuf::from("lib/modules").join(release);
     let cert_for_digest = module_certificate.to_path_buf();
     let (certificate_digest, root_modules, initrd_modules, recovery_a_modules, recovery_b_modules) =
         tokio::try_join!(
@@ -334,10 +340,26 @@ async fn sign_all_tree_modules(
                     .context("joining module certificate digest worker")?
                     .map(|(_, digest)| digest)
             },
-            enumerate_tree_modules(&trees.root),
-            enumerate_tree_modules(&trees.initrd),
-            enumerate_tree_modules(&trees.recovery_a),
-            enumerate_tree_modules(&trees.recovery_b),
+            enumerate_stage_modules(
+                &trees.root,
+                root_module_dir,
+                PathBuf::from("usr/lib/aos/nix/store"),
+            ),
+            enumerate_stage_modules(
+                &trees.initrd,
+                initrd_module_dir.clone(),
+                PathBuf::from("nix/store"),
+            ),
+            enumerate_stage_modules(
+                &trees.recovery_a,
+                initrd_module_dir.clone(),
+                PathBuf::from("nix/store"),
+            ),
+            enumerate_stage_modules(
+                &trees.recovery_b,
+                initrd_module_dir,
+                PathBuf::from("nix/store"),
+            ),
         )?;
 
     let module_signing = ModuleSigningContext {
@@ -382,11 +404,86 @@ async fn sign_all_tree_modules(
     run_bounded_in_order(tasks, MAX_CONCURRENT_MODULE_SIGNS).await
 }
 
-async fn enumerate_tree_modules(tree: &Path) -> Result<Vec<PathBuf>> {
+fn validated_kernel_release(release: &str) -> Result<&str> {
+    if release.is_empty()
+        || release == "."
+        || release == ".."
+        || release.contains('/')
+        || release.contains('\0')
+    {
+        bail!("invalid kernel release in unsigned image assembly: {release:?}");
+    }
+    Ok(release)
+}
+
+async fn enumerate_stage_modules(
+    tree: &Path,
+    module_directory: PathBuf,
+    backing_store: PathBuf,
+) -> Result<Vec<PathBuf>> {
     let owned = tree.to_path_buf();
-    tokio::task::spawn_blocking(move || kernel_modules(&owned))
-        .await
-        .context("joining kernel module enumeration worker")?
+    tokio::task::spawn_blocking(move || {
+        prepare_runtime_kernel_modules(&owned, &module_directory, &backing_store)
+    })
+    .await
+    .context("joining kernel module enumeration worker")?
+}
+
+async fn verify_v3_admitted_store_roots(
+    assembly: &UnsignedImageAssemblyV1,
+    captured_inputs: &Path,
+    trees: &ExtractedTrees,
+) -> Result<()> {
+    if assembly.schema_version != crate::assembly::UNSIGNED_IMAGE_ASSEMBLY_V3 {
+        return Ok(());
+    }
+    let initrd_inputs = captured_inputs.join("initrd-deployment");
+    let host_inputs = captured_inputs.join("host-deployment");
+    let initrd_tree = trees.initrd.clone();
+    let root_tree = trees.root.clone();
+
+    let (initrd_verified, host_verified) = tokio::try_join!(
+        tokio::task::spawn_blocking(move || {
+            verify_captured_stage_store(
+                "initrd",
+                &initrd_inputs,
+                &initrd_tree,
+                Path::new("nix/store"),
+            )
+        }),
+        tokio::task::spawn_blocking(move || {
+            verify_captured_stage_store(
+                "host",
+                &host_inputs,
+                &root_tree,
+                Path::new("usr/lib/aos/nix/store"),
+            )
+        }),
+    )?;
+    initrd_verified?;
+    host_verified?;
+    Ok(())
+}
+
+fn verify_captured_stage_store(
+    stage: &str,
+    captured_stage_dir: &Path,
+    tree: &Path,
+    store_relative: &Path,
+) -> Result<usize> {
+    let admission_bytes = fs::read(captured_stage_dir.join("admission.json"))
+        .with_context(|| format!("reading captured {stage} admission.json"))?;
+    let digest_text = fs::read_to_string(captured_stage_dir.join("admission-sha256"))
+        .with_context(|| format!("reading captured {stage} admission-sha256"))?;
+    let admission_digest = aos_core::Sha256Digest::parse(digest_text.trim())
+        .with_context(|| format!("parsing captured {stage} admission-sha256"))?;
+    verify_stage_admitted_store_roots(
+        stage,
+        &admission_bytes,
+        admission_digest,
+        tree,
+        store_relative,
+    )
 }
 
 async fn rebuild_prepared_artifacts(
