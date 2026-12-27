@@ -2123,3 +2123,1090 @@ media_type = "application/vnd.aos.image-info+json"
         "reused publication-backed image objects must trigger 0 remote ETag probes"
     );
 }
+
+#[tokio::test]
+async fn signed_release_catalog_ingests_with_zero_nar_decompression_and_fails_closed() {
+    use aos_hub_db::db::{
+        NewRegistryPublication, NewSurfacePlacementSpec, RegistryPublicationManifestObject,
+        SetRegistryPublicationPlacement, SurfaceTarget,
+    };
+    use aos_registry_format::manifest::parse_package_file;
+    use aos_registry_format::object::{self, ObjectKind, Oid, TreeEntry};
+    use aos_registry_format::sshsig;
+    use aos_release_format::catalog::{
+        CatalogImageFormatV1, CatalogNativeDocumentationV1, CatalogObjectRefV1,
+        CatalogRegistryMetadataV1, CatalogSearchDocumentV1, CatalogSystemImageV1,
+        RELEASE_CATALOG_V1, ReleaseCatalogV1, SignedReleaseCatalogV1, catalog_path,
+    };
+    use aos_release_format::plan::ReleaseClass;
+    use ed25519_dalek::SigningKey;
+    use sha2::{Digest as _, Sha256};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct CatalogCountingSurface {
+        objects: BTreeMap<String, Vec<u8>>,
+        forbidden_git_blobs: std::collections::BTreeSet<String>,
+        forbidden_blob_reads: AtomicUsize,
+        doc_nar_reads: AtomicUsize,
+        etag_probes: AtomicUsize,
+        catalog_reads: AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl SurfaceFetch for CatalogCountingSurface {
+        async fn fetch(&self, path: &str) -> Result<Option<Vec<u8>>> {
+            if self.forbidden_git_blobs.contains(path) {
+                self.forbidden_blob_reads.fetch_add(1, Ordering::Relaxed);
+            }
+            if path.ends_with(".nar") && path.contains("doc-") {
+                self.doc_nar_reads.fetch_add(1, Ordering::Relaxed);
+            }
+            if path.ends_with("/release-catalog.json") {
+                self.catalog_reads.fetch_add(1, Ordering::Relaxed);
+            }
+            Ok(self.objects.get(path).cloned())
+        }
+
+        async fn size(&self, path: &str) -> Result<Option<u64>> {
+            Ok(self.objects.get(path).map(|bytes| bytes.len() as u64))
+        }
+
+        async fn inventory_strong_etag(&self, path: &str) -> Result<Option<String>> {
+            self.etag_probes.fetch_add(1, Ordering::Relaxed);
+            Ok(self
+                .objects
+                .contains_key(path)
+                .then(|| "\"catalog-etag-v1\"".to_owned()))
+        }
+
+        fn describe(&self) -> String {
+            "catalog-counting-surface".into()
+        }
+    }
+
+    fn put_git(objects: &mut BTreeMap<String, Vec<u8>>, kind: ObjectKind, body: &[u8]) -> Oid {
+        let oid = object::hash_object(kind, body);
+        let loose = object::encode_loose(kind, body).unwrap();
+        objects.insert(oid.loose_path(), loose);
+        oid
+    }
+
+    fn render_tag_payload(
+        name: &str,
+        target: &str,
+        kind: &str,
+        tagger: &str,
+        ts: i64,
+    ) -> Result<String> {
+        Ok(format!(
+            "object {target}\ntype {kind}\ntag {name}\ntagger {tagger} <t@example.org> {ts} +0000\n\nrelease {name}\n"
+        ))
+    }
+
+    async fn commit_pub(
+        db: &Database,
+        registry_id: i64,
+        placement_id: i64,
+        pub_id: &str,
+        generation: &str,
+        refs_digest: String,
+        default_commit: String,
+        parent_publication_id: Option<&str>,
+        manifest_objs: &[(String, Vec<u8>)],
+    ) {
+        db.create_registry_publication(&NewRegistryPublication {
+            publication_id: pub_id.into(),
+            registry_id,
+            generation: generation.into(),
+            manifest_digest: hex::encode(Sha256::digest(pub_id.as_bytes())),
+            refs_digest,
+            default_commit: Some(default_commit),
+            parent_publication_id: parent_publication_id.map(str::to_owned),
+        })
+        .await
+        .unwrap();
+        db.set_registry_publication_placement(&SetRegistryPublicationPlacement {
+            publication_id: pub_id.into(),
+            placement_id,
+            required: true,
+            state: "preparing".into(),
+            observed_at: 10,
+        })
+        .await
+        .unwrap();
+        let entries: Vec<RegistryPublicationManifestObject> = manifest_objs
+            .iter()
+            .map(|(k, b)| RegistryPublicationManifestObject {
+                object_key: k.clone(),
+                expected_hash: hex::encode(Sha256::digest(b)),
+                expected_size: b.len() as i64,
+                object_kind: "immutable".into(),
+            })
+            .collect();
+        db.admit_registry_publication_manifest_objects(registry_id, pub_id, &entries)
+            .await
+            .unwrap();
+        for (k, b) in manifest_objs {
+            let obj = db
+                .surface_object_named(SurfaceTarget::Registry(registry_id), k)
+                .await
+                .unwrap()
+                .unwrap();
+            db.record_registry_publication_object_presence(
+                pub_id,
+                obj.id,
+                placement_id,
+                &hex::encode(Sha256::digest(b)),
+                b.len() as i64,
+                Some("\"catalog-etag-v1\""),
+                10,
+            )
+            .await
+            .unwrap();
+        }
+        db.advance_registry_publication(pub_id, "preparing", "writing_pointers", 11)
+            .await
+            .unwrap();
+        let updated_placement = db.surface_placement(placement_id).await.unwrap().unwrap();
+        let updated_placement = db
+            .begin_registry_pointer_advance(
+                pub_id,
+                updated_placement.id,
+                updated_placement.resource_version,
+                updated_placement.watermark_resource_version.unwrap(),
+                12,
+            )
+            .await
+            .unwrap();
+        db.finalize_registry_pointer_advance(
+            pub_id,
+            updated_placement.id,
+            updated_placement.resource_version,
+            updated_placement.watermark_resource_version.unwrap(),
+            13,
+        )
+        .await
+        .unwrap();
+        let pub_state = db
+            .registry_publication_state(registry_id)
+            .await
+            .unwrap()
+            .unwrap();
+        db.commit_ready_registry_publication(registry_id, pub_id, pub_state.resource_version, 14)
+            .await
+            .unwrap();
+    }
+
+    let db = Database::open_in_memory().await.unwrap();
+    let org_id = db.create_org("cat-org", "Catalog Org").await.unwrap();
+    let org = db.org_by_id(org_id).await.unwrap().unwrap();
+    let key = SigningKey::from_bytes(&[91; 32]);
+    let wrong_key = SigningKey::from_bytes(&[92; 32]);
+    let trusted = vec![sshsig::trusted_key_line("CatalogReg", &key.verifying_key())];
+    let registry_id = db
+        .create_managed_registry(org_id, "", "catalog-reg", "public", &trusted, true)
+        .await
+        .unwrap();
+    let binding_id = db
+        .create_topology_binding(
+            Some(org_id),
+            "cat-r2-binding",
+            &org.stable_id,
+            "r2-cat",
+            "r2",
+            None,
+            Some("test-bucket"),
+            Some("cat-prefix"),
+            Some("https"),
+            Some("dns"),
+            Some(b"storage.example.invalid"),
+            Some(443),
+            Some("auto"),
+            Some("private"),
+        )
+        .await
+        .unwrap();
+    let placement = db
+        .create_surface_placement(&NewSurfacePlacementSpec {
+            surface: SurfaceTarget::Registry(registry_id),
+            name: "primary".into(),
+            binding_id,
+            prefix: "cat".into(),
+            kind: "complete".into(),
+            desired_state: "active".into(),
+            hash_range: None,
+            desired_read_enabled: true,
+            read_order: 0,
+            requires_conditional_writes: false,
+        })
+        .await
+        .unwrap();
+    db.observe_surface_placement(placement.id, "ready", "complete", 1)
+        .await
+        .unwrap();
+
+    let mut objects = BTreeMap::new();
+    let reg_toml = put_git(
+        &mut objects,
+        ObjectKind::Blob,
+        b"[registry]\nname = \"CatalogReg\"\ndescription = \"Catalog test\"\n",
+    );
+
+    // Direct disk image + metadata + narinfo for release 1.0.0.
+    let raw_bytes = b"catalog-raw-disk-image".to_vec();
+    let raw_sha = hex::encode(Sha256::digest(&raw_bytes));
+    let info_bytes = br#"{"schema":"aos.image.info","version":"1.0.0"}"#.to_vec();
+    let info_sha = hex::encode(Sha256::digest(&info_bytes));
+    let raw_key = aos_registry_format::manifest::immutable_image_object_key(
+        &raw_sha,
+        "aos-system-1.0.0-x86_64-linux.img.zst",
+    );
+    let info_key = aos_registry_format::manifest::immutable_image_contract_object_key(
+        &raw_sha,
+        &info_sha,
+        "image-info.json",
+    );
+    objects.insert(raw_key.clone(), raw_bytes.clone());
+    objects.insert(info_key.clone(), info_bytes.clone());
+
+    let disk_hash = "3".repeat(32);
+    let disk_store_path = format!("/nix/store/{disk_hash}-aos-system-1.0.0-raw");
+    let disk_nar = b"disk-nar-bytes".to_vec();
+    let disk_nar_sha = hex::encode(Sha256::digest(&disk_nar));
+    let disk_nar_key = format!("nar/{disk_nar_sha}.nar");
+    let disk_narinfo_key = format!("{disk_hash}.narinfo");
+    objects.insert(disk_nar_key.clone(), disk_nar.clone());
+    objects.insert(
+        disk_narinfo_key.clone(),
+        format!(
+            "StorePath: {disk_store_path}\nURL: {disk_nar_key}\nCompression: none\nFileHash: sha256:{disk_nar_sha}\nFileSize: {}\nNarHash: sha256:{disk_nar_sha}\nNarSize: {}\n",
+            disk_nar.len(),
+            disk_nar.len()
+        )
+        .into_bytes(),
+    );
+
+    // Native documentation artifact for release 1.0.0 (notice: NAR is tracked
+    // so any decompression or download increments `doc_nar_reads`).
+    let doc_json = br#"{"schema":"aos.module.documentation","scope":["package","aos-system"],"system":"x86_64-linux","packages":[{"name":"aos-system","version":"1.0.0"}],"options":[],"abilities":{}}"#;
+    let doc_json_sha = hex::encode(Sha256::digest(doc_json));
+    let doc_nar = {
+        let mut nar = Vec::new();
+        let mut push = |bytes: &[u8]| {
+            nar.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
+            nar.extend_from_slice(bytes);
+            while nar.len() % 8 != 0 {
+                nar.push(0);
+            }
+        };
+        for tok in [
+            b"nix-archive-1".as_slice(),
+            b"(",
+            b"type",
+            b"directory",
+            b"entry",
+            b"(",
+            b"name",
+            b"options.json",
+            b"node",
+            b"(",
+            b"type",
+            b"regular",
+            b"contents",
+            doc_json,
+            b")",
+            b")",
+            b")",
+        ] {
+            push(tok);
+        }
+        nar
+    };
+    let doc_nar_sha = hex::encode(Sha256::digest(&doc_nar));
+    let doc_hash = "4".repeat(32);
+    let doc_store_path = format!("/nix/store/{doc_hash}-aos-system-docs");
+    let doc_nar_key = format!("nar/doc-{doc_nar_sha}.nar");
+    let doc_narinfo_key = format!("{doc_hash}.narinfo");
+    objects.insert(doc_nar_key.clone(), doc_nar.clone());
+    objects.insert(
+        doc_narinfo_key.clone(),
+        format!(
+            "StorePath: {doc_store_path}\nURL: {doc_nar_key}\nCompression: none\nFileHash: sha256:{doc_nar_sha}\nFileSize: {}\nNarHash: sha256:{doc_nar_sha}\nNarSize: {}\n",
+            doc_nar.len(),
+            doc_nar.len()
+        )
+        .into_bytes(),
+    );
+
+    let pkg1_toml = format!(
+        r#"[package]
+name = "aos-system"
+description = "AOS System"
+license = "Apache-2.0"
+maintainer = "test"
+sysroot = true
+
+[[versions]]
+version = "1.0.0"
+
+[versions.platforms.x86_64-linux]
+store_path = "{disk_store_path}"
+nar_hash = "sha256:{disk_nar_sha}"
+nar_size = {disk_nar_len}
+closure_size = {disk_nar_len}
+source_drv = ""
+source_nar_hash = ""
+requires-features = ["native-package-modules-v1"]
+
+[versions.platforms.x86_64-linux.references]
+requires-features = ["native-package-modules-v1"]
+hashes = []
+
+[versions.platforms.x86_64-linux.deployment]
+store_path = "{doc_store_path}"
+nar_hash = "sha256:{doc_nar_sha}"
+nar_size = {doc_nar_len}
+references = []
+document_sha256 = "sha256:{doc_json_sha}"
+document_size = {doc_json_len}
+
+[versions.platforms.x86_64-linux.module_documentation]
+store_path = "{doc_store_path}"
+nar_hash = "sha256:{doc_nar_sha}"
+nar_size = {doc_nar_len}
+references = []
+document_sha256 = "sha256:{doc_json_sha}"
+document_size = {doc_json_len}
+
+[[versions.platforms.x86_64-linux.images]]
+format = "raw"
+store_path = "{disk_store_path}"
+nar_hash = "sha256:{disk_nar_sha}"
+nar_size = {disk_nar_len}
+
+[versions.platforms.x86_64-linux.images.delivery]
+schema_version = 1
+release = "1.0.0"
+platform = "x86_64-linux"
+architecture = "x86_64"
+logical_image_id = "{logical_id}"
+logical_disk_sha256 = "{raw_sha}"
+object_key = "{raw_key}"
+sha256 = "{raw_sha}"
+byte_size = {raw_len}
+filename = "aos-system-1.0.0-x86_64-linux.img.zst"
+media_type = "application/vnd.aos.disk-image.raw+zstd"
+compression = "zstd"
+compatible_targets = ["bare-metal"]
+
+[versions.platforms.x86_64-linux.images.delivery.artifact_contract]
+schema = "aos.test.boot-artifacts/v1"
+
+[versions.platforms.x86_64-linux.images.delivery.artifact_contract.document]
+filename = "image-info.json"
+object_key = "{info_key}"
+sha256 = "{info_sha}"
+byte_size = {info_len}
+media_type = "application/vnd.aos.image-info+json"
+"#,
+        logical_id = "e".repeat(64),
+        disk_nar_len = disk_nar.len(),
+        doc_nar_len = doc_nar.len(),
+        doc_json_len = doc_json.len(),
+        raw_len = raw_bytes.len(),
+        info_len = info_bytes.len(),
+    );
+    let pkg1_parsed = parse_package_file(&pkg1_toml).unwrap();
+    let pkg1_blob = put_git(&mut objects, ObjectKind::Blob, pkg1_toml.as_bytes());
+    let bucket1 = put_git(
+        &mut objects,
+        ObjectKind::Tree,
+        &object::encode_tree(&[TreeEntry {
+            mode: "100644".into(),
+            name: "aos-system.toml".into(),
+            oid: pkg1_blob,
+        }]),
+    );
+    let packages1 = put_git(
+        &mut objects,
+        ObjectKind::Tree,
+        &object::encode_tree(&[TreeEntry {
+            mode: "40000".into(),
+            name: "00".into(),
+            oid: bucket1,
+        }]),
+    );
+    let root1 = put_git(
+        &mut objects,
+        ObjectKind::Tree,
+        &object::encode_tree(&[
+            TreeEntry {
+                mode: "40000".into(),
+                name: "packages".into(),
+                oid: packages1,
+            },
+            TreeEntry {
+                mode: "100644".into(),
+                name: "registry.toml".into(),
+                oid: reg_toml,
+            },
+        ]),
+    );
+    let headers1 = format!(
+        "tree {root1}\nauthor Test <t@example.org> 10 +0000\ncommitter Test <t@example.org> 10 +0000\n"
+    );
+    let payload1 = format!("{headers1}\nRelease 1.0.0\n");
+    let sig1 = sshsig::sign_armored(payload1.as_bytes(), &key)
+        .trim_end()
+        .replace('\n', "\n ");
+    let commit1 = put_git(
+        &mut objects,
+        ObjectKind::Commit,
+        format!("{headers1}gpgsig-sha256 {sig1}\n\nRelease 1.0.0\n").as_bytes(),
+    );
+    let tag1_body = render_tag_payload("1.0.0", &commit1.to_hex(), "commit", "Test", 10).unwrap();
+    let tag1_sig = sshsig::sign_armored(tag1_body.as_bytes(), &key);
+    let tag1 = put_git(
+        &mut objects,
+        ObjectKind::Tag,
+        format!("{tag1_body}{tag1_sig}").as_bytes(),
+    );
+
+    // Second commit (HEAD + release 2.0.0) with a simpler package tree so
+    // `1.0.0` is a distinct historical commit whose Git blob MUST NOT be read!
+    let root2 = put_git(
+        &mut objects,
+        ObjectKind::Tree,
+        &object::encode_tree(&[TreeEntry {
+            mode: "100644".into(),
+            name: "registry.toml".into(),
+            oid: reg_toml,
+        }]),
+    );
+    let headers2 = format!(
+        "tree {root2}\nparent {commit1}\nauthor Test <t@example.org> 20 +0000\ncommitter Test <t@example.org> 20 +0000\n"
+    );
+    let payload2 = format!("{headers2}\nRelease 2.0.0\n");
+    let sig2 = sshsig::sign_armored(payload2.as_bytes(), &key)
+        .trim_end()
+        .replace('\n', "\n ");
+    let commit2 = put_git(
+        &mut objects,
+        ObjectKind::Commit,
+        format!("{headers2}gpgsig-sha256 {sig2}\n\nRelease 2.0.0\n").as_bytes(),
+    );
+    let tag2_body = render_tag_payload("2.0.0", &commit2.to_hex(), "commit", "Test", 20).unwrap();
+    let tag2_sig = sshsig::sign_armored(tag2_body.as_bytes(), &key);
+    let tag2 = put_git(
+        &mut objects,
+        ObjectKind::Tag,
+        format!("{tag2_body}{tag2_sig}").as_bytes(),
+    );
+
+    let chan_body = render_tag_payload("stable", &tag1.to_hex(), "tag", "Test", 20).unwrap();
+    let chan_sig = sshsig::sign_armored(chan_body.as_bytes(), &key);
+    for bucket in 0..=255 {
+        objects.insert(
+            format!("channels/stable/{bucket:02x}"),
+            format!("{chan_body}{chan_sig}").into_bytes(),
+        );
+    }
+
+    let receipt_digest = aos_registry_format::manifest::image_catalog_digest(
+        "CatalogReg",
+        [
+            (
+                raw_key.as_str(),
+                "disk",
+                raw_bytes.len() as u64,
+                raw_sha.as_str(),
+            ),
+            (
+                info_key.as_str(),
+                "image-info",
+                info_bytes.len() as u64,
+                info_sha.as_str(),
+            ),
+        ],
+    );
+    objects.insert(
+        format!("publication-receipts/{commit1}.json"),
+        serde_json::to_vec(&serde_json::json!({
+            "schemaVersion": 1,
+            "commit": commit1.to_hex(),
+            "registry": "CatalogReg",
+            "catalogDigest": receipt_digest,
+            "objects": [
+                { "key": raw_key, "role": "disk", "byteSize": raw_bytes.len(), "sha256": raw_sha },
+                { "key": info_key, "role": "image-info", "byteSize": info_bytes.len(), "sha256": info_sha },
+            ]
+        }))
+        .unwrap(),
+    );
+
+    // Build signed release catalogs for 1.0.0 and 2.0.0.
+    let img_delivery = pkg1_parsed.versions[0].platforms["x86_64-linux"].images[0]
+        .delivery
+        .clone();
+    let catalog1 = ReleaseCatalogV1 {
+        schema_version: RELEASE_CATALOG_V1.into(),
+        registry: "CatalogReg".into(),
+        release_id: "release-1.0.0".into(),
+        version: "1.0.0".into(),
+        release_class: ReleaseClass::Stable,
+        registry_commit: commit1.to_hex(),
+        default_release: None,
+        registry_metadata: Some(CatalogRegistryMetadataV1 {
+            name: "CatalogReg".into(),
+            description: Some("Catalog test".into()),
+            readme: None,
+            default_release: None,
+        }),
+        packages: vec![pkg1_parsed.clone()],
+        native_documentation: vec![CatalogNativeDocumentationV1 {
+            package: "aos-system".into(),
+            version: "1.0.0".into(),
+            platform: "x86_64-linux".into(),
+            store_path: doc_store_path.clone(),
+            nar_hash: format!("sha256:{doc_nar_sha}"),
+            nar_size: doc_nar.len() as u64,
+            document_sha256: format!("sha256:{doc_json_sha}"),
+            document_size: doc_json.len() as u64,
+            has_ability_operations: true,
+            search_documents: vec![CatalogSearchDocumentV1 {
+                kind: "operation".into(),
+                key: "aos-system.reload".into(),
+                title: "Reload system".into(),
+                summary: "Reloads system configuration".into(),
+                terms: BTreeMap::from([("reload".into(), 10)]),
+            }],
+        }],
+        container_release: None,
+        system_images: vec![CatalogSystemImageV1 {
+            system_variant: "aos-system".into(),
+            platform: "x86_64-linux".into(),
+            logical_disk_sha256: raw_sha.clone(),
+            metadata: CatalogObjectRefV1 {
+                object_key: info_key.clone(),
+                store_path: String::new(),
+                sha256: info_sha.clone(),
+                byte_size: info_bytes.len() as u64,
+                media_type: "application/vnd.aos.image-info+json".into(),
+            },
+            formats: vec![CatalogImageFormatV1 {
+                format: "raw".into(),
+                store_path: disk_store_path.clone(),
+                nar_hash: format!("sha256:{disk_nar_sha}"),
+                nar_size: disk_nar.len() as u64,
+                object_key: raw_key.clone(),
+                sha256: raw_sha.clone(),
+                byte_size: raw_bytes.len() as u64,
+                media_type: "application/vnd.aos.disk-image.raw+zstd".into(),
+                filename: "aos-system-1.0.0-x86_64-linux.img.zst".into(),
+                compression: img_delivery.compression,
+                compatible_targets: img_delivery.compatible_targets.clone(),
+                delivery: img_delivery,
+            }],
+        }],
+    };
+    let signed_catalog1 = SignedReleaseCatalogV1::sign_with_key(catalog1.clone(), &key)
+        .unwrap()
+        .to_canonical_bytes()
+        .unwrap();
+    let catalog1_path = catalog_path(ReleaseClass::Stable, "1.0.0");
+    objects.insert(catalog1_path.clone(), signed_catalog1.clone());
+
+    let catalog2 = ReleaseCatalogV1 {
+        schema_version: RELEASE_CATALOG_V1.into(),
+        registry: "CatalogReg".into(),
+        release_id: "release-2.0.0".into(),
+        version: "2.0.0".into(),
+        release_class: ReleaseClass::Stable,
+        registry_commit: commit2.to_hex(),
+        default_release: None,
+        registry_metadata: Some(CatalogRegistryMetadataV1 {
+            name: "CatalogReg".into(),
+            description: Some("Catalog test".into()),
+            readme: None,
+            default_release: None,
+        }),
+        packages: Vec::new(),
+        native_documentation: Vec::new(),
+        container_release: None,
+        system_images: Vec::new(),
+    };
+    let signed_catalog2 = SignedReleaseCatalogV1::sign_with_key(catalog2, &key)
+        .unwrap()
+        .to_canonical_bytes()
+        .unwrap();
+    let catalog2_path = catalog_path(ReleaseClass::Stable, "2.0.0");
+    objects.insert(catalog2_path, signed_catalog2);
+
+    let refs =
+        format!("{commit2}\trefs/heads/stable\n{tag1}\trefs/tags/1.0.0\n{tag2}\trefs/tags/2.0.0\n")
+            .into_bytes();
+    let refs_digest = hex::encode(Sha256::digest(&refs));
+    objects.insert("info/refs".into(), refs);
+    objects.insert("HEAD".into(), b"ref: refs/heads/stable\n".to_vec());
+
+    let pub_objects = vec![
+        (raw_key.clone(), raw_bytes.clone()),
+        (info_key.clone(), info_bytes.clone()),
+        (disk_narinfo_key.clone(), objects[&disk_narinfo_key].clone()),
+        (disk_nar_key.clone(), disk_nar.clone()),
+        (doc_narinfo_key.clone(), objects[&doc_narinfo_key].clone()),
+        (doc_nar_key.clone(), doc_nar.clone()),
+    ];
+    commit_pub(
+        &db,
+        registry_id,
+        placement.id,
+        "pub-cat-1",
+        "gen-cat-1",
+        refs_digest.clone(),
+        commit2.to_hex(),
+        None,
+        &pub_objects,
+    )
+    .await;
+
+    let registry = db.registry_by_id(registry_id).await.unwrap().unwrap();
+    let mut surface = CatalogCountingSurface {
+        objects,
+        forbidden_git_blobs: std::collections::BTreeSet::from([pkg1_blob.loose_path()]),
+        forbidden_blob_reads: AtomicUsize::new(0),
+        doc_nar_reads: AtomicUsize::new(0),
+        etag_probes: AtomicUsize::new(0),
+        catalog_reads: AtomicUsize::new(0),
+    };
+
+    // 1. Positive fast-path ingestion: 0 Git blob walks for 1.0.0, 0 doc NAR
+    //    decompressions, 0 remote ETag probes!
+    let outcome = index_and_record_from_placement(&db, &surface, &registry, Some(placement.id))
+        .await
+        .unwrap();
+    assert_eq!(outcome.releases, 2);
+    assert_eq!(
+        surface.forbidden_blob_reads.load(Ordering::Relaxed),
+        0,
+        "signed release catalog must avoid Git package tree walks for release 1.0.0"
+    );
+    assert_eq!(
+        surface.doc_nar_reads.load(Ordering::Relaxed),
+        0,
+        "signed release catalog must perform zero remote doc NAR decompressions"
+    );
+    assert_eq!(
+        surface.etag_probes.load(Ordering::Relaxed),
+        0,
+        "publication-backed catalog ingestion must perform zero remote ETag probes"
+    );
+    assert_eq!(surface.catalog_reads.load(Ordering::Relaxed), 2);
+    assert_eq!(db.list_system_images(registry_id).await.unwrap().len(), 1);
+    let indexed_docs = db
+        .native_documentation_by_commit(registry_id, &commit1.to_hex())
+        .await
+        .unwrap();
+    let doc_row = indexed_docs
+        .get(&("aos-system".into(), "1.0.0".into(), "x86_64-linux".into()))
+        .expect("pre-extracted native doc must be persisted to SQL");
+    assert_eq!(doc_row.search.len(), 1);
+    assert_eq!(doc_row.search[0].kind, "operation");
+    assert_eq!(doc_row.search[0].key, "aos-system.reload");
+
+    // 2. Fail-closed negative cases (forced reindex so catalog is re-verified):
+    // 2a. Untrusted signer key.
+    let bad_sig = SignedReleaseCatalogV1::sign_with_key(catalog1.clone(), &wrong_key)
+        .unwrap()
+        .to_canonical_bytes()
+        .unwrap();
+    surface.objects.insert(catalog1_path.clone(), bad_sig);
+    let err = index_registry_with_options(
+        &db,
+        &surface,
+        &registry,
+        Some(placement.id),
+        None,
+        IndexOptions {
+            force_full_reindex: true,
+            ..IndexOptions::default()
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(format!("{err:#}").contains("verifying signed release catalog"));
+
+    // 2b. Mismatched commit OID (valid signature, wrong commit).
+    let mut wrong_commit_catalog = catalog1.clone();
+    wrong_commit_catalog.registry_commit = "f".repeat(64);
+    let wrong_commit_bytes = SignedReleaseCatalogV1::sign_with_key(wrong_commit_catalog, &key)
+        .unwrap()
+        .to_canonical_bytes()
+        .unwrap();
+    surface
+        .objects
+        .insert(catalog1_path.clone(), wrong_commit_bytes);
+    let err = index_registry_with_options(
+        &db,
+        &surface,
+        &registry,
+        Some(placement.id),
+        None,
+        IndexOptions {
+            force_full_reindex: true,
+            ..IndexOptions::default()
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(format!("{err:#}").contains("commit"));
+
+    // 2c. Mismatched registry identity.
+    let mut wrong_reg_catalog = catalog1.clone();
+    wrong_reg_catalog.registry = "ForeignRegistry".into();
+    let wrong_reg_bytes = SignedReleaseCatalogV1::sign_with_key(wrong_reg_catalog, &key)
+        .unwrap()
+        .to_canonical_bytes()
+        .unwrap();
+    surface
+        .objects
+        .insert(catalog1_path.clone(), wrong_reg_bytes);
+    let err = index_registry_with_options(
+        &db,
+        &surface,
+        &registry,
+        Some(placement.id),
+        None,
+        IndexOptions {
+            force_full_reindex: true,
+            ..IndexOptions::default()
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(format!("{err:#}").contains("registry"));
+
+    // 2d. Missing doc narinfo (tampered doc store path absent from SQL & surface).
+    let mut missing_doc_catalog = catalog1.clone();
+    let missing_store_path = format!("/nix/store/{}-missing-docs", "9".repeat(32));
+    missing_doc_catalog.packages[0].versions[0]
+        .platforms
+        .get_mut("x86_64-linux")
+        .unwrap()
+        .module_documentation
+        .as_mut()
+        .unwrap()
+        .store_path = missing_store_path.clone();
+    missing_doc_catalog.native_documentation[0].store_path = missing_store_path;
+    let missing_doc_bytes = SignedReleaseCatalogV1::sign_with_key(missing_doc_catalog, &key)
+        .unwrap()
+        .to_canonical_bytes()
+        .unwrap();
+    surface
+        .objects
+        .insert(catalog1_path.clone(), missing_doc_bytes);
+    let err = index_registry_with_options(
+        &db,
+        &surface,
+        &registry,
+        Some(placement.id),
+        None,
+        IndexOptions {
+            force_full_reindex: true,
+            ..IndexOptions::default()
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(format!("{err:#}").contains("unavailable"));
+
+    // 2e. Mismatched version (valid signature for 1.0.1 served under 1.0.0 path).
+    let mut wrong_version_catalog = catalog1.clone();
+    wrong_version_catalog.version = "1.0.1".into();
+    wrong_version_catalog.packages[0].versions[0].version = "1.0.1".into();
+    wrong_version_catalog.packages[0].versions[0]
+        .platforms
+        .get_mut("x86_64-linux")
+        .unwrap()
+        .images[0]
+        .delivery
+        .release = "1.0.1".into();
+    wrong_version_catalog.system_images[0].formats[0]
+        .delivery
+        .release = "1.0.1".into();
+    wrong_version_catalog.native_documentation[0].version = "1.0.1".into();
+    let wrong_version_bytes = SignedReleaseCatalogV1::sign_with_key(wrong_version_catalog, &key)
+        .unwrap()
+        .to_canonical_bytes()
+        .unwrap();
+    surface
+        .objects
+        .insert(catalog1_path.clone(), wrong_version_bytes);
+    let err = index_registry_with_options(
+        &db,
+        &surface,
+        &registry,
+        Some(placement.id),
+        None,
+        IndexOptions {
+            force_full_reindex: true,
+            ..IndexOptions::default()
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(format!("{err:#}").contains("version"));
+
+    // 2f. Tampered image digest/size disagreeing with committed `registry_publication_objects`.
+    let mut tampered_image_catalog = catalog1.clone();
+    let bogus_sha = "0".repeat(64);
+    let bogus_raw_key = aos_registry_format::manifest::immutable_image_object_key(
+        &bogus_sha,
+        "aos-system-1.0.0-x86_64-linux.img.zst",
+    );
+    let bogus_info_key = aos_registry_format::manifest::immutable_image_contract_object_key(
+        &bogus_sha,
+        &info_sha,
+        "image-info.json",
+    );
+    {
+        let img = &mut tampered_image_catalog.packages[0].versions[0]
+            .platforms
+            .get_mut("x86_64-linux")
+            .unwrap()
+            .images[0];
+        img.delivery.sha256 = bogus_sha.clone();
+        img.delivery.logical_disk_sha256 = bogus_sha.clone();
+        img.delivery.object_key = bogus_raw_key.clone();
+        img.delivery.artifact_contract.document.object_key = bogus_info_key.clone();
+    }
+    tampered_image_catalog.system_images[0].logical_disk_sha256 = bogus_sha.clone();
+    tampered_image_catalog.system_images[0].metadata.object_key = bogus_info_key.clone();
+    tampered_image_catalog.system_images[0].formats[0].sha256 = bogus_sha.clone();
+    tampered_image_catalog.system_images[0].formats[0].object_key = bogus_raw_key.clone();
+    tampered_image_catalog.system_images[0].formats[0]
+        .delivery
+        .sha256 = bogus_sha.clone();
+    tampered_image_catalog.system_images[0].formats[0]
+        .delivery
+        .logical_disk_sha256 = bogus_sha;
+    tampered_image_catalog.system_images[0].formats[0]
+        .delivery
+        .object_key = bogus_raw_key;
+    tampered_image_catalog.system_images[0].formats[0]
+        .delivery
+        .artifact_contract
+        .document
+        .object_key = bogus_info_key;
+    let tampered_image_bytes = SignedReleaseCatalogV1::sign_with_key(tampered_image_catalog, &key)
+        .unwrap()
+        .to_canonical_bytes()
+        .unwrap();
+    surface
+        .objects
+        .insert(catalog1_path.clone(), tampered_image_bytes);
+    let err = index_registry_with_options(
+        &db,
+        &surface,
+        &registry,
+        Some(placement.id),
+        None,
+        IndexOptions {
+            force_full_reindex: true,
+            ..IndexOptions::default()
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        format!("{err:#}").contains("publication") || format!("{err:#}").contains("digest"),
+        "tampered image digest must fail closed: {err:#}"
+    );
+
+    // 2g. Wrong release_class path (`releases/edge/1.0.0/release-catalog.json`
+    //     carrying a validly signed `ReleaseClass::Stable` catalog) fails closed.
+    surface.objects.remove(&catalog1_path);
+    let wrong_class_path = catalog_path(ReleaseClass::Edge, "1.0.0");
+    surface
+        .objects
+        .insert(wrong_class_path.clone(), signed_catalog1.clone());
+    let err = index_registry_with_options(
+        &db,
+        &surface,
+        &registry,
+        Some(placement.id),
+        None,
+        IndexOptions {
+            force_full_reindex: true,
+            ..IndexOptions::default()
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        format!("{err:#}").contains("class"),
+        "mismatched release_class path must fail closed: {err:#}"
+    );
+    surface.objects.remove(&wrong_class_path);
+    surface
+        .objects
+        .insert(catalog1_path.clone(), signed_catalog1.clone());
+
+    // 2h. Documentation `.narinfo` present in `registry_publication_objects`
+    //     while its underlying `nar/...` object is missing OR has a mismatched
+    //     digest/size in committed publication evidence MUST fail closed!
+    let missing_nar_pub_objects: Vec<(String, Vec<u8>)> = pub_objects
+        .iter()
+        .filter(|(k, _)| *k != doc_nar_key)
+        .cloned()
+        .collect();
+    commit_pub(
+        &db,
+        registry_id,
+        placement.id,
+        "pub-cat-missing-nar",
+        "gen-cat-2",
+        refs_digest.clone(),
+        commit2.to_hex(),
+        Some("pub-cat-1"),
+        &missing_nar_pub_objects,
+    )
+    .await;
+    let registry_missing_nar = db.registry_by_id(registry_id).await.unwrap().unwrap();
+    let err = index_registry_with_options(
+        &db,
+        &surface,
+        &registry_missing_nar,
+        Some(placement.id),
+        None,
+        IndexOptions {
+            force_full_reindex: true,
+            ..IndexOptions::default()
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        format!("{err:#}").contains("publication evidence"),
+        "missing doc NAR in registry_publication_objects while narinfo is present must fail closed: {err:#}"
+    );
+
+    // Now commit a valid `.narinfo` pointing to a `nar/...` object whose
+    // committed `(expected_hash, expected_size)` disagrees with the catalog
+    // and `.narinfo` — verifying both `.narinfo` AND `nar/...` digest/size checks.
+    let bad_doc_hash = "9".repeat(32);
+    let bad_doc_store_path = format!("/nix/store/{bad_doc_hash}-aos-system-docs-bad");
+    let bad_doc_nar_key = "nar/doc-bad-digest-mismatch.nar".to_string();
+    let bad_doc_narinfo_key = format!("{bad_doc_hash}.narinfo");
+    let bad_doc_narinfo_bytes = format!(
+        "StorePath: {bad_doc_store_path}\nURL: {bad_doc_nar_key}\nCompression: none\nFileHash: sha256:{doc_nar_sha}\nFileSize: {}\nNarHash: sha256:{doc_nar_sha}\nNarSize: {}\n",
+        doc_nar.len(),
+        doc_nar.len()
+    )
+    .into_bytes();
+    let bad_doc_nar_bytes = b"tampered-doc-nar-bytes".to_vec();
+    surface
+        .objects
+        .insert(bad_doc_narinfo_key.clone(), bad_doc_narinfo_bytes.clone());
+    surface
+        .objects
+        .insert(bad_doc_nar_key.clone(), bad_doc_nar_bytes.clone());
+    let mut bad_doc_catalog = catalog1.clone();
+    bad_doc_catalog.packages[0].versions[0]
+        .platforms
+        .get_mut("x86_64-linux")
+        .unwrap()
+        .module_documentation
+        .as_mut()
+        .unwrap()
+        .store_path = bad_doc_store_path.clone();
+    bad_doc_catalog.native_documentation[0].store_path = bad_doc_store_path;
+    let signed_bad_doc_catalog = SignedReleaseCatalogV1::sign_with_key(bad_doc_catalog, &key)
+        .unwrap()
+        .to_canonical_bytes()
+        .unwrap();
+    surface
+        .objects
+        .insert(catalog1_path.clone(), signed_bad_doc_catalog);
+    let mut bad_nar_pub_objects = pub_objects.clone();
+    bad_nar_pub_objects.push((bad_doc_narinfo_key.clone(), bad_doc_narinfo_bytes));
+    bad_nar_pub_objects.push((bad_doc_nar_key.clone(), bad_doc_nar_bytes));
+    commit_pub(
+        &db,
+        registry_id,
+        placement.id,
+        "pub-cat-bad-nar",
+        "gen-cat-3",
+        refs_digest.clone(),
+        commit2.to_hex(),
+        Some("pub-cat-missing-nar"),
+        &bad_nar_pub_objects,
+    )
+    .await;
+    let registry_bad_nar = db.registry_by_id(registry_id).await.unwrap().unwrap();
+    let err = index_registry_with_options(
+        &db,
+        &surface,
+        &registry_bad_nar,
+        Some(placement.id),
+        None,
+        IndexOptions {
+            force_full_reindex: true,
+            ..IndexOptions::default()
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        format!("{err:#}").contains("publication evidence"),
+        "doc NAR size/digest mismatch in registry_publication_objects must fail closed: {err:#}"
+    );
+
+    // Restore valid committed publication and catalog so fallback verification succeeds cleanly.
+    surface
+        .objects
+        .insert(catalog1_path.clone(), signed_catalog1.clone());
+    commit_pub(
+        &db,
+        registry_id,
+        placement.id,
+        "pub-cat-restored",
+        "gen-cat-4",
+        refs_digest,
+        commit2.to_hex(),
+        Some("pub-cat-bad-nar"),
+        &pub_objects,
+    )
+    .await;
+    let registry = db.registry_by_id(registry_id).await.unwrap().unwrap();
+
+    // 3. Backward-compatible fallback: removing `release-catalog.json` falls
+    //    back cleanly to Git-tree + NAR extraction (`doc_nar_reads == 1`).
+    surface.objects.remove(&catalog1_path);
+    surface.doc_nar_reads.store(0, Ordering::Relaxed);
+    surface.forbidden_blob_reads.store(0, Ordering::Relaxed);
+    let fallback = index_registry_with_options(
+        &db,
+        &surface,
+        &registry,
+        Some(placement.id),
+        None,
+        IndexOptions {
+            force_full_reindex: true,
+            ..IndexOptions::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(fallback.releases, 2);
+    assert_eq!(
+        surface.doc_nar_reads.load(Ordering::Relaxed),
+        1,
+        "legacy pre-catalog release must fall back to verified NAR extraction"
+    );
+    assert_eq!(
+        surface.forbidden_blob_reads.load(Ordering::Relaxed),
+        1,
+        "legacy pre-catalog release must fall back to Git package tree walk"
+    );
+}

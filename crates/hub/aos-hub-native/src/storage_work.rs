@@ -276,6 +276,7 @@ fn retryable_read_operation(operation: &StorageWorkOperation) -> bool {
             | StorageWorkOperation::InspectDocumentationObjects { .. }
             | StorageWorkOperation::InspectDocumentationContent { .. }
             | StorageWorkOperation::InspectOciRange { .. }
+            | StorageWorkOperation::InspectReleaseCatalogRange { .. }
             | StorageWorkOperation::HashOciRange { .. }
     )
 }
@@ -1436,6 +1437,7 @@ fn validate_result(plan: &StorageWorkPlan, result: &StorageWorkResult) -> Result
             | StorageWorkOperation::InspectSha256 { .. }
             | StorageWorkOperation::InspectMetadata { .. }
             | StorageWorkOperation::InspectOciRange { .. }
+            | StorageWorkOperation::InspectReleaseCatalogRange { .. }
             | StorageWorkOperation::HashOciRange { .. },
             StorageWorkOutcome::NotFound,
         ) => {
@@ -1821,6 +1823,16 @@ fn validate_result(plan: &StorageWorkPlan, result: &StorageWorkResult) -> Result
                 end: returned_end,
                 content_base64,
             },
+        )
+        | (
+            StorageWorkOperation::InspectReleaseCatalogRange { path, start, end },
+            StorageWorkOutcome::ReleaseCatalogRange {
+                source,
+                guarded_source,
+                start: returned_start,
+                end: returned_end,
+                content_base64,
+            },
         ) => {
             aos_hub_model::delivery_http::strong_if_match_etag(&source.etag)?;
             protected_inspection::validate_source_shape(path, source, guarded_source.as_ref())?;
@@ -1832,14 +1844,23 @@ fn validate_result(plan: &StorageWorkPlan, result: &StorageWorkResult) -> Result
                     && *end < source.size
                     && result.source_bytes == expected
                     && result.source_bytes <= MAX_OCI_RANGE_BYTES as u64,
-                "storage Worker OCI result names another object or range"
+                "storage Worker range result names another object or range"
             );
+            if matches!(
+                plan.operation,
+                StorageWorkOperation::InspectReleaseCatalogRange { .. }
+            ) {
+                anyhow::ensure!(
+                    source.size <= aos_hub_db::storage_work::MAX_RELEASE_CATALOG_BYTES as u64,
+                    "storage Worker release catalog exceeds 8 MiB limit"
+                );
+            }
             let bytes = base64::engine::general_purpose::STANDARD
                 .decode(content_base64)
-                .context("decoding Worker OCI range")?;
+                .context("decoding Worker bounded range")?;
             anyhow::ensure!(
                 bytes.len() as u64 == expected,
-                "storage Worker OCI range body has the wrong length"
+                "storage Worker range body has the wrong length"
             );
         }
         (

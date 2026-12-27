@@ -37,6 +37,7 @@ use super::load::{
     LoadedTree, ObjectReader, load_registry_tree_with_reader, load_release_tree_with_reader,
 };
 use super::native_documentation;
+use super::release_catalog::fetch_and_verify_release_catalog;
 use super::releases::{
     fetch_release_record, indexed_roster_matches, record_commit_provenance,
     release_snapshot_artifacts, reusable_release_snapshots, revalidate_reused_release_images,
@@ -586,43 +587,80 @@ pub(super) async fn index_registry_inner(
                 }
                 let source_commit = lenient.tag.object.clone();
                 let source_commit_oid = aos_registry_format::object::Oid::from_hex(&source_commit)?;
-                let release_tree = if source_commit == advertised_commit {
-                    Arc::clone(&head_tree)
-                } else if let Some(base) = diff_base {
-                    match load_registry_tree_incremental(
-                        reader,
-                        base.commit_oid,
-                        &base.packages,
-                        source_commit_oid,
-                        false,
-                    )
-                    .await
-                    {
-                        Ok((loaded, _)) => Arc::new(loaded),
-                        Err(error) => {
-                            tracing::warn!(
-                                release = %tag_name,
-                                error = %format!("{error:#}"),
-                                "incremental release tree diff failed; falling back to full release tree load"
-                            );
-                            Arc::new(
-                                load_release_tree_with_reader(reader, source_commit_oid)
-                                    .await
-                                    .with_context(|| {
-                                        format!("loading release artifact snapshot for '{tag_name}'")
-                                    })?,
-                            )
-                        }
-                    }
+
+                // Fast single-fetch path: prefer a signed `release-catalog.json`
+                // when present on the release surface, avoiding Git tree walks
+                // and remote `.nar` decompression entirely. Fall back to the
+                // legacy Git-tree + `.nar` extraction path when absent.
+                let catalog_trusted = if registry.require_signatures || typed_publication {
+                    trusted
                 } else {
-                    Arc::new(
-                        load_release_tree_with_reader(reader, source_commit_oid)
-                            .await
-                            .with_context(|| {
-                                format!("loading release artifact snapshot for '{tag_name}'")
-                            })?,
-                    )
+                    registry.trust_keys.as_slice()
                 };
+                let verified_catalog = fetch_and_verify_release_catalog(
+                    db,
+                    fetch,
+                    publication,
+                    &head_tree.root,
+                    &registry.slug,
+                    tag_name,
+                    &source_commit,
+                    catalog_trusted,
+                    options.scrub_storage,
+                )
+                .await?;
+                let (release_tree, preextracted_docs, catalog_canonical_images) =
+                    match verified_catalog {
+                        Some(catalog) => (
+                            Arc::new(catalog.tree),
+                            Some(catalog.native_documentation),
+                            catalog.canonical_images,
+                        ),
+                        None => {
+                            let loaded = if source_commit == advertised_commit {
+                                Arc::clone(&head_tree)
+                            } else if let Some(base) = diff_base {
+                                match load_registry_tree_incremental(
+                                    reader,
+                                    base.commit_oid,
+                                    &base.packages,
+                                    source_commit_oid,
+                                    false,
+                                )
+                                .await
+                                {
+                                    Ok((loaded, _)) => Arc::new(loaded),
+                                    Err(error) => {
+                                        tracing::warn!(
+                                            release = %tag_name,
+                                            error = %format!("{error:#}"),
+                                            "incremental release tree diff failed; falling back to full release tree load"
+                                        );
+                                        Arc::new(
+                                            load_release_tree_with_reader(reader, source_commit_oid)
+                                                .await
+                                                .with_context(|| {
+                                                    format!(
+                                                        "loading release artifact snapshot for '{tag_name}'"
+                                                    )
+                                                })?,
+                                        )
+                                    }
+                                }
+                            } else {
+                                Arc::new(
+                                    load_release_tree_with_reader(reader, source_commit_oid)
+                                        .await
+                                        .with_context(|| {
+                                            format!(
+                                                "loading release artifact snapshot for '{tag_name}'"
+                                            )
+                                        })?,
+                                )
+                            };
+                            (loaded, None, None)
+                        }
+                    };
                 let has_legacy_image_catalog = release_tree.packages.iter().any(|package| {
                     package.package.sysroot
                         && package.versions.iter().any(|version| {
@@ -634,8 +672,8 @@ pub(super) async fn index_registry_inner(
                             })
                         })
                 });
-                let has_canonical_image_catalog =
-                    has_canonical_release_image_metadata(db, publication, tag_name).await?;
+                let has_canonical_image_catalog = catalog_canonical_images.is_some()
+                    || has_canonical_release_image_metadata(db, publication, tag_name).await?;
                 let has_image_catalog = has_legacy_image_catalog || has_canonical_image_catalog;
                 let has_container_release = release_tree.container_release.is_some();
                 let (signed, signer) = if release_requires_signature(
@@ -719,7 +757,9 @@ pub(super) async fn index_registry_inner(
                     } else {
                         None
                     };
-                    let canonical_catalog = if has_canonical_image_catalog {
+                    let canonical_catalog = if let Some(catalog) = catalog_canonical_images {
+                        Some(catalog)
+                    } else if has_canonical_image_catalog {
                         let publication = publication.context(
                             "canonical release-surface images require an exact current publication",
                         )?;
@@ -782,15 +822,19 @@ pub(super) async fn index_registry_inner(
                 }
 
                 let artifacts = release_snapshot_artifacts(&release_tree.packages);
-                let native_documents =
-                    native_documentation::verify_native_documentation_incremental(
-                        fetch,
-                        &release_tree.packages,
-                        diff_base.map(|base| base.packages.as_slice()),
-                        reusable_docs,
-                        run_doc_cache,
-                    )
-                    .await?;
+                let native_documents = match preextracted_docs {
+                    Some(documents) => documents,
+                    None => {
+                        native_documentation::verify_native_documentation_incremental(
+                            fetch,
+                            &release_tree.packages,
+                            diff_base.map(|base| base.packages.as_slice()),
+                            reusable_docs,
+                            run_doc_cache,
+                        )
+                        .await?
+                    }
+                };
                 {
                     let _projection = browse_projection_gate.lock().await;
                     db.retain_release_browse_catalog(

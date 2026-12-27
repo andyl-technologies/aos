@@ -25,6 +25,7 @@ COMMON_DEPS = [
     "//crates/core/aos-proc:aos_proc_tokio",
     "//crates/hub/aos-hub-api:aos_hub_api",
     "//crates/hub/aos-hub-client:aos_hub_client",
+    "//crates/modules/aos-module-docs:aos_module_docs",
     "//crates/nix/aos-nix:aos_nix",
     "//crates/packages/aos-nix-cache:aos_nix_cache",
     "//crates/registry/aos-registry-authoring:aos_registry_authoring",

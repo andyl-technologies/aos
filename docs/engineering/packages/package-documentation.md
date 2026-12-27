@@ -55,29 +55,37 @@ artifact.
 
 ## Hub indexing and reads
 
-Hub never generates documentation. During release admission, the shared indexer
-(`aos-hub-service/src/indexer/native_documentation.rs`) runs identically on the
-native server and the Cloudflare Worker:
+Hub never generates documentation. During release finalization
+(`aos-release-engine/src/release_catalog.rs`), the release pipeline extracts
+each package's verified `options.json` search rows and ability-operation flags
+locally on disk and embeds them inside the signed `aos.release.catalog/v1`
+envelope published at `releases/<class>/<version>/release-catalog.json`.
 
-1. Validate the signed locator before opening anything.
-2. Fetch the narinfo with a size bound and require that its store path, NAR
-   size and hash, and references equal the locator, that `Compression` is
-   `none`, and that the NAR URL is a safe relative `nar/*.nar` path.
-3. Fetch the NAR with a bound of the signed size (at most 32 MiB) and decode it
-   with the strict reader in `aos-module-docs/src/nar.rs`, which rejects extra
-   nodes and trailing data. A single document is at most 12 MiB.
-4. Check the exact `options.json` bytes against `document_sha256` and
-   `document_size`, then parse them with the shared runtime document reader.
+During release admission, the shared indexer (`aos-hub-service/src/indexer/`)
+runs identically on the native server and the Cloudflare Worker:
 
-Requiring uncompressed NARs keeps the Worker free of decompression code while
-staying within the standard Nix cache protocol.
+1. **Signed release-catalog fast path (`release_catalog.rs`):** Verify the
+   envelope's Ed25519 SSHSIG signature against the active trust roster and bind
+   `(registry, version, registry_commit, release_class)` to the signed Git
+   release tag, confirm 1:1 agreement between `native_documentation` and every
+   signed package locator, cross-check each `{store_hash}.narinfo` against
+   committed `registry_publication_objects` in SQL (or bounded narinfo + HEAD
+   checks when not publication-backed), and upsert the pre-extracted search
+   rows into SQL with zero remote `.nar` decompression.
+2. **Legacy pre-catalog fallback (`native_documentation.rs`):** For older
+   releases that do not carry `release-catalog.json`, validate each signed
+   locator, fetch its narinfo with a size bound (`Compression: none`, safe
+   relative `nar/*.nar` URL), fetch and decode the uncompressed NAR (at most
+   32 MiB) with the strict reader in `aos-module-docs/src/nar.rs`, verify
+   `options.json` against `document_sha256` and `document_size` (at most
+   12 MiB), and parse with the shared runtime document reader.
 
 Search uses disposable SQL projections (`aos-hub-db/src/db/native_documentation.rs`):
-rows of package, option, and operation entries generated from the verified
-document and pinned to the exact release, commit, and document digest.
-Deleting them and re-indexing the signed registry reproduces the same corpus.
-Detail pages and API reads re-verify the signed directory and `options.json`
-bytes on every read rather than trusting the projection.
+rows of package, option, and operation entries pinned to the exact release,
+commit, and document digest. Deleting them and re-indexing the signed registry
+reproduces the same corpus. Detail pages and API reads still re-verify the
+signed directory NAR and exact `options.json` bytes on demand rather than
+trusting the projection.
 
 ## Readers
 

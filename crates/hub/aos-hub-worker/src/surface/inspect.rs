@@ -454,6 +454,27 @@ pub(super) async fn inspect_oci_range(
     start: u64,
     end: u64,
 ) -> Result<(StorageWorkOutcome, u64)> {
+    inspect_bounded_range(fetcher, plan, path, start, end, false).await
+}
+
+pub(super) async fn inspect_release_catalog_range(
+    fetcher: &dyn SurfaceFetch,
+    plan: &StorageWorkPlan,
+    path: &str,
+    start: u64,
+    end: u64,
+) -> Result<(StorageWorkOutcome, u64)> {
+    inspect_bounded_range(fetcher, plan, path, start, end, true).await
+}
+
+async fn inspect_bounded_range(
+    fetcher: &dyn SurfaceFetch,
+    plan: &StorageWorkPlan,
+    path: &str,
+    start: u64,
+    end: u64,
+    release_catalog: bool,
+) -> Result<(StorageWorkOutcome, u64)> {
     use futures_util::TryStreamExt as _;
 
     let Some(read) = fetcher.fetch_stream(path, Some((start, end))).await? else {
@@ -461,11 +482,17 @@ pub(super) async fn inspect_oci_range(
     };
     anyhow::ensure!(
         read.range == Some((start, end)) && end < read.total,
-        "storage provider returned a different OCI range"
+        "storage provider returned a different bounded range"
     );
+    if release_catalog {
+        anyhow::ensure!(
+            read.total <= aos_hub_db::storage_work::MAX_RELEASE_CATALOG_BYTES as u64,
+            "release catalog exceeds its 8 MiB storage-work size limit"
+        );
+    }
     let etag = read
         .strong_etag
-        .context("storage OCI range has no strong ETag")?;
+        .context("storage bounded range has no strong ETag")?;
     let expected = end - start + 1;
     let mut bytes = Vec::new();
     let mut stream = read.body.into_data_stream();
@@ -473,32 +500,42 @@ pub(super) async fn inspect_oci_range(
         let next = bytes
             .len()
             .checked_add(chunk.len())
-            .context("OCI range size overflow")?;
+            .context("bounded range size overflow")?;
         anyhow::ensure!(
             next <= MAX_OCI_RANGE_BYTES && next as u64 <= expected,
-            "OCI range exceeded its signed length"
+            "bounded range exceeded its signed length"
         );
         bytes.extend_from_slice(&chunk);
     }
     anyhow::ensure!(
         bytes.len() as u64 == expected,
-        "OCI range ended before its signed length"
+        "bounded range ended before its signed length"
     );
-    Ok((
-        StorageWorkOutcome::OciRange {
+    let source = StorageObjectIdentity {
+        key: plan.object_key(path)?,
+        size: read.total,
+        etag,
+        provider_version: None,
+    };
+    let content_base64 = base64::engine::general_purpose::STANDARD.encode(bytes);
+    let outcome = if release_catalog {
+        StorageWorkOutcome::ReleaseCatalogRange {
             guarded_source: None,
-            source: StorageObjectIdentity {
-                key: plan.object_key(path)?,
-                size: read.total,
-                etag,
-                provider_version: None,
-            },
+            source,
             start,
             end,
-            content_base64: base64::engine::general_purpose::STANDARD.encode(bytes),
-        },
-        expected,
-    ))
+            content_base64,
+        }
+    } else {
+        StorageWorkOutcome::OciRange {
+            guarded_source: None,
+            source,
+            start,
+            end,
+            content_base64,
+        }
+    };
+    Ok((outcome, expected))
 }
 
 pub(super) async fn hash_oci_range(

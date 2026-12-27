@@ -237,6 +237,7 @@ pub(super) async fn validate_current(
             | StorageWorkOperation::HashOciRange { .. }
             | StorageWorkOperation::FilterGitTreeEntries { .. }
             | StorageWorkOperation::InspectOciRange { .. }
+            | StorageWorkOperation::InspectReleaseCatalogRange { .. }
     ) {
         return Ok(());
     }
@@ -370,6 +371,15 @@ pub(super) async fn validate_current(
         (
             StorageWorkOperation::InspectOciRange { path, .. },
             StorageWorkOutcome::OciRange {
+                source,
+                guarded_source,
+                content_base64,
+                ..
+            },
+        )
+        | (
+            StorageWorkOperation::InspectReleaseCatalogRange { path, .. },
+            StorageWorkOutcome::ReleaseCatalogRange {
                 source,
                 guarded_source,
                 content_base64,
@@ -551,10 +561,15 @@ fn validate_versioned_selection(
             path: selected,
             start,
             end,
+        }
+        | Op::InspectReleaseCatalogRange {
+            path: selected,
+            start,
+            end,
         } => {
             ensure!(
                 evidence.range == Some((*start, *end)),
-                "versioned OCI result interval differs"
+                "versioned range result interval differs"
             );
             selected == path
         }
@@ -626,7 +641,9 @@ fn validate_versioned_selection(
     }
     if !matches!(
         plan.operation,
-        Op::InspectOciRange { .. } | Op::HashOciRange { .. }
+        Op::InspectOciRange { .. }
+            | Op::InspectReleaseCatalogRange { .. }
+            | Op::HashOciRange { .. }
     ) {
         ensure!(
             evidence.range.is_none(),

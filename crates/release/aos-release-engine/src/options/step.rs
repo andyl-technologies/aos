@@ -309,6 +309,14 @@ pub struct ReleaseFinalizeRegistryArgs {
     /// Frozen timezone offset in minutes east of UTC
     #[cfg_attr(feature = "clap", arg(long, default_value_t = 0))]
     pub git_offset_minutes: i32,
+    /// Optional local static cache or predecessor bundle directory for resolving
+    /// documentation NARs absent from the host Nix store
+    #[cfg_attr(feature = "clap", arg(long))]
+    pub cache_dir: Option<PathBuf>,
+    /// Optional verified predecessor signed release-catalog.json for carrying
+    /// forward unchanged pre-extracted documentation search rows
+    #[cfg_attr(feature = "clap", arg(long))]
+    pub predecessor_catalog: Option<PathBuf>,
 }
 
 /// Options for closing and threshold-signing one release bundle.

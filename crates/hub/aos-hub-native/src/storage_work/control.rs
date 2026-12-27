@@ -1,11 +1,15 @@
 //! Bounded control documents retrieved through storage-local Worker queries.
 //!
-//! OCI configs and manifests cross the runtime boundary as small ranges with
-//! one frozen size and strong ETag. Public object delivery remains on Workers.
+//! OCI configs/manifests (up to 4 MiB) and signed release catalogs
+//! (`releases/<class>/<version>/release-catalog.json`, up to 8 MiB) cross the
+//! runtime boundary as small bounded ranges with one frozen size and strong
+//! ETag. Public object delivery remains on Workers.
 
 use anyhow::{Context as _, Result};
-use aos_hub_db::storage_work::admitted_oci_blob_path;
-use aos_hub_db::storage_work::MAX_OCI_RANGE_BYTES;
+use aos_hub_db::storage_work::{
+    MAX_OCI_RANGE_BYTES, MAX_RELEASE_CATALOG_BYTES, admitted_oci_blob_path,
+    admitted_release_catalog_path,
+};
 use aos_hub_service::fetch::SurfaceFetch as _;
 
 use super::HybridSurfaceFetch;
@@ -25,7 +29,9 @@ pub(super) async fn fetch_bounded(
     path: &str,
     max_bytes: usize,
 ) -> Result<Option<Vec<u8>>> {
-    if !admitted_oci_blob_path(path) {
+    let is_oci = admitted_oci_blob_path(path);
+    let is_release_catalog = !is_oci && admitted_release_catalog_path(path);
+    if !is_oci && !is_release_catalog {
         let bytes = surface.fetch(path).await?;
         anyhow::ensure!(
             bytes.as_ref().is_none_or(|bytes| bytes.len() <= max_bytes),
@@ -34,40 +40,56 @@ pub(super) async fn fetch_bounded(
         return Ok(bytes);
     }
 
+    let hard_cap = if is_release_catalog {
+        MAX_RELEASE_CATALOG_BYTES
+    } else {
+        MAX_CONTROL_BYTES
+    };
+    let label = if is_release_catalog {
+        "release catalog"
+    } else {
+        "OCI control object"
+    };
+
     let Some((head, guarded_source)) = surface.head_source(path).await? else {
         return Ok(None);
     };
-    let size = usize::try_from(head.size).context("OCI control object size exceeds usize")?;
+    let size = usize::try_from(head.size).with_context(|| format!("{label} size exceeds usize"))?;
     anyhow::ensure!(
-        size <= max_bytes.min(MAX_CONTROL_BYTES),
-        "OCI control object exceeds its semantic byte limit"
+        size <= max_bytes.min(hard_cap),
+        "{label} exceeds its semantic byte limit"
     );
     let mut bytes = Vec::new();
     bytes
         .try_reserve_exact(size)
-        .context("allocating bounded OCI control object")?;
+        .with_context(|| format!("allocating bounded {label}"))?;
 
     let mut start = 0_u64;
     while start < head.size {
         let end = (start + MAX_OCI_RANGE_BYTES as u64 - 1).min(head.size - 1);
-        let (read, guarded) = surface
-            .inspect_oci_range_source(path, (start, end))
-            .await?
-            .context("OCI control object disappeared during inspection")?;
+        let range_result = if is_release_catalog {
+            surface
+                .inspect_release_catalog_range_source(path, (start, end))
+                .await?
+        } else {
+            surface.inspect_oci_range_source(path, (start, end)).await?
+        };
+        let (read, guarded) =
+            range_result.with_context(|| format!("{label} disappeared during inspection"))?;
         anyhow::ensure!(
             guarded_source == guarded,
-            "OCI control source incarnation changed between ranges"
+            "{label} source incarnation changed between ranges"
         );
         anyhow::ensure!(
             read.total == head.size
                 && read.range == Some((start, end))
                 && read.strong_etag.as_deref() == Some(head.etag.as_str()),
-            "OCI control object changed during inspection"
+            "{label} changed during inspection"
         );
         let chunk = axum::body::to_bytes(read.body, MAX_OCI_RANGE_BYTES).await?;
         anyhow::ensure!(
             chunk.len() as u64 == end - start + 1,
-            "OCI control object range has an unexpected length"
+            "{label} range has an unexpected length"
         );
         bytes.extend_from_slice(&chunk);
         start = end + 1;

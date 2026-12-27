@@ -1681,6 +1681,7 @@ dependencies = [
  "aos-hub-api",
  "aos-hub-client",
  "aos-image-finalizer",
+ "aos-module-docs",
  "aos-nar",
  "aos-nix",
  "aos-nix-cache",

@@ -28,6 +28,9 @@ use aos_registry_format::provenance::DSSE_SIGNATURE_NAMESPACE;
 use aos_registry_format::tuf::REGISTRY_METADATA_SIGNATURE_NAMESPACE;
 use aos_release_format::build::BuildReportV1;
 use aos_release_format::canonical;
+use aos_release_format::catalog::{
+    RELEASE_CATALOG_SIGNATURE_NAMESPACE, SignedReleaseCatalogV1, catalog_path,
+};
 use aos_release_format::digest::Sha256Digest;
 use aos_release_format::plan::ReleasePlan;
 use aos_release_format::signing::{
@@ -205,31 +208,12 @@ pub(super) async fn finalize(
     }
     validate_prepared_container(&args.prepared_registry, container_release.as_ref())?;
 
-    let finalized = if let Some(finalized) =
+    let mut finalized = if let Some(finalized) =
         RegistryReleaseLifecycle::resume_transaction(&transaction, &args.prepared_registry).await?
     {
         finalized
     } else {
-        let registry_key = read_key_spec(&args.registry_key, "registry")?;
-        require_active_signing_key(&args.prepared_registry, &registry_key.0, &registry_key.1)?;
-        let registry_requirement =
-            signer_requirement(&plan, SignerRole::Registry, &registry_key.0)?;
-        let external = ExternalSigner::resolve(
-            args.signer_executable.as_deref(),
-            args.signer_config.as_deref(),
-            Duration::from_secs(args.signer_timeout_seconds),
-        )?;
-        let mut signer = ReleaseRegistrySigner {
-            external,
-            plan: &plan,
-            plan_digest,
-            role: SignerRole::Registry,
-            requirement: registry_requirement,
-            key: registry_key,
-            verification_identity: &args.registry_verification_identity,
-            seen_nonces: BTreeSet::new(),
-        };
-
+        let mut signer = resolve_registry_signer(args, &plan, plan_digest)?;
         let prepared = transaction.verify_prepared(&args.prepared_registry)?;
         let identity = RegistryCommitIdentity {
             name: args.git_name.clone(),
@@ -237,8 +221,38 @@ pub(super) async fn finalize(
             unix_seconds: args.git_unix_seconds,
             offset_minutes: args.git_offset_minutes,
         };
-        prepared.finalize(&identity, &mut signer).await?
+        let mut finalized = prepared.finalize(&identity, &mut signer).await?;
+        emit_signed_release_catalog(
+            &args.prepared_registry,
+            args.cache_dir.as_deref(),
+            args.predecessor_catalog.as_deref(),
+            &plan,
+            &mut finalized,
+            &mut signer,
+        )
+        .await?;
+        finalized
     };
+
+    // Ensure resumed transactions also carry the signed release catalog when
+    // resuming from a pre-catalog interruption.
+    let expected_catalog_path = catalog_path(plan.release_class, &plan.version);
+    if !finalized
+        .static_surface
+        .iter()
+        .any(|file| file.path == expected_catalog_path)
+    {
+        let mut signer = resolve_registry_signer(args, &plan, plan_digest)?;
+        emit_signed_release_catalog(
+            &args.prepared_registry,
+            args.cache_dir.as_deref(),
+            args.predecessor_catalog.as_deref(),
+            &plan,
+            &mut finalized,
+            &mut signer,
+        )
+        .await?;
+    }
     let result = canonical::to_vec(&finalized)?;
     crate::write_new_file(&args.result, &result)?;
 
@@ -424,7 +438,101 @@ struct ReleaseRegistrySigner<'a> {
     seen_nonces: BTreeSet<String>,
 }
 
+fn resolve_registry_signer<'a>(
+    args: &'a ReleaseFinalizeRegistryArgs,
+    plan: &'a ReleasePlan,
+    plan_digest: Sha256Digest,
+) -> Result<ReleaseRegistrySigner<'a>> {
+    let registry_key = read_key_spec(&args.registry_key, "registry")?;
+    require_active_signing_key(&args.prepared_registry, &registry_key.0, &registry_key.1)?;
+    let registry_requirement = signer_requirement(plan, SignerRole::Registry, &registry_key.0)?;
+    let external = ExternalSigner::resolve(
+        args.signer_executable.as_deref(),
+        args.signer_config.as_deref(),
+        Duration::from_secs(args.signer_timeout_seconds),
+    )?;
+    Ok(ReleaseRegistrySigner {
+        external,
+        plan,
+        plan_digest,
+        role: SignerRole::Registry,
+        requirement: registry_requirement,
+        key: registry_key,
+        verification_identity: &args.registry_verification_identity,
+        seen_nonces: BTreeSet::new(),
+    })
+}
+
+async fn emit_signed_release_catalog(
+    prepared_registry: &Path,
+    cache_dir: Option<&Path>,
+    predecessor_catalog: Option<&Path>,
+    plan: &ReleasePlan,
+    finalized: &mut aos_registry_authoring::registry::release::FinalizedRegistryRelease,
+    signer: &mut ReleaseRegistrySigner<'_>,
+) -> Result<()> {
+    let predecessor_docs = match predecessor_catalog {
+        Some(path) => crate::release_catalog::load_verified_predecessor_docs(
+            path,
+            prepared_registry,
+            &plan.registry,
+            std::slice::from_ref(&signer.key.1),
+        )?,
+        None => BTreeMap::new(),
+    };
+    let catalog = crate::release_catalog::build_release_catalog_from_local_tree_with_predecessor(
+        prepared_registry,
+        cache_dir,
+        &predecessor_docs,
+        &plan.registry,
+        &plan.release_id,
+        &plan.version,
+        plan.release_class,
+        &finalized.commit,
+    )?;
+    let payload_bytes = catalog.canonical_bytes()?;
+    let signature = signer.sign_release_catalog(&payload_bytes).await?;
+    let signed = SignedReleaseCatalogV1::from_signature(catalog, signature)?;
+    let surface_file = crate::release_catalog::write_signed_release_catalog_to_git_dir(
+        prepared_registry,
+        &signed,
+    )?;
+    if !finalized
+        .static_surface
+        .iter()
+        .any(|file| file.path == surface_file.path)
+    {
+        finalized.static_surface.push(surface_file);
+        finalized
+            .static_surface
+            .sort_by(|left, right| left.path.cmp(&right.path));
+    }
+    Ok(())
+}
+
 impl ReleaseRegistrySigner<'_> {
+    async fn sign_release_catalog(&mut self, payload: &[u8]) -> Result<String> {
+        let signing_request = self.request(
+            SignerRole::Registry,
+            payload,
+            SigningOperation::SignPayload,
+            SigningContext::Payload {
+                artifact_kind: "release-catalog".to_string(),
+            },
+        )?;
+        let (_, armored_signature) = self
+            .external
+            .sign_sshsig(
+                &signing_request,
+                payload,
+                &self.key.1,
+                RELEASE_CATALOG_SIGNATURE_NAMESPACE,
+                self.verification_identity,
+            )
+            .await?;
+        Ok(armored_signature)
+    }
+
     fn fresh_nonce(&mut self) -> Result<String> {
         aos_crypto::nonce::try_unique_random_hex::<32>(&mut self.seen_nonces)
             .context("could not allocate a unique registry signer nonce")

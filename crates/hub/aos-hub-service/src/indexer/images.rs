@@ -1151,7 +1151,7 @@ pub(super) fn validate_image_publication_receipt(
     Ok(())
 }
 
-fn image_catalog_digest(
+pub(super) fn image_catalog_digest(
     registry_identity: &str,
     expected: &BTreeMap<String, ExpectedImageObject>,
 ) -> Result<String> {

@@ -160,6 +160,30 @@ async fn surface_with_binding(
                             },
                         )
                     }
+                    StorageWorkOperation::InspectReleaseCatalogRange { path, start, end } => {
+                        let bytes = vec![42; (end - start + 1) as usize];
+                        (
+                            bytes.len() as u64,
+                            StorageWorkOutcome::ReleaseCatalogRange {
+                                guarded_source: None,
+                                source: StorageObjectIdentity {
+                                    provider_version: None,
+                                    key: plan.object_key(path).unwrap(),
+                                    size: size as u64,
+                                    etag: if changed_range_etag {
+                                        "\"changed-version\""
+                                    } else {
+                                        "\"initial-version\""
+                                    }
+                                    .into(),
+                                },
+                                start: *start,
+                                end: *end,
+                                content_base64: base64::engine::general_purpose::STANDARD
+                                    .encode(bytes),
+                            },
+                        )
+                    }
                     StorageWorkOperation::HashOciRange {
                         path,
                         start,
@@ -361,4 +385,60 @@ async fn bounded_oci_control_queries_reject_changed_object_versions() {
     assert!(error.to_string().contains("changed during inspection"));
     assert_eq!(requests.lock().await.len(), 2);
     server.abort();
+}
+
+#[tokio::test]
+async fn bounded_release_catalog_reads_exceed_128kib_metadata_cap_and_enforce_8mib_limit() {
+    let catalog_path = "releases/stable/2026.9.0/release-catalog.json";
+    let large_size = 200 * 1024;
+    let (surface_ok, requests_ok, server_ok) = surface(large_size, false).await;
+
+    let bytes = surface_ok
+        .fetch_bounded(
+            catalog_path,
+            aos_hub_db::storage_work::MAX_RELEASE_CATALOG_BYTES,
+        )
+        .await
+        .unwrap();
+    assert_eq!(bytes, Some(vec![42; large_size]));
+    let reqs = requests_ok.lock().await;
+    assert_eq!(reqs.len(), 3);
+    assert!(matches!(&reqs[0], StorageWorkOperation::Head { path } if path == catalog_path));
+    assert!(
+        matches!(&reqs[1], StorageWorkOperation::InspectReleaseCatalogRange { start: 0, end, .. } if *end == MAX_OCI_RANGE_BYTES as u64 - 1)
+    );
+    assert!(
+        matches!(&reqs[2], StorageWorkOperation::InspectReleaseCatalogRange { start, end, .. } if *start == MAX_OCI_RANGE_BYTES as u64 && *end == large_size as u64 - 1)
+    );
+    server_ok.abort();
+
+    // Oversized catalog (> 8 MiB) must fail closed before reading any range chunks.
+    let oversized = aos_hub_db::storage_work::MAX_RELEASE_CATALOG_BYTES + 1;
+    let (surface_big, requests_big, server_big) = surface(oversized, false).await;
+    assert!(
+        surface_big
+            .fetch_bounded(
+                catalog_path,
+                aos_hub_db::storage_work::MAX_RELEASE_CATALOG_BYTES,
+            )
+            .await
+            .is_err()
+    );
+    assert!(matches!(
+        requests_big.lock().await.as_slice(),
+        [StorageWorkOperation::Head { .. }]
+    ));
+    server_big.abort();
+
+    // Changed ETag mid-read must fail closed.
+    let (surface_drift, _, server_drift) = surface(large_size, true).await;
+    let err = surface_drift
+        .fetch_bounded(
+            catalog_path,
+            aos_hub_db::storage_work::MAX_RELEASE_CATALOG_BYTES,
+        )
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("changed during inspection"));
+    server_drift.abort();
 }
