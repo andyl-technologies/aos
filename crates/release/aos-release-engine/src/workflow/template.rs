@@ -18,7 +18,9 @@ use aos_release_format::profile_override::{PROFILE_OVERRIDE, ProfileOverride};
 use aos_release_format::qualification::RolloutRing;
 use aos_release_format::qualification::limits::MINIMUM_QUALIFIED_SOAK_SECONDS;
 use aos_release_format::qualification::profiles::validate_rings;
-use aos_release_format::registry::{RegistryTier, registry_policy};
+use aos_release_format::registry::{
+    RegistryTier, registry_policy_with_tier, validate_registry_identity,
+};
 
 use crate::options::{
     ReleaseOverrideTemplateKind, ReleaseTemplateCommand, ReleaseTemplateImagesArgs,
@@ -53,7 +55,12 @@ pub(super) fn run(command: &ReleaseTemplateCommand, _printer: &Printer) -> Resul
 
 /// Builds a valid starter `--images` array for `args.registry`.
 pub(super) fn build_images_template(args: &ReleaseTemplateImagesArgs) -> Result<Vec<ImagePlan>> {
-    let policy = registry_policy(&args.registry)?;
+    let explicit_tier = args
+        .tier
+        .as_deref()
+        .map(str::parse::<RegistryTier>)
+        .transpose()?;
+    let policy = registry_policy_with_tier(&args.registry, explicit_tier)?;
     let (rule, reason) = match policy.tier() {
         RegistryTier::Testing => (
             "testing-packages-only",
@@ -81,7 +88,7 @@ pub(super) fn build_images_template(args: &ReleaseTemplateImagesArgs) -> Result<
 
 /// Builds and canonically encodes a validated `aos.release.profile-override/v1` payload.
 pub(super) fn build_override_template_bytes(args: &ReleaseTemplateOverrideArgs) -> Result<Vec<u8>> {
-    registry_policy(&args.registry)?;
+    validate_registry_identity(&args.registry)?;
     require_identifier(&args.release_id, "override release id")?;
     require_identifier(&args.authority_id, "override authority id")?;
     parse_destination_name(&args.destination)?;
@@ -193,6 +200,7 @@ mod tests {
         for registry in ["andyl/experimental", "andyl/main"] {
             let images = build_images_template(&ReleaseTemplateImagesArgs {
                 registry: registry.to_owned(),
+                tier: None,
             })?;
             let json = serde_json::to_vec_pretty(&images)?;
             let round_tripped: Vec<ImagePlan> = canonical::from_slice(&json, "images template")?;
@@ -211,9 +219,16 @@ mod tests {
         assert!(
             build_images_template(&ReleaseTemplateImagesArgs {
                 registry: "unknown/registry".to_owned(),
+                tier: None,
             })
             .is_err()
         );
+        // Self-hosted registries work when --tier is explicit.
+        let self_hosted = build_images_template(&ReleaseTemplateImagesArgs {
+            registry: "acme/experimental".to_owned(),
+            tier: Some("testing".to_owned()),
+        })?;
+        assert_eq!(self_hosted.len(), 1);
         Ok(())
     }
 

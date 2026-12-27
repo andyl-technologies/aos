@@ -494,11 +494,9 @@ fn destinations() -> Value {
                 "surface": "production"
             },
             {
-                "after": [
-                    "staging"
-                ],
+                "after": [],
                 "channel": "edge",
-                "profile": "smoke",
+                "profile": "build",
                 "registry_tier": "testing",
                 "surface": "production"
             },

@@ -90,7 +90,7 @@ pub(super) fn trusted(config: &MaintainerConfig) -> Result<Vec<String>> {
 /// # Errors
 /// Returns an error when no receipt key can be determined.
 pub(super) fn receipt(config: &MaintainerConfig, role: SurfaceRole) -> Result<Vec<String>> {
-    let surface = config.surface(role);
+    let surface = config.surface(role)?;
     if !surface.receipt_keys.is_empty() {
         return Ok(surface.receipt_keys.clone());
     }
@@ -188,7 +188,13 @@ mod tests {
         let fixture = config_fixture()?;
         assert_eq!(
             receipt(&fixture.config, SurfaceRole::Staging)?,
-            fixture.config.surfaces.staging.receipt_keys
+            fixture
+                .config
+                .surfaces
+                .staging
+                .as_ref()
+                .context("staging surface")?
+                .receipt_keys
         );
         let production = receipt(&fixture.config, SurfaceRole::Production)?;
         assert_eq!(production.len(), 1);

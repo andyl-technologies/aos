@@ -13,7 +13,7 @@ use crate::canonical;
 use crate::digest::Sha256Digest;
 use crate::manifest::MANIFEST_DOMAIN;
 use crate::plan::{ReleasePlan, SurfaceRole};
-use crate::registry::registry_policy;
+use crate::registry::validate_registry_identity;
 use crate::signing::{
     SIGNING_REQUEST_DOMAIN, SignatureAlgorithm, SignerRequirement, SignerRole, SigningContext,
     SigningOperation, SigningRequest,
@@ -215,7 +215,7 @@ impl SigningRequestV1 {
                 self.schema_version
             );
         }
-        registry_policy(&self.registry)?;
+        validate_registry_identity(&self.registry)?;
         require_identifier(&self.release_id, "release id")?;
         require_identifier(&self.provider_revision, "provider revision")?;
 

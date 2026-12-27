@@ -23,7 +23,7 @@ use crate::platform::{
 };
 use crate::qualification::QualificationContract;
 use crate::qualification::change_scope::ChangeScope;
-use crate::registry::registry_policy;
+use crate::registry::{RegistryPolicy, RegistryTier, registry_policy_with_tier};
 use crate::signing::{SignerRequirement, SignerRole};
 use crate::version::{ReleaseId, ReleaseSourceTag, ReleaseVersion};
 
@@ -34,10 +34,10 @@ mod request;
 pub use crate::qualification::profiles::RolloutRing;
 pub use containers::{ContainerAttestationPlan, ContainerPlan};
 pub use destinations::{
-    PlannedDestination, PlannedSurface, ProfileOverrideRef, RequestedDestination, SurfaceKind,
-    SurfaceRole, class_allows_channel_kind, parse_destination_name,
+    PlannedDestination, PlannedSurface, PlannedSurfaces, ProfileOverrideRef, RequestedDestination,
+    SurfaceKind, SurfaceRole, class_allows_channel_kind, parse_destination_name,
 };
-pub use request::{ReleasePlanRequest, planned_destinations};
+pub use request::{ReleasePlanRequest, planned_destinations, planned_destinations_for_tier};
 
 /// Exact schema for planner inputs with surfaces and destinations.
 pub const PLAN_REQUEST: &str = "aos.release.plan-request/v1";
@@ -282,6 +282,13 @@ pub struct ReleasePlan {
     pub release_class: ReleaseClass,
     /// Canonical public registry identity.
     pub registry: String,
+    /// Explicit pipeline assurance tier for self-hosted registries outside `andyl/*`.
+    ///
+    /// Omitted for built-in registries (`andyl/main`, `andyl/experimental*`) so
+    /// existing canonical plan bytes remain unchanged; if supplied for a built-in
+    /// registry, it must agree with the built-in tier.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub registry_tier: Option<RegistryTier>,
     /// Exact registry commit on which authoring must begin.
     pub registry_base_commit: String,
     /// Exact compare-and-swap registry generation.
@@ -342,6 +349,53 @@ impl ReleasePlan {
             || (self.first_release
                 && self.registry_base_generation == 0
                 && self.qualification_predecessor.is_none())
+    }
+
+    /// Returns the validated registry policy for this plan.
+    ///
+    /// # Errors
+    /// Returns an error for a malformed registry identity, a conflicting explicit
+    /// tier on a built-in registry, or a self-hosted registry without an explicit tier.
+    pub fn registry_policy(&self) -> Result<RegistryPolicy> {
+        registry_policy_with_tier(&self.registry, self.registry_tier)
+    }
+
+    /// Returns the validated pipeline assurance tier of this plan's registry.
+    ///
+    /// # Errors
+    /// Returns an error if [`ReleasePlan::registry_policy`] fails.
+    pub fn registry_tier(&self) -> Result<RegistryTier> {
+        Ok(self.registry_policy()?.tier())
+    }
+
+    /// Returns whether this plan declares a surface for `role`.
+    #[must_use]
+    pub fn has_surface(&self, role: SurfaceRole) -> bool {
+        self.surfaces.iter().any(|surface| surface.role == role)
+    }
+
+    /// Returns the plan's structured staging (optional) and production surfaces.
+    ///
+    /// # Errors
+    /// Returns an error when the plan has duplicate roles, identical identities,
+    /// or no production surface.
+    pub fn planned_surfaces(&self) -> Result<PlannedSurfaces> {
+        PlannedSurfaces::from_slice(&self.surfaces)
+    }
+
+    /// Returns whether `destination`'s contract cell requires a preceding staging publication.
+    ///
+    /// # Errors
+    /// Returns an error when the plan's registry policy, destination channel kind,
+    /// or contract cell cannot be resolved.
+    pub fn destination_requires_staging(&self, destination: &PlannedDestination) -> Result<bool> {
+        let tier = self.registry_tier()?;
+        let cell = self.qualification.destination(
+            tier,
+            destination.surface,
+            destination.channel_kind()?,
+        )?;
+        Ok(cell.after.contains(&SurfaceRole::Staging))
     }
 
     /// Returns the planned surface with one role.
@@ -417,7 +471,7 @@ impl ReleasePlan {
         if self.schema_version != RELEASE_PLAN {
             bail!("unsupported release plan schema: {}", self.schema_version);
         }
-        let registry_policy = registry_policy(&self.registry)?;
+        let registry_policy = self.registry_policy()?;
         require_identifier(&self.release_id, "release id")?;
         let parsed_version = validate_version(&self.version, self.release_class)?;
         if !self.is_qualification_snapshot() {

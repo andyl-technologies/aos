@@ -6,7 +6,7 @@ use crate::artifact::{BundlePath, require_identifier};
 use crate::crypto::verify_ed25519_base64;
 use crate::digest::Sha256Digest;
 use crate::platform::Platform;
-use crate::registry::{channel_kind, registry_policy};
+use crate::registry::{channel_kind, validate_registry_identity};
 use crate::validation::require_schema;
 
 use super::{
@@ -57,7 +57,7 @@ impl SigningRequest {
         require_identifier(&self.release_id, "release id")?;
         require_identifier(&self.key_id, "signer key id")?;
         require_identifier(&self.provider_revision, "provider revision")?;
-        registry_policy(&self.registry)?;
+        validate_registry_identity(&self.registry)?;
         if self.nonce.len() != 64
             || !self
                 .nonce

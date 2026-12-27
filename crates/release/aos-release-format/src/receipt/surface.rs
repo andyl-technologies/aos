@@ -22,7 +22,7 @@ use crate::digest::Sha256Digest;
 use crate::plan::{
     PlannedDestination, ReleasePlan, SurfaceKind, SurfaceRole, parse_destination_name,
 };
-use crate::registry::{channel_kind, registry_policy};
+use crate::registry::{RegistryTier, builtin_registry_policy, channel_kind};
 use crate::validation::{require_schema, require_utc_rfc3339};
 
 /// Schema for a surface-neutral publication receipt.
@@ -83,16 +83,22 @@ impl PublicationReceipt {
         require_identifier(&self.surface_identity, "surface identity")?;
         require_identifier(&self.release_id, "release id")?;
         require_identifier(&self.operation_id, "publication operation id")?;
-        registry_policy(&self.registry)?;
+        let builtin = builtin_registry_policy(&self.registry)?;
         require_utc_rfc3339(&self.committed_at, "publication receipt timestamp")?;
         match (self.surface_role, self.predecessor_receipt_digest) {
             (SurfaceRole::Staging, None) | (SurfaceRole::Production, Some(_)) => Ok(()),
             (SurfaceRole::Staging, Some(_)) => {
                 bail!("staging publication cannot claim a predecessor publication")
             }
-            (SurfaceRole::Production, None) => {
+            (SurfaceRole::Production, None)
+                if builtin.is_some_and(|policy| policy.tier() == RegistryTier::Production) =>
+            {
                 bail!("production publication requires exact staging continuity")
             }
+            // Testing-tier and self-hosted registries may publish directly when
+            // the destination's contract `after` list is empty; plan-aware
+            // `validate_for` enforces exact staging continuity against the plan.
+            (SurfaceRole::Production, None) => Ok(()),
         }
     }
 
@@ -100,14 +106,28 @@ impl PublicationReceipt {
     ///
     /// # Errors
     /// Returns an error for any [`PublicationReceipt::validate`] failure, a
-    /// registry or release identity drift, an unplanned destination, or a
-    /// surface kind or identity other than the plan's surface for the role.
+    /// registry or release identity drift, an unplanned destination, missing
+    /// staging continuity where the contract requires it, or a surface kind or
+    /// identity other than the plan's surface for the role.
     pub fn validate_for(&self, plan: &ReleasePlan) -> Result<()> {
         self.validate()?;
         if self.registry != plan.registry || self.release_id != plan.release_id {
             bail!("publication receipt names a different release");
         }
-        plan.destination(&self.destination)?;
+        let destination = plan.destination(&self.destination)?;
+        let requires_staging = plan.destination_requires_staging(destination)?;
+        if requires_staging && self.predecessor_receipt_digest.is_none() {
+            bail!(
+                "publication receipt for {} requires exact staging continuity",
+                self.destination
+            );
+        }
+        if !requires_staging && self.predecessor_receipt_digest.is_some() {
+            bail!(
+                "publication receipt for {} cannot claim a staging predecessor",
+                self.destination
+            );
+        }
         let surface = plan.surface(self.surface_role)?;
         if surface.kind != self.surface_kind || surface.identity != self.surface_identity {
             bail!("publication receipt surface differs from the frozen plan");

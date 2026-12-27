@@ -22,7 +22,7 @@ use aos_release_format::signing::TrustedEd25519Key;
 use aos_release_format::tuf::{
     DelegatedTargetsMetadataV1, ImmutableTufSetV1, RootMetadataV1, TargetsMetadataV1,
     TufEnvelopeV1, TufReleaseTargetV1, TufRole, TufRootTrust, TufTargetFileV1,
-    canonical_targets_metadata, delegated_release_metadata, verify_root_envelope,
+    canonical_targets_metadata, delegated_release_metadata, verify_root_envelope_with_tier,
 };
 
 pub(super) use self::keys::require_policy_match;
@@ -121,7 +121,13 @@ fn load_tuf_context(args: &ReleaseTufArgs) -> Result<LoadedTufContext> {
         keys: &trusted_root_keys,
         threshold: args.trusted_root_threshold,
     };
-    verify_root_envelope(&root, &root_trust, previous_root.as_ref(), now)?;
+    verify_root_envelope_with_tier(
+        &root,
+        &root_trust,
+        previous_root.as_ref(),
+        now,
+        plan.registry_tier,
+    )?;
     if root.signed.registry != plan.registry {
         bail!("TUF root registry differs from the release plan");
     }

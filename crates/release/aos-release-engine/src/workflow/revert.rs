@@ -125,6 +125,8 @@ pub(super) async fn run(
         new::run(
             &ReleaseNewArgs {
                 registry: config.registry.clone(),
+                tier: None,
+                hub: None,
                 version: target_version.to_string(),
                 release_id: Some(target_id.to_string()),
                 images: args.images.clone(),

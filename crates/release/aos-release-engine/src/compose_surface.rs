@@ -15,8 +15,8 @@ use aos_release_format::digest::Sha256Digest;
 use aos_release_format::manifest::ManifestEnvelopeV1;
 use aos_release_format::plan::ReleasePlan;
 use aos_release_format::tuf::{
-    ImmutableTufSetV1, TufEnvelopeV1, TufReleaseExpectation, TufRootTrust, verify_immutable_set,
-    verify_timestamp,
+    ImmutableTufSetV1, TufEnvelopeV1, TufReleaseExpectation, TufRootTrust,
+    verify_immutable_set_with_tier, verify_timestamp,
 };
 
 use crate::options::ReleaseComposeSurfaceArgs;
@@ -62,7 +62,7 @@ fn load_and_verify_tuf_surface(
         keys: &root_keys,
         threshold: args.trusted_root_threshold,
     };
-    verify_immutable_set(
+    verify_immutable_set_with_tier(
         &set,
         &root_trust,
         previous_root.as_ref(),
@@ -73,6 +73,7 @@ fn load_and_verify_tuf_surface(
             release_class: plan.release_class,
             manifest_digest: manifest_envelope_digest,
         },
+        plan.registry_tier,
     )?;
     verify_timestamp(
         &timestamp,

@@ -18,6 +18,7 @@ use aos_release_format::receipt::{
     CHANNEL_RECEIPT, ChannelReceipt, PUBLICATION_RECEIPT, PublicationReceipt, SignedEnvelope,
     StagingTestApproval,
 };
+use aos_release_format::registry::{RegistryTier, builtin_registry_policy};
 
 use aos_hub_db::db::NewReleaseBundle;
 use aos_hub_db::db::NewReleaseBundlePublication;
@@ -71,7 +72,18 @@ impl RpcService {
         })
     }
 
-    /// Commits staging and returns its deployment-signed immutable receipt.
+    /// Commits a staging publication or a direct single-surface `testing`-tier
+    /// `production/edge` publication, returning its deployment-signed immutable
+    /// receipt.
+    ///
+    /// Direct `production` commits fail closed unless `destination` is
+    /// `production/edge`, `staging_receipt_digest` is empty, the registry is
+    /// not a built-in `production`-tier registry (`andyl/main`), and the
+    /// admitted bundle pins a single-surface deployment
+    /// (`staging_deployment_id == production_deployment_id`). Every
+    /// `production`-tier registry, every two-surface bundle, and every
+    /// `candidate` or `stable` destination must still use
+    /// [`RpcService::promote_release_publication`].
     ///
     /// # Errors
     ///
@@ -81,31 +93,77 @@ impl RpcService {
         auth: Option<&str>,
         req: pb::CommitReleasePublicationRequest,
     ) -> Result<pb::ReleaseReceipt, RpcError> {
-        if req.environment != "staging" || !req.staging_receipt_digest.is_empty() {
+        if !req.staging_receipt_digest.is_empty() {
             return Err(RpcError::invalid(
-                "commit release publication is staging-only",
+                "commit release publication accepts no staging receipt digest",
             ));
         }
+        let surface_role = match req.environment.as_str() {
+            "staging" => SurfaceRole::Staging,
+            "production" => SurfaceRole::Production,
+            _ => {
+                return Err(RpcError::invalid(
+                    "commit release publication environment must be staging or production",
+                ));
+            }
+        };
         let (registry, bundle) = self
             .authorize_release(auth, &req.registry, &req.bundle_digest)
             .await?;
+        let authority = self.release_authority(&req.expected_deployment_id)?;
+
+        if surface_role == SurfaceRole::Production {
+            if req.destination != "production/edge" {
+                return Err(RpcError::invalid(
+                    "direct production commit is restricted to production/edge; use promote_release_publication",
+                ));
+            }
+            let builtin = builtin_registry_policy(&registry.slug).map_err(invalid)?;
+            if builtin.is_some_and(|policy| policy.tier() == RegistryTier::Production) {
+                return Err(RpcError::FailedPrecondition(
+                    "production-tier registries require staging qualification and promote_release_publication".into(),
+                ));
+            }
+            if bundle.staging_deployment_id != bundle.production_deployment_id {
+                return Err(RpcError::FailedPrecondition(
+                    "two-surface release bundles require staging qualification and promote_release_publication".into(),
+                ));
+            }
+            if bundle.production_deployment_id != authority.deployment_id() {
+                return Err(RpcError::FailedPrecondition(
+                    "release deployment identity does not match the bundle's production deployment"
+                        .into(),
+                ));
+            }
+        }
+
         if let Some(existing) = self
             .db
-            .release_bundle_publication(&req.bundle_digest, "staging")
+            .release_bundle_publication(&req.bundle_digest, &req.environment)
             .await
             .map_err(RpcError::internal)?
         {
+            if surface_role == SurfaceRole::Production
+                && (existing.publication_id != req.publication_id
+                    || existing.deployment_id != authority.deployment_id()
+                    || existing.staging_receipt_digest.is_some())
+            {
+                return Err(RpcError::FailedPrecondition(
+                    "direct production release retry conflicts with the committed publication"
+                        .into(),
+                ));
+            }
             return Ok(receipt_message(
                 existing.receipt_digest,
                 existing.receipt_json,
             ));
         }
-        let authority = self.release_authority(&req.expected_deployment_id)?;
+
         let now = aos_hub_model::clock::now_unix_secs();
         let receipt = PublicationReceipt {
             schema_version: PUBLICATION_RECEIPT.into(),
             destination: req.destination.clone(),
-            surface_role: SurfaceRole::Staging,
+            surface_role,
             surface_kind: SurfaceKind::Hub,
             surface_identity: authority.deployment_id().into(),
             registry: registry.slug,
@@ -121,22 +179,27 @@ impl RpcService {
             .issue_publication(&receipt)
             .await
             .map_err(RpcError::internal)?;
-        self.db
-            .record_release_bundle_publication(
-                &NewReleaseBundlePublication {
-                    bundle_digest: req.bundle_digest,
-                    registry_id: registry.id,
-                    environment: "staging".into(),
-                    publication_id: req.publication_id,
-                    deployment_id: authority.deployment_id().into(),
-                    receipt_digest: signed.digest.clone(),
-                    receipt_json: signed.envelope_json.clone(),
-                    staging_receipt_digest: None,
-                },
-                now,
-            )
-            .await
-            .map_err(failed_precondition)?;
+        let record = NewReleaseBundlePublication {
+            bundle_digest: req.bundle_digest,
+            registry_id: registry.id,
+            environment: req.environment,
+            publication_id: req.publication_id,
+            deployment_id: authority.deployment_id().into(),
+            receipt_digest: signed.digest.clone(),
+            receipt_json: signed.envelope_json.clone(),
+            staging_receipt_digest: None,
+        };
+        if surface_role == SurfaceRole::Production {
+            self.db
+                .record_release_direct_publication(&record, &req.destination, now)
+                .await
+                .map_err(failed_precondition)?;
+        } else {
+            self.db
+                .record_release_bundle_publication(&record, now)
+                .await
+                .map_err(failed_precondition)?;
+        }
         Ok(receipt_message(signed.digest, signed.envelope_json))
     }
 

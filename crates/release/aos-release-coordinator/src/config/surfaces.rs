@@ -10,12 +10,17 @@ use crate::credentials::{credential_location, resolve_credential};
 /// `token_credential`.
 const TOKEN_ENVIRONMENT: &str = "AOS_TOKEN";
 
-/// Both publication surfaces of the registry.
+/// Publication surfaces of the registry.
+///
+/// Production-tier registries require both `staging` and `production`.
+/// Testing-tier registries may omit `staging` to publish directly to
+/// `production`.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ConfiguredSurfaces {
-    /// Qualification surface.
-    pub staging: SurfaceConfig,
+    /// Optional qualification surface; mandatory for production-tier registries.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub staging: Option<SurfaceConfig>,
     /// Consumer-facing surface.
     pub production: SurfaceConfig,
 }

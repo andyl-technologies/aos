@@ -70,7 +70,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, Result, bail};
 use aos_release_format::artifact::require_identifier;
-use aos_release_format::registry::registry_policy;
+use aos_release_format::registry::validate_registry_identity;
 use aos_release_format::signing::SignerRole;
 use serde::{Deserialize, Serialize};
 
@@ -221,7 +221,7 @@ impl SignerConfigV1 {
             bail!("signer configuration must authorize at least one registry");
         }
         for registry in &self.registries {
-            registry_policy(registry)?;
+            validate_registry_identity(registry)?;
         }
         for tool in [&self.tools.openssl, &self.tools.sbsign]
             .into_iter()

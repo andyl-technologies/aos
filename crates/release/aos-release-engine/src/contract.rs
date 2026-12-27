@@ -11,7 +11,7 @@ use aos_cli_ui::output::Printer;
 use aos_nix::NixRunner;
 use aos_release_format::canonical;
 use aos_release_format::qualification::{ContractDestination, QualificationContract};
-use aos_release_format::registry::{channel_kind, registry_policy};
+use aos_release_format::registry::{RegistryTier, channel_kind, registry_policy_with_tier};
 
 use crate::options::ReleaseContractArgs;
 
@@ -27,7 +27,12 @@ pub(super) fn run(args: &ReleaseContractArgs, nix: &NixRunner, printer: &Printer
         }
         None => export(nix)?,
     };
-    let tier = registry_policy(&args.registry)?.tier();
+    let explicit_tier = args
+        .tier
+        .as_deref()
+        .map(str::parse::<RegistryTier>)
+        .transpose()?;
+    let tier = registry_policy_with_tier(&args.registry, explicit_tier)?.tier();
     let bytes = canonical::to_vec(&contract)?;
     if let Some(path) = &args.output {
         aos_fs::write_atomic(

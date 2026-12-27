@@ -36,7 +36,7 @@ use aos_release_coordinator::readback::{self, ReadBackPolicy, ReadBackReport};
 const TIMESTAMP_PATH: &str = "tuf/timestamp.json";
 
 /// One Hub deployment named by the plan.
-pub(super) struct HubSurface {
+pub(crate) struct HubSurface {
     planned: PlannedSurface,
     registry: String,
     token: Option<String>,
@@ -46,7 +46,7 @@ pub(super) struct HubSurface {
 
 impl HubSurface {
     /// Creates a client for a Hub surface; mutations require `token`.
-    pub(super) fn new(
+    pub(crate) fn new(
         planned: PlannedSurface,
         registry: &str,
         token: Option<String>,
@@ -219,6 +219,17 @@ impl SurfaceClient for HubSurface {
 
     async fn receipt(&self, request: &PublicationRequest<'_>) -> Result<SignedReceipt> {
         let plan = request.plan;
+        let requires_staging = plan.destination_requires_staging(request.destination)?;
+        // Direct `production/edge` publications (where the contract `after`
+        // list is empty) bind both deployment columns to this production Hub
+        // so the Hub enforces single-surface direct admission distinctly from
+        // two-surface staging-to-production promotions.
+        let staging_deployment_id =
+            if self.planned.role == SurfaceRole::Production && !requires_staging {
+                self.planned.identity.clone()
+            } else {
+                plan.surface(SurfaceRole::Staging)?.identity.clone()
+            };
         let hub = self.authenticated().await?;
         hub.call_topology(
             hub_rpc::BeginReleasePublication,
@@ -228,14 +239,14 @@ impl SurfaceClient for HubSurface {
                 release_id: plan.release_id.clone(),
                 manifest_digest: request.manifest_digest.to_string(),
                 registry_base_commit: plan.registry_base_commit.clone(),
-                staging_deployment_id: plan.surface(SurfaceRole::Staging)?.identity.clone(),
+                staging_deployment_id,
                 production_deployment_id: plan.surface(SurfaceRole::Production)?.identity.clone(),
                 backing_publication_id: request.publication.operation_id.clone(),
             },
         )
         .await?;
-        let signed = match (self.planned.role, &request.promotion) {
-            (SurfaceRole::Staging, None) => {
+        let signed = match (self.planned.role, requires_staging, &request.promotion) {
+            (SurfaceRole::Staging, _, None) | (SurfaceRole::Production, false, None) => {
                 hub.call_topology(
                     hub_rpc::CommitReleasePublication,
                     &aos_hub_api::CommitReleasePublicationRequest {
@@ -250,7 +261,7 @@ impl SurfaceClient for HubSurface {
                 )
                 .await?
             }
-            (SurfaceRole::Production, Some(promotion)) => {
+            (SurfaceRole::Production, true, Some(promotion)) => {
                 hub.call_topology(
                     hub_rpc::PromoteReleasePublication,
                     &aos_hub_api::PromoteReleasePublicationRequest {
@@ -280,10 +291,13 @@ impl SurfaceClient for HubSurface {
                 )
                 .await?
             }
-            (SurfaceRole::Staging, Some(_)) => {
-                bail!("staging publication cannot import production continuity evidence")
+            (SurfaceRole::Staging, _, Some(_)) | (SurfaceRole::Production, false, Some(_)) => {
+                bail!(
+                    "{} publication cannot import production continuity evidence",
+                    request.destination.name
+                )
             }
-            (SurfaceRole::Production, None) => {
+            (SurfaceRole::Production, true, None) => {
                 bail!("production Hub publication requires staging and qualification evidence")
             }
         };

@@ -18,7 +18,6 @@ use anyhow::{Context as _, Result, bail, ensure};
 use aos_cli_ui::output::Printer;
 use aos_nix::NixRunner;
 use aos_release_format::digest::Sha256Digest;
-use aos_release_format::plan::SurfaceRole;
 use aos_release_format::signing::SignerRole;
 
 use super::super::tooling::ToolingEnvironment;
@@ -47,7 +46,11 @@ pub(super) async fn run(
     // Every automated step runs from the installed tooling closure; a
     // development build may inspect a release but never drive one.
     ToolingEnvironment::require()?;
-    let mut session = Session::open(args.config.as_deref(), args.work.as_deref())?;
+    let mut session = Session::open_with_hub(
+        args.config.as_deref(),
+        args.work.as_deref(),
+        args.hub.as_deref(),
+    )?;
     session.direct_upload = args.direct_upload.options();
     session.read_back_policy = read_back_policy(args.verify_all_objects);
     session.no_delta_reuse = args.no_delta_reuse;
@@ -79,7 +82,11 @@ pub(super) async fn run(
     warn_on_config_drift(&session, printer)?;
     if let Some(directory) = &args.override_dir {
         refreeze_with_override(&session, directory, nix, printer)?;
-        session = Session::open(args.config.as_deref(), args.work.as_deref())?;
+        session = Session::open_with_hub(
+            args.config.as_deref(),
+            args.work.as_deref(),
+            args.hub.as_deref(),
+        )?;
         session.direct_upload = args.direct_upload.options();
         session.read_back_policy = read_back_policy(args.verify_all_objects);
         session.no_delta_reuse = args.no_delta_reuse;
@@ -147,7 +154,8 @@ pub(super) fn failure_context(
             if session
                 .plan
                 .destination(destination)
-                .is_ok_and(|planned| planned.surface == SurfaceRole::Production) =>
+                .and_then(|planned| session.plan.destination_requires_staging(planned))
+                .unwrap_or(false) =>
         {
             let directory = session.work.phase(destination, Phase::Staging);
             format!(
@@ -255,7 +263,11 @@ fn superseded_path(work: &WorkDir) -> Result<std::path::PathBuf> {
 /// Returns an error for missing candidate evidence, failed publication or timestamp
 /// verification, or a planner state requiring preparation before publication.
 pub(super) async fn publish(args: &ReleaseDestinationArgs, printer: &Printer) -> Result<()> {
-    let mut session = Session::open(args.config.as_deref(), args.work.as_deref())?;
+    let mut session = Session::open_with_hub(
+        args.config.as_deref(),
+        args.work.as_deref(),
+        args.hub.as_deref(),
+    )?;
     session.direct_upload = args.direct_upload.options();
     session.read_back_policy = read_back_policy(args.verify_all_objects);
     let destination = session.destination(&args.to)?.clone();

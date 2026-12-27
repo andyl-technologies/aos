@@ -75,11 +75,12 @@ pub(super) async fn run(args: &ReleaseBootstrapArgs, printer: &Printer) -> Resul
         bail!("registry bootstrap intent differs from the exact plan and surface");
     }
 
-    let client = access::connect_with_direct_upload(
+    let client = access::connect_with_direct_upload_and_hub(
         &plan,
         role,
         args.token.as_deref(),
         args.config.as_deref(),
+        args.hub.as_deref(),
         SignerNeed::Credentials,
         args.direct_upload.options(),
     )
@@ -201,6 +202,7 @@ mod tests {
             environment: "staging".into(),
             signed_intents: Vec::new(),
             approval_keys: Vec::new(),
+            hub: None,
             token: None,
             config: None,
             output: temp.path().join("evidence"),

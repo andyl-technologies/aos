@@ -410,14 +410,31 @@ pub(super) fn validate_tables(contract: &QualificationContract) -> Result<()> {
                 destination.channel
             );
         }
-        match destination.surface {
-            SurfaceRole::Staging if !destination.after.is_empty() => {
+        match (destination.surface, destination.registry_tier) {
+            (SurfaceRole::Staging, _) if !destination.after.is_empty() => {
                 bail!("staging destinations cannot wait on another surface")
             }
-            SurfaceRole::Production if destination.after != [SurfaceRole::Staging] => {
-                bail!("production destinations must follow the staging surface")
+            (SurfaceRole::Production, RegistryTier::Production) => {
+                if destination.after != [SurfaceRole::Staging] {
+                    bail!(
+                        "production-tier production destinations must follow the staging surface"
+                    );
+                }
+                if profile.claims == ClaimSelection::None {
+                    bail!(
+                        "production-tier destination {}/{} must select a profile with assurance claims",
+                        destination.surface,
+                        destination.channel
+                    );
+                }
             }
-            SurfaceRole::Staging | SurfaceRole::Production => {}
+            (SurfaceRole::Production, RegistryTier::Testing)
+                if !(destination.after.is_empty()
+                    || destination.after == [SurfaceRole::Staging]) =>
+            {
+                bail!("testing-tier production destinations may wait only on the staging surface")
+            }
+            (SurfaceRole::Staging | SurfaceRole::Production, _) => {}
         }
     }
     Ok(())

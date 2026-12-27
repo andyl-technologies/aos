@@ -295,6 +295,7 @@ pub(super) fn test_plan_and_sbom(
         version: version.clone(),
         release_class,
         registry: registry.to_string(),
+        registry_tier: None,
         registry_base_commit: oid.clone(),
         registry_base_generation: 1,
         first_release: false,

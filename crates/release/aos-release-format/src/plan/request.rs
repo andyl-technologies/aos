@@ -27,7 +27,7 @@ use crate::digest::Sha256Digest;
 use crate::inventory::{DerivationInventoryV1, PackageInventoryV1};
 use crate::qualification::QualificationContract;
 use crate::qualification::change_scope::ChangeScope;
-use crate::registry::registry_policy;
+use crate::registry::{RegistryPolicy, RegistryTier, registry_policy, registry_policy_with_tier};
 use crate::signing::SignerRequirement;
 
 /// Reviewed planner input whose package matrix is derived from Nix.
@@ -47,6 +47,11 @@ pub struct ReleasePlanRequest {
     pub release_class: ReleaseClass,
     /// Canonical public registry identity.
     pub registry: String,
+    /// Explicit pipeline assurance tier for self-hosted registries outside `andyl/*`.
+    ///
+    /// Omitted for built-in registries so canonical bytes remain unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub registry_tier: Option<RegistryTier>,
     /// Exact registry commit on which authoring must begin.
     pub registry_base_commit: String,
     /// Exact compare-and-swap registry generation.
@@ -90,6 +95,15 @@ pub struct ReleasePlanRequest {
 }
 
 impl ReleasePlanRequest {
+    /// Returns the validated registry policy for this request.
+    ///
+    /// # Errors
+    /// Returns an error for a malformed registry identity, a conflicting explicit
+    /// tier on a built-in registry, or a self-hosted registry without an explicit tier.
+    pub fn registry_policy(&self) -> Result<RegistryPolicy> {
+        registry_policy_with_tier(&self.registry, self.registry_tier)
+    }
+
     /// Combines reviewed inputs, Nix eligibility, locally derived Git data, and
     /// the shared contract into a validated plan whose destinations are
     /// filled from the contract.
@@ -117,9 +131,10 @@ impl ReleasePlanRequest {
             bail!("derived source identity is outside the requested source policy");
         }
 
-        let destinations = planned_destinations(
+        let tier = self.registry_policy()?.tier();
+        let destinations = planned_destinations_for_tier(
             &qualification,
-            &self.registry,
+            tier,
             &self.destinations,
             self.change_scope.as_ref(),
         )?;
@@ -131,6 +146,7 @@ impl ReleasePlanRequest {
             version: self.version,
             release_class: self.release_class,
             registry: self.registry,
+            registry_tier: self.registry_tier,
             registry_base_commit: self.registry_base_commit,
             registry_base_generation: self.registry_base_generation,
             first_release: self.first_release,
@@ -152,18 +168,18 @@ impl ReleasePlanRequest {
     }
 }
 
-/// Fills requested destinations with the contract's profile, gates, soak, and rings.
+/// Fills requested destinations with the contract's profile, gates, soak, and rings
+/// for an explicit registry tier.
 ///
 /// # Errors
-/// Returns an error for an unknown registry, a channel the contract does not
-/// prescribe for this tier and surface, or a failed gate derivation.
-pub fn planned_destinations(
+/// Returns an error for a channel the contract does not prescribe for this tier
+/// and surface, or a failed gate derivation.
+pub fn planned_destinations_for_tier(
     contract: &QualificationContract,
-    registry: &str,
+    tier: RegistryTier,
     requested: &[RequestedDestination],
     change_scope: Option<&ChangeScope>,
 ) -> Result<Vec<PlannedDestination>> {
-    let tier = registry_policy(registry)?.tier();
     requested
         .iter()
         .map(|request| {
@@ -186,6 +202,21 @@ pub fn planned_destinations(
             })
         })
         .collect()
+}
+
+/// Fills requested destinations with the contract's profile, gates, soak, and rings.
+///
+/// # Errors
+/// Returns an error for an unknown registry, a channel the contract does not
+/// prescribe for this tier and surface, or a failed gate derivation.
+pub fn planned_destinations(
+    contract: &QualificationContract,
+    registry: &str,
+    requested: &[RequestedDestination],
+    change_scope: Option<&ChangeScope>,
+) -> Result<Vec<PlannedDestination>> {
+    let tier = registry_policy(registry)?.tier();
+    planned_destinations_for_tier(contract, tier, requested, change_scope)
 }
 
 #[cfg(test)]

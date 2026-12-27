@@ -89,6 +89,7 @@ fn first_release_request_fixture(base_commit: &str) -> Result<ReleasePlanRequest
         version: RELEASE_VERSION.into(),
         release_class: ReleaseClass::Candidate,
         registry: aos_release_format::registry::MAIN_REGISTRY.into(),
+        registry_tier: None,
         registry_base_commit: base_commit.into(),
         registry_base_generation: 0,
         first_release: true,

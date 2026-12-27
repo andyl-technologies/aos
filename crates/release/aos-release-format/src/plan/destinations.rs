@@ -1,10 +1,12 @@
 //! Planned publication surfaces and destinations.
 //!
-//! A plan freezes two surfaces (staging and production) and one
-//! destination per contract cell compatible with the release class. Each
-//! planned destination binds the selected profile's digest, its derived gates,
-//! and the soak and rollout rings in force, so a later soak or ring change
-//! (including a signed override) changes the plan digest.
+//! A plan freezes its publication surfaces (both staging and production for
+//! production-tier registries; production with optional staging for
+//! testing-tier registries) and one destination per contract cell compatible
+//! with the release class and configured surfaces. Each planned destination
+//! binds the selected profile's digest, its derived gates, and the soak and
+//! rollout rings in force, so a later soak or ring change (including a signed
+//! override) changes the plan digest.
 //!
 //! ```json
 //! {"name":"production/stable","surface":"production","channel":"stable",
@@ -27,7 +29,7 @@ use crate::evidence::GateRequirement;
 use crate::qualification::limits::MINIMUM_QUALIFIED_SOAK_SECONDS;
 use crate::qualification::profiles::{EffectiveProfile, RolloutRing, ring_range, validate_rings};
 use crate::qualification::{ContractDestination, QualificationContract, QualificationProfile};
-use crate::registry::{channel_kind, registry_policy};
+use crate::registry::{RegistryTier, channel_kind};
 
 /// Role of one publication endpoint in the release pipeline.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
@@ -76,6 +78,78 @@ pub enum SurfaceKind {
     Hub,
     /// A static origin (filesystem, S3, SFTP, or read-only HTTPS) written directly.
     Static,
+}
+
+/// Resolved publication surfaces of a release plan.
+///
+/// Production-tier plans always declare both `staging` and `production`.
+/// Testing-tier plans may omit `staging` to publish directly to `production`.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct PlannedSurfaces {
+    /// Optional staging surface; always `Some` on production-tier plans.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub staging: Option<PlannedSurface>,
+    /// Required consumer-facing production surface.
+    pub production: PlannedSurface,
+}
+
+impl PlannedSurfaces {
+    /// Resolves `surfaces` into structured staging (optional) and production
+    /// (required) slots.
+    ///
+    /// # Errors
+    /// Returns an error for a duplicate surface role, identical surface
+    /// identities, or a missing production surface.
+    pub fn from_slice(surfaces: &[PlannedSurface]) -> Result<Self> {
+        let mut staging: Option<PlannedSurface> = None;
+        let mut production: Option<PlannedSurface> = None;
+        for surface in surfaces {
+            match surface.role {
+                SurfaceRole::Staging => {
+                    if staging.replace(surface.clone()).is_some() {
+                        bail!("plan declares surface role staging twice");
+                    }
+                }
+                SurfaceRole::Production => {
+                    if production.replace(surface.clone()).is_some() {
+                        bail!("plan declares surface role production twice");
+                    }
+                }
+            }
+        }
+        let production =
+            production.ok_or_else(|| anyhow::anyhow!("plan lacks its production surface"))?;
+        if let Some(staging_surface) = &staging
+            && staging_surface.identity == production.identity
+        {
+            bail!("staging and production surface identities must differ");
+        }
+        Ok(Self {
+            staging,
+            production,
+        })
+    }
+
+    /// Returns the surface for `role`, when present.
+    #[must_use]
+    pub fn get(&self, role: SurfaceRole) -> Option<&PlannedSurface> {
+        match role {
+            SurfaceRole::Staging => self.staging.as_ref(),
+            SurfaceRole::Production => Some(&self.production),
+        }
+    }
+
+    /// Converts the structured surfaces back into the canonical plan surface list.
+    #[must_use]
+    pub fn to_vec(&self) -> Vec<PlannedSurface> {
+        let mut surfaces = Vec::with_capacity(usize::from(self.staging.is_some()) + 1);
+        if let Some(staging) = &self.staging {
+            surfaces.push(staging.clone());
+        }
+        surfaces.push(self.production.clone());
+        surfaces
+    }
 }
 
 /// One frozen publication endpoint.
@@ -271,10 +345,11 @@ pub(crate) fn validate_planned_destinations(
         return Ok(());
     }
 
-    let tier = registry_policy(&plan.registry)?.tier();
+    let tier = plan.registry_policy()?.tier();
     let expected: Vec<&ContractDestination> = contract
         .destinations_for(tier)
         .filter(|destination| class_allows_channel_kind(plan.release_class, &destination.channel))
+        .filter(|destination| plan.has_surface(destination.surface))
         .collect();
     if expected.is_empty() {
         bail!(
@@ -375,33 +450,22 @@ pub(crate) fn validate_planned_destinations(
 }
 
 fn validate_surfaces(plan: &ReleasePlan) -> Result<()> {
-    let mut roles = BTreeSet::new();
-    let mut identities = BTreeSet::new();
+    let tier = plan.registry_policy()?.tier();
     for surface in &plan.surfaces {
         surface.validate()?;
-        if !roles.insert(surface.role) {
-            bail!("plan declares surface role {} twice", surface.role);
-        }
-        if !identities.insert(surface.identity.as_str()) {
-            bail!("staging and production surface identities must differ");
-        }
     }
-    for required in [SurfaceRole::Staging, SurfaceRole::Production] {
-        if !roles.contains(&required) {
-            bail!("plan lacks its {required} surface");
-        }
+    let resolved = PlannedSurfaces::from_slice(&plan.surfaces)?;
+    if tier == RegistryTier::Production && resolved.staging.is_none() {
+        bail!("production-tier plan lacks its staging surface");
     }
 
     // A production Hub admits bundles only with a staging receipt it can
     // verify, and it cannot yet verify receipts signed for static staging.
-    let kind = |role| {
-        plan.surfaces
-            .iter()
-            .find(|surface| surface.role == role)
-            .map(|surface| surface.kind)
-    };
-    if kind(SurfaceRole::Staging) == Some(SurfaceKind::Static)
-        && kind(SurfaceRole::Production) == Some(SurfaceKind::Hub)
+    if resolved
+        .staging
+        .as_ref()
+        .is_some_and(|staging| staging.kind == SurfaceKind::Static)
+        && resolved.production.kind == SurfaceKind::Hub
     {
         bail!(
             "a static staging surface cannot precede a production Hub: the Hub cannot verify static staging receipts yet"

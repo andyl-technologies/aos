@@ -17,7 +17,7 @@ use aos_release_format::multiparty::{
 };
 use aos_release_format::tuf::{
     ImmutableTufSetV1, TufEnvelopeV1, TufReleaseExpectation, TufRole, TufRootTrust,
-    immutable_snapshot_metadata, verify_immutable_set,
+    immutable_snapshot_metadata, verify_immutable_set_with_tier,
 };
 
 use super::keys::{plan_requirement, resolve_multiparty_role_keys};
@@ -310,7 +310,7 @@ fn finalize_multiparty_set(
         keys: &ctx.trusted_root_keys,
         threshold: args.trusted_root_threshold,
     };
-    verify_immutable_set(
+    verify_immutable_set_with_tier(
         &set,
         &root_trust,
         ctx.previous_root.as_ref(),
@@ -321,6 +321,7 @@ fn finalize_multiparty_set(
             release_class: ctx.plan.release_class,
             manifest_digest: ctx.manifest_envelope_digest,
         },
+        ctx.plan.registry_tier,
     )?;
     persist_set(&args.output, &ctx.root_bytes, &set)?;
     emit_tuf_result(

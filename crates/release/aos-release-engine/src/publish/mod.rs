@@ -32,7 +32,7 @@ use aos_registry_format::staging::{StageRecord, StageRevision, StageState};
 use aos_release_coordinator::readback::{ReadBackPolicy, SurfaceObject};
 use aos_release_coordinator::surface_layout::{self, Overlay, ProjectedSurface};
 use aos_release_format::canonical;
-use aos_release_format::plan::{PlannedDestination, SurfaceRole};
+use aos_release_format::plan::PlannedDestination;
 use aos_release_format::receipt::PublicationReceipt;
 use aos_release_format::state::ReleaseState;
 
@@ -63,16 +63,17 @@ pub(super) async fn run(args: &ReleasePublishArgs, printer: &Printer) -> Result<
     journal.require_release(plan, manifest_digest)?;
     journal.summary.can_publish(plan, &destination.name)?;
 
-    let continuity = match destination.surface {
-        SurfaceRole::Staging => {
-            if args.predecessor_receipt.is_some() || !args.evidence.is_empty() {
-                bail!("staging destinations take no predecessor receipt or qualification evidence");
-            }
-            None
+    let requires_staging = plan.destination_requires_staging(destination)?;
+    let continuity = if !requires_staging {
+        if args.predecessor_receipt.is_some() || !args.evidence.is_empty() {
+            bail!(
+                "{} takes no predecessor receipt or staging qualification evidence",
+                destination.name
+            );
         }
-        SurfaceRole::Production => {
-            Some(production_continuity(args, &bundle, destination, &journal)?)
-        }
+        None
+    } else {
+        Some(production_continuity(args, &bundle, destination, &journal)?)
     };
     super::fitness_gate::require_fitness(
         plan,
@@ -82,11 +83,12 @@ pub(super) async fn run(args: &ReleasePublishArgs, printer: &Printer) -> Result<
         &bundle.manifest_keys,
     )?;
 
-    let client = access::connect_with_direct_upload(
+    let client = access::connect_with_direct_upload_and_hub(
         plan,
         destination.surface,
         args.token.as_deref(),
         args.config.as_deref(),
+        args.hub.as_deref(),
         SignerNeed::Receipts,
         args.direct_upload.options(),
     )

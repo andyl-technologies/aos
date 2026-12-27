@@ -8,25 +8,32 @@ Nix-evaluated qualification contract under `qualification/modules/`.
 
 ## Registries and tiers
 
-AOS publishes one supported catalog, `andyl/main`, and one experimental
-registry, `andyl/experimental`
-(`crates/release/aos-release-format/src/registry.rs`). They are separate
-security and assurance domains: they differ in key custody, publication
-infrastructure, and data lifecycle, not in the maturity of the software they
-carry. Maturity is expressed by channels inside a registry, so there is no
-environment- or maturity-named registry. Releases never move across
-registries.
+AOS defines two built-in registries — `andyl/main` (the supported catalog) and
+`andyl/experimental` (the experimental registry) — alongside support for
+self-hosted and on-premises `<org>/<registry>` slugs outside the reserved
+`andyl/` namespace (`crates/release/aos-release-format/src/registry.rs`).
+Registries are separate security and assurance domains: they differ in key
+custody, publication infrastructure, and data lifecycle, not in the maturity
+of the software they carry. Maturity is expressed by channels inside a
+registry, so there is no environment- or maturity-named registry. Releases
+never move across registries.
 
-| Registry | Tier | Channel kinds |
-|---|---|---|
-| `andyl/main` | `production` | `edge`, `candidate`, `stable` |
-| `andyl/experimental` | `testing` | `edge` only |
+| Registry | Tier | Channel kinds | Surfaces |
+|---|---|---|---|
+| `andyl/main` | `production` (fixed) | `edge`, `candidate`, `stable` | `staging` and `production` (both required) |
+| `andyl/experimental` | `testing` (fixed) | `edge` only | `production` (direct), optional `staging` |
+| `<org>/<registry>` (self-hosted, `org != andyl`) | explicit `registry_tier` (`production` or `testing`) | follows tier | follows tier |
 
-The experimental registry exists to rehearse changes to the release mechanism
-itself against its own trust root and disposable data. A destructive
-experimental-root reset advances the registry identity
-(`andyl/experimental-v2`, and so on) so an old image cannot silently accept a
-replacement out-of-band root.
+Built-in `andyl/*` tiers are fixed and cannot be overridden or downgraded
+(`andyl/main` is always `production`). Self-hosted registries outside `andyl/`
+must declare an explicit `registry_tier` in maintainer configuration and frozen
+plans (`--tier production|testing`), failing closed when omitted.
+
+The experimental registry exists to publish experimental `edge` builds and
+rehearse changes to the release mechanism against its own trust root and
+disposable data. A destructive experimental-root reset advances the registry
+identity (`andyl/experimental-v2`, and so on) so an old image cannot silently
+accept a replacement out-of-band root.
 
 ## Channels and release classes
 
@@ -70,18 +77,36 @@ release; it waits for `stable` to reach its version.
 
 ## Surfaces and destinations
 
-Each registry has a **staging** and a **production** surface. A surface is
-either an AOS Hub deployment or a **static origin** (filesystem, S3, or SFTP,
-written directly by the maintainer host and read back anonymously). A static
-surface proves its identity with a `.aos-surface` file served at its read-back
-root, advances channels by compare-and-swap on a signed generation record, and
-issues publication and channel receipts signed by the surface-receipt role. A
-Hub surface uses its RPC publication protocol and its own receipt key.
+Each `production`-tier registry has both a **staging** and a **production**
+surface, and every consumer-facing destination (`production/production/*`)
+requires a preceding staging publication (`after = ["staging"]`) and staging
+qualification evidence.
 
-Supported surface pairs are Hub staging with Hub production, Hub staging with
-static production, and static staging with static production. Static staging
-with Hub production is rejected because a Hub cannot verify static staging
-receipts (`crates/release/aos-release-format/src/plan/destinations.rs`).
+Each `testing`-tier registry (such as `andyl/experimental` or a self-hosted
+single-Hub `testing` registry) may omit `[surfaces.staging]` and publish
+directly to a single consumer-facing `[surfaces.production]` surface
+(`production/testing/edge` selects `profile = "build"` with `after = []`).
+Maintainers who want to exercise the two-surface staging flow on a `testing`
+registry may still configure `[surfaces.staging]`, in which case both
+`staging/edge` and `production/edge` are planned with distinct surface
+identities.
+
+A surface is either an AOS Hub deployment (at any configured `https://` origin
+URL, optionally selected at plan time via `--hub <URL>` or `AOS_HUB`) or a
+**static origin** (filesystem, S3, or SFTP, written directly by the maintainer
+host and read back anonymously). A static surface proves its identity with a
+`.aos-surface` file served at its read-back root, advances channels by
+compare-and-swap on a signed generation record, and issues publication and
+channel receipts signed by the surface-receipt role. A Hub surface uses its
+RPC publication protocol and its own receipt key.
+
+When both surfaces are configured, supported surface pairs are Hub staging
+with Hub production, Hub staging with static production, and static staging
+with static production. Static staging with Hub production is rejected because
+a Hub cannot verify static staging receipts
+(`crates/release/aos-release-format/src/plan/destinations.rs`). Once a plan is
+frozen, its surface origins and identities are immutable: passing a different
+`--hub` URL to post-plan commands fails closed.
 
 A **destination** is one `<surface>/<channel>` target, such as
 `staging/candidate` or `production/stable-2026.3`. The plan freezes every
@@ -106,12 +131,13 @@ Rust qualification contract under
 requirements, claims, soak, review, matrix completeness, fitness, rollout
 rings, and override policy a release must satisfy before reaching it.
 
-| Destination (surface/tier/kind) | Profile |
-|---|---|
-| `staging/*/*` | `build` |
-| `production/testing/edge`, `production/production/edge` | `smoke` |
-| `production/production/candidate` | `functional` |
-| `production/production/stable` | `soak` |
+| Destination (surface/tier/kind) | Profile | Prerequisites (`after`) |
+|---|---|---|
+| `staging/*/*` | `build` | none (`[]`) |
+| `production/testing/edge` | `build` | none (`[]`) |
+| `production/production/edge` | `smoke` | `["staging"]` |
+| `production/production/candidate` | `functional` | `["staging"]` |
+| `production/production/stable` | `soak` | `["staging"]` |
 
 | Profile | Meaning | Soak | Review | Complete matrix | Rollout |
 |---|---|---|---|---|---|

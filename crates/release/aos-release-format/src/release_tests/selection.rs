@@ -96,8 +96,7 @@ fn select_obligations<'a>(
     effective: Option<&EffectiveProfile>,
 ) -> Result<Selection<'a>> {
     let contract = &plan.qualification;
-    let production =
-        crate::registry::registry_policy(&plan.registry)?.requires_production_assurance();
+    let production = plan.registry_policy()?.requires_production_assurance();
     let (gates, soak_seconds, package_scope) = match destination {
         Some(name) => {
             let planned = plan.destination(name)?;

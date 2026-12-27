@@ -76,12 +76,14 @@ pub(super) async fn run(args: &ReleaseChannelAdvanceArgs, printer: &Printer) -> 
         &bundle.manifest_keys,
     )?;
 
-    let client = access::connect(
+    let client = access::connect_with_direct_upload_and_hub(
         plan,
         destination.surface,
         args.token.as_deref(),
         args.config.as_deref(),
+        args.hub.as_deref(),
         SignerNeed::Channels,
+        aos_hub_client::DirectUploadOptions::default(),
     )
     .await?;
     client.verify_identity().await?;

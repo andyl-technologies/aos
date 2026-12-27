@@ -157,6 +157,8 @@ struct Session {
     /// Whether the request planned a registry's first release, whose base
     /// `step bootstrap` must install on each surface before publication.
     first_release: bool,
+    /// Optional `--hub` origin validated against the frozen plan's production Hub surface.
+    hub: Option<String>,
     /// Optional Hub direct-upload policy/journal overrides for publication steps.
     direct_upload: aos_hub_client::DirectUploadOptions,
     /// Post-publish anonymous read-back policy (`Sampled` by default).
@@ -176,7 +178,43 @@ impl Session {
     /// read, multiple active releases exist, the plan is invalid, or the
     /// configuration, index, and plan name different registries or releases.
     fn open(config: Option<&Path>, work: Option<&Path>) -> Result<Self> {
-        Self::open_with_mode(config, work, SelectionMode::ActiveOnly)
+        Self::open_with_mode(config, work, None, None, SelectionMode::ActiveOnly)
+    }
+
+    /// Opens the configured release for a mutating command with an optional
+    /// `--hub` origin check.
+    ///
+    /// When `hub` is provided, it must equal the frozen plan's production Hub
+    /// origin (never silently redirecting a frozen plan).
+    ///
+    /// # Errors
+    /// Returns the same errors as [`Session::open`], or an error when `hub`
+    /// targets a non-Hub surface or differs from the frozen plan's origin.
+    fn open_with_hub(
+        config: Option<&Path>,
+        work: Option<&Path>,
+        hub: Option<&str>,
+    ) -> Result<Self> {
+        Self::open_with_mode(config, work, hub, None, SelectionMode::ActiveOnly)
+    }
+
+    /// Opens the configured release for a mutating command with optional
+    /// `--hub` and `--tier` checks against the frozen plan.
+    ///
+    /// When `tier` is provided, it is applied before configuration validation
+    /// (so self-hosted configs can supply `--tier` on the CLI) and must equal
+    /// the frozen plan's tier (fail-closed on drift when resuming).
+    ///
+    /// # Errors
+    /// Returns the same errors as [`Session::open_with_hub`], or an error when
+    /// `tier` conflicts with the maintainer configuration or frozen plan.
+    fn open_with_hub_and_tier(
+        config: Option<&Path>,
+        work: Option<&Path>,
+        hub: Option<&str>,
+        tier: Option<aos_release_format::registry::RegistryTier>,
+    ) -> Result<Self> {
+        Self::open_with_mode(config, work, hub, tier, SelectionMode::ActiveOnly)
     }
 
     /// Opens the configured release for a read-only command (`status`, `explain`,
@@ -190,21 +228,43 @@ impl Session {
     /// read, multiple active releases exist, no eligible release exists, or the
     /// plan is invalid or foreign.
     fn open_read_only(config: Option<&Path>, work: Option<&Path>) -> Result<Self> {
-        Self::open_with_mode(config, work, SelectionMode::ReadOnly)
+        Self::open_with_mode(config, work, None, None, SelectionMode::ReadOnly)
     }
 
     fn open_with_mode(
         config: Option<&Path>,
         work: Option<&Path>,
+        hub: Option<&str>,
+        tier: Option<aos_release_format::registry::RegistryTier>,
         mode: SelectionMode,
     ) -> Result<Self> {
-        let (config_path, config) = MaintainerConfig::load(config)?;
+        let (config_path, config) = MaintainerConfig::load_with_tier(config, tier)?;
         let work = WorkDir::select_with_mode(&config, work, mode)?;
-        Self::from_work(config_path, config, work)
+        let session = Self::from_work_with_hub(config_path, config, work, hub)?;
+        if let Some(cli_tier) = tier {
+            let plan_tier = session.plan.registry_tier()?;
+            if cli_tier != plan_tier {
+                bail!(
+                    "--tier '{cli_tier}' conflicts with the frozen plan's registry tier '{plan_tier}'"
+                );
+            }
+        }
+        Ok(session)
     }
 
     /// Opens a known `work` directory with an already loaded configuration.
     fn from_work(config_path: PathBuf, config: MaintainerConfig, work: WorkDir) -> Result<Self> {
+        Self::from_work_with_hub(config_path, config, work, None)
+    }
+
+    /// Opens a known `work` directory and validates any explicit `--hub` origin
+    /// against the frozen plan's production Hub surface.
+    fn from_work_with_hub(
+        config_path: PathBuf,
+        mut config: MaintainerConfig,
+        work: WorkDir,
+        hub: Option<&str>,
+    ) -> Result<Self> {
         let index = work.read_index()?;
         let plan_bytes = capture::control_file(&work.plan(), "release plan")
             .with_context(|| format!("{} has no frozen plan", work.root().display()))?;
@@ -222,6 +282,24 @@ impl Session {
         if plan.release_id != index.release_id || plan.version != index.version {
             bail!("release.toml and plan.json name different releases");
         }
+        let hub = hub
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(aos_release_coordinator::config::normalize_hub_origin)
+            .transpose()?;
+        if let Some(hub_origin) = hub.as_deref() {
+            let planned = plan.surface(aos_release_format::plan::SurfaceRole::Production)?;
+            if planned.kind != aos_release_format::plan::SurfaceKind::Hub {
+                bail!("--hub applies only to a Hub production surface");
+            }
+            if planned.origin != hub_origin {
+                bail!(
+                    "--hub origin {hub_origin} differs from the frozen plan's production Hub origin {}",
+                    planned.origin
+                );
+            }
+            config = config.with_hub_origin(hub_origin)?;
+        }
         let first_release = planned_first_release(&work, &plan)?;
         Ok(Self {
             config_path,
@@ -231,6 +309,7 @@ impl Session {
             plan_bytes,
             plan,
             first_release,
+            hub,
             direct_upload: aos_hub_client::DirectUploadOptions::default(),
             read_back_policy: aos_release_coordinator::readback::ReadBackPolicy::Sampled,
             no_delta_reuse: false,
@@ -326,4 +405,131 @@ pub(super) fn print_waiting(printer: &Printer, instruction: &str) {
         return;
     }
     println!("Waiting: {instruction}");
+}
+
+#[cfg(test)]
+mod session_tests {
+    use super::*;
+    use aos_release_format::plan::{
+        PlannedSurface, RequestedDestination, SurfaceKind, SurfaceRole,
+        planned_destinations_for_tier,
+    };
+    use aos_release_format::registry::RegistryTier;
+
+    #[test]
+    fn session_open_with_tier_accepts_cli_tier_and_rejects_drift_against_frozen_plan() -> Result<()>
+    {
+        let fixture = testing::config_fixture()?;
+        let root = fixture.directory.path();
+
+        // Self-hosted single-Hub config omitting `registry_tier` in TOML.
+        let mut text = std::fs::read_to_string(&fixture.path)?;
+        text = text.replace(
+            "registry = \"andyl/experimental\"",
+            "registry = \"acme/dev\"",
+        );
+        let staging_start = text
+            .find("[surfaces.staging]")
+            .context("fixture lacks staging block")?;
+        let prod_start = text
+            .find("[surfaces.production]")
+            .context("fixture lacks production block")?;
+        text.replace_range(staging_start..prod_start, "");
+        let config_path = root.join("self-hosted.toml");
+        std::fs::write(&config_path, &text)?;
+
+        // Prepare a frozen `testing`-tier single-surface plan under work_root.
+        let mut plan = testing::sample_plan("release-2026.9.0-dev.20260929.1")?;
+        plan.registry = "acme/dev".to_owned();
+        plan.registry_tier = Some(RegistryTier::Testing);
+        if let Some(predecessor) = &mut plan.qualification_predecessor {
+            predecessor.registry = "acme/dev".to_owned();
+        }
+        plan.surfaces = vec![PlannedSurface {
+            role: SurfaceRole::Production,
+            kind: SurfaceKind::Static,
+            origin: format!("file://{}/production", root.display()),
+            readback_origin: None,
+            identity: "cdn-2026-09".to_owned(),
+        }];
+        let requested = [RequestedDestination {
+            surface: SurfaceRole::Production,
+            channel: "edge".to_owned(),
+            effective: None,
+        }];
+        plan.destinations = planned_destinations_for_tier(
+            &plan.qualification,
+            RegistryTier::Testing,
+            &requested,
+            plan.change_scope.as_ref(),
+        )?;
+        plan.validate()?;
+
+        let work_root = root.join("releases").join(&plan.release_id);
+        std::fs::create_dir_all(&work_root)?;
+        std::fs::write(work_root.join("plan.json"), canonical::to_vec(&plan)?)?;
+        let work = WorkDir::new(&work_root)?;
+        let req = ReleasePlanRequest {
+            schema_version: aos_release_format::plan::PLAN_REQUEST.to_owned(),
+            qualification_predecessor: plan.qualification_predecessor.clone(),
+            release_id: plan.release_id.clone(),
+            version: plan.version.clone(),
+            release_class: plan.release_class,
+            registry: plan.registry.clone(),
+            registry_tier: plan.registry_tier,
+            registry_base_commit: plan.registry_base_commit.clone(),
+            registry_base_generation: plan.registry_base_generation,
+            first_release: plan.first_release,
+            source: aos_release_format::plan::PlanningSource {
+                protected_branch: plan.source.protected_branch.clone(),
+                source_tag: plan.source.source_tag.clone(),
+                contributor_authorization_digest: plan.source.contributor_authorization_digest,
+            },
+            images: plan.images.clone(),
+            containers: plan.containers.clone(),
+            signers: plan.signers.clone(),
+            surfaces: plan.surfaces.clone(),
+            destinations: Vec::new(),
+            change_scope: plan.change_scope.clone(),
+            profile_overrides: plan.profile_overrides.clone(),
+            retention: plan.retention.clone(),
+            public_evidence_policy_digest: plan.public_evidence_policy_digest,
+            restricted_operator_policy_digest: plan.restricted_operator_policy_digest,
+        };
+        workdir::write_new_json(&work.request(), &req)?;
+        work.create_index(&ReleaseIndex {
+            schema_version: workdir::WORK_INDEX.to_owned(),
+            release_id: plan.release_id.clone(),
+            version: plan.version.clone(),
+            registry: plan.registry.clone(),
+            created_at: "2026-09-29T00:00:00Z".to_owned(),
+            config_digest: workdir::digest_string(text.as_bytes()),
+            latest_journal: None,
+        })?;
+
+        // Opening without --tier fails closed because TOML omits registry_tier.
+        assert!(Session::open(Some(&config_path), Some(&work_root)).is_err());
+
+        // Opening with matching `--tier testing` succeeds.
+        let session = Session::open_with_hub_and_tier(
+            Some(&config_path),
+            Some(&work_root),
+            None,
+            Some(RegistryTier::Testing),
+        )?;
+        assert_eq!(session.plan.registry_tier()?, RegistryTier::Testing);
+
+        // Resuming the frozen `testing`-tier plan with conflicting `--tier production`
+        // fails closed (both because staging is missing and because the tier drifts).
+        assert!(
+            Session::open_with_hub_and_tier(
+                Some(&config_path),
+                Some(&work_root),
+                None,
+                Some(RegistryTier::Production),
+            )
+            .is_err()
+        );
+        Ok(())
+    }
 }

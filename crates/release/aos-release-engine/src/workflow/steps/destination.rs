@@ -147,12 +147,14 @@ impl Driver<'_> {
                 .into_iter()
                 .map(|(_, _, receipt)| receipt)
                 .collect();
-        let client = access::connect(
+        let client = access::connect_with_direct_upload_and_hub(
             &session.plan,
             destination.surface,
             None,
             Some(&session.config_path),
+            session.hub.as_deref(),
             SignerNeed::None,
+            aos_hub_client::DirectUploadOptions::default(),
         )
         .await?;
         client.verify_identity().await?;
@@ -213,6 +215,7 @@ impl Driver<'_> {
             receipt_keys: keys::receipt(config, destination.surface)?,
             channel_receipt_keys: Vec::new(),
             fitness: ReleaseFitnessInputArgs::default(),
+            hub: session.hub.clone(),
             token: None,
             config: Some(session.config_path.clone()),
             output: work.ring(name, ring),
@@ -300,7 +303,7 @@ pub(in super::super) fn publication_args(
     let work = &session.work;
     let name = destination.name.as_str();
     let (journal, replayed) = observation.require_journal()?;
-    let production = destination.surface == SurfaceRole::Production;
+    let requires_staging = session.plan.destination_requires_staging(destination)?;
     // The first publication on a surface carries its composed TUF
     // metadata; a surface already holding the release is only verified.
     let surface = if replayed
@@ -341,25 +344,26 @@ pub(in super::super) fn publication_args(
         trusted_root_threshold,
         trusted_keys: keys::trusted(config)?,
         receipt_keys: keys::receipt(config, destination.surface)?,
-        predecessor_receipt: production
+        predecessor_receipt: requires_staging
             .then(|| staging_receipt(session, observation))
             .transpose()?,
-        predecessor_receipt_keys: if production {
+        predecessor_receipt_keys: if requires_staging {
             keys::receipt(config, SurfaceRole::Staging)?
         } else {
             Vec::new()
         },
-        evidence: if production {
+        evidence: if requires_staging {
             vec![work.phase(name, Phase::Staging).join("signed")]
         } else {
             Vec::new()
         },
-        qualification_keys: if production {
+        qualification_keys: if requires_staging {
             keys::role_specs(config, SignerRole::Qualification)?
         } else {
             Vec::new()
         },
         fitness: ReleaseFitnessInputArgs::default(),
+        hub: session.hub.clone(),
         token: None,
         config: Some(session.config_path.clone()),
         output: if stage_only {

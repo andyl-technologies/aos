@@ -179,7 +179,17 @@ fn gates_follow_each_destination_profile() -> anyhow::Result<()> {
 
 #[test]
 fn smoke_drops_image_claims_when_the_release_is_not_image_affecting() -> anyhow::Result<()> {
-    let (mut plan, manifest) = testing_fixture()?;
+    // `smoke` is the production-tier edge profile; rebind the edge fixture to
+    // `andyl/main` to exercise change-scoped smoke obligations.
+    let (mut plan, mut manifest) = testing_fixture()?;
+    plan.registry = crate::registry::MAIN_REGISTRY.into();
+    if let Some(predecessor) = &mut plan.qualification_predecessor {
+        predecessor.registry = plan.registry.clone();
+    }
+    manifest.registry = plan.registry.clone();
+    rebind(&mut plan)?;
+    plan.validate()?;
+
     let smoke = cases(&plan, &manifest, Some(EDGE), QualificationPhase::Staging)?;
     assert!(
         !smoke
@@ -230,6 +240,20 @@ fn smoke_drops_image_claims_when_the_release_is_not_image_affecting() -> anyhow:
     // Without a recorded scope a change-scoped destination cannot be planned.
     plan.change_scope = None;
     assert!(plan.validate().is_err());
+
+    // By contrast, testing-tier `production/edge` uses the `build` profile and
+    // expands no staging qualification cases.
+    let (testing_plan, testing_manifest) = testing_fixture()?;
+    assert_eq!(testing_plan.destination(EDGE)?.profile, "build");
+    assert!(
+        cases(
+            &testing_plan,
+            &testing_manifest,
+            Some(EDGE),
+            QualificationPhase::Staging
+        )?
+        .is_empty()
+    );
     Ok(())
 }
 

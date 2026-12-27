@@ -362,6 +362,8 @@ pub(super) struct DestinationFacts {
     pub(super) name: String,
     /// Surface role of the destination.
     pub(super) surface: SurfaceRole,
+    /// Whether the destination's contract cell requires a preceding staging publication.
+    pub(super) requires_staging: bool,
     /// Journal state; `None` while unpublished.
     pub(super) state: Option<ReleaseState>,
     /// Active rollout halt reason blocking further publication or ring expansion.

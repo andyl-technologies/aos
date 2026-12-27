@@ -324,7 +324,8 @@ pub struct ReleaseChannelOperationRecord {
 }
 
 /// SQL predicate proving that deployment `?5` may advance a channel to the
-/// bundle aliased `bundle` using receipt `?4`.
+/// bundle aliased `bundle` using receipt `?4` on the two-surface ledger
+/// (`release_channel_advances`).
 ///
 /// The production deployment needs a completed promotion whose production
 /// receipt is `?4`. The staging deployment needs its own committed staging
@@ -343,6 +344,28 @@ const CHANNEL_ADVANCE_EVIDENCE: &str = "(
               AND staging.environment = 'staging'
               AND staging.deployment_id = ?5
               AND staging.receipt_digest = ?4)))";
+
+/// SQL predicate proving that single-surface deployment `?5` may advance the
+/// `edge` channel to the bundle aliased `bundle` using direct receipt `?4` on
+/// the direct ledger (`release_direct_channel_advances`).
+///
+/// Strictly restricted to single-surface bundles (`staging_deployment_id =
+/// production_deployment_id`), the `edge` channel, non-`andyl/main`
+/// registries, and a committed `release_direct_publications` row for
+/// `production/edge`.
+const DIRECT_CHANNEL_ADVANCE_EVIDENCE: &str = "(
+      ?5 = bundle.production_deployment_id
+  AND bundle.staging_deployment_id = bundle.production_deployment_id
+  AND ?2 = 'edge'
+  AND EXISTS (SELECT 1 FROM registries reg
+       WHERE reg.id = bundle.registry_id
+         AND reg.slug <> 'andyl/main')
+  AND EXISTS (SELECT 1 FROM release_direct_publications direct
+       WHERE direct.bundle_digest = bundle.bundle_digest
+         AND direct.registry_id = bundle.registry_id
+         AND direct.deployment_id = ?5
+         AND direct.destination = 'production/edge'
+         AND direct.receipt_digest = ?4))";
 
 /// Reports whether `name` is a release channel the Hub may advance.
 ///
@@ -442,7 +465,8 @@ impl Database {
         if !matches!(environment, "staging" | "production") {
             bail!("release publication environment is invalid");
         }
-        self.backend
+        if let Some(row) = self
+            .backend
             .query_opt(
                 "SELECT bundle_digest, registry_id, environment, publication_id,
                     deployment_id, receipt_digest, receipt_json,
@@ -452,17 +476,42 @@ impl Database {
                 &vals![bundle_digest, environment],
             )
             .await?
+        {
+            return Ok(Some(ReleaseBundlePublicationRecord {
+                bundle_digest: row.get(0)?,
+                registry_id: row.get(1)?,
+                environment: row.get(2)?,
+                publication_id: row.get(3)?,
+                deployment_id: row.get(4)?,
+                receipt_digest: row.get(5)?,
+                receipt_json: row.get(6)?,
+                staging_receipt_digest: row.get(7)?,
+                committed_at: row.get(8)?,
+            }));
+        }
+        if environment != "production" {
+            return Ok(None);
+        }
+        self.backend
+            .query_opt(
+                "SELECT bundle_digest, registry_id, publication_id,
+                    deployment_id, receipt_digest, receipt_json, committed_at
+               FROM release_direct_publications
+              WHERE bundle_digest = ?1",
+                &vals![bundle_digest],
+            )
+            .await?
             .map(|row| {
                 Ok(ReleaseBundlePublicationRecord {
                     bundle_digest: row.get(0)?,
                     registry_id: row.get(1)?,
-                    environment: row.get(2)?,
-                    publication_id: row.get(3)?,
-                    deployment_id: row.get(4)?,
-                    receipt_digest: row.get(5)?,
-                    receipt_json: row.get(6)?,
-                    staging_receipt_digest: row.get(7)?,
-                    committed_at: row.get(8)?,
+                    environment: "production".into(),
+                    publication_id: row.get(2)?,
+                    deployment_id: row.get(3)?,
+                    receipt_digest: row.get(4)?,
+                    receipt_json: row.get(5)?,
+                    staging_receipt_digest: None,
+                    committed_at: row.get(6)?,
                 })
             })
             .transpose()
@@ -565,6 +614,78 @@ impl Database {
                     input.receipt_digest,
                     input.receipt_json,
                     input.staging_receipt_digest,
+                    now
+                ],
+                1,
+            )])
+            .await
+    }
+
+    /// Records a direct single-surface `testing`-tier `production/edge` publication.
+    ///
+    /// Admitted strictly when `destination == "production/edge"`,
+    /// `input.environment == "production"`, `input.staging_receipt_digest` is
+    /// absent, the bundle belongs to a non-`andyl/main` registry, the bundle
+    /// pins a single-surface deployment (`staging_deployment_id ==
+    /// production_deployment_id`), no staging/promoted publication exists for
+    /// the bundle, and the backing registry publication is committed.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for malformed input, `andyl/main`, any destination
+    /// other than `production/edge`, any two-surface bundle, an uncommitted
+    /// backing publication, conflicting replay, or storage failure.
+    pub async fn record_release_direct_publication(
+        &self,
+        input: &NewReleaseBundlePublication,
+        destination: &str,
+        now: i64,
+    ) -> Result<()> {
+        validate_publication(input)?;
+        if input.environment != "production" || input.staging_receipt_digest.is_some() {
+            bail!("direct release publication must target production without a staging receipt");
+        }
+        if destination != "production/edge" {
+            bail!("direct production release publication is restricted to production/edge");
+        }
+        if self
+            .release_direct_publication_matches(input, destination)
+            .await?
+        {
+            return Ok(());
+        }
+        let sql = format!(
+            "INSERT INTO release_direct_publications
+               (bundle_digest, registry_id, publication_id, deployment_id,
+                destination, receipt_digest, receipt_json, committed_at)
+             SELECT bundle.bundle_digest, bundle.registry_id, ?3, ?4, ?5, ?6, ?7, ?8
+               FROM release_bundles bundle
+               JOIN registries reg
+                 ON reg.id = bundle.registry_id
+               JOIN registry_publications publication
+                 ON publication.publication_id = ?3
+                AND publication.registry_id = bundle.registry_id
+              WHERE bundle.bundle_digest = ?1
+                AND bundle.registry_id = ?2
+                AND reg.slug <> 'andyl/main'
+                AND bundle.staging_deployment_id = bundle.production_deployment_id
+                AND ?4 = bundle.production_deployment_id
+                AND ?5 = 'production/edge'
+                AND {COMMITTED_PUBLICATION_PREDICATE}
+                AND NOT EXISTS (SELECT 1 FROM release_bundle_publications existing
+                     WHERE existing.bundle_digest = bundle.bundle_digest)"
+        );
+        self.backend
+            .checked_batch(&[CheckedStatement::exact(
+                sql,
+                vals![
+                    input.bundle_digest,
+                    input.registry_id,
+                    input.publication_id,
+                    input.deployment_id,
+                    destination,
+                    input.receipt_digest,
+                    input.receipt_json,
                     now
                 ],
                 1,
@@ -829,7 +950,7 @@ impl Database {
         let bundle_row = self
             .backend
             .query_opt(
-                "SELECT release_id, registry_base_commit
+                "SELECT release_id, registry_base_commit, staging_deployment_id, production_deployment_id
                    FROM release_bundles
                   WHERE registry_id = ?1 AND manifest_digest = ?2",
                 &vals![input.registry_id, input.manifest_digest],
@@ -838,6 +959,40 @@ impl Database {
             .ok_or_else(|| anyhow::anyhow!("release bundle absent for channel advance"))?;
         let bundle_release_id: String = bundle_row.get(0)?;
         let bundle_base_commit: String = bundle_row.get(1)?;
+        let bundle_staging_deployment: String = bundle_row.get(2)?;
+        let bundle_production_deployment: String = bundle_row.get(3)?;
+        let direct_edge = bundle_staging_deployment == bundle_production_deployment
+            && input.deployment_id == bundle_production_deployment
+            && input.channel == "edge";
+        let advance_evidence = if direct_edge {
+            DIRECT_CHANNEL_ADVANCE_EVIDENCE
+        } else {
+            CHANNEL_ADVANCE_EVIDENCE
+        };
+        let advance_table = if direct_edge {
+            "release_direct_channel_advances"
+        } else {
+            "release_channel_advances"
+        };
+        // Direct edge advances keep generations strictly contiguous across both
+        // ledgers so a registry never collides generations if it transitions
+        // between two-surface and single-surface releases.
+        let max_generation_expr = if direct_edge {
+            "CASE
+               WHEN COALESCE((SELECT MAX(new_generation) FROM release_channel_advances
+                              WHERE registry_id = ?1 AND channel = ?2), 0)
+                 >= COALESCE((SELECT MAX(new_generation) FROM release_direct_channel_advances
+                              WHERE registry_id = ?1 AND channel = ?2), 0)
+               THEN COALESCE((SELECT MAX(new_generation) FROM release_channel_advances
+                              WHERE registry_id = ?1 AND channel = ?2), 0)
+               ELSE COALESCE((SELECT MAX(new_generation) FROM release_direct_channel_advances
+                              WHERE registry_id = ?1 AND channel = ?2), 0)
+             END"
+        } else {
+            "COALESCE((SELECT MAX(new_generation)
+               FROM release_channel_advances
+              WHERE registry_id = ?1 AND channel = ?2), 0)"
+        };
         // `release_bundles.release_id` stores canonical `release-<version>`
         // (or `aos-<version>`), whereas the indexer populates `releases.semver`
         // from the bare Git release tag `<version>`.
@@ -878,7 +1033,7 @@ impl Database {
             ),
             CheckedStatement::exact(
                 format!(
-                    "INSERT INTO release_channel_advances
+                    "INSERT INTO {advance_table}
                        (registry_id, channel, prior_generation, new_generation,
                         first_partition, last_partition, manifest_digest,
                         publication_receipt_digest, operation_digest, receipt_json,
@@ -888,7 +1043,7 @@ impl Database {
                        FROM release_bundles bundle
                       WHERE bundle.registry_id = ?1 AND bundle.manifest_digest = ?3
                         AND bundle.release_id = ?13 AND bundle.registry_base_commit = ?14
-                        AND {CHANNEL_ADVANCE_EVIDENCE}
+                        AND {advance_evidence}
                         AND (
                           NOT EXISTS (
                             SELECT 1 FROM registry_index idx
@@ -910,9 +1065,7 @@ impl Database {
                                             AND NOT EXISTS (
                                               SELECT 1 FROM releases r
                                                WHERE r.registry_id = ?1)))))
-                        AND ?6 = COALESCE((SELECT MAX(new_generation)
-                            FROM release_channel_advances
-                            WHERE registry_id = ?1 AND channel = ?2), 0)"
+                        AND ?6 = {max_generation_expr}"
                 ),
                 vals![
                     input.registry_id,
@@ -946,7 +1099,7 @@ impl Database {
                  SELECT ?6, bundle.registry_id, ?2, NULL, 0
                    FROM release_bundles bundle
                   WHERE bundle.registry_id = ?1 AND bundle.manifest_digest = ?3
-                    AND {CHANNEL_ADVANCE_EVIDENCE}
+                    AND {advance_evidence}
                  ON CONFLICT(registry_id, name) DO NOTHING"
             ),
             vals![
@@ -966,7 +1119,7 @@ impl Database {
                   WHERE registry_id = ?1 AND name = ?2
                     AND EXISTS (SELECT 1 FROM release_bundles bundle
                        WHERE bundle.registry_id = ?1 AND bundle.manifest_digest = ?3
-                         AND {CHANNEL_ADVANCE_EVIDENCE})"
+                         AND {advance_evidence})"
             ),
             vals![
                 input.registry_id,
@@ -987,7 +1140,7 @@ impl Database {
                          ON bundle.registry_id = channel.registry_id
                         AND bundle.manifest_digest = ?3
                       WHERE channel.registry_id = ?1 AND channel.name = ?2
-                        AND {CHANNEL_ADVANCE_EVIDENCE}
+                        AND {advance_evidence}
                      ON CONFLICT(channel_id, bucket) DO UPDATE SET release = excluded.release"
                 ),
                 vals![
@@ -1007,6 +1160,7 @@ impl Database {
             &bundle_release_id,
             &bundle_base_commit,
             &oci_roots,
+            advance_evidence,
             now,
         )?);
         self.backend.checked_batch(&statements).await
@@ -1080,6 +1234,7 @@ impl Database {
         bundle_release_id: &str,
         bundle_base_commit: &str,
         oci_roots: &[VerifiedReleaseOciRoot],
+        advance_evidence: &str,
         now: i64,
     ) -> Result<Vec<CheckedStatement>> {
         if oci_roots.is_empty() {
@@ -1161,7 +1316,7 @@ impl Database {
                          AND lifecycle_state = 'active'
                          AND EXISTS (SELECT 1 FROM release_bundles bundle
                            WHERE bundle.registry_id = ?1 AND bundle.manifest_digest = ?3
-                             AND {CHANNEL_ADVANCE_EVIDENCE})
+                             AND {advance_evidence})
                          AND EXISTS (SELECT 1 FROM oci_release_roots root
                            JOIN releases rel
                              ON rel.id = root.release_id
@@ -1318,7 +1473,8 @@ impl Database {
         if registry_id <= 0 || new_generation <= 0 || !is_release_channel_name(channel) {
             bail!("release channel operation identity is invalid");
         }
-        self.backend
+        if let Some(row) = self
+            .backend
             .query_opt(
                 "SELECT prior_generation, first_partition, last_partition,
                         manifest_digest, publication_receipt_digest,
@@ -1328,6 +1484,44 @@ impl Database {
                 &vals![registry_id, channel, new_generation],
             )
             .await?
+        {
+            return Ok(Some(ReleaseChannelOperationRecord {
+                prior_generation: row.get(0)?,
+                first_partition: row.get(1)?,
+                last_partition: row.get(2)?,
+                manifest_digest: row.get(3)?,
+                publication_receipt_digest: row.get(4)?,
+                operation_digest: row.get(5)?,
+                receipt_json: row.get(6)?,
+            }));
+        }
+        if channel != "edge" {
+            return Ok(None);
+        }
+        let direct_row = match self
+            .backend
+            .query_opt(
+                "SELECT prior_generation, first_partition, last_partition,
+                        manifest_digest, publication_receipt_digest,
+                        operation_digest, receipt_json
+                   FROM release_direct_channel_advances
+                  WHERE registry_id = ?1 AND channel = ?2 AND new_generation = ?3",
+                &vals![registry_id, channel, new_generation],
+            )
+            .await
+        {
+            Ok(row) => row,
+            // Legacy pre-v34 isolated compatibility tests replay up to v8
+            // without running v34; absence of the v34 table means no direct row.
+            Err(error)
+                if format!("{error:#}")
+                    .contains("no such table: release_direct_channel_advances") =>
+            {
+                None
+            }
+            Err(error) => return Err(error),
+        };
+        direct_row
             .map(|row| {
                 Ok(ReleaseChannelOperationRecord {
                     prior_generation: row.get(0)?,
@@ -1388,6 +1582,32 @@ impl Database {
             && row.get::<Option<String>>(5)? == input.staging_receipt_digest)
     }
 
+    async fn release_direct_publication_matches(
+        &self,
+        input: &NewReleaseBundlePublication,
+        destination: &str,
+    ) -> Result<bool> {
+        let row = self
+            .backend
+            .query_opt(
+                "SELECT registry_id, publication_id, deployment_id, destination,
+                    receipt_digest, receipt_json
+               FROM release_direct_publications
+              WHERE bundle_digest = ?1",
+                &vals![input.bundle_digest],
+            )
+            .await?;
+        let Some(row) = row else {
+            return Ok(false);
+        };
+        Ok(row.get::<i64>(0)? == input.registry_id
+            && row.get::<String>(1)? == input.publication_id
+            && row.get::<String>(2)? == input.deployment_id
+            && row.get::<String>(3)? == destination
+            && row.get::<String>(4)? == input.receipt_digest
+            && row.get::<String>(5)? == input.receipt_json)
+    }
+
     async fn release_qualification_matches(&self, input: &NewReleaseQualification) -> Result<bool> {
         row_matches(&*self.backend,
             "SELECT staging_receipt_digest, staging_receipt_json, qualification_digest, receipt_json FROM release_qualifications WHERE bundle_digest = ?1",
@@ -1430,27 +1650,19 @@ impl Database {
         input: &NewReleaseChannelOperation,
     ) -> Result<bool> {
         let generation = input.prior_generation + 1;
-        let row = self
-            .backend
-            .query_opt(
-                "SELECT prior_generation, first_partition, last_partition,
-                    manifest_digest, publication_receipt_digest,
-                    operation_digest, receipt_json
-               FROM release_channel_advances
-              WHERE registry_id = ?1 AND channel = ?2 AND new_generation = ?3",
-                &vals![input.registry_id, input.channel, generation],
-            )
-            .await?;
-        let Some(row) = row else {
+        let Some(existing) = self
+            .release_channel_operation(input.registry_id, &input.channel, generation)
+            .await?
+        else {
             return Ok(false);
         };
-        Ok(row.get::<i64>(0)? == input.prior_generation
-            && row.get::<i64>(1)? == input.first_partition
-            && row.get::<i64>(2)? == input.last_partition
-            && row.get::<String>(3)? == input.manifest_digest
-            && row.get::<String>(4)? == input.publication_receipt_digest
-            && row.get::<String>(5)? == input.operation_digest
-            && row.get::<String>(6)? == input.receipt_json)
+        Ok(existing.prior_generation == input.prior_generation
+            && existing.first_partition == input.first_partition
+            && existing.last_partition == input.last_partition
+            && existing.manifest_digest == input.manifest_digest
+            && existing.publication_receipt_digest == input.publication_receipt_digest
+            && existing.operation_digest == input.operation_digest
+            && existing.receipt_json == input.receipt_json)
     }
 
     /// Checks that persisted channel evidence still matches public partitions.
@@ -4718,5 +4930,283 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    async fn ready_pub(
+        db: &Database,
+        registry_id: i64,
+        publication_id: &str,
+        digit: char,
+        commit: &str,
+    ) {
+        ready_publication(
+            db,
+            registry_id,
+            publication_id,
+            &format!("{publication_id}-gen"),
+            digit,
+            commit,
+        )
+        .await;
+    }
+
+    async fn verify_direct_production_edge_contract(db: &Database) {
+        let andyl_org = db.create_org("andyl", "Andyl").await.unwrap();
+        db.create_managed_registry(andyl_org, "", "experimental", "public", &[], true)
+            .await
+            .unwrap();
+        db.create_managed_registry(andyl_org, "", "main", "public", &[], true)
+            .await
+            .unwrap();
+        let acme_org = db.create_org("acme", "Acme").await.unwrap();
+        db.create_managed_registry(acme_org, "", "dev", "public", &[], true)
+            .await
+            .unwrap();
+
+        let exp = db
+            .registry_by_slug("andyl/experimental")
+            .await
+            .unwrap()
+            .unwrap();
+        let main = db.registry_by_slug("andyl/main").await.unwrap().unwrap();
+        let acme = db.registry_by_slug("acme/dev").await.unwrap().unwrap();
+
+        // 1. Single-surface direct production/edge succeeds on both
+        //    `andyl/experimental` and self-hosted `acme/dev`.
+        for (idx, reg) in [(1_u8, &exp), (2_u8, &acme)] {
+            let base_pub = format!("direct-base-{idx}");
+            let rel_pub = format!("direct-pub-{idx}");
+            ready_pub(db, reg.id, &base_pub, '1', "base-commit-direct").await;
+            ready_pub(db, reg.id, &rel_pub, '2', "base-commit-direct").await;
+
+            let bundle_digest = Sha256Digest::of_bytes([idx; 16]).to_string();
+            let manifest_digest = Sha256Digest::of_bytes([idx + 10; 16]).to_string();
+            let receipt_digest = Sha256Digest::of_bytes([idx + 20; 16]).to_string();
+            let op_digest = Sha256Digest::of_bytes([idx + 30; 16]).to_string();
+
+            db.admit_release_bundle(
+                &NewReleaseBundle {
+                    bundle_digest: bundle_digest.clone(),
+                    registry_id: reg.id,
+                    release_id: format!("release-2026.9.0-dev.20260929.{idx}"),
+                    manifest_digest: manifest_digest.clone(),
+                    registry_base_commit: "base-commit-direct".into(),
+                    staging_deployment_id: "hub-direct-v1".into(),
+                    production_deployment_id: "hub-direct-v1".into(),
+                },
+                &base_pub,
+                100,
+            )
+            .await
+            .unwrap();
+
+            let direct_record = NewReleaseBundlePublication {
+                bundle_digest: bundle_digest.clone(),
+                registry_id: reg.id,
+                environment: "production".into(),
+                publication_id: rel_pub.clone(),
+                deployment_id: "hub-direct-v1".into(),
+                receipt_digest: receipt_digest.clone(),
+                receipt_json: "{\"direct\":true}".into(),
+                staging_receipt_digest: None,
+            };
+
+            // Non-edge direct production destinations fail closed.
+            for forbidden_dest in ["production/candidate", "production/stable"] {
+                assert!(
+                    db.record_release_direct_publication(&direct_record, forbidden_dest, 101)
+                        .await
+                        .is_err(),
+                    "direct production must reject {forbidden_dest}"
+                );
+            }
+
+            db.record_release_direct_publication(&direct_record, "production/edge", 101)
+                .await
+                .unwrap();
+            // Exact retry is idempotent.
+            db.record_release_direct_publication(&direct_record, "production/edge", 101)
+                .await
+                .unwrap();
+
+            let fetched = db
+                .release_bundle_publication(&bundle_digest, "production")
+                .await
+                .unwrap()
+                .expect("direct production receipt must be readable");
+            assert_eq!(fetched.receipt_digest, receipt_digest);
+            assert!(fetched.staging_receipt_digest.is_none());
+
+            // Non-edge channels MUST fail closed even with a valid direct production/edge receipt.
+            for forbidden_channel in ["candidate", "stable"] {
+                assert!(
+                    db.advance_release_channel(
+                        &NewReleaseChannelOperation {
+                            registry_id: reg.id,
+                            deployment_id: "hub-direct-v1".into(),
+                            channel: forbidden_channel.into(),
+                            prior_generation: 0,
+                            first_partition: 0,
+                            last_partition: 255,
+                            manifest_digest: manifest_digest.clone(),
+                            publication_receipt_digest: receipt_digest.clone(),
+                            operation_digest: Sha256Digest::of_bytes(forbidden_channel.as_bytes())
+                                .to_string(),
+                            receipt_json: "{\"channel\":false}".into(),
+                        },
+                        102,
+                    )
+                    .await
+                    .is_err(),
+                    "direct receipt must never advance {forbidden_channel}"
+                );
+            }
+
+            // `edge` channel advance succeeds atomically and replays idempotently.
+            let edge_op = NewReleaseChannelOperation {
+                registry_id: reg.id,
+                deployment_id: "hub-direct-v1".into(),
+                channel: "edge".into(),
+                prior_generation: 0,
+                first_partition: 0,
+                last_partition: 255,
+                manifest_digest: manifest_digest.clone(),
+                publication_receipt_digest: receipt_digest.clone(),
+                operation_digest: op_digest,
+                receipt_json: "{\"channel\":\"edge\"}".into(),
+            };
+            db.advance_release_channel(&edge_op, 102).await.unwrap();
+            db.advance_release_channel(&edge_op, 102).await.unwrap();
+            let stored_op = db
+                .release_channel_operation(reg.id, "edge", 1)
+                .await
+                .unwrap()
+                .expect("edge channel advance must persist");
+            assert_eq!(stored_op.publication_receipt_digest, receipt_digest);
+        }
+
+        // 2. `andyl/main` MUST ALWAYS fail closed on direct production publication,
+        //    even if a bundle pins equal staging and production deployment ids.
+        ready_pub(db, main.id, "main-base", '3', "base-commit-main").await;
+        ready_pub(db, main.id, "main-pub", '4', "base-commit-main").await;
+        let main_bundle = Sha256Digest::of_bytes(b"main-direct-bundle").to_string();
+        db.admit_release_bundle(
+            &NewReleaseBundle {
+                bundle_digest: main_bundle.clone(),
+                registry_id: main.id,
+                release_id: "release-2026.9.0-dev.20260929.9".into(),
+                manifest_digest: Sha256Digest::of_bytes(b"main-direct-manifest").to_string(),
+                registry_base_commit: "base-commit-main".into(),
+                staging_deployment_id: "hub-main-v1".into(),
+                production_deployment_id: "hub-main-v1".into(),
+            },
+            "main-base",
+            200,
+        )
+        .await
+        .unwrap();
+        assert!(
+            db.record_release_direct_publication(
+                &NewReleaseBundlePublication {
+                    bundle_digest: main_bundle,
+                    registry_id: main.id,
+                    environment: "production".into(),
+                    publication_id: "main-pub".into(),
+                    deployment_id: "hub-main-v1".into(),
+                    receipt_digest: Sha256Digest::of_bytes(b"main-direct-receipt").to_string(),
+                    receipt_json: "{\"direct\":false}".into(),
+                    staging_receipt_digest: None,
+                },
+                "production/edge",
+                201,
+            )
+            .await
+            .is_err(),
+            "andyl/main must never admit direct production publication"
+        );
+
+        // 3. Two-surface bundles (distinct staging & production deployments) MUST
+        //    fail closed on direct production publication.
+        ready_pub(db, exp.id, "two-surf-base", '5', "base-commit-two").await;
+        ready_pub(db, exp.id, "two-surf-pub", '6', "base-commit-two").await;
+        let two_bundle = Sha256Digest::of_bytes(b"two-surf-bundle").to_string();
+        db.admit_release_bundle(
+            &NewReleaseBundle {
+                bundle_digest: two_bundle.clone(),
+                registry_id: exp.id,
+                release_id: "release-2026.9.0-dev.20260929.8".into(),
+                manifest_digest: Sha256Digest::of_bytes(b"two-surf-manifest").to_string(),
+                registry_base_commit: "base-commit-two".into(),
+                staging_deployment_id: "hub-staging-v1".into(),
+                production_deployment_id: "hub-prod-v1".into(),
+            },
+            "two-surf-base",
+            300,
+        )
+        .await
+        .unwrap();
+        assert!(
+            db.record_release_direct_publication(
+                &NewReleaseBundlePublication {
+                    bundle_digest: two_bundle,
+                    registry_id: exp.id,
+                    environment: "production".into(),
+                    publication_id: "two-surf-pub".into(),
+                    deployment_id: "hub-prod-v1".into(),
+                    receipt_digest: Sha256Digest::of_bytes(b"two-surf-receipt").to_string(),
+                    receipt_json: "{\"direct\":false}".into(),
+                    staging_receipt_digest: None,
+                },
+                "production/edge",
+                301,
+            )
+            .await
+            .is_err(),
+            "two-surface bundle must never admit direct production publication"
+        );
+    }
+
+    #[tokio::test]
+    async fn direct_production_edge_publication_and_channel_advance_fail_closed() {
+        let db = Database::open_in_memory().await.unwrap();
+        verify_direct_production_edge_contract(&db).await;
+
+        // Also verify in-place forward migration from v33 -> v34 on SQLite.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("hub-v33.sqlite");
+        {
+            let connection = rusqlite::Connection::open(&path).unwrap();
+            connection
+                .execute_batch(crate::db::SCHEMA_VERSION_DDL)
+                .unwrap();
+            for script in &crate::db::MIGRATIONS[..33] {
+                connection.execute_batch(script).unwrap();
+            }
+            connection
+                .execute(
+                    "UPDATE hub_schema_identity SET identity = 'aos-hub/canonical-serving/33'",
+                    [],
+                )
+                .unwrap();
+            connection
+                .execute("INSERT INTO schema_version(version) VALUES (33)", [])
+                .unwrap();
+        }
+        let migrated = Database::open(&path).await.unwrap();
+        verify_direct_production_edge_contract(&migrated).await;
+    }
+
+    #[cfg(feature = "postgres")]
+    #[tokio::test]
+    async fn postgres_direct_production_edge_publication_and_channel_advance_fail_closed() {
+        let Some(url) = std::env::var("AOS_HUB_TEST_PG_URL")
+            .ok()
+            .filter(|value| !value.trim().is_empty())
+        else {
+            eprintln!("SKIPPED: AOS_HUB_TEST_PG_URL is not set");
+            return;
+        };
+        let db = Database::connect(&url).await.unwrap();
+        verify_direct_production_edge_contract(&db).await;
     }
 }

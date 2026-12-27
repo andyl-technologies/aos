@@ -131,7 +131,11 @@ fn surface_configuration_must_match_the_plan() -> Result<()> {
 #[test]
 fn hub_tokens_prefer_the_credential_then_the_environment() -> Result<()> {
     let mut config = MaintainerConfig::parse(MINIMAL.as_bytes())?;
-    let staging = &mut config.surfaces.staging;
+    let staging = config
+        .surfaces
+        .staging
+        .as_mut()
+        .context("expected staging surface")?;
 
     // Neither source: the Hub client falls back to the login profile.
     assert_eq!(staging.token_with_environment(None)?, None);
@@ -312,5 +316,104 @@ fn signing_mode_defaults_to_local_and_rejects_conflicts() -> Result<()> {
         "executable = \"/etc/aos-release/bin/signer\"\nsigning_mode = \"local\"",
     );
     assert!(MaintainerConfig::parse(conflicting.as_bytes()).is_err());
+    Ok(())
+}
+
+#[test]
+fn testing_tier_allows_single_surface_config_while_production_tier_requires_staging() -> Result<()>
+{
+    let single_surface = MINIMAL.replace(
+        "[surfaces.staging]\nkind = \"hub\"\norigin = \"https://aos.staging.example\"\nidentity = \"staging-2026-09\"\n\n",
+        "",
+    );
+    let parsed = MaintainerConfig::parse(single_surface.as_bytes())?;
+    assert!(!parsed.has_staging_surface());
+    assert!(parsed.surfaces.staging.is_none());
+    assert!(parsed.surface(SurfaceRole::Staging).is_err());
+    assert_eq!(
+        parsed.surface(SurfaceRole::Production)?.identity,
+        "cdn-2026-09"
+    );
+    assert_eq!(parsed.configured_surfaces().len(), 1);
+
+    // Production-tier built-in `andyl/main` MUST configure [surfaces.staging].
+    let prod_missing_staging = single_surface.replace(
+        "registry = \"andyl/experimental\"",
+        "registry = \"andyl/main\"",
+    );
+    let error = MaintainerConfig::parse(prod_missing_staging.as_bytes())
+        .expect_err("production tier without staging must fail closed")
+        .to_string();
+    assert!(error.contains("requires [surfaces.staging]"), "{error}");
+
+    // `andyl/main` cannot be downgraded to testing tier via registry_tier.
+    let downgraded = single_surface.replace(
+        "registry = \"andyl/experimental\"",
+        "registry = \"andyl/main\"\nregistry_tier = \"testing\"",
+    );
+    assert!(MaintainerConfig::parse(downgraded.as_bytes()).is_err());
+
+    // Two-surface production-tier config succeeds and still requires distinct identities.
+    let prod_two_surface = MINIMAL.replace(
+        "registry = \"andyl/experimental\"",
+        "registry = \"andyl/main\"",
+    );
+    assert!(MaintainerConfig::parse(prod_two_surface.as_bytes()).is_ok());
+    let duplicate_ids = prod_two_surface.replace(
+        "identity = \"cdn-2026-09\"",
+        "identity = \"staging-2026-09\"",
+    );
+    assert!(MaintainerConfig::parse(duplicate_ids.as_bytes()).is_err());
+
+    // Self-hosted single-Hub testing-tier registry works with explicit registry_tier
+    // and supports `--hub` origin overrides (while static production rejects --hub).
+    let self_hosted_hub = single_surface
+        .replace(
+            "registry = \"andyl/experimental\"",
+            "registry = \"acme/experimental\"\nregistry_tier = \"testing\"",
+        )
+        .replace(
+            "kind = \"static\"\norigin = \"s3://registry/andyl-experimental\"\nreadback_origin = \"https://cdn.example/andyl-experimental\"\nidentity = \"cdn-2026-09\"",
+            "kind = \"hub\"\norigin = \"https://hub.acme.internal\"\nidentity = \"acme-hub-v1\"",
+        );
+    let hub_cfg = MaintainerConfig::parse(self_hosted_hub.as_bytes())?;
+    assert_eq!(hub_cfg.registry_policy()?.tier(), RegistryTier::Testing);
+    let overridden = hub_cfg.with_hub_origin("https://hub2.acme.internal/")?;
+    assert_eq!(
+        overridden.surfaces.production.origin,
+        "https://hub2.acme.internal"
+    );
+    // Static production surface fails closed on with_hub_origin.
+    assert!(parsed.with_hub_origin("https://hub.acme.internal").is_err());
+
+    // Self-hosted registry without registry_tier fails closed, unless --tier supplies it.
+    let missing_tier = self_hosted_hub.replace("registry_tier = \"testing\"\n", "");
+    assert!(MaintainerConfig::parse(missing_tier.as_bytes()).is_err());
+    let supplied_via_cli =
+        MaintainerConfig::parse_with_tier(missing_tier.as_bytes(), Some(RegistryTier::Testing))?;
+    assert_eq!(
+        supplied_via_cli.registry_policy()?.tier(),
+        RegistryTier::Testing
+    );
+    // Conflicting CLI --tier against TOML registry_tier fails closed.
+    assert!(
+        MaintainerConfig::parse_with_tier(
+            self_hosted_hub.as_bytes(),
+            Some(RegistryTier::Production)
+        )
+        .is_err()
+    );
+    // CLI --tier can never downgrade built-in andyl/main.
+    assert!(
+        MaintainerConfig::parse_with_tier(prod_two_surface.as_bytes(), Some(RegistryTier::Testing))
+            .is_err()
+    );
+
+    // Self-hosted production-tier registry without staging fails closed.
+    let self_hosted_prod_no_staging = self_hosted_hub.replace(
+        "registry_tier = \"testing\"",
+        "registry_tier = \"production\"",
+    );
+    assert!(MaintainerConfig::parse(self_hosted_prod_no_staging.as_bytes()).is_err());
     Ok(())
 }

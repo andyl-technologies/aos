@@ -8,7 +8,10 @@ use serde::Serialize;
 use crate::crypto::decode_trusted_ed25519_key_base64;
 use crate::digest::Sha256Digest;
 use crate::plan::ReleaseClass;
-use crate::registry::registry_policy;
+use crate::registry::{
+    RegistryPolicy, RegistryTier, builtin_registry_policy, registry_policy_with_tier,
+    validate_registry_identity,
+};
 use crate::signing::{
     SigningContext, SigningOperation, TrustedEd25519Key, validate_trusted_ed25519_keys,
     verify_ed25519_response,
@@ -24,6 +27,11 @@ use super::metadata::{
 
 /// Verifies an independently bootstrapped root envelope and optional rotation.
 ///
+/// Plan-free verification enforces production TUF quorum on built-in
+/// production registries (`andyl/main`). Callers that hold a `ReleasePlan`
+/// should prefer [`verify_root_envelope_with_tier`] so self-hosted
+/// `production`-tier registries enforce the same quorum.
+///
 /// # Errors
 ///
 /// Returns an error for malformed or expired root metadata, weak or collapsed
@@ -34,7 +42,25 @@ pub fn verify_root_envelope(
     previous_root: Option<&TufEnvelopeV1<RootMetadataV1>>,
     now: std::time::SystemTime,
 ) -> Result<()> {
-    validate_root(&root.signed)?;
+    verify_root_envelope_with_tier(root, trust, previous_root, now, None)
+}
+
+/// Verifies an independently bootstrapped root envelope with an explicit
+/// registry tier for self-hosted `<org>/<registry>` quorum enforcement.
+///
+/// # Errors
+///
+/// Returns an error for any failure reported by [`verify_root_envelope`], or
+/// when `explicit_tier` conflicts with a built-in registry's fixed tier or
+/// demands production quorum that the root role policy does not satisfy.
+pub fn verify_root_envelope_with_tier(
+    root: &TufEnvelopeV1<RootMetadataV1>,
+    trust: &TufRootTrust<'_>,
+    previous_root: Option<&TufEnvelopeV1<RootMetadataV1>>,
+    now: std::time::SystemTime,
+    explicit_tier: Option<RegistryTier>,
+) -> Result<()> {
+    validate_root_with_tier(&root.signed, explicit_tier)?;
     verify_root(root, trust, previous_root, now)
 }
 
@@ -53,7 +79,23 @@ pub fn verify_snapshot_envelope(
     root: &RootMetadataV1,
     now: std::time::SystemTime,
 ) -> Result<()> {
-    validate_root(root)?;
+    verify_snapshot_envelope_with_tier(snapshot, root, now, None)
+}
+
+/// Verifies a snapshot envelope against a trusted root with an explicit
+/// registry tier for self-hosted `<org>/<registry>` quorum enforcement.
+///
+/// # Errors
+///
+/// Returns an error for any failure reported by [`verify_snapshot_envelope`]
+/// or a tier/quorum mismatch on the trusted root.
+pub fn verify_snapshot_envelope_with_tier(
+    snapshot: &TufEnvelopeV1<SnapshotMetadataV1>,
+    root: &RootMetadataV1,
+    now: std::time::SystemTime,
+    explicit_tier: Option<RegistryTier>,
+) -> Result<()> {
+    validate_root_with_tier(root, explicit_tier)?;
     if snapshot.signed.registry != root.registry {
         bail!("TUF snapshot registry differs from its trusted root");
     }
@@ -131,6 +173,11 @@ impl_signed_metadata!(TimestampMetadataV1, TufRole::Timestamp, TUF_TIMESTAMP_V1)
 
 /// Verifies an immutable role-separated metadata set and its release target.
 ///
+/// Plan-free verification enforces production TUF quorum on built-in
+/// production registries (`andyl/main`). Callers that hold a `ReleasePlan`
+/// should prefer [`verify_immutable_set_with_tier`] so self-hosted
+/// `production`-tier registries enforce the same quorum.
+///
 /// # Errors
 ///
 /// Returns an error for root bootstrap or rotation failure, collapsed role
@@ -143,7 +190,26 @@ pub fn verify_immutable_set(
     now: std::time::SystemTime,
     expected: &TufReleaseExpectation<'_>,
 ) -> Result<()> {
-    validate_root(&set.root.signed)?;
+    verify_immutable_set_with_tier(set, trust, previous_root, now, expected, None)
+}
+
+/// Verifies an immutable role-separated metadata set with an explicit registry
+/// tier for self-hosted `<org>/<registry>` quorum enforcement.
+///
+/// # Errors
+///
+/// Returns an error for any failure reported by [`verify_immutable_set`], or
+/// when `explicit_tier` conflicts with a built-in registry's fixed tier or
+/// demands production quorum that the root role policy does not satisfy.
+pub fn verify_immutable_set_with_tier(
+    set: &ImmutableTufSetV1,
+    trust: &TufRootTrust<'_>,
+    previous_root: Option<&TufEnvelopeV1<RootMetadataV1>>,
+    now: std::time::SystemTime,
+    expected: &TufReleaseExpectation<'_>,
+    explicit_tier: Option<RegistryTier>,
+) -> Result<()> {
+    validate_root_with_tier(&set.root.signed, explicit_tier)?;
     if set.root.signed.registry != expected.registry {
         bail!("immutable TUF registry does not match the release plan");
     }
@@ -190,11 +256,30 @@ pub fn verify_immutable_set(
 }
 
 pub(super) fn validate_root(root: &RootMetadataV1) -> Result<()> {
+    validate_root_with_tier(root, None)
+}
+
+pub(super) fn validate_root_with_tier(
+    root: &RootMetadataV1,
+    explicit_tier: Option<RegistryTier>,
+) -> Result<()> {
     validate_common(root, TUF_ROOT_V1)?;
     if !root.consistent_snapshot {
         bail!("TUF root must require consistent snapshots");
     }
-    let production_assurance = registry_policy(&root.registry)?.requires_production_assurance();
+    // When an explicit tier is supplied (from the frozen ReleasePlan), resolve
+    // full registry policy so self-hosted `production`-tier registries enforce
+    // the exact same production TUF root quorum (`(3, 2)` for root/targets/
+    // stable, `(2, 1)` for candidate) as `andyl/main`. Plan-free verification
+    // enforces production quorum on built-in `andyl/main` and base `(1, 1)`
+    // role separation on non-built-in slugs until bound to a plan.
+    let production_assurance = match explicit_tier {
+        Some(tier) => {
+            registry_policy_with_tier(&root.registry, Some(tier))?.requires_production_assurance()
+        }
+        None => builtin_registry_policy(&root.registry)?
+            .is_some_and(RegistryPolicy::requires_production_assurance),
+    };
     let keys = root_keys(root)?;
     let policies = root_policies(root)?;
     if policies.len() != 7 {
@@ -334,7 +419,6 @@ pub(super) fn validate_snapshot(set: &ImmutableTufSetV1) -> Result<()> {
     Ok(())
 }
 
-
 pub(super) fn verify_root(
     root: &TufEnvelopeV1<RootMetadataV1>,
     trust: &TufRootTrust<'_>,
@@ -431,7 +515,10 @@ pub(super) fn verify_with_keys<T: SignedMetadata + Serialize>(
     Ok(())
 }
 
-pub(super) fn verify_declared_identities<T>(envelope: &TufEnvelopeV1<T>, root: &RootMetadataV1) -> Result<()> {
+pub(super) fn verify_declared_identities<T>(
+    envelope: &TufEnvelopeV1<T>,
+    root: &RootMetadataV1,
+) -> Result<()> {
     let identities = root
         .keys
         .iter()
@@ -454,7 +541,7 @@ pub(super) fn validate_common(metadata: &impl SignedMetadata, schema: &str) -> R
     {
         bail!("invalid TUF metadata identity");
     }
-    registry_policy(metadata.registry())?;
+    validate_registry_identity(metadata.registry())?;
     Ok(())
 }
 
@@ -508,4 +595,3 @@ pub(super) fn require_not_expired(value: &str, now: std::time::SystemTime) -> Re
     }
     Ok(())
 }
-

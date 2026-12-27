@@ -67,7 +67,8 @@ pub(super) fn require_fitness(
         hub_schema: input.hub_schema.clone().or_else(|| {
             config
                 .as_ref()
-                .and_then(|config| config.surface(destination.surface).hub_schema.clone())
+                .and_then(|config| config.surface(destination.surface).ok())
+                .and_then(|surface| surface.hub_schema.clone())
         }),
         signer_roster: Some(signer_roster_digest(plan)?),
         tooling: match parse_digest(input.tooling_digest.as_deref(), "tooling digest")? {

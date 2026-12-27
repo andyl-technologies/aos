@@ -254,6 +254,7 @@ mod tests {
             version: "2026.9.0".to_owned(),
             release_class: ReleaseClass::Edge,
             registry: EXPERIMENTAL_REGISTRY.to_owned(),
+            registry_tier: None,
             registry_base_commit: "0".repeat(64),
             registry_base_generation: 1,
             first_release: false,

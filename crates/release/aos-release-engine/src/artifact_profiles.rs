@@ -67,12 +67,14 @@ pub(super) fn require_plan(nix: &NixRunner, plan: &ReleasePlan) -> Result<()> {
             let value = nix.eval_json_for_target(&attribute, Some(cell.platform.as_str()))?;
             let profile: ArtifactProfile = serde_json::from_value(value)
                 .context("decoding the image's Nix release artifact profile")?;
-            profile.require_release(&plan.registry).with_context(|| {
-                format!(
-                    "release profile mismatch for {} on {}",
-                    image.system_variant, cell.platform
-                )
-            })?;
+            profile
+                .require_release_with_tier(&plan.registry, plan.registry_tier)
+                .with_context(|| {
+                    format!(
+                        "release profile mismatch for {} on {}",
+                        image.system_variant, cell.platform
+                    )
+                })?;
             profile
                 .require_root_owner_signers(&provenance_key_ids)
                 .with_context(|| {

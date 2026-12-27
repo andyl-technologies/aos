@@ -71,6 +71,9 @@ name = "AOS Release"
 email = "release@aos.andyl.org"
 
 [surfaces.staging]
+# Optional on `testing`-tier registries (omit to publish `production/edge`
+# directly to `[surfaces.production]`). Required on `production`-tier
+# registries (`andyl/main` or self-hosted `registry_tier = "production"`).
 kind = "hub"
 origin = "https://aos.staging.andyl.org"
 identity = "staging-2026-09"
@@ -127,7 +130,8 @@ destination = "oncall@example.org"
 | `schema_version` | `aos.release.maintainer-config/v1` |
 | `work_root` | Private directory holding one work directory per release |
 | `fitness_root` | Shared directory for `<kind>/<performed_at>.json` fitness attestations |
-| `registry` | Registry published by this config; `new --registry` must match |
+| `registry` | Registry published by this config (`andyl/main`, `andyl/experimental*`, or a self-hosted `<org>/<registry>`); `new --registry` must match |
+| `registry_tier` | Optional for built-in `andyl/*` registries (cannot contradict their fixed tier); required (`production` or `testing`) for self-hosted `<org>/<registry>` slugs |
 | `protected_branch` | Protected source branch (`master` only) |
 | `branch_prefix` | Optional prefix for overridden `<prefix>hotfix-*` branches (falls back to `AOS_BRANCH_PREFIX`, git config `aos.branchPrefix`, `spice.branchCreate.prefix`, `github.user`) |
 | `signing_mode` | `local` (default, synchronous) or `multiparty` (prepare requests, collect co-signer shares via `aos maintain release sign`); also allowed under `[signer]` if matching |
@@ -135,7 +139,7 @@ destination = "oncall@example.org"
 | `predecessor_bundle` | Verified signed bundle of the prior release for qualification and change scoping |
 | `trusted_keys` | Independently obtained `KEY_ID=PATH` manifest verification keys |
 | `git.name`, `git.email` | Organization release identity for registry commits/tags (no control chars or angle brackets) |
-| `surfaces.<role>.kind`, `origin`, `readback_origin`, `identity` | `hub` or `static` (`file://`, `s3://`, `sftp://`); `readback_origin` required for `s3://`/`sftp://`; `identity` is Hub deployment ID or `.aos-surface` |
+| `surfaces.<role>.kind`, `origin`, `readback_origin`, `identity` | `hub` or `static` (`file://`, `s3://`, `sftp://`); `readback_origin` required for `s3://`/`sftp://`; `identity` is Hub deployment ID or `.aos-surface`; `[surfaces.staging]` is required for `production`-tier registries and optional for `testing`-tier single-surface direct publication |
 | `surfaces.<role>.receipt_keys` | `KEY_ID=PATH` keys verifying publication and channel receipts (Hub receipt keys or static `surface-receipt` key) |
 | `surfaces.<role>.token_credential` | Optional Hub token credential name under `$CREDENTIALS_DIRECTORY` or absolute path ([Hub credentials](#hub-credentials)) |
 | `surfaces.<role>.s3_region`, `s3_profile`, `s3_endpoint` | S3 settings for `s3://` origins (AWS default credential chain) |
@@ -149,9 +153,22 @@ destination = "oncall@example.org"
 | `alert.program`, `alert.destination` | Alert program and destination (section digest = `alert-config` fitness binding) |
 
 `predecessor_bundle`, `trusted_keys`, `[tuf]`, `[reviewer]`, and `[alert]` are
-optional until a command needs them. Staging and production must have distinct
-identities. Every `*_credential` resolves no-follow under `$CREDENTIALS_DIRECTORY`
-or an absolute path and is trimmed; no secrets live in the TOML file.
+optional until a command needs them. `[surfaces.staging]` is required on
+`production`-tier registries and optional on `testing`-tier registries: when
+omitted, `aos maintain release new`/`run`/`advance` reads the registry base
+from `[surfaces.production]` and plans and publishes only `production/edge`
+directly (`profile = "build"`, `after = []`) without staging receipts or
+staging qualification evidence. When both surfaces are configured, staging and
+production must have distinct identities.
+
+For Hub production surfaces, `--hub <URL>` (or `AOS_HUB`) overrides
+`surfaces.production.origin` at plan time (`new` / `run --version`); once a
+plan is frozen, post-plan commands (`run`, `advance`, `publish`, `step publish`,
+`step bootstrap`, `step channel advance`, `step timestamp publish`) verify
+that any supplied `--hub` URL equals the frozen plan's Hub origin and fail
+closed on mismatch. Every `*_credential` resolves no-follow under
+`$CREDENTIALS_DIRECTORY` or an absolute path and is trimmed; no secrets live
+in the TOML file.
 
 #### Hub credentials
 

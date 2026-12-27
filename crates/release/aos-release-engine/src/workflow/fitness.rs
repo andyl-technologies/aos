@@ -366,7 +366,7 @@ pub(super) fn live_bindings(
     role: SurfaceRole,
     signer_roster: Sha256Digest,
 ) -> Result<LiveBindings> {
-    let surface = config.surface(role);
+    let surface = config.surface(role)?;
     Ok(LiveBindings {
         registry: config.registry.clone(),
         surface: Some(surface.identity.clone()),

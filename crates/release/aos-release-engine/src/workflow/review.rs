@@ -581,6 +581,7 @@ mod tests {
         DestinationFacts {
             name: "production/stable".to_owned(),
             surface: SurfaceRole::Production,
+            requires_staging: true,
             state: Some(ReleaseState::Rolling),
             halt_blocker: None,
             uploaded_candidate: None,

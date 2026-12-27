@@ -2,12 +2,15 @@
 #
 # A destination is one (surface role, registry tier, channel kind) triple. The
 # exported table is closed: anything not listed here is not a destination and
-# plan validation rejects it. The registry tier decides which channels exist:
-# the main registry carries every kind, so the integration stream ships through
-# the same keys and pipeline as supported releases, while the testing
-# registries carry edge only. A channel kind selects the same profile on both
-# tiers, because the tier changes the infrastructure behind a release, not
-# what the release must prove.
+# plan validation rejects it. The registry tier decides which channels exist
+# and whether consumer-facing publication requires a staging promotion hop:
+# - `production` registries carry every channel kind (`edge`, `candidate`,
+#   `stable`) through a two-surface staging -> production pipeline gated by
+#   `smoke`, `functional`, and `soak`.
+# - `testing` registries carry `edge` only and allow direct single-surface
+#   publication to `production/testing/edge` (`profile = "build"`, `after = []`)
+#   without requiring a separate staging Hub, while keeping
+#   `staging/testing/edge` valid when a maintainer configures a staging surface.
 {
   config,
   lib,
@@ -22,8 +25,10 @@
 
   destination = surface: registry_tier: channel: profile: {
     inherit surface registry_tier channel profile;
-    # Production surfaces publish only what staging already holds.
-    after = lib.optional (surface == "production") "staging";
+    # Production-tier consumer surfaces publish only what staging already holds.
+    # Testing-tier production/edge publishes directly (after = []) so
+    # experimental registries can target a single Hub or static surface.
+    after = lib.optional (surface == "production" && registry_tier == "production") "staging";
   };
 
   # Only staging can precede another surface, and a staging destination
@@ -33,16 +38,12 @@
 
   destinations = builtins.attrValues cfg.destinations;
 
-  otherTier = tier:
-    if tier == "production"
-    then "testing"
-    else "production";
-
-  sameProfile = row:
-    cfg.destinations."${row.surface}/${otherTier row.registry_tier}/${row.channel}".profile == row.profile;
-
   # An undeclared profile is reported by its own assertion; here it counts as
-  # unreviewed so the two messages do not depend on evaluation order.
+  # unreviewed/claimless so the messages do not depend on evaluation order.
+  hasClaims = row:
+    builtins.hasAttr row.profile cfg.profiles
+    && cfg.profiles.${row.profile}.claims != "none";
+
   reviewedClaims = row:
     builtins.hasAttr row.profile cfg.profiles
     && (cfg.profiles.${row.profile}.claims == "none" || cfg.profiles.${row.profile}.review_threshold > 0);
@@ -59,7 +60,7 @@ in {
       "staging/production/edge" = destination "staging" "production" "edge" "build";
       "staging/production/candidate" = destination "staging" "production" "candidate" "build";
       "staging/production/stable" = destination "staging" "production" "stable" "build";
-      "production/testing/edge" = destination "production" "testing" "edge" "smoke";
+      "production/testing/edge" = destination "production" "testing" "edge" "build";
       "production/production/edge" = destination "production" "production" "edge" "smoke";
       "production/production/candidate" = destination "production" "production" "candidate" "functional";
       "production/production/stable" = destination "production" "production" "stable" "soak";
@@ -86,8 +87,18 @@ in {
         message = "Candidate and stable destinations with claims require at least one reviewer.";
       }
       {
-        assertion = builtins.all (row: cfg.destinations ? "${row.surface}/${otherTier row.registry_tier}/${row.channel}" -> sameProfile row) destinations;
-        message = "A channel kind selects the same profile on every tier that carries it.";
+        # Production-tier consumer surfaces always gate behind staging
+        # qualification (`smoke`, `functional`, `soak`). Experimental `testing`
+        # registries intentionally select `build` with `after = []` on
+        # `production/testing/edge` so they can publish directly to one surface
+        # without requiring a separate staging-to-production promotion hop.
+        assertion = builtins.all (row:
+          row.surface
+          != "production"
+          || row.registry_tier != "production"
+          || (hasClaims row && row.after == ["staging"]))
+        destinations;
+        message = "Production-tier production destinations must select a profile with claims and follow staging.";
       }
       {
         assertion = builtins.all orderedAfterStaging destinations;

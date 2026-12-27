@@ -225,6 +225,7 @@ pub(super) fn build_plan_and_manifest(
         version: "2026.9.0-dev.20260929.1".to_owned(),
         release_class: ReleaseClass::Edge,
         registry: "andyl/experimental".to_owned(),
+        registry_tier: None,
         registry_base_commit: "0".repeat(64),
         registry_base_generation: 1,
         first_release: false,

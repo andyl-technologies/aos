@@ -244,6 +244,50 @@ fn can_publish_follows_the_plan_and_contract_after_roles() -> anyhow::Result<()>
         journal.summary()
     };
     assert!(failed.can_publish(&plan, "staging/stable").is_err());
+
+    // Single-surface testing-tier plans publish production/edge directly without staging.
+    let (mut direct_plan, _) = crate::verify::tests::testing_fixture()?;
+    direct_plan
+        .surfaces
+        .retain(|surface| surface.role == SurfaceRole::Production);
+    direct_plan
+        .destinations
+        .retain(|destination| destination.surface == SurfaceRole::Production);
+    direct_plan.validate()?;
+    let direct_digest = Sha256Digest::of_bytes(crate::canonical::to_vec(&direct_plan)?);
+    let mut direct_journal = Journal::finalized(direct_digest);
+    direct_journal
+        .summary()
+        .can_publish(&direct_plan, "production/edge")?;
+    direct_journal
+        .push(ReleaseState::Published, Some("production/edge"))
+        .push(ReleaseState::Rolling, Some("production/edge"))
+        .push(ReleaseState::Complete, Some("production/edge"));
+    assert!(direct_journal.summary().is_complete(&direct_plan));
+    verify_journal_for_plan(&direct_plan, &direct_journal.entries)?;
+
+    // Production-tier `production/edge` still requires a prior staging publication.
+    let (mut prod_edge_plan, _) = crate::verify::tests::testing_fixture()?;
+    prod_edge_plan.registry = crate::registry::MAIN_REGISTRY.into();
+    if let Some(predecessor) = &mut prod_edge_plan.qualification_predecessor {
+        predecessor.registry = prod_edge_plan.registry.clone();
+    }
+    crate::verify::tests::rebind(&mut prod_edge_plan)?;
+    prod_edge_plan.validate()?;
+    let prod_edge_digest = Sha256Digest::of_bytes(crate::canonical::to_vec(&prod_edge_plan)?);
+    let prod_edge_journal = Journal::finalized(prod_edge_digest);
+    assert!(
+        prod_edge_journal
+            .summary()
+            .can_publish(&prod_edge_plan, "production/edge")
+            .is_err()
+    );
+    let early_edge = prod_edge_journal.entry(
+        ReleaseState::Published,
+        Some("production/edge"),
+        Some(ReleaseState::Finalized),
+    );
+    assert!(verify_journal_for_plan(&prod_edge_plan, &prod_edge_journal.with(early_edge)).is_err());
     Ok(())
 }
 

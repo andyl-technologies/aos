@@ -5,13 +5,13 @@
 //! publication, qualification, or provider authority. Current producers use the
 //! surface-neutral receipt types in the parent module.
 
-use anyhow::{bail, Result};
+use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
 
 use crate::artifact::require_identifier;
 use crate::digest::Sha256Digest;
 use crate::evidence::Outcome;
-use crate::registry::registry_policy;
+use crate::registry::validate_registry_identity;
 
 /// Original Hub publication payload schema.
 pub const PUBLICATION_RECEIPT_V1: &str = "aos.release.publication-receipt/v1";
@@ -85,8 +85,11 @@ impl PublicationReceiptV1 {
         require_identifier(&self.deployment_id, "Hub deployment id")?;
         require_identifier(&self.release_id, "release id")?;
         require_identifier(&self.operation_id, "Hub operation id")?;
-        registry_policy(&self.registry)?;
-        crate::validation::require_utc_rfc3339(&self.committed_at, "publication receipt timestamp")?;
+        validate_registry_identity(&self.registry)?;
+        crate::validation::require_utc_rfc3339(
+            &self.committed_at,
+            "publication receipt timestamp",
+        )?;
         match (self.environment, self.staging_receipt_digest) {
             (HubEnvironment::Staging, None) | (HubEnvironment::Production, Some(_)) => Ok(()),
             (HubEnvironment::Staging, Some(_)) => {

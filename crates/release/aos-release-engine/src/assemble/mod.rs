@@ -37,7 +37,7 @@ use aos_release_format::manifest::{
 };
 use aos_release_format::plan::{PlatformCell, ReleasePlan};
 use aos_release_format::platform::MatrixCell;
-use aos_release_format::registry::{RegistryTier, registry_policy};
+use aos_release_format::registry::RegistryTier;
 use aos_release_format::sbom::SpdxDocument;
 use aos_release_format::signing::{SignerRole, TrustedEd25519Key};
 use serde::Serialize;
@@ -374,8 +374,7 @@ impl ArtifactAttributes {
 ///
 /// Returns an error for an unknown registry, an output the tier does not
 /// accept, or a report that mixes skipped and executed repeat builds.
-fn require_repeat_build_policy(registry: &str, report: &BuildReportV1) -> Result<()> {
-    let tier = registry_policy(registry)?.tier();
+fn require_repeat_build_policy_for_tier(tier: RegistryTier, report: &BuildReportV1) -> Result<()> {
     report.require_reproducibility_policy(tier)?;
 
     let not_checked = report.not_checked().count();
@@ -383,6 +382,12 @@ fn require_repeat_build_policy(registry: &str, report: &BuildReportV1) -> Result
         bail!("build report mixes skipped and executed repeat builds");
     }
     Ok(())
+}
+
+#[cfg(test)]
+fn require_repeat_build_policy(registry: &str, report: &BuildReportV1) -> Result<()> {
+    let tier = aos_release_format::registry::registry_policy(registry)?.tier();
+    require_repeat_build_policy_for_tier(tier, report)
 }
 
 struct VerifiedAssemblyInputs {
@@ -409,7 +414,8 @@ fn load_and_verify_assembly_inputs(args: &ReleaseAssembleArgs) -> Result<Verifie
     if require_utc(&report.completed_at, "build completion time")? > completed {
         bail!("assembly completed before its build report");
     }
-    require_repeat_build_policy(&plan.registry, &report)?;
+    let tier = plan.registry_tier()?;
+    require_repeat_build_policy_for_tier(tier, &report)?;
 
     let sbom_bytes = read_canonical(&args.sbom, "release SBOM")?;
     let sbom: SpdxDocument = canonical::from_slice(&sbom_bytes, "release SBOM")?;
@@ -426,7 +432,7 @@ fn load_and_verify_assembly_inputs(args: &ReleaseAssembleArgs) -> Result<Verifie
         plan_digest,
         Sha256Digest::of_bytes(&sbom_bytes),
         completed,
-        registry_policy(&plan.registry)?.tier(),
+        tier,
     )?;
 
     let authorization_bytes =

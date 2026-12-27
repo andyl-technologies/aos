@@ -5,7 +5,6 @@ use std::path::Path;
 use anyhow::{Result, bail};
 use aos_release_format::canonical;
 use aos_release_format::plan::{PlannedDestination, SurfaceRole};
-use aos_release_format::registry::registry_policy;
 
 use crate::bootstrap::{BOOTSTRAP_EVIDENCE, BOOTSTRAP_EVIDENCE_FILE, BootstrapEvidence};
 use crate::capture;
@@ -83,7 +82,7 @@ pub(super) fn after_blocker(
     destination: &PlannedDestination,
 ) -> Result<Option<String>> {
     let plan = &session.plan;
-    let tier = registry_policy(&plan.registry)?.tier();
+    let tier = plan.registry_tier()?;
     let cell =
         plan.qualification
             .destination(tier, destination.surface, destination.channel_kind()?)?;

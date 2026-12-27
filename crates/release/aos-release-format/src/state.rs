@@ -29,7 +29,7 @@ use serde::{Deserialize, Serialize};
 use crate::RELEASE_JOURNAL_ENTRY;
 use crate::digest::Sha256Digest;
 use crate::plan::{ReleasePlan, SurfaceRole, parse_destination_name};
-use crate::registry::registry_policy;
+use crate::registry::channel_kind;
 
 /// States of one immutable release identity or one of its destinations.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
@@ -293,14 +293,20 @@ impl JournalSummary {
         Ok(())
     }
 
-    /// Enforces the contract floor that production follows staging.
+    /// Enforces the plan-free contract floor that supported production channels
+    /// (`candidate`, `stable`) always follow staging.
     ///
-    /// Every contract requires production destinations to list exactly
-    /// `after = [staging]`, so this holds without the plan. The plan-aware
-    /// check is [`JournalSummary::can_publish`].
+    /// Testing-tier `production/edge` may publish directly without a staging
+    /// surface (`after = []`). Plan-aware replay ([`JournalSummary::can_publish`]
+    /// and [`crate::verify::verify_journal_for_plan`]) enforces the exact
+    /// contract `after` list for every destination, including `production/edge`
+    /// on production-tier registries.
     fn require_after_satisfied(&self, destination: &str, sequence: u64) -> Result<()> {
-        let (role, _) = parse_destination_name(destination)?;
-        if role == SurfaceRole::Production && !self.surface_holds_publication(SurfaceRole::Staging)
+        let (role, channel) = parse_destination_name(destination)?;
+        let kind = channel_kind(channel)?;
+        if role == SurfaceRole::Production
+            && kind != "edge"
+            && !self.surface_holds_publication(SurfaceRole::Staging)
         {
             bail!(
                 "production destination {destination} was published before any staging destination at sequence {sequence}"
@@ -360,7 +366,7 @@ impl JournalSummary {
             bail!("destination {destination} is already {state}");
         }
 
-        let tier = registry_policy(&plan.registry)?.tier();
+        let tier = plan.registry_tier()?;
         let cell =
             plan.qualification
                 .destination(tier, planned.surface, planned.channel_kind()?)?;

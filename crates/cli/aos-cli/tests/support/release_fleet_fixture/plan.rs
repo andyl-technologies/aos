@@ -447,6 +447,7 @@ fn release_plan(
         version: RELEASE_VERSION.into(),
         release_class: ReleaseClass::Candidate,
         registry: aos_release_format::registry::MAIN_REGISTRY.into(),
+        registry_tier: None,
         registry_base_commit: base_commit.into(),
         registry_base_generation: request.registry_base_generation,
         first_release: false,

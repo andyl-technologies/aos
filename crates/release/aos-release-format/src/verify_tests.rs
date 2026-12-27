@@ -4,8 +4,8 @@
 //! the shipped contract fixture, with every production-tier destination and
 //! passing build evidence. [`qualification_fixture`] decodes its plan and
 //! manifest, and [`testing_fixture`] turns it into an edge release on
-//! `andyl/experimental` whose `production/edge` destination uses the change-scoped
-//! smoke profile.
+//! `andyl/experimental` whose `production/edge` destination uses the direct
+//! `build` profile.
 
 use anyhow::Context as _;
 use base64::Engine as _;
@@ -26,12 +26,12 @@ use crate::manifest::{
 use crate::plan::{
     ImagePlan, PackagePlan, PlannedArtifact, PlannedArtifactSet, PlannedSurface, PlatformCell,
     ReleaseClass, ReleasePlan, RequestedDestination, RetentionPolicy, SourceIdentity, SurfaceKind,
-    SurfaceRole, class_allows_channel_kind, planned_destinations,
+    SurfaceRole, class_allows_channel_kind,
 };
 use crate::platform::{MatrixCell, Platform};
 use crate::qualification::change_scope::{CHANGE_SCOPE, ChangedPackageCell};
 use crate::qualification::{ChangeScope, QualificationContract, QualificationPhase};
-use crate::registry::{EXPERIMENTAL_REGISTRY, MAIN_REGISTRY, registry_policy};
+use crate::registry::{EXPERIMENTAL_REGISTRY, MAIN_REGISTRY};
 use crate::signing::{
     SignatureAlgorithm, SignatureResponse, SignerRequirement, SignerRole, SigningOperation,
     SigningRequest, TrustedEd25519Key,
@@ -42,7 +42,7 @@ use super::{CapturedFile, verify_release};
 /// Destination whose soak profile selects every current obligation.
 pub(crate) const STABLE: &str = "production/stable";
 
-/// Change-scoped smoke destination of the testing fixture.
+/// Edge destination on the production surface.
 pub(crate) const EDGE: &str = "production/edge";
 
 const OID: &str = "1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef";
@@ -219,6 +219,7 @@ pub(crate) fn release_fixture() -> anyhow::Result<ReleaseFixture> {
         version: "2026.9.0".to_owned(),
         release_class: ReleaseClass::Stable,
         registry: MAIN_REGISTRY.to_owned(),
+        registry_tier: None,
         registry_base_commit: OID.to_owned(),
         registry_base_generation: 7,
         first_release: false,
@@ -515,13 +516,14 @@ pub(crate) fn hub_surfaces() -> Vec<PlannedSurface> {
     ]
 }
 
-/// Requests every contract destination compatible with the plan's tier and class.
+/// Requests every contract destination compatible with the plan's tier, class, and surfaces.
 pub(crate) fn requested(plan: &ReleasePlan) -> anyhow::Result<Vec<RequestedDestination>> {
     let contract = &plan.qualification;
-    let tier = registry_policy(&plan.registry)?.tier();
+    let tier = plan.registry_tier()?;
     Ok(contract
         .destinations_for(tier)
         .filter(|cell| class_allows_channel_kind(plan.release_class, &cell.channel))
+        .filter(|cell| plan.has_surface(cell.surface))
         .map(|cell| RequestedDestination {
             surface: cell.surface,
             channel: cell.channel.clone(),
@@ -534,9 +536,10 @@ pub(crate) fn requested(plan: &ReleasePlan) -> anyhow::Result<Vec<RequestedDesti
 pub(crate) fn rebind(plan: &mut ReleasePlan) -> anyhow::Result<()> {
     let requested = requested(plan)?;
     let contract = &plan.qualification;
-    plan.destinations = planned_destinations(
+    let tier = plan.registry_tier()?;
+    plan.destinations = crate::plan::planned_destinations_for_tier(
         contract,
-        &plan.registry,
+        tier,
         &requested,
         plan.change_scope.as_ref(),
     )?;

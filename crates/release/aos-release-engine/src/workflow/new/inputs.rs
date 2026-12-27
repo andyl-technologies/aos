@@ -52,16 +52,22 @@ pub(in crate::workflow::new) struct UnsignedImageAssembly {
 #[async_trait(?Send)]
 pub(in crate::workflow::new) trait LiveState: Sync {
     /// Exports the qualification contract into `output` and returns it.
-    async fn contract(&self, registry: &str, output: &Path) -> Result<QualificationContract>;
+    async fn contract(
+        &self,
+        registry: &str,
+        tier: Option<aos_release_format::registry::RegistryTier>,
+        output: &Path,
+    ) -> Result<QualificationContract>;
 
-    /// Requires both configured surfaces to serve their configured identities.
+    /// Requires every configured surface to serve its configured identity.
     async fn verify_surfaces(&self, config: &MaintainerConfig) -> Result<()>;
 
-    /// Reads the registry base the staging surface serves.
+    /// Reads the registry base served by the primary surface (`staging` when
+    /// configured, otherwise `production` for single-surface testing registries).
     ///
     /// Returns `None` only when the surface holds no publication of the
     /// registry at all, which is the precondition of a first release.
-    async fn staging_base(&self, config: &MaintainerConfig) -> Result<Option<RegistryBase>>;
+    async fn served_base(&self, config: &MaintainerConfig) -> Result<Option<RegistryBase>>;
 
     /// Reads the root commit of a first release's authoring clone.
     fn source_registry(&self, path: &Path) -> Result<RootRegistryBase>;
@@ -83,13 +89,19 @@ pub(super) struct Live<'a> {
 
 #[async_trait(?Send)]
 impl LiveState for Live<'_> {
-    async fn contract(&self, registry: &str, output: &Path) -> Result<QualificationContract> {
+    async fn contract(
+        &self,
+        registry: &str,
+        tier: Option<aos_release_format::registry::RegistryTier>,
+        output: &Path,
+    ) -> Result<QualificationContract> {
         // A resumed `new` reuses the contract it already exported; the plan
         // leaf re-evaluates it and rejects any drift.
         if !output.exists() {
             contract::run(
                 &ReleaseContractArgs {
                     registry: registry.to_owned(),
+                    tier: tier.map(|value| value.as_str().to_owned()),
                     to: None,
                     input: None,
                     output: Some(output.to_path_buf()),
@@ -107,8 +119,8 @@ impl LiveState for Live<'_> {
 
     async fn verify_surfaces(&self, config: &MaintainerConfig) -> Result<()> {
         let client = readback::public_client()?;
-        for role in [SurfaceRole::Staging, SurfaceRole::Production] {
-            let planned = config.surface(role).planned(role);
+        for (role, surface) in config.configured_surfaces() {
+            let planned = surface.planned(role);
             match planned.kind {
                 SurfaceKind::Hub => {
                     readback::verify_deployment(&client, &planned.origin, &planned.identity).await
@@ -123,11 +135,14 @@ impl LiveState for Live<'_> {
         Ok(())
     }
 
-    async fn staging_base(&self, config: &MaintainerConfig) -> Result<Option<RegistryBase>> {
-        let staging = &config.surfaces.staging;
-        match staging.kind {
+    async fn served_base(&self, config: &MaintainerConfig) -> Result<Option<RegistryBase>> {
+        let (base_role, surface) = match &config.surfaces.staging {
+            Some(staging) => (SurfaceRole::Staging, staging),
+            None => (SurfaceRole::Production, &config.surfaces.production),
+        };
+        match surface.kind {
             SurfaceKind::Static => {
-                let planned = staging.planned(SurfaceRole::Staging);
+                let planned = surface.planned(base_role);
                 let client = readback::public_client()?;
                 let base = readback::base_url(planned.readback())?;
                 // The registry head object is written last, so its absence
@@ -139,7 +154,9 @@ impl LiveState for Live<'_> {
                 };
                 let refs = readback::fetch_small(&client, &base, "info/refs", MAX_REFS_BYTES)
                     .await?
-                    .context("the staging surface serves a registry HEAD without info/refs")?;
+                    .with_context(|| {
+                        format!("the {base_role} surface serves a registry HEAD without info/refs")
+                    })?;
                 Ok(Some(RegistryBase {
                     commit:
                         aos_registry_authoring::registry::hub_publication::inventory::publication_default_commit(
@@ -150,11 +167,11 @@ impl LiveState for Live<'_> {
             }
             SurfaceKind::Hub => {
                 let hub = crate::hub_client::release_hub_client(
-                    &staging.origin,
-                    staging.token()?.as_deref(),
+                    &surface.origin,
+                    surface.token()?.as_deref(),
                 )
                 .await
-                .context("authenticating to the staging Hub")?;
+                .with_context(|| format!("authenticating to the {base_role} Hub"))?;
                 let list = |state: &str| aos_hub_api::ListRegistryPublicationsRequest {
                     registry: config.registry.clone(),
                     state: state.to_owned(),
@@ -180,14 +197,17 @@ impl LiveState for Live<'_> {
                         &list("ready"),
                     )
                     .await?;
-                let current = ready.publications.first().context(
-                    "the staging Hub holds registry publications but none is ready; \
-                     finish or retire the pending publication first",
-                )?;
+                let current = ready.publications.first().with_context(|| {
+                    format!(
+                        "the {base_role} Hub holds registry publications but none is ready; \
+                         finish or retire the pending publication first"
+                    )
+                })?;
                 Ok(Some(RegistryBase {
                     commit: current.default_commit.clone(),
-                    generation: u64::try_from(current.ordinal)
-                        .context("staging Hub publication ordinal is negative")?,
+                    generation: u64::try_from(current.ordinal).with_context(|| {
+                        format!("{base_role} Hub publication ordinal is negative")
+                    })?,
                 }))
             }
         }
@@ -344,10 +364,11 @@ pub(super) fn derive_images(
     Ok(plans)
 }
 
-/// Derives the registry base: the staging surface's, or a first release's root.
+/// Derives the registry base: the primary surface's (`staging` when
+/// configured, otherwise `production`), or a first release's root.
 ///
 /// # Errors
-/// Returns an error when the staging surface holds no publication without
+/// Returns an error when the surface holds no publication without
 /// `--first-release`, already holds one with it, or the first release's
 /// authoring clone is unusable or names another registry.
 pub(super) async fn registry_base(
@@ -355,16 +376,21 @@ pub(super) async fn registry_base(
     config: &MaintainerConfig,
     live: &dyn LiveState,
 ) -> Result<RegistryBase> {
-    let served = live.staging_base(config).await?;
+    let base_role = if config.has_staging_surface() {
+        SurfaceRole::Staging
+    } else {
+        SurfaceRole::Production
+    };
+    let served = live.served_base(config).await?;
     match (args.first_release, served) {
         (false, Some(base)) => Ok(base),
         (false, None) => bail!(
-            "the staging surface holds no publication of {}; plan the registry's first \
+            "the {base_role} surface holds no publication of {}; plan the registry's first \
              release with --first-release --source-registry <clean authoring clone>",
             config.registry
         ),
         (true, Some(base)) => bail!(
-            "--first-release requires a staging surface without any publication, but it \
+            "--first-release requires a {base_role} surface without any publication, but it \
              serves {} at {} generation {}; plan an ordinary release instead",
             config.registry,
             base.commit,

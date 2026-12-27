@@ -8,7 +8,7 @@ use anyhow::{Context as _, Result, bail};
 use aos_release_format::canonical;
 use aos_release_format::digest::Sha256Digest;
 use aos_release_format::multiparty::ThresholdArtifactKind;
-use aos_release_format::plan::{PlannedDestination, ReleaseClass, ReleasePlan, SurfaceRole};
+use aos_release_format::plan::{PlannedDestination, ReleaseClass, ReleasePlan};
 use aos_release_format::signing::SignerRole;
 use aos_release_format::tuf::{SnapshotMetadataV1, TimestampMetadataV1, TufEnvelopeV1, TufRole};
 use serde::{Deserialize, Serialize};
@@ -213,7 +213,7 @@ pub(in super::super) fn facts(
     };
 
     Ok(Some(SurfaceMetadataFacts {
-        record_required: destination.surface == SurfaceRole::Production,
+        record_required: session.plan.destination_requires_staging(destination)?,
         record: work.release_record(name).is_file(),
         tuf: work.tuf_metadata(name).is_dir(),
         multiparty,

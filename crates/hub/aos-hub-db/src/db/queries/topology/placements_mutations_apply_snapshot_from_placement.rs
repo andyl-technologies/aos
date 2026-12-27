@@ -43,6 +43,10 @@ const SOLE_LIVE_COPY_DRAIN_GUARD: &str = "NOT EXISTS (
                   WHERE rbp.publication_id = pub.publication_id
                 )
                 OR EXISTS (
+                  SELECT 1 FROM release_direct_publications rdp
+                  WHERE rdp.publication_id = pub.publication_id
+                )
+                OR EXISTS (
                   SELECT 1 FROM release_timestamp_publications rtp
                   WHERE rtp.publication_id = pub.publication_id
                 )
@@ -2303,6 +2307,10 @@ impl Database {
                              OR EXISTS (
                                SELECT 1 FROM release_bundle_publications rbp
                                WHERE rbp.publication_id = pub.publication_id
+                             )
+                             OR EXISTS (
+                               SELECT 1 FROM release_direct_publications rdp
+                               WHERE rdp.publication_id = pub.publication_id
                              )
                              OR EXISTS (
                                SELECT 1 FROM release_timestamp_publications rtp

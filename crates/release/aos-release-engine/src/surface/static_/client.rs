@@ -251,13 +251,21 @@ impl SurfaceClient for StaticSurface {
     }
 
     async fn receipt(&self, request: &PublicationRequest<'_>) -> Result<SignedReceipt> {
-        let predecessor = match (self.planned.role, &request.promotion) {
-            (SurfaceRole::Staging, None) => None,
-            (SurfaceRole::Production, Some(promotion)) => Some(promotion.staging_receipt.digest),
-            (SurfaceRole::Staging, Some(_)) => {
-                bail!("staging publication cannot claim a predecessor publication")
+        let requires_staging = request
+            .plan
+            .destination_requires_staging(request.destination)?;
+        let predecessor = match (self.planned.role, requires_staging, &request.promotion) {
+            (SurfaceRole::Staging, _, None) | (SurfaceRole::Production, false, None) => None,
+            (SurfaceRole::Production, true, Some(promotion)) => {
+                Some(promotion.staging_receipt.digest)
             }
-            (SurfaceRole::Production, None) => {
+            (SurfaceRole::Staging, _, Some(_)) | (SurfaceRole::Production, false, Some(_)) => {
+                bail!(
+                    "{} publication cannot claim a predecessor publication",
+                    request.destination.name
+                )
+            }
+            (SurfaceRole::Production, true, None) => {
                 bail!("production publication requires its staging receipt")
             }
         };
