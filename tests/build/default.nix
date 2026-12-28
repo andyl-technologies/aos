@@ -173,6 +173,7 @@
     replayChecks = import ./native-profile-replay.nix {
       inherit lib;
       system = serverSystem;
+      systems = discoverSystems;
     };
     checkAll = value:
       if builtins.isAttrs value
