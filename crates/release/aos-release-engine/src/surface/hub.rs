@@ -8,7 +8,7 @@
 //! shapes as static surfaces, signed by its deployment receipt keys, and the
 //! coordinator retains them verbatim.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use anyhow::{Context as _, Result, bail};
@@ -34,6 +34,69 @@ use aos_release_coordinator::readback::{self, ReadBackPolicy, ReadBackReport};
 
 /// Path of the only mutable TUF pointer.
 const TIMESTAMP_PATH: &str = "tuf/timestamp.json";
+
+/// Page size used when scanning registry publications for non-failed entries.
+const PUBLICATION_LIST_PAGE_SIZE: u32 = 200;
+
+/// Upper bound on pages scanned when verifying no non-failed publications exist.
+const MAX_PUBLICATION_LIST_PAGES: usize = 64;
+
+/// Scans registry publications across all states (`state = ""`, `page_size = 200`)
+/// and returns the first publication whose `state != "failed"`, or `None` when
+/// every publication is `failed` (or the registry has no publications).
+///
+/// Fails closed if the Hub returns an empty page with a non-empty continuation
+/// token, repeats a continuation token, or exceeds [`MAX_PUBLICATION_LIST_PAGES`].
+///
+/// # Errors
+///
+/// Returns an error if any Hub RPC fails or pagination is malformed or unbounded.
+pub(crate) async fn find_non_failed_hub_publication(
+    hub: &HubClient,
+    registry: &str,
+) -> Result<Option<RegistryPublication>> {
+    let mut page_token = String::new();
+    let mut seen_tokens = BTreeSet::new();
+    for _ in 0..MAX_PUBLICATION_LIST_PAGES {
+        let page = hub
+            .call_topology(
+                hub_rpc::ListRegistryPublications,
+                &aos_hub_api::ListRegistryPublicationsRequest {
+                    registry: registry.to_owned(),
+                    state: String::new(),
+                    page_size: PUBLICATION_LIST_PAGE_SIZE,
+                    page_token: page_token.clone(),
+                },
+            )
+            .await?;
+        if let Some(non_failed) = page
+            .publications
+            .iter()
+            .find(|publication| publication.state != "failed")
+        {
+            return Ok(Some(non_failed.clone()));
+        }
+        if page.next_page_token.is_empty() {
+            return Ok(None);
+        }
+        if page.publications.is_empty() {
+            bail!(
+                "Hub returned an empty registry-publication page with a continuation token for \
+                 {registry}"
+            );
+        }
+        if !seen_tokens.insert(page.next_page_token.clone()) {
+            bail!(
+                "Hub repeated registry-publication pagination token '{}' for {registry}",
+                page.next_page_token
+            );
+        }
+        page_token = page.next_page_token;
+    }
+    bail!(
+        "Hub registry-publication listing for {registry} exceeded {MAX_PUBLICATION_LIST_PAGES} pages"
+    )
+}
 
 /// One Hub deployment named by the plan.
 pub(crate) struct HubSurface {
@@ -109,6 +172,49 @@ impl SurfaceClient for HubSurface {
         base_commit: &str,
         printer: &Printer,
     ) -> Result<PublishedSurface> {
+        // Verify before admission/upload that the Hub already serves a ready
+        // compare-and-swap parent at the approved base commit, matching
+        // StaticSurface::publish_surface so an unbootstrapped Hub can never
+        // receive a parentless release upload.
+        let hub = self.authenticated().await?;
+        let ready = hub
+            .call_topology(
+                hub_rpc::ListRegistryPublications,
+                &aos_hub_api::ListRegistryPublicationsRequest {
+                    registry: self.registry.clone(),
+                    state: "ready".to_owned(),
+                    page_size: 1,
+                    page_token: String::new(),
+                },
+            )
+            .await
+            .with_context(|| {
+                format!(
+                    "checking ready base publication on {} Hub before upload",
+                    self.planned.role
+                )
+            })?;
+        let current = ready.publications.first().with_context(|| {
+            format!(
+                "{} Hub has no ready registry base publication; run step bootstrap first",
+                self.planned.role
+            )
+        })?;
+        if current.state != "ready" {
+            bail!(
+                "{} Hub returned non-ready publication (state: {}) for ready-base check",
+                self.planned.role,
+                current.state
+            );
+        }
+        if current.default_commit != base_commit {
+            bail!(
+                "{} Hub serves base commit {}, not the approved registry base {base_commit}",
+                self.planned.role,
+                current.default_commit
+            );
+        }
+
         let publication = upload_registry_publication_with_options(
             &self.access(),
             &self.registry,
@@ -385,19 +491,13 @@ impl SurfaceClient for HubSurface {
         printer: &Printer,
     ) -> Result<PublishedSurface> {
         let hub = self.authenticated().await?;
-        let existing = hub
-            .call_topology(
-                hub_rpc::ListRegistryPublications,
-                &aos_hub_api::ListRegistryPublicationsRequest {
-                    registry: self.registry.clone(),
-                    state: String::new(),
-                    page_size: 1,
-                    page_token: String::new(),
-                },
-            )
-            .await?;
-        if !existing.publications.is_empty() || !existing.next_page_token.is_empty() {
-            bail!("registry bootstrap destination already contains a publication");
+        // Failed bootstrap attempts do not block recovery; any publication
+        // whose state is not `failed` fails closed.
+        if let Some(existing) = find_non_failed_hub_publication(&hub, &self.registry).await? {
+            bail!(
+                "registry bootstrap destination already contains a publication (state: {})",
+                existing.state
+            );
         }
         let publication = upload_registry_publication_with_options(
             &self.access(),
@@ -712,26 +812,37 @@ mod tests {
         assert_eq!(format!("{auth:?}"), "PublicationAuthentication([redacted])");
 
         // Verify the full HubSurface::publish_surface path with explicit
-        // direct-upload options drives Direct discovery through the Hub surface.
-        let responses = ["aa".repeat(32), "bb".repeat(32)]
-            .into_iter()
-            .map(|principal| {
-                aos_http::test_server::TestResponse::json(
-                    200,
-                    &aos_hub_client::hub_types::WhoAmIResponse {
-                        deployment_id: "staging-hub-v1".into(),
-                        principal_id: principal,
-                        transfer_mode: "direct_required".into(),
-                        ..Default::default()
-                    },
-                )
-            })
-            .collect::<Result<Vec<_>>>()?;
+        // direct-upload options checks the ready base publication first, then
+        // drives Direct discovery through the Hub surface.
+        let base_commit = "a".repeat(64);
+        let mut responses = vec![aos_http::test_server::TestResponse::json(
+            200,
+            &aos_hub_api::ListRegistryPublicationsResponse {
+                publications: vec![RegistryPublication {
+                    publication_id: "pub-base-1".into(),
+                    ordinal: 1,
+                    default_commit: base_commit.clone(),
+                    state: "ready".into(),
+                    ..Default::default()
+                }],
+                next_page_token: String::new(),
+            },
+        )?];
+        for principal in ["aa".repeat(32), "bb".repeat(32)] {
+            responses.push(aos_http::test_server::TestResponse::json(
+                200,
+                &aos_hub_client::hub_types::WhoAmIResponse {
+                    deployment_id: "staging-hub-v1".into(),
+                    principal_id: principal,
+                    transfer_mode: "direct_required".into(),
+                    ..Default::default()
+                },
+            )?);
+        }
         let (server, captured) =
             aos_http::test_server::TestHttpServer::serve_sequence(responses).await?;
         let root = tempfile::tempdir()?;
         std::fs::create_dir_all(root.path().join("info"))?;
-        let base_commit = "a".repeat(64);
         std::fs::write(root.path().join("HEAD"), "ref: refs/heads/master\n")?;
         std::fs::write(
             root.path().join("info/refs"),
@@ -756,11 +867,184 @@ mod tests {
         assert!(result.is_err());
 
         let requests = captured.await?;
-        assert_eq!(requests.len(), 2);
-        assert!(requests.iter().all(|request| {
+        assert_eq!(requests.len(), 3);
+        assert_eq!(
+            requests[0].target,
+            "/aos.hub.v1.PublishService/ListRegistryPublications"
+        );
+        let preflight_body: serde_json::Value = serde_json::from_slice(&requests[0].body)?;
+        assert_eq!(preflight_body["registry"], "andyl/main");
+        assert_eq!(preflight_body["state"], "ready");
+        assert_eq!(preflight_body["pageSize"], 1);
+        assert!(requests[1..].iter().all(|request| {
             request.method == "POST" && request.target == "/aos.hub.v1.IdentityService/WhoAmI"
         }));
 
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn hub_publish_surface_preflight_fails_closed_before_upload() -> Result<()> {
+        use aos_http::test_server::{TestHttpServer, TestResponse};
+        use aos_hub_api::ListRegistryPublicationsResponse;
+
+        let planned = |origin: String| PlannedSurface {
+            role: SurfaceRole::Production,
+            kind: aos_release_format::plan::SurfaceKind::Hub,
+            origin,
+            readback_origin: None,
+            identity: "prod-hub-v1".to_owned(),
+        };
+        let base_commit = "a".repeat(64);
+        let other_commit = "b".repeat(64);
+        let root = tempfile::tempdir()?;
+
+        // Unbootstrapped Hub (no ready publication) fails closed before any upload call.
+        let (server, captured) = TestHttpServer::serve_sequence(vec![TestResponse::json(
+            200,
+            &ListRegistryPublicationsResponse::default(),
+        )?])
+        .await?;
+        let surface = HubSurface::new(
+            planned(server.base_url()),
+            "andyl/experimental",
+            Some("fixture-token".to_owned()),
+            DirectUploadOptions::default(),
+        )?;
+        let err = format!(
+            "{:#}",
+            surface
+                .publish_surface(root.path(), &base_commit, &Printer::new(0, true, false))
+                .await
+                .expect_err("unbootstrapped Hub must fail preflight before upload")
+        );
+        assert!(err.contains("no ready registry base publication"), "{err}");
+        let requests = captured.await?;
+        assert_eq!(requests.len(), 1);
+        assert_eq!(
+            requests[0].target,
+            "/aos.hub.v1.PublishService/ListRegistryPublications"
+        );
+
+        // Ready publication serving a different commit fails closed before any upload call.
+        let (server, captured) = TestHttpServer::serve_sequence(vec![TestResponse::json(
+            200,
+            &ListRegistryPublicationsResponse {
+                publications: vec![RegistryPublication {
+                    publication_id: "pub-1".into(),
+                    ordinal: 1,
+                    default_commit: other_commit.clone(),
+                    state: "ready".into(),
+                    ..Default::default()
+                }],
+                next_page_token: String::new(),
+            },
+        )?])
+        .await?;
+        let surface = HubSurface::new(
+            planned(server.base_url()),
+            "andyl/experimental",
+            Some("fixture-token".to_owned()),
+            DirectUploadOptions::default(),
+        )?;
+        let err = format!(
+            "{:#}",
+            surface
+                .publish_surface(root.path(), &base_commit, &Printer::new(0, true, false))
+                .await
+                .expect_err("mismatched base commit must fail preflight before upload")
+        );
+        assert!(err.contains(&other_commit), "{err}");
+        assert!(err.contains(&base_commit), "{err}");
+        assert_eq!(captured.await?.len(), 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn hub_bootstrap_ignores_failed_publications_and_rejects_any_non_failed_state()
+    -> Result<()> {
+        use aos_http::test_server::{TestHttpServer, TestResponse};
+        use aos_hub_api::ListRegistryPublicationsResponse;
+
+        let page = |states: &[&str], next_page_token: &str| {
+            TestResponse::json(
+                200,
+                &ListRegistryPublicationsResponse {
+                    publications: states
+                        .iter()
+                        .enumerate()
+                        .map(|(index, state)| RegistryPublication {
+                            publication_id: format!("pub-{state}-{index}"),
+                            ordinal: i64::try_from(index + 1).unwrap_or(1),
+                            state: (*state).to_owned(),
+                            ..Default::default()
+                        })
+                        .collect(),
+                    next_page_token: next_page_token.to_owned(),
+                },
+            )
+        };
+        let planned = |origin: String| PlannedSurface {
+            role: SurfaceRole::Staging,
+            kind: aos_release_format::plan::SurfaceKind::Hub,
+            origin,
+            readback_origin: None,
+            identity: "staging-hub-v1".to_owned(),
+        };
+        let root = tempfile::tempdir()?;
+
+        // An unknown future non-failed state (e.g. `verifying`) on a later page fails closed.
+        let (server, captured) = TestHttpServer::serve_sequence(vec![
+            page(&["failed"], "tok-2")?,
+            page(&["failed", "verifying"], "")?,
+        ])
+        .await?;
+        let surface = HubSurface::new(
+            planned(server.base_url()),
+            "andyl/experimental",
+            Some("fixture-token".to_owned()),
+            DirectUploadOptions::default(),
+        )?;
+        let err = format!(
+            "{:#}",
+            surface
+                .bootstrap(root.path(), &"a".repeat(64), &Printer::new(0, true, false))
+                .await
+                .expect_err("unknown non-failed state must block bootstrap")
+        );
+        assert!(
+            err.contains("already contains a publication (state: verifying)"),
+            "{err}"
+        );
+        let requests = captured.await?;
+        assert_eq!(requests.len(), 2);
+        let body0: serde_json::Value = serde_json::from_slice(&requests[0].body)?;
+        let body1: serde_json::Value = serde_json::from_slice(&requests[1].body)?;
+        assert_eq!(body0["pageSize"], PUBLICATION_LIST_PAGE_SIZE);
+        assert_eq!(body1["pageToken"], "tok-2");
+
+        // Multi-page failed-only inventory passes the preflight check.
+        let (server, captured) = TestHttpServer::serve_sequence(vec![
+            page(&["failed", "failed"], "tok-2")?,
+            page(&["failed"], "")?,
+        ])
+        .await?;
+        let surface = HubSurface::new(
+            planned(server.base_url()),
+            "andyl/experimental",
+            Some("fixture-token".to_owned()),
+            DirectUploadOptions::default(),
+        )?;
+        // Root lacks HEAD/info/refs so upload fails right after preflight passes.
+        let err = format!(
+            "{:#}",
+            surface
+                .bootstrap(root.path(), &"a".repeat(64), &Printer::new(0, true, false))
+                .await
+                .expect_err("empty root directory fails after preflight")
+        );
+        assert!(!err.contains("already contains a publication"), "{err}");
+        assert_eq!(captured.await?.len(), 2);
         Ok(())
     }
 }

@@ -15,6 +15,16 @@ use crate::workflow::testing::{ConfigFixture, config_fixture, contract};
 struct StubLive {
     /// Base the staging surface serves; `None` before any publication.
     served: Option<RegistryBase>,
+    /// Base the production surface serves; defaults to `served` when `None`.
+    production_served: Option<Option<RegistryBase>>,
+    /// Whether the staging surface already has at least one published release.
+    has_releases: bool,
+    /// Whether the production surface already has at least one published release.
+    production_has_releases: Option<bool>,
+    /// Optional error returned by `has_published_releases` for production (e.g. stale index).
+    production_release_check_error: Option<&'static str>,
+    /// Root commit returned by `source_registry`.
+    clone_commit: &'static str,
     /// Authoring name committed in the first release's clone.
     clone_name: &'static str,
     /// Optional deferred platforms override injected into the contract fixture.
@@ -24,13 +34,57 @@ struct StubLive {
 }
 
 impl StubLive {
-    /// A staging surface serving [`BASE_COMMIT`].
+    /// A staging surface serving [`BASE_COMMIT`] with existing published releases.
     fn serving() -> Self {
         Self {
             served: Some(RegistryBase {
                 commit: BASE_COMMIT.to_owned(),
                 generation: 0,
             }),
+            production_served: None,
+            has_releases: true,
+            production_has_releases: None,
+            production_release_check_error: None,
+            clone_commit: ROOT_COMMIT,
+            clone_name: "andyl-experimental",
+            deferred_platforms: Vec::new(),
+            evaluated_images: Mutex::new(Vec::new()),
+        }
+    }
+
+    /// Both staging and production Hub surfaces bootstrapped at `generation`
+    /// with zero published releases.
+    fn bootstrapped_zero_releases(generation: u64, clone_commit: &'static str) -> Self {
+        let base = RegistryBase {
+            commit: BASE_COMMIT.to_owned(),
+            generation,
+        };
+        Self {
+            served: Some(base.clone()),
+            production_served: Some(Some(base)),
+            has_releases: false,
+            production_has_releases: Some(false),
+            production_release_check_error: None,
+            clone_commit,
+            clone_name: "andyl-experimental",
+            deferred_platforms: Vec::new(),
+            evaluated_images: Mutex::new(Vec::new()),
+        }
+    }
+
+    /// A Hub staging surface serving [`BASE_COMMIT`] at `generation` with published releases.
+    fn serving_hub_with_releases(generation: u64) -> Self {
+        let base = RegistryBase {
+            commit: BASE_COMMIT.to_owned(),
+            generation,
+        };
+        Self {
+            served: Some(base.clone()),
+            production_served: Some(Some(base)),
+            has_releases: true,
+            production_has_releases: Some(true),
+            production_release_check_error: None,
+            clone_commit: BASE_COMMIT,
             clone_name: "andyl-experimental",
             deferred_platforms: Vec::new(),
             evaluated_images: Mutex::new(Vec::new()),
@@ -49,6 +103,11 @@ impl StubLive {
     fn empty(clone_name: &'static str) -> Self {
         Self {
             served: None,
+            production_served: Some(None),
+            has_releases: false,
+            production_has_releases: Some(false),
+            production_release_check_error: None,
+            clone_commit: ROOT_COMMIT,
             clone_name,
             deferred_platforms: Vec::new(),
             evaluated_images: Mutex::new(Vec::new()),
@@ -82,8 +141,35 @@ impl LiveState for StubLive {
         Ok(())
     }
 
-    async fn served_base(&self, _config: &MaintainerConfig) -> Result<Option<RegistryBase>> {
-        Ok(self.served.clone())
+    async fn served_base(
+        &self,
+        _config: &MaintainerConfig,
+        role: SurfaceRole,
+    ) -> Result<Option<RegistryBase>> {
+        match role {
+            SurfaceRole::Staging => Ok(self.served.clone()),
+            SurfaceRole::Production => Ok(self
+                .production_served
+                .clone()
+                .unwrap_or_else(|| self.served.clone())),
+        }
+    }
+
+    async fn has_published_releases(
+        &self,
+        _config: &MaintainerConfig,
+        role: SurfaceRole,
+        _base_commit: &str,
+    ) -> Result<bool> {
+        match role {
+            SurfaceRole::Staging => Ok(self.has_releases),
+            SurfaceRole::Production => {
+                if let Some(error) = self.production_release_check_error {
+                    bail!("{error}");
+                }
+                Ok(self.production_has_releases.unwrap_or(self.has_releases))
+            }
+        }
     }
 
     fn source_registry(&self, path: &Path) -> Result<RootRegistryBase> {
@@ -91,7 +177,7 @@ impl LiveState for StubLive {
             bail!("unexpected source registry {}", path.display());
         }
         Ok(RootRegistryBase {
-            commit: ROOT_COMMIT.to_owned(),
+            commit: self.clone_commit.to_owned(),
             name: self.clone_name.to_owned(),
         })
     }
@@ -351,22 +437,171 @@ async fn ordinary_requests_do_not_carry_the_first_release_flag() -> Result<()> {
 }
 
 #[tokio::test]
-async fn first_release_refuses_a_staging_surface_with_a_publication() -> Result<()> {
+async fn first_release_refuses_a_surface_with_published_releases() -> Result<()> {
     let fixture = config_fixture()?;
     let error = prepare_error(
         &first_release_args(&fixture)?,
         &fixture,
-        &StubLive::serving(),
+        &StubLive::serving_hub_with_releases(3),
     )
     .await;
 
-    assert!(error.contains("without any publication"), "{error}");
+    assert!(error.contains("zero published releases"), "{error}");
+    assert!(
+        error.contains("ordinary release with a predecessor"),
+        "{error}"
+    );
     assert!(error.contains(BASE_COMMIT), "{error}");
     let request = fixture
         .directory
         .path()
         .join("releases/release-2026.9.0-dev.20260929.1/request.json");
     assert!(!request.exists());
+    Ok(())
+}
+
+#[tokio::test]
+async fn first_release_on_bootstrapped_zero_release_hub_succeeds_without_source_registry()
+-> Result<()> {
+    let fixture = config_fixture()?;
+    let mut no_clone_args = args(&fixture, "andyl/experimental")?;
+    no_clone_args.first_release = true;
+
+    let prepared = prepare(
+        &no_clone_args,
+        &fixture.path,
+        &fixture.config,
+        &StubLive::bootstrapped_zero_releases(2, BASE_COMMIT),
+    )
+    .await?;
+    let request = &prepared.request;
+
+    assert!(request.first_release);
+    assert_eq!(request.registry_base_commit, BASE_COMMIT);
+    assert_eq!(request.registry_base_generation, 2);
+    assert!(request.qualification_predecessor.is_none());
+
+    let registry = prepared
+        .summary
+        .iter()
+        .find(|(label, _)| label == "Registry")
+        .map(|(_, value)| value.as_str())
+        .context("registry summary row")?;
+    assert!(
+        registry.contains("first release on bootstrapped base"),
+        "{registry}"
+    );
+    assert!(!registry.contains("bootstrap both surfaces"), "{registry}");
+
+    // Supplying --source-registry with a matching root commit also succeeds.
+    let matching_fixture = config_fixture()?;
+    let prepared = prepare(
+        &first_release_args(&matching_fixture)?,
+        &matching_fixture.path,
+        &matching_fixture.config,
+        &StubLive::bootstrapped_zero_releases(1, BASE_COMMIT),
+    )
+    .await?;
+    assert!(prepared.request.first_release);
+    assert_eq!(prepared.request.registry_base_commit, BASE_COMMIT);
+    assert_eq!(prepared.request.registry_base_generation, 1);
+
+    // Supplying --source-registry whose root commit differs fails closed.
+    let mismatch_fixture = config_fixture()?;
+    let err = prepare_error(
+        &first_release_args(&mismatch_fixture)?,
+        &mismatch_fixture,
+        &StubLive::bootstrapped_zero_releases(1, ROOT_COMMIT),
+    )
+    .await;
+    assert!(err.contains("does not match"), "{err}");
+
+    // A bootstrapped surface with generation 0 fails closed.
+    let zero_gen_fixture = config_fixture()?;
+    let err = prepare_error(
+        &first_release_args(&zero_gen_fixture)?,
+        &zero_gen_fixture,
+        &StubLive::bootstrapped_zero_releases(0, BASE_COMMIT),
+    )
+    .await;
+    assert!(err.contains("generation > 0"), "{err}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn multi_surface_bootstrapped_first_release_validates_production_surface() -> Result<()> {
+    // Unbootstrapped production surface fails closed even when staging is bootstrapped.
+    let fixture = config_fixture()?;
+    let mut no_clone = args(&fixture, "andyl/experimental")?;
+    no_clone.first_release = true;
+    let mut unbootstrapped_prod = StubLive::bootstrapped_zero_releases(1, BASE_COMMIT);
+    unbootstrapped_prod.production_served = Some(None);
+    let err = prepare_error(&no_clone, &fixture, &unbootstrapped_prod).await;
+    assert!(
+        err.contains("production surface holds no ready publication"),
+        "{err}"
+    );
+
+    // Production serving a different base commit fails closed.
+    let fixture = config_fixture()?;
+    let mut no_clone = args(&fixture, "andyl/experimental")?;
+    no_clone.first_release = true;
+    let mut mismatched_prod = StubLive::bootstrapped_zero_releases(1, BASE_COMMIT);
+    mismatched_prod.production_served = Some(Some(RegistryBase {
+        commit: ROOT_COMMIT.to_owned(),
+        generation: 1,
+    }));
+    let err = prepare_error(&no_clone, &fixture, &mismatched_prod).await;
+    assert!(err.contains("production serves"), "{err}");
+    assert!(err.contains(ROOT_COMMIT), "{err}");
+
+    // Production already holding published releases fails closed.
+    let fixture = config_fixture()?;
+    let mut no_clone = args(&fixture, "andyl/experimental")?;
+    no_clone.first_release = true;
+    let mut prod_has_releases = StubLive::bootstrapped_zero_releases(1, BASE_COMMIT);
+    prod_has_releases.production_has_releases = Some(true);
+    let err = prepare_error(&no_clone, &fixture, &prod_has_releases).await;
+    assert!(
+        err.contains("production surface with zero published releases"),
+        "{err}"
+    );
+
+    // Production with a stale/non-fresh index fails closed.
+    let fixture = config_fixture()?;
+    let mut no_clone = args(&fixture, "andyl/experimental")?;
+    no_clone.first_release = true;
+    let mut stale_prod_index = StubLive::bootstrapped_zero_releases(1, BASE_COMMIT);
+    stale_prod_index.production_release_check_error =
+        Some("registry index state is 'stale' (expected 'fresh')");
+    let err = prepare_error(&no_clone, &fixture, &stale_prod_index).await;
+    assert!(err.contains("stale"), "{err}");
+
+    // Both staging and production bootstrapped at the same commit with zero releases succeeds.
+    let fixture = config_fixture()?;
+    let mut no_clone = args(&fixture, "andyl/experimental")?;
+    no_clone.first_release = true;
+    let prepared = prepare(
+        &no_clone,
+        &fixture.path,
+        &fixture.config,
+        &StubLive::bootstrapped_zero_releases(2, BASE_COMMIT),
+    )
+    .await?;
+    assert!(prepared.request.first_release);
+    assert_eq!(prepared.request.registry_base_commit, BASE_COMMIT);
+    assert_eq!(prepared.request.registry_base_generation, 2);
+    Ok(())
+}
+
+#[tokio::test]
+async fn first_release_on_unbootstrapped_surface_still_requires_source_registry() -> Result<()> {
+    let fixture = config_fixture()?;
+    let mut no_clone = args(&fixture, "andyl/experimental")?;
+    no_clone.first_release = true;
+
+    let err = prepare_error(&no_clone, &fixture, &StubLive::empty("andyl-experimental")).await;
+    assert!(err.contains("--source-registry"), "{err}");
     Ok(())
 }
 
@@ -627,5 +862,247 @@ async fn single_surface_testing_tier_plans_only_production_edge_and_supports_arb
     static_hub_args.hub = Some("https://hub.acme.internal".to_owned());
     let err = prepare_error(&static_hub_args, &static_fixture, &StubLive::serving()).await;
     assert!(err.contains("Hub production surface"), "{err}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn hub_served_base_treats_failed_only_as_unbootstrapped_and_blocks_any_non_failed()
+-> Result<()> {
+    use aos_http::test_server::{TestHttpServer, TestResponse};
+    use aos_hub_api::{ListRegistryPublicationsResponse, RegistryPublication};
+
+    let empty = || TestResponse::json(200, &ListRegistryPublicationsResponse::default());
+    let page = |items: &[(&str, i64, &str)], next_page_token: &str| {
+        TestResponse::json(
+            200,
+            &ListRegistryPublicationsResponse {
+                publications: items
+                    .iter()
+                    .map(|(state, ordinal, commit)| RegistryPublication {
+                        publication_id: format!("pub-{state}-{ordinal}"),
+                        ordinal: *ordinal,
+                        default_commit: (*commit).to_owned(),
+                        state: (*state).to_owned(),
+                        ..Default::default()
+                    })
+                    .collect(),
+                next_page_token: next_page_token.to_owned(),
+            },
+        )
+    };
+
+    // Multi-page failed-only inventory -> unbootstrapped (`Ok(None)`).
+    let (server, captured) = TestHttpServer::serve_sequence(vec![
+        empty()?,
+        page(
+            &[("failed", 3, BASE_COMMIT), ("failed", 2, BASE_COMMIT)],
+            "tok-2",
+        )?,
+        page(&[("failed", 1, BASE_COMMIT)], "")?,
+    ])
+    .await?;
+    let hub = aos_hub_client::hub::HubClient::connect_anonymous(&server.base_url())?;
+    let base = hub_served_base(&hub, "andyl/experimental", SurfaceRole::Staging).await?;
+    assert_eq!(base, None);
+    let requests = captured.await?;
+    assert_eq!(requests.len(), 3);
+    let body0: serde_json::Value = serde_json::from_slice(&requests[0].body)?;
+    let body1: serde_json::Value = serde_json::from_slice(&requests[1].body)?;
+    let body2: serde_json::Value = serde_json::from_slice(&requests[2].body)?;
+    assert_eq!(body0["state"], "ready");
+    assert_eq!(body0["pageSize"], 1);
+    assert_eq!(body1["pageSize"], 200);
+    assert_eq!(body2["pageToken"], "tok-2");
+
+    // Ready publication returns commit and ordinal immediately on the 1-RPC fast path.
+    let (server, captured) =
+        TestHttpServer::serve_sequence(vec![page(&[("ready", 2, BASE_COMMIT)], "")?]).await?;
+    let hub = aos_hub_client::hub::HubClient::connect_anonymous(&server.base_url())?;
+    let base = hub_served_base(&hub, "andyl/experimental", SurfaceRole::Staging).await?;
+    assert_eq!(
+        base,
+        Some(RegistryBase {
+            commit: BASE_COMMIT.to_owned(),
+            generation: 2,
+        })
+    );
+    let requests = captured.await?;
+    assert_eq!(requests.len(), 1);
+    let ready_body: serde_json::Value = serde_json::from_slice(&requests[0].body)?;
+    assert_eq!(ready_body["registry"], "andyl/experimental");
+    assert_eq!(ready_body["state"], "ready");
+    assert_eq!(ready_body["pageSize"], 1);
+
+    // Preparing, writing_pointers, retired, and unknown future states all fail closed.
+    for (state, expected_fragment) in [
+        ("preparing", "in-progress (preparing)"),
+        ("writing_pointers", "in-progress (writing_pointers)"),
+        ("retired", "retired"),
+        ("verifying", "non-failed (verifying)"),
+    ] {
+        let (server, _captured) = TestHttpServer::serve_sequence(vec![
+            empty()?,
+            page(&[("failed", 2, BASE_COMMIT), (state, 1, BASE_COMMIT)], "")?,
+        ])
+        .await?;
+        let hub = aos_hub_client::hub::HubClient::connect_anonymous(&server.base_url())?;
+        let err = format!(
+            "{:#}",
+            hub_served_base(&hub, "andyl/experimental", SurfaceRole::Staging)
+                .await
+                .expect_err("non-failed publication must fail closed")
+        );
+        assert!(err.contains(expected_fragment), "{state}: {err}");
+    }
+
+    // Empty page with a continuation token fails closed.
+    let (server, _captured) =
+        TestHttpServer::serve_sequence(vec![empty()?, page(&[], "tok-stuck")?]).await?;
+    let hub = aos_hub_client::hub::HubClient::connect_anonymous(&server.base_url())?;
+    let err = format!(
+        "{:#}",
+        hub_served_base(&hub, "andyl/experimental", SurfaceRole::Staging)
+            .await
+            .expect_err("empty page with continuation token must fail closed")
+    );
+    assert!(err.contains("empty registry-publication page"), "{err}");
+
+    // Repeating pagination token fails closed.
+    let (server, _captured) = TestHttpServer::serve_sequence(vec![
+        empty()?,
+        page(&[("failed", 2, BASE_COMMIT)], "tok-loop")?,
+        page(&[("failed", 1, BASE_COMMIT)], "tok-loop")?,
+    ])
+    .await?;
+    let hub = aos_hub_client::hub::HubClient::connect_anonymous(&server.base_url())?;
+    let err = format!(
+        "{:#}",
+        hub_served_base(&hub, "andyl/experimental", SurfaceRole::Staging)
+            .await
+            .expect_err("repeating page token must fail closed")
+    );
+    assert!(
+        err.contains("repeated registry-publication pagination token"),
+        "{err}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn hub_has_published_releases_requires_fresh_matching_index_and_checks_releases() -> Result<()>
+{
+    use aos_http::test_server::{TestHttpServer, TestResponse};
+    use aos_hub_api::{GetRegistryResponse, ListReleasesResponse, Registry, Release};
+
+    let registry_response = |index_state: &str, last_indexed_commit: &str| {
+        TestResponse::json(
+            200,
+            &GetRegistryResponse {
+                registry: Some(Registry {
+                    slug: "andyl/experimental".to_owned(),
+                    index_state: index_state.to_owned(),
+                    last_indexed_commit: last_indexed_commit.to_owned(),
+                    ..Default::default()
+                }),
+            },
+        )
+    };
+
+    // Fresh index matching base_commit: empty ListReleases -> false, non-empty -> true.
+    let (server, captured) = TestHttpServer::serve_sequence(vec![
+        registry_response("fresh", BASE_COMMIT)?,
+        TestResponse::json(200, &ListReleasesResponse::default())?,
+        registry_response("fresh", BASE_COMMIT)?,
+        TestResponse::json(
+            200,
+            &ListReleasesResponse {
+                releases: vec![Release {
+                    semver: "2026.9.0-dev.20260928.1".to_owned(),
+                    tag_oid: "a".repeat(64),
+                    commit_oid: "b".repeat(64),
+                    signer: "signer-1".to_owned(),
+                    tagged_at: 1_790_000_000,
+                }],
+                next_page_token: String::new(),
+            },
+        )?,
+    ])
+    .await?;
+    let hub = aos_hub_client::hub::HubClient::connect_anonymous(&server.base_url())?;
+
+    assert!(
+        !hub_has_published_releases(
+            &hub,
+            "andyl/experimental",
+            BASE_COMMIT,
+            SurfaceRole::Staging
+        )
+        .await?
+    );
+    assert!(
+        hub_has_published_releases(
+            &hub,
+            "andyl/experimental",
+            BASE_COMMIT,
+            SurfaceRole::Staging
+        )
+        .await?
+    );
+
+    let requests = captured.await?;
+    assert_eq!(requests.len(), 4);
+    assert_eq!(
+        requests[0].target,
+        "/aos.hub.v1.RegistryService/GetRegistry"
+    );
+    assert_eq!(
+        requests[1].target,
+        "/aos.hub.v1.RegistryService/ListReleases"
+    );
+    let get_body: serde_json::Value = serde_json::from_slice(&requests[0].body)?;
+    let list_body: serde_json::Value = serde_json::from_slice(&requests[1].body)?;
+    assert_eq!(get_body["slug"], "andyl/experimental");
+    assert_eq!(list_body["slug"], "andyl/experimental");
+    assert_eq!(list_body["pageSize"], 1);
+
+    // Non-fresh index states fail closed before querying ListReleases.
+    for state in ["empty", "pending", "indexing", "stale", "failed"] {
+        let (server, captured) =
+            TestHttpServer::serve_sequence(vec![registry_response(state, BASE_COMMIT)?]).await?;
+        let hub = aos_hub_client::hub::HubClient::connect_anonymous(&server.base_url())?;
+        let err = format!(
+            "{:#}",
+            hub_has_published_releases(
+                &hub,
+                "andyl/experimental",
+                BASE_COMMIT,
+                SurfaceRole::Staging
+            )
+            .await
+            .expect_err("non-fresh index state must fail closed")
+        );
+        assert!(err.contains(state), "{err}");
+        assert!(err.contains("expected 'fresh'"), "{err}");
+        assert_eq!(captured.await?.len(), 1);
+    }
+
+    // Fresh index at a different commit fails closed before querying ListReleases.
+    let (server, captured) =
+        TestHttpServer::serve_sequence(vec![registry_response("fresh", ROOT_COMMIT)?]).await?;
+    let hub = aos_hub_client::hub::HubClient::connect_anonymous(&server.base_url())?;
+    let err = format!(
+        "{:#}",
+        hub_has_published_releases(
+            &hub,
+            "andyl/experimental",
+            BASE_COMMIT,
+            SurfaceRole::Staging
+        )
+        .await
+        .expect_err("mismatched last_indexed_commit must fail closed")
+    );
+    assert!(err.contains("last_indexed_commit"), "{err}");
+    assert!(err.contains(ROOT_COMMIT), "{err}");
+    assert_eq!(captured.await?.len(), 1);
     Ok(())
 }

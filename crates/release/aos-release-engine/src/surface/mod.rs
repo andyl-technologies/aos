@@ -24,6 +24,7 @@ mod static_channel;
 
 #[cfg(test)]
 pub(crate) use hub::HubSurface;
+pub(crate) use hub::find_non_failed_hub_publication;
 
 use std::collections::BTreeMap;
 use std::path::Path;

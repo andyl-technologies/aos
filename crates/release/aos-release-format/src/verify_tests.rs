@@ -897,27 +897,52 @@ fn release_fixture_rejects_signature_replay() -> anyhow::Result<()> {
 }
 
 #[test]
-fn first_release_plan_admits_missing_predecessor_only_at_generation_zero() -> anyhow::Result<()> {
+fn first_release_plan_admits_missing_predecessor_at_any_generation_and_rejects_snapshot_prefixes()
+-> anyhow::Result<()> {
     let fixture = release_fixture()?;
     let mut plan: ReleasePlan = canonical::from_slice(&fixture.plan, "release plan")?;
     plan.qualification_predecessor = None;
 
-    // Ordinary non-first release without a predecessor must fail closed.
-    plan.first_release = false;
-    plan.registry_base_generation = 0;
-    assert!(plan.validate().is_err());
+    // Ordinary non-first releases without a predecessor must fail closed at any generation.
+    for generation in [0, 1, 7] {
+        plan.first_release = false;
+        plan.registry_base_generation = generation;
+        assert!(plan.validate().is_err());
+        assert!(!plan.allows_missing_predecessor());
+    }
 
-    // First release at generation > 0 must still fail closed.
+    // First releases without a predecessor validate both at generation 0 (unbootstrapped)
+    // and generation > 0 (bootstrapped zero-release Hub base).
     plan.first_release = true;
-    plan.registry_base_generation = 1;
-    assert!(plan.validate().is_err());
+    for generation in [0, 1, 5] {
+        plan.registry_base_generation = generation;
+        plan.validate()?;
+        assert!(plan.allows_missing_predecessor());
+        assert!(!plan.is_qualification_snapshot());
+        plan.require_publishable_qualification()?;
+    }
 
-    // Genuine first release at generation 0 validates without a synthetic qualification snapshot.
-    plan.registry_base_generation = 0;
-    plan.validate()?;
-    assert!(plan.allows_missing_predecessor());
-    assert!(!plan.is_qualification_snapshot());
-    plan.require_publishable_qualification()?;
+    // Reserved qualification-snapshot prefixes remain rejected on publishable first-release plans.
+    for generation in [0, 1] {
+        let mut bad_release_id = plan.clone();
+        bad_release_id.registry_base_generation = generation;
+        bad_release_id.release_id = format!(
+            "{}{}",
+            crate::plan::QUALIFICATION_SNAPSHOT_RELEASE_PREFIX,
+            bad_release_id.version
+        );
+        assert!(bad_release_id.validate().is_err());
+
+        let mut bad_source_tag = plan.clone();
+        bad_source_tag.registry_base_generation = generation;
+        bad_source_tag.source.source_tag = format!(
+            "{}{}",
+            crate::plan::QUALIFICATION_SNAPSHOT_TAG_PREFIX,
+            bad_source_tag.version
+        );
+        assert!(bad_source_tag.validate().is_err());
+    }
+
     Ok(())
 }
 

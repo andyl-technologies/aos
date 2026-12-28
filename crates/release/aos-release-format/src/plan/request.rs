@@ -56,11 +56,14 @@ pub struct ReleasePlanRequest {
     pub registry_base_commit: String,
     /// Exact compare-and-swap registry generation.
     pub registry_base_generation: u64,
-    /// Whether the base is the root commit of a registry that no surface
-    /// serves yet.
+    /// Whether this request plans a registry's first release (no prior
+    /// published releases).
     ///
-    /// A first release's base must be installed on each surface by the signed
-    /// `step bootstrap` before anything is published there, and it may omit
+    /// When `registry_base_generation == 0`, the base is the root commit of an
+    /// unbootstrapped registry that `step bootstrap` must install on each
+    /// surface before anything is published there. When
+    /// `registry_base_generation > 0`, the Hub surface already holds a
+    /// bootstrapped zero-release base. In both cases the plan may omit
     /// `qualification_predecessor` without building a synthetic non-public
     /// qualification snapshot first. Omitted when false, so ordinary requests
     /// and plans keep their exact bytes.

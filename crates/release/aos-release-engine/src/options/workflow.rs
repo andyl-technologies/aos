@@ -96,11 +96,11 @@ pub struct ReleaseNewArgs {
     #[cfg_attr(feature = "clap", arg(long = "override", value_name = "DIR"))]
     pub override_dir: Option<PathBuf>,
 
-    /// Plan a registry's first release from its root commit; staging must hold no publication
-    #[cfg_attr(feature = "clap", arg(long, requires = "source_registry"))]
+    /// Plan a registry's first release from its root commit or a bootstrapped zero-release Hub base
+    #[cfg_attr(feature = "clap", arg(long))]
     pub first_release: bool,
 
-    /// Clean single-commit authoring clone whose root commit is the first release's base
+    /// Clean single-commit authoring clone for --first-release (required when unbootstrapped)
     #[cfg_attr(
         feature = "clap",
         arg(long, value_name = "DIR", requires = "first_release")
@@ -631,11 +631,11 @@ pub struct ReleaseRunArgs {
     #[cfg_attr(feature = "clap", arg(long))]
     pub branch_prefix: Option<String>,
 
-    /// Plan a registry's first release from its root commit
-    #[cfg_attr(feature = "clap", arg(long, requires = "source_registry"))]
+    /// Plan a registry's first release from its root commit or a bootstrapped zero-release Hub base
+    #[cfg_attr(feature = "clap", arg(long))]
     pub first_release: bool,
 
-    /// Clean single-commit authoring clone for --first-release
+    /// Clean single-commit authoring clone for --first-release (required when unbootstrapped)
     #[cfg_attr(
         feature = "clap",
         arg(long, value_name = "DIR", requires = "first_release")

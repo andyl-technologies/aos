@@ -62,12 +62,29 @@ pub(in crate::workflow::new) trait LiveState: Sync {
     /// Requires every configured surface to serve its configured identity.
     async fn verify_surfaces(&self, config: &MaintainerConfig) -> Result<()>;
 
-    /// Reads the registry base served by the primary surface (`staging` when
-    /// configured, otherwise `production` for single-surface testing registries).
+    /// Reads the registry base served by `role`.
     ///
-    /// Returns `None` only when the surface holds no publication of the
-    /// registry at all, which is the precondition of a first release.
-    async fn served_base(&self, config: &MaintainerConfig) -> Result<Option<RegistryBase>>;
+    /// Returns `None` when the surface holds no ready publication and no
+    /// non-failed publication (including a Hub whose only prior publications
+    /// are `failed`), which is the unbootstrapped first-release precondition.
+    async fn served_base(
+        &self,
+        config: &MaintainerConfig,
+        role: SurfaceRole,
+    ) -> Result<Option<RegistryBase>>;
+
+    /// Reports whether `role`'s registry already has at least one published
+    /// release, after verifying that a Hub surface's index is `fresh` at
+    /// `base_commit`.
+    ///
+    /// Fails closed when the surface is not a Hub, its index is not fresh at
+    /// `base_commit`, or any Hub RPC fails.
+    async fn has_published_releases(
+        &self,
+        config: &MaintainerConfig,
+        role: SurfaceRole,
+        base_commit: &str,
+    ) -> Result<bool>;
 
     /// Reads the root commit of a first release's authoring clone.
     fn source_registry(&self, path: &Path) -> Result<RootRegistryBase>;
@@ -135,14 +152,15 @@ impl LiveState for Live<'_> {
         Ok(())
     }
 
-    async fn served_base(&self, config: &MaintainerConfig) -> Result<Option<RegistryBase>> {
-        let (base_role, surface) = match &config.surfaces.staging {
-            Some(staging) => (SurfaceRole::Staging, staging),
-            None => (SurfaceRole::Production, &config.surfaces.production),
-        };
+    async fn served_base(
+        &self,
+        config: &MaintainerConfig,
+        role: SurfaceRole,
+    ) -> Result<Option<RegistryBase>> {
+        let surface = surface_for_role(config, role)?;
         match surface.kind {
             SurfaceKind::Static => {
-                let planned = surface.planned(base_role);
+                let planned = surface.planned(role);
                 let client = readback::public_client()?;
                 let base = readback::base_url(planned.readback())?;
                 // The registry head object is written last, so its absence
@@ -155,7 +173,7 @@ impl LiveState for Live<'_> {
                 let refs = readback::fetch_small(&client, &base, "info/refs", MAX_REFS_BYTES)
                     .await?
                     .with_context(|| {
-                        format!("the {base_role} surface serves a registry HEAD without info/refs")
+                        format!("the {role} surface serves a registry HEAD without info/refs")
                     })?;
                 Ok(Some(RegistryBase {
                     commit:
@@ -171,44 +189,35 @@ impl LiveState for Live<'_> {
                     surface.token()?.as_deref(),
                 )
                 .await
-                .with_context(|| format!("authenticating to the {base_role} Hub"))?;
-                let list = |state: &str| aos_hub_api::ListRegistryPublicationsRequest {
-                    registry: config.registry.clone(),
-                    state: state.to_owned(),
-                    page_size: 1,
-                    page_token: String::new(),
-                };
+                .with_context(|| format!("authenticating to the {role} Hub"))?;
+                hub_served_base(&hub, &config.registry, role).await
+            }
+        }
+    }
 
-                // Any publication, in any state, means the registry was
-                // bootstrapped or a bootstrap is under way.
-                let any = hub
-                    .call_topology(
-                        aos_hub_client::hub::hub_rpc::ListRegistryPublications,
-                        &list(""),
-                    )
-                    .await?;
-                if any.publications.is_empty() && any.next_page_token.is_empty() {
-                    return Ok(None);
-                }
-
-                let ready = hub
-                    .call_topology(
-                        aos_hub_client::hub::hub_rpc::ListRegistryPublications,
-                        &list("ready"),
-                    )
-                    .await?;
-                let current = ready.publications.first().with_context(|| {
-                    format!(
-                        "the {base_role} Hub holds registry publications but none is ready; \
-                         finish or retire the pending publication first"
-                    )
-                })?;
-                Ok(Some(RegistryBase {
-                    commit: current.default_commit.clone(),
-                    generation: u64::try_from(current.ordinal).with_context(|| {
-                        format!("{base_role} Hub publication ordinal is negative")
-                    })?,
-                }))
+    async fn has_published_releases(
+        &self,
+        config: &MaintainerConfig,
+        role: SurfaceRole,
+        base_commit: &str,
+    ) -> Result<bool> {
+        let surface = surface_for_role(config, role)?;
+        match surface.kind {
+            SurfaceKind::Hub => {
+                let hub = crate::hub_client::release_hub_client(
+                    &surface.origin,
+                    surface.token()?.as_deref(),
+                )
+                .await
+                .with_context(|| format!("authenticating to the {role} Hub"))?;
+                hub_has_published_releases(&hub, &config.registry, base_commit, role).await
+            }
+            SurfaceKind::Static => {
+                bail!(
+                    "--first-release on an already-bootstrapped surface is only supported for \
+                     Hub registries, but the {role} surface is static; plan an ordinary release \
+                     instead"
+                );
             }
         }
     }
@@ -364,13 +373,181 @@ pub(super) fn derive_images(
     Ok(plans)
 }
 
+/// Resolves the configured surface for `role`.
+fn surface_for_role(
+    config: &MaintainerConfig,
+    role: SurfaceRole,
+) -> Result<&crate::config::SurfaceConfig> {
+    match role {
+        SurfaceRole::Staging => config
+            .surfaces
+            .staging
+            .as_ref()
+            .context("maintainer configuration has no staging surface"),
+        SurfaceRole::Production => Ok(&config.surfaces.production),
+    }
+}
+
+/// Resolves the registry base served by a Hub surface.
+///
+/// Uses a single-RPC `state = "ready"` fast path first (requiring `ordinal > 0`).
+/// When no `ready` publication exists, paginates `ListRegistryPublications`
+/// across all states (`state = ""`, `page_size = 200`), failing closed on any
+/// publication whose `state != "failed"`, and treats a Hub holding zero
+/// publications or only `failed` publications as unbootstrapped (`Ok(None)`).
+///
+/// # Errors
+///
+/// Returns an error if any Hub RPC fails, a ready publication carries a
+/// non-positive ordinal or malformed pagination, or any non-failed publication
+/// exists without a ready publication.
+pub(in crate::workflow::new) async fn hub_served_base(
+    hub: &aos_hub_client::hub::HubClient,
+    registry: &str,
+    base_role: SurfaceRole,
+) -> Result<Option<RegistryBase>> {
+    let ready = hub
+        .call_topology(
+            aos_hub_client::hub::hub_rpc::ListRegistryPublications,
+            &aos_hub_api::ListRegistryPublicationsRequest {
+                registry: registry.to_owned(),
+                state: "ready".to_owned(),
+                page_size: 1,
+                page_token: String::new(),
+            },
+        )
+        .await?;
+    if let Some(current) = ready.publications.first() {
+        if current.state != "ready" {
+            bail!(
+                "the {base_role} Hub returned non-ready publication (state: {}) for ready-base check",
+                current.state
+            );
+        }
+        let generation = u64::try_from(current.ordinal)
+            .with_context(|| format!("{base_role} Hub publication ordinal is negative"))?;
+        if generation == 0 {
+            bail!("{base_role} Hub ready publication has invalid zero ordinal");
+        }
+        return Ok(Some(RegistryBase {
+            commit: current.default_commit.clone(),
+            generation,
+        }));
+    }
+    if !ready.next_page_token.is_empty() {
+        bail!(
+            "the {base_role} Hub returned an empty ready-publication page with a continuation token"
+        );
+    }
+
+    // Fail closed if any publication exists in a state other than `failed`
+    // (including `preparing`, `writing_pointers`, `retired`, or any future state).
+    if let Some(found) = crate::surface::find_non_failed_hub_publication(hub, registry).await? {
+        match found.state.as_str() {
+            "preparing" | "writing_pointers" => bail!(
+                "the {base_role} Hub holds an in-progress ({}) registry publication with no \
+                 ready publication; finish or abort the pending publication first",
+                found.state
+            ),
+            "retired" => bail!(
+                "the {base_role} Hub holds retired registry publications but none is ready; \
+                 restore or repair the registry before planning a release"
+            ),
+            other => bail!(
+                "the {base_role} Hub holds a non-failed ({other}) registry publication with no \
+                 ready publication; resolve it before planning a release"
+            ),
+        }
+    }
+
+    // Only failed publications (or none at all) remain; treat the surface as unbootstrapped.
+    Ok(None)
+}
+
+/// Checks via `RegistryService.GetRegistry` and `RegistryService.ListReleases`
+/// whether a Hub registry already has one or more verified published releases.
+///
+/// `ListReleases` reads the indexed `releases` table, so this function fails
+/// closed unless `GetRegistry` reports `index_state == "fresh"` and
+/// `last_indexed_commit == base_commit` before querying `ListReleases`.
+///
+/// # Errors
+///
+/// Returns an error if either Hub RPC fails, the registry response is empty,
+/// or the registry index is not `fresh` at `base_commit`.
+pub(in crate::workflow::new) async fn hub_has_published_releases(
+    hub: &aos_hub_client::hub::HubClient,
+    registry: &str,
+    base_commit: &str,
+    role: SurfaceRole,
+) -> Result<bool> {
+    let meta = hub
+        .call_topology(
+            aos_hub_client::hub::hub_rpc::GetRegistry,
+            &aos_hub_api::GetRegistryRequest {
+                slug: registry.to_owned(),
+            },
+        )
+        .await
+        .with_context(|| {
+            format!("checking registry index state for {registry} on the {role} Hub")
+        })?;
+    let record = meta.registry.with_context(|| {
+        format!("the {role} Hub returned an empty registry record for {registry}")
+    })?;
+    if record.index_state != "fresh" {
+        bail!(
+            "cannot verify zero published releases for {registry} on the {role} Hub while its \
+             registry index state is '{}' (expected 'fresh'); wait for indexing to converge \
+             before planning --first-release",
+            record.index_state
+        );
+    }
+    if record.last_indexed_commit != base_commit {
+        bail!(
+            "cannot verify zero published releases for {registry} on the {role} Hub: \
+             last_indexed_commit '{}' does not match served base commit '{base_commit}'; wait for \
+             indexing to converge before planning --first-release",
+            record.last_indexed_commit
+        );
+    }
+
+    let response = hub
+        .call_topology(
+            aos_hub_client::hub::hub_rpc::ListReleases,
+            &aos_hub_api::ListReleasesRequest {
+                slug: registry.to_owned(),
+                page_size: 1,
+                page_token: String::new(),
+            },
+        )
+        .await
+        .with_context(|| format!("checking published releases for {registry} on the {role} Hub"))?;
+    Ok(!response.releases.is_empty() || !response.next_page_token.is_empty())
+}
+
 /// Derives the registry base: the primary surface's (`staging` when
 /// configured, otherwise `production`), or a first release's root.
 ///
+/// With `--first-release`:
+/// - when the primary surface holds no ready publication (`served == None`),
+///   requires `--source-registry` and plans the authoring clone's root commit
+///   at generation 0;
+/// - when the primary surface already holds a ready Hub publication
+///   (`served == Some`), verifies fail-closed that the registry index is
+///   `fresh` at `base.commit` with zero published releases (and on a two-surface
+///   configuration, validates that `production` is also bootstrapped at
+///   `base.commit` with a fresh index and zero published releases) before
+///   planning from `base` (cross-checking `--source-registry` when supplied).
+///
 /// # Errors
 /// Returns an error when the surface holds no publication without
-/// `--first-release`, already holds one with it, or the first release's
-/// authoring clone is unusable or names another registry.
+/// `--first-release`, already has published releases or a stale/non-fresh
+/// index with `--first-release`, is a static surface already holding a
+/// publication with `--first-release`, has an unbootstrapped or mismatched
+/// production surface in a two-surface configuration, or the first release's
+/// authoring clone is missing, unusable, names another registry, or disagrees
+/// with the bootstrapped commit.
 pub(super) async fn registry_base(
     args: &ReleaseNewArgs,
     config: &MaintainerConfig,
@@ -381,7 +558,7 @@ pub(super) async fn registry_base(
     } else {
         SurfaceRole::Production
     };
-    let served = live.served_base(config).await?;
+    let served = live.served_base(config, base_role).await?;
     match (args.first_release, served) {
         (false, Some(base)) => Ok(base),
         (false, None) => bail!(
@@ -389,18 +566,96 @@ pub(super) async fn registry_base(
              release with --first-release --source-registry <clean authoring clone>",
             config.registry
         ),
-        (true, Some(base)) => bail!(
-            "--first-release requires a {base_role} surface without any publication, but it \
-             serves {} at {} generation {}; plan an ordinary release instead",
-            config.registry,
-            base.commit,
-            base.generation
-        ),
+        (true, Some(base)) => {
+            if live
+                .has_published_releases(config, base_role, &base.commit)
+                .await?
+            {
+                bail!(
+                    "--first-release requires a {base_role} surface with zero published releases, \
+                     but {} at {} generation {} already has published releases; plan an ordinary \
+                     release with a predecessor instead",
+                    config.registry,
+                    base.commit,
+                    base.generation
+                );
+            }
+            if base.generation == 0 {
+                bail!(
+                    "--first-release on an already-bootstrapped {base_role} surface requires a \
+                     Hub publication generation > 0, but {} at {} has generation 0; plan an \
+                     ordinary release instead",
+                    config.registry,
+                    base.commit
+                );
+            }
+            if base_role == SurfaceRole::Staging {
+                let prod_base = live
+                    .served_base(config, SurfaceRole::Production)
+                    .await?
+                    .with_context(|| {
+                        format!(
+                            "--first-release on an already-bootstrapped staging surface requires \
+                             the production surface to also be bootstrapped at {}, but the \
+                             production surface holds no ready publication; bootstrap production \
+                             first",
+                            base.commit
+                        )
+                    })?;
+                if prod_base.commit != base.commit {
+                    bail!(
+                        "--first-release on an already-bootstrapped staging surface requires the \
+                         production surface to serve the same base commit {}, but production \
+                         serves {} (generation {})",
+                        base.commit,
+                        prod_base.commit,
+                        prod_base.generation
+                    );
+                }
+                if live
+                    .has_published_releases(config, SurfaceRole::Production, &base.commit)
+                    .await?
+                {
+                    bail!(
+                        "--first-release requires a production surface with zero published \
+                         releases, but {} at {} generation {} already has published releases; \
+                         plan an ordinary release with a predecessor instead",
+                        config.registry,
+                        prod_base.commit,
+                        prod_base.generation
+                    );
+                }
+                if prod_base.generation == 0 {
+                    bail!(
+                        "--first-release on an already-bootstrapped production surface requires a \
+                         Hub publication generation > 0, but {} at {} has generation 0; plan an \
+                         ordinary release instead",
+                        config.registry,
+                        prod_base.commit
+                    );
+                }
+            }
+            if let Some(clone) = args.source_registry.as_deref() {
+                let root = first_release_base(&config.registry, &live.source_registry(clone)?)?;
+                if root.commit != base.commit {
+                    bail!(
+                        "--source-registry root commit {} does not match the {base_role} \
+                         surface's bootstrapped commit {} (generation {})",
+                        root.commit,
+                        base.commit,
+                        base.generation
+                    );
+                }
+            }
+            Ok(base)
+        }
         (true, None) => {
-            let clone = args
-                .source_registry
-                .as_deref()
-                .context("--first-release requires --source-registry")?;
+            let clone = args.source_registry.as_deref().with_context(|| {
+                format!(
+                    "--first-release requires --source-registry when the {base_role} surface \
+                     holds no publication"
+                )
+            })?;
             first_release_base(&config.registry, &live.source_registry(clone)?)
         }
     }
