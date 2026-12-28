@@ -263,11 +263,7 @@ fn copy_tree(source: &Path, destination: &Path) -> Result<()> {
     aos_fs::tree::copy_tree(
         source,
         destination,
-        aos_fs::tree::CopyTreeOptions::new()
-            .max_depth(crate::runtime_modules::MAX_DEPTH)
-            .max_files(crate::runtime_modules::MAX_FILES)
-            .max_bytes(crate::runtime_modules::MAX_TOTAL_BYTES)
-            .max_file_bytes(crate::runtime_modules::MAX_FILE_BYTES)
+        crate::runtime_modules::copy_tree_options(source)
             .symlinks(aos_fs::tree::SymlinkPolicy::Reject)
             .file_mode(aos_fs::tree::FileModePolicy::Fixed(0o600))
             .durability(aos_fs::Durability::Full),

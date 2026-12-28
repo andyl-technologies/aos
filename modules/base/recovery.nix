@@ -11,6 +11,10 @@
   ...
 }: let
   cfg = config.aos.boot.recovery;
+  recoveryPolicy = builtins.path {
+    path = ./_recovery-enable.nix;
+    name = "aos-recovery-enable.nix";
+  };
 in {
   options.aos.boot.recovery = {
     extraPackages = lib.mkOption {
@@ -48,6 +52,8 @@ in {
   };
 
   config = lib.mkIf cfg.enable {
+    aos.activation.stages.host.configuration = [recoveryPolicy];
+    aos.activation.stages.initrd.configuration = [recoveryPolicy];
     assertions = [
       {
         assertion = config.aos.boot.secureBoot.enable;

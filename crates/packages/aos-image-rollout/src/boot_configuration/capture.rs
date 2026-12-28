@@ -6,6 +6,7 @@
 
 use std::collections::BTreeMap;
 use std::fs;
+use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, Result, ensure};
@@ -77,6 +78,25 @@ pub(super) fn binding_module(proof: &Path) -> Result<String> {
     ))
 }
 
+pub(super) fn snapshot_authorized_host_source(
+    payload: &str,
+    scratch: &Path,
+) -> Result<aos_package_manager::runtime_modules::RuntimeModuleSnapshot> {
+    let worktree = scratch.join("worktree");
+    fs::create_dir(&worktree)?;
+    fs::set_permissions(&worktree, fs::Permissions::from_mode(0o700))?;
+    materialize_authorized_host_source(payload, &worktree)?;
+    // This private tree contains only bytes from the verified receipt. The
+    // importer still checks no-follow traversal, modes and all source limits;
+    // root ownership is unnecessary for a tree the bridge just created.
+    let runtime = aos_package_manager::runtime_modules::snapshot(&worktree, scratch, false)?;
+    ensure!(
+        runtime.entrypoints == [runtime.store_path.join("host.nix")],
+        "authorized boot host source must expose only host.nix as its entrypoint"
+    );
+    Ok(runtime)
+}
+
 pub(super) fn apply(
     command: &NativeDeploymentCommand,
     verified: VerifiedAuthorization,
@@ -85,16 +105,10 @@ pub(super) fn apply(
     let scratch = tempfile::Builder::new()
         .prefix("aos-boot-sources-")
         .tempdir()?;
-    let worktree = scratch.path().join("worktree");
-    fs::create_dir(&worktree)?;
-    materialize_authorized_host_source(
+    let runtime = snapshot_authorized_host_source(
         verified.input.host_module.as_deref().unwrap_or("{}\n"),
-        &worktree,
+        scratch.path(),
     )?;
-    // This private tree contains only bytes from the verified receipt. The
-    // importer still checks no-follow traversal, modes and all source limits;
-    // root ownership is unnecessary for a tree the bridge just created.
-    let runtime = aos_package_manager::runtime_modules::snapshot(&worktree, scratch.path(), false)?;
     let mut temporary_roots = TemporaryRoots::open(&command.nix_store, cancellation)?;
     let facts: aos_platform_metadata::fetcher::Facts =
         serde_json::from_value(verified.input.facts.value.clone())?;
@@ -200,6 +214,108 @@ mod tests {
                 "{{ aos.boot.sourceAuthorization = \"{}\"; }}\n",
                 path.display()
             )
+        );
+    }
+
+    #[test]
+    fn authorized_config_bundle_snapshots_with_only_host_entrypoint() {
+        let nix_store = std::env::var_os("AOS_NIX_STORE")
+            .map(PathBuf::from)
+            .or_else(|| {
+                std::env::var_os("PATH").and_then(|paths| {
+                    std::env::split_paths(&paths)
+                        .map(|directory| directory.join("nix-store"))
+                        .find(|candidate| candidate.is_file())
+                })
+            })
+            .expect("nix-store executable not found in AOS_NIX_STORE or PATH");
+
+        let scratch = tempfile::tempdir().unwrap();
+        let store_root = scratch.path().join("store");
+        fs::create_dir_all(store_root.join("nix/store")).unwrap();
+        let store_uri = format!("local?root={}", store_root.display());
+        let init = std::process::Command::new(&nix_store)
+            .args(["--store", &store_uri, "--init"])
+            .env_remove("NIX_REMOTE")
+            .env_remove("NIX_STORE_DIR")
+            .env_remove("NIX_STATE_DIR")
+            .env_remove("NIX_LOG_DIR")
+            .output()
+            .unwrap();
+        assert!(
+            init.status.success(),
+            "nix-store --init failed: {}",
+            String::from_utf8_lossy(&init.stderr)
+        );
+
+        let current = std::env::current_exe().unwrap();
+        let output = std::process::Command::new(current)
+            .args([
+                "--ignored",
+                "--exact",
+                "boot_configuration::capture::tests::run_authorized_config_bundle_snapshot_child",
+                "--nocapture",
+            ])
+            .env("AOS_NIX_STORE", &nix_store)
+            .env("AOS_NIX_EVAL_STORE", &store_uri)
+            .env("AOS_TEST_CAPTURE_STORE_ROOT", &store_root)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "capture snapshot child test failed:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[test]
+    #[ignore = "invoked by authorized_config_bundle_snapshots_with_only_host_entrypoint"]
+    fn run_authorized_config_bundle_snapshot_child() {
+        let store_root = PathBuf::from(std::env::var_os("AOS_TEST_CAPTURE_STORE_ROOT").unwrap());
+        let scratch = tempfile::tempdir().unwrap();
+        let bundle = aos_platform_metadata::bundle::ConfigBundle {
+            schema: aos_platform_metadata::bundle::BUNDLE_SCHEMA.to_owned(),
+            entrypoint: "host.nix".to_owned(),
+            files: BTreeMap::from([
+                (
+                    "host.nix".to_owned(),
+                    aos_core::encoding::encode_base64(b"{ imports = [ ./helper.nix ]; }\n"),
+                ),
+                (
+                    "helper.nix".to_owned(),
+                    aos_core::encoding::encode_base64(b"{}\n"),
+                ),
+                (
+                    "data/config.toml".to_owned(),
+                    aos_core::encoding::encode_base64(b"mode = \"boot\"\n"),
+                ),
+            ]),
+        };
+        let payload = serde_json::to_string(&bundle).unwrap();
+
+        let snapshot = snapshot_authorized_host_source(&payload, scratch.path()).unwrap();
+        assert_eq!(
+            snapshot.entrypoints,
+            vec![snapshot.store_path.join("host.nix")]
+        );
+
+        let realized = store_root.join(snapshot.store_path.strip_prefix("/").unwrap());
+        assert_eq!(
+            fs::read_to_string(realized.join("config-bundle.json")).unwrap(),
+            payload
+        );
+        assert_eq!(
+            fs::read_to_string(realized.join("host.nix")).unwrap(),
+            bundle.host_module(payload.as_bytes())
+        );
+        assert_eq!(
+            fs::read_to_string(realized.join("source/helper.nix")).unwrap(),
+            "{}\n"
+        );
+        assert_eq!(
+            fs::read_to_string(realized.join("source/data/config.toml")).unwrap(),
+            "mode = \"boot\"\n"
         );
     }
 }

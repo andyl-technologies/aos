@@ -44,6 +44,14 @@
   hardenedProfile =
     (config.aos.profiles.canonicalRelease.enable or false)
     || (config.aos.security.level or null) == "hardened";
+  secureBootPolicy = builtins.path {
+    path = ./_secure-boot-enable.nix;
+    name = "aos-secure-boot-enable.nix";
+  };
+  measuredBootPolicy = builtins.path {
+    path = ./_measured-boot-enable.nix;
+    name = "aos-measured-boot-enable.nix";
+  };
   noSetupModePolicy = builtins.path {
     path = ./_measured-var-no-setup-mode.nix;
     name = "aos-measured-var-no-setup-mode.nix";
@@ -205,6 +213,8 @@ in {
     }
 
     (lib.mkIf cfg.enable {
+      aos.activation.stages.host.configuration = [secureBootPolicy];
+      aos.activation.stages.initrd.configuration = [secureBootPolicy];
       aos.config._artifactSources = lib.mkIf externalFinalization {
         secure-boot-db-public =
           unfrozenSource "secure-boot-db-public" artifacts.dbCertificateSource;
@@ -309,7 +319,9 @@ in {
       aos.config._artifactSources.pcr-public-key = artifacts.pcrKeyForInitrd;
       aos.activation.stages.host.configurationBuilders = [retainPcrPolicy];
       aos.activation.stages.initrd.configurationBuilders = [retainPcrPolicy];
-      aos.activation.stages.initrd.configuration = lib.optional hardenedProfile noSetupModePolicy;
+      aos.activation.stages.host.configuration = [measuredBootPolicy];
+      aos.activation.stages.initrd.configuration =
+        [measuredBootPolicy] ++ lib.optional hardenedProfile noSetupModePolicy;
       # Selection exposes the public path to image-only builders. Final stages
       # obtain the declaration solely from the selected native key module.
       aos.boot.secureBoot.measuredBoot._effectivePcrPublicKey = lib.mkIf (!packageModulesAvailable) "${artifacts.pcrKeyForInitrd}/pcr.pem";
