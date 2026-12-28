@@ -206,3 +206,25 @@ fn aliases_and_non_nix_sources_are_not_copied() {
         .is_err()
     );
 }
+
+#[test]
+fn materialized_config_bundle_validates_and_stages_for_authoring() {
+    let scratch = tempfile::tempdir().unwrap();
+    let source = scratch.path().join("source");
+    fs::create_dir(&source).unwrap();
+    let payload = r#"{"schema":"aos.config-bundle/v1","entrypoint":"host.nix","files":{"host.nix":"aW1wb3J0IC4vbG9jYWwubml4Cg==","local.nix":"e30K","data/settings.json":"e30K"}}"#;
+    crate::config_eval::provisioning_sources::materialize_authorized_host_source(payload, &source)
+        .unwrap();
+
+    let preview = stage(&source, scratch.path()).unwrap();
+    let root = Path::new("/nix/store/00000000000000000000000000000000-runtime");
+    validate_entrypoints(&preview.path, root, &[root.join("host.nix")]).unwrap();
+    assert_eq!(
+        fs::read_to_string(preview.path.join("config-bundle.json")).unwrap(),
+        payload
+    );
+    assert_eq!(
+        fs::read_to_string(preview.path.join("source/data/settings.json")).unwrap(),
+        "{}\n"
+    );
+}
