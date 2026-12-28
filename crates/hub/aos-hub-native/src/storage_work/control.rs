@@ -1,7 +1,7 @@
 //! Bounded control documents retrieved through storage-local Worker queries.
 //!
 //! OCI configs/manifests (up to 4 MiB) and signed release catalogs
-//! (`releases/<class>/<version>/release-catalog.json`, up to 8 MiB) cross the
+//! (`releases/<class>/<version>/release-catalog.json`, up to 64 MiB) cross the
 //! runtime boundary as small bounded ranges with one frozen size and strong
 //! ETag. Public object delivery remains on Workers.
 

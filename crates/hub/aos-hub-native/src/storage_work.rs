@@ -1881,7 +1881,9 @@ fn validate_result(plan: &StorageWorkPlan, result: &StorageWorkResult) -> Result
             ) {
                 anyhow::ensure!(
                     source.size <= aos_hub_db::storage_work::MAX_RELEASE_CATALOG_BYTES as u64,
-                    "storage Worker release catalog exceeds 8 MiB limit"
+                    "storage Worker release catalog ({} bytes) exceeds {} byte limit",
+                    source.size,
+                    aos_hub_db::storage_work::MAX_RELEASE_CATALOG_BYTES
                 );
             }
             let bytes = base64::engine::general_purpose::STANDARD
