@@ -154,8 +154,9 @@ struct Session {
     plan_bytes: Vec<u8>,
     /// Parsed frozen plan.
     plan: ReleasePlan,
-    /// Whether the request planned a registry's first release, whose base
-    /// `step bootstrap` must install on each surface before publication.
+    /// Whether the request planned a registry's first release; when
+    /// `plan.registry_base_generation == 0`, `step bootstrap` must install the
+    /// base on each surface before publication.
     first_release: bool,
     /// Optional `--hub` origin validated against the frozen plan's production Hub surface.
     hub: Option<String>,

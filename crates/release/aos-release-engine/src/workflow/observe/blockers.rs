@@ -14,19 +14,26 @@ use crate::verify;
 use super::super::{Session, keys};
 use super::Observation;
 
-/// Returns the bootstrap instruction while a first release's base is missing.
+/// Returns the bootstrap instruction while an unbootstrapped first release's
+/// base is missing.
 ///
-/// `step bootstrap` installs its output directory atomically, and only after
-/// the surface accepted the parentless base publication and it was read back
-/// in full, so a complete `bootstrap/<role>/` naming the planned base commit
-/// is the observation. The publication leaf still refuses a surface without
-/// a compare-and-swap parent, whatever this directory holds.
+/// When `session.plan.registry_base_generation > 0`, the surface already held
+/// a bootstrapped zero-release base at plan time (and `publish_surface` still
+/// compare-and-swaps against `plan.registry_base_commit`), so no
+/// `step bootstrap` evidence is required.
+///
+/// Otherwise (`registry_base_generation == 0`), `step bootstrap` installs its
+/// output directory atomically, and only after the surface accepted the
+/// parentless base publication and it was read back in full, so a complete
+/// `bootstrap/<role>/` naming the planned base commit is the observation. The
+/// publication leaf still refuses a surface without a compare-and-swap parent,
+/// whatever this directory holds.
 ///
 /// # Errors
 /// Returns an error for a bootstrap directory without evidence, or evidence
 /// for another environment or base commit.
 pub(super) fn bootstrap_blocker(session: &Session, role: SurfaceRole) -> Result<Option<String>> {
-    if !session.first_release {
+    if !session.first_release || session.plan.registry_base_generation > 0 {
         return Ok(None);
     }
     let directory = session.work.bootstrap(role);

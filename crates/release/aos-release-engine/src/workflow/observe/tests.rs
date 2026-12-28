@@ -344,3 +344,102 @@ fn read_admission_and_admission_journal_cover_absent_valid_and_malformed() -> Re
     assert!(read_admission(dir.path()).is_err());
     Ok(())
 }
+
+#[test]
+fn bootstrap_blocker_requires_evidence_only_for_unbootstrapped_first_releases() -> Result<()> {
+    use crate::bootstrap::{BOOTSTRAP_EVIDENCE, BOOTSTRAP_EVIDENCE_FILE, BootstrapEvidence};
+    use crate::workflow::testing::{config_fixture, sample_plan};
+    use crate::workflow::workdir::{self, ReleaseIndex, WORK_INDEX};
+    use aos_release_format::plan::{PLAN_REQUEST, PlanningSource, ReleasePlanRequest, SurfaceRole};
+
+    let make_session =
+        |first_release: bool, generation: u64| -> Result<(tempfile::TempDir, Session)> {
+            let fixture = config_fixture()?;
+            let mut plan = sample_plan("release-2026.9.0-dev.20260929.1")?;
+            plan.first_release = first_release;
+            plan.registry_base_generation = generation;
+            if first_release {
+                plan.qualification_predecessor = None;
+            }
+            plan.validate()?;
+
+            let work_root = fixture
+                .directory
+                .path()
+                .join("releases")
+                .join(&plan.release_id);
+            fs::create_dir_all(&work_root)?;
+            fs::write(work_root.join("plan.json"), canonical::to_vec(&plan)?)?;
+            let work = WorkDir::new(&work_root)?;
+            let req = ReleasePlanRequest {
+                schema_version: PLAN_REQUEST.to_owned(),
+                qualification_predecessor: plan.qualification_predecessor.clone(),
+                release_id: plan.release_id.clone(),
+                version: plan.version.clone(),
+                release_class: plan.release_class,
+                registry: plan.registry.clone(),
+                registry_tier: plan.registry_tier,
+                registry_base_commit: plan.registry_base_commit.clone(),
+                registry_base_generation: plan.registry_base_generation,
+                first_release: plan.first_release,
+                source: PlanningSource {
+                    protected_branch: plan.source.protected_branch.clone(),
+                    source_tag: plan.source.source_tag.clone(),
+                    contributor_authorization_digest: plan.source.contributor_authorization_digest,
+                },
+                images: plan.images.clone(),
+                containers: plan.containers.clone(),
+                signers: plan.signers.clone(),
+                surfaces: plan.surfaces.clone(),
+                destinations: Vec::new(),
+                change_scope: plan.change_scope.clone(),
+                profile_overrides: plan.profile_overrides.clone(),
+                retention: plan.retention.clone(),
+                public_evidence_policy_digest: plan.public_evidence_policy_digest,
+                restricted_operator_policy_digest: plan.restricted_operator_policy_digest,
+            };
+            workdir::write_new_json(&work.request(), &req)?;
+            work.create_index(&ReleaseIndex {
+                schema_version: WORK_INDEX.to_owned(),
+                release_id: plan.release_id.clone(),
+                version: plan.version.clone(),
+                registry: plan.registry.clone(),
+                created_at: "2026-09-29T00:00:00Z".to_owned(),
+                config_digest: workdir::digest_string(b"config"),
+                latest_journal: None,
+            })?;
+            let session = Session::from_work(fixture.path, fixture.config, work)?;
+            Ok((fixture.directory, session))
+        };
+
+    // Ordinary release never blocks on bootstrap.
+    let (_guard, ordinary) = make_session(false, 1)?;
+    assert!(bootstrap_blocker(&ordinary, SurfaceRole::Staging)?.is_none());
+
+    // First release on an already-bootstrapped Hub base (generation > 0) skips bootstrap_blocker.
+    let (_guard, bootstrapped) = make_session(true, 1)?;
+    assert!(bootstrap_blocker(&bootstrapped, SurfaceRole::Staging)?.is_none());
+    assert!(bootstrap_blocker(&bootstrapped, SurfaceRole::Production)?.is_none());
+
+    // Unbootstrapped first release (generation 0) waits until matching bootstrap evidence exists.
+    let (_guard, unbootstrapped) = make_session(true, 0)?;
+    let blocker = bootstrap_blocker(&unbootstrapped, SurfaceRole::Staging)?
+        .expect("unbootstrapped first release must wait for step bootstrap");
+    assert!(blocker.contains("step bootstrap"), "{blocker}");
+
+    let evidence_dir = unbootstrapped.work.bootstrap(SurfaceRole::Staging);
+    fs::create_dir_all(&evidence_dir)?;
+    let evidence = BootstrapEvidence {
+        schema_version: BOOTSTRAP_EVIDENCE.to_owned(),
+        environment: "staging".to_owned(),
+        publication_id: "pub-1".to_owned(),
+        default_commit: unbootstrapped.plan.registry_base_commit.clone(),
+        object_count: 3,
+    };
+    fs::write(
+        evidence_dir.join(BOOTSTRAP_EVIDENCE_FILE),
+        canonical::to_vec(&evidence)?,
+    )?;
+    assert!(bootstrap_blocker(&unbootstrapped, SurfaceRole::Staging)?.is_none());
+    Ok(())
+}

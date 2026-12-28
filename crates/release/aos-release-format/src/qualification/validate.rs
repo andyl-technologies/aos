@@ -358,7 +358,6 @@ fn validate_plan_predecessor(plan: &ReleasePlan) -> Result<()> {
             Ok(())
         }
         None if plan.first_release
-            && plan.registry_base_generation == 0
             && !plan
                 .release_id
                 .starts_with(QUALIFICATION_SNAPSHOT_RELEASE_PREFIX)
@@ -370,7 +369,7 @@ fn validate_plan_predecessor(plan: &ReleasePlan) -> Result<()> {
             Ok(())
         }
         _ => bail!(
-            "server contract requires a distinct same-registry predecessor, a first-release bootstrap plan (generation 0), or an explicitly reserved non-public qualification snapshot"
+            "server contract requires a distinct same-registry predecessor, a first-release plan, or an explicitly reserved non-public qualification snapshot"
         ),
     }
 }

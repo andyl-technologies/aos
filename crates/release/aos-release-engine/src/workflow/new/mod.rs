@@ -15,16 +15,27 @@
 //!   resolved through `info/refs` on a static surface (static surfaces always
 //!   plan generation 0 and compare-and-swap on the commit alone).
 //!
-//! A registry's first release has no publication to read. With
-//! `--first-release --source-registry <clone>`, `new` instead plans the root
-//! commit of the clean, single-commit authoring clone at generation 0 and
-//! records `first_release` in the request, after confirming that the base
-//! surface (`[surfaces.staging]` when configured, otherwise
-//! `[surfaces.production]`) holds no publication at all. `advance` then refuses
-//! to publish to a surface until `step bootstrap` has installed that base
-//! there. Without the flag, an empty base surface is an error, and with it a
-//! base surface that already holds a publication is an error, so neither path
-//! can substitute for the other.
+//! A registry's first release has no prior published release:
+//!
+//! - When the base surface holds no ready publication (including a Hub whose
+//!   only prior publications are `failed`), `--first-release --source-registry
+//!   <clone>` plans the root commit of the clean, single-commit authoring
+//!   clone at generation 0 and records `first_release` in the request.
+//!   `advance` then refuses to publish to a surface until `step bootstrap` has
+//!   installed that base there.
+//! - When a Hub base surface already holds a ready publication at
+//!   generation > 0 with a `fresh` index at that commit and zero published
+//!   releases (verified fail-closed via `RegistryService.GetRegistry` and
+//!   `RegistryService.ListReleases`; on a two-surface config, `production`
+//!   must also be bootstrapped at the same base commit with a fresh index and
+//!   zero published releases), `--first-release` plans from that bootstrapped
+//!   base directly (`--source-registry` is optional and, if supplied, must
+//!   match the served base commit and registry name). Because every configured
+//!   surface already holds the base, `advance` requires no `step bootstrap`
+//!   evidence and still compare-and-swaps against `registry_base_commit`.
+//! - Without `--first-release`, an empty base surface is an error; with
+//!   `--first-release`, a surface that already has one or more published
+//!   releases is an error, so neither path can substitute for the other.
 //!
 //! Hub reads authenticate with the surface's `token_credential`, else
 //! `AOS_TOKEN`, else the active `aos hub login` profile for the surface
@@ -72,7 +83,10 @@ use aos_release_format::qualification::QualificationContract;
 use async_trait::async_trait;
 
 #[cfg(test)]
-use self::inputs::{LiveState, RegistryBase, UnsignedImageAssembly, first_release_base};
+use self::inputs::{
+    LiveState, RegistryBase, UnsignedImageAssembly, first_release_base, hub_has_published_releases,
+    hub_served_base,
+};
 #[cfg(test)]
 use super::workdir;
 
@@ -218,22 +232,29 @@ pub(super) async fn run(args: &ReleaseNewArgs, nix: &NixRunner, printer: &Printe
         );
     }
     if prepared.request.first_release {
-        if plan.has_surface(SurfaceRole::Staging) {
-            printer.info(&format!(
-                "First release: before advancing, install base {} on each surface with \
-                 signed registry-bootstrap intents for this plan digest and \
-                 aos maintain release step bootstrap --output {} (staging first, then {})",
-                plan.registry_base_commit,
-                work.bootstrap(SurfaceRole::Staging).display(),
-                work.bootstrap(SurfaceRole::Production).display(),
-            ));
+        if plan.registry_base_generation == 0 {
+            if plan.has_surface(SurfaceRole::Staging) {
+                printer.info(&format!(
+                    "First release: before advancing, install base {} on each surface with \
+                     signed registry-bootstrap intents for this plan digest and \
+                     aos maintain release step bootstrap --output {} (staging first, then {})",
+                    plan.registry_base_commit,
+                    work.bootstrap(SurfaceRole::Staging).display(),
+                    work.bootstrap(SurfaceRole::Production).display(),
+                ));
+            } else {
+                printer.info(&format!(
+                    "First release: before advancing, install base {} on the production surface with \
+                     signed registry-bootstrap intents for this plan digest and \
+                     aos maintain release step bootstrap --environment production --output {}",
+                    plan.registry_base_commit,
+                    work.bootstrap(SurfaceRole::Production).display(),
+                ));
+            }
         } else {
             printer.info(&format!(
-                "First release: before advancing, install base {} on the production surface with \
-                 signed registry-bootstrap intents for this plan digest and \
-                 aos maintain release step bootstrap --environment production --output {}",
-                plan.registry_base_commit,
-                work.bootstrap(SurfaceRole::Production).display(),
+                "First release on bootstrapped base {} (generation {}): no surface bootstrap step required",
+                plan.registry_base_commit, plan.registry_base_generation,
             ));
         }
     }

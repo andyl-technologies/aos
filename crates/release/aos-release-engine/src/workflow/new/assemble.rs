@@ -310,10 +310,14 @@ fn summary(
                 request.registry_base_commit,
                 request.registry_base_generation,
                 if request.first_release {
-                    if request.surfaces.len() == 1 {
-                        " (first release: bootstrap the production surface before publishing)"
+                    if request.registry_base_generation == 0 {
+                        if request.surfaces.len() == 1 {
+                            " (first release: bootstrap the production surface before publishing)"
+                        } else {
+                            " (first release: bootstrap both surfaces before publishing)"
+                        }
                     } else {
-                        " (first release: bootstrap both surfaces before publishing)"
+                        " (first release on bootstrapped base)"
                     }
                 } else {
                     ""

@@ -135,7 +135,6 @@ fn release_commands_reject_missing_conflicting_and_retired_flags() {
         "maintain release step prepare-registry --plan release-plan.json --build-report build-report.json --source-registry registry --output isolated-registry --transaction registry-transaction.json --signer-executable /opt/aos/signer --provenance-key provenance=provenance.pub --provenance-verification-identity provider-provenance --registry-key registry=registry.pub --registry-verification-identity provider-registry --container-release container-release.json",
         "maintain release step publish --to production/stable --bundle bundle --journal journal.jsonl --trusted-key release=release.pub --receipt-key production=production.pub --evidence qualification-a --output published --surface composed",
         "maintain release step publish --to production/stable --bundle bundle --journal journal.jsonl --trusted-key release=release.pub --receipt-key production=production.pub --evidence qualification-a --output published --trusted-root-key root=root.pub",
-        "maintain release new --registry andyl/experimental --version 2026.9.0-dev.20260929.1 --images images.json --first-release",
         "maintain release new --registry andyl/experimental --version 2026.9.0-dev.20260929.1 --images images.json --source-registry clone",
         "maintain release review --reject",
         "maintain release review --reason late",
@@ -249,6 +248,26 @@ fn release_parsed_field_and_default_contracts_hold() {
         release_cmd(cli),
         ReleaseCommand::New(ref args)
             if args.registry == "andyl/experimental" && args.images.is_none()
+    ));
+
+    let cli = parse_str(
+        "maintain release new --registry andyl/experimental --version 2026.9.0-dev.20260929.1 \
+         --images images.json --first-release",
+    )
+    .unwrap();
+    assert!(matches!(
+        release_cmd(cli),
+        ReleaseCommand::New(ref args) if args.first_release && args.source_registry.is_none()
+    ));
+
+    let cli = parse_str(
+        "maintain release run --registry andyl/experimental --version 2026.9.0-dev.20260929.1 \
+         --first-release",
+    )
+    .unwrap();
+    assert!(matches!(
+        release_cmd(cli),
+        ReleaseCommand::Run(ref args) if args.first_release && args.source_registry.is_none()
     ));
 
     let cli = parse_str(

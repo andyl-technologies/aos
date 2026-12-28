@@ -293,11 +293,14 @@ pub struct ReleasePlan {
     pub registry_base_commit: String,
     /// Exact compare-and-swap registry generation.
     pub registry_base_generation: u64,
-    /// Whether this plan is the first release of an unbootstrapped registry.
+    /// Whether this plan is the first release of a registry with no prior published releases.
     ///
     /// A first release has no same-registry predecessor bundle yet; predecessor-dependent
     /// transition obligations are omitted without requiring a synthetic non-public
-    /// qualification snapshot. Omitted when false so ordinary plans keep identical bytes.
+    /// qualification snapshot. When `registry_base_generation == 0`, the surface was
+    /// unbootstrapped at plan time and requires `step bootstrap` before publication;
+    /// when `registry_base_generation > 0`, the Hub surface already holds a bootstrapped
+    /// zero-release base. Omitted when false so ordinary plans keep identical bytes.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub first_release: bool,
     /// Authenticated source identity.
@@ -342,13 +345,12 @@ impl ReleasePlan {
 
     /// Returns whether this plan is authorized to omit a same-registry
     /// qualification predecessor (either a non-public qualification snapshot or
-    /// the first release of an unbootstrapped registry at generation zero).
+    /// a registry's first release, whether unbootstrapped at generation zero or
+    /// starting from a bootstrapped zero-release Hub base).
     #[must_use]
     pub fn allows_missing_predecessor(&self) -> bool {
         self.is_qualification_snapshot()
-            || (self.first_release
-                && self.registry_base_generation == 0
-                && self.qualification_predecessor.is_none())
+            || (self.first_release && self.qualification_predecessor.is_none())
     }
 
     /// Returns the validated registry policy for this plan.

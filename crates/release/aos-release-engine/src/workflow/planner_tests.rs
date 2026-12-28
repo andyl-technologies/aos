@@ -365,6 +365,26 @@ fn first_release_publication_waits_for_the_surface_bootstrap() -> anyhow::Result
         next(&release, &destination, &options())?,
         run(Step::Publish)
     );
+
+    // A first release on an already-bootstrapped zero-release Hub surface
+    // carries no bootstrap_blocker and proceeds straight to surface metadata / publication.
+    let mut direct_bootstrapped = DestinationFacts {
+        name: "production/edge".to_owned(),
+        surface: SurfaceRole::Production,
+        requires_staging: false,
+        bootstrap_blocker: None,
+        surface_metadata: owns_metadata(false),
+        ..staging()
+    };
+    assert_eq!(
+        next(&release, &direct_bootstrapped, &options())?,
+        run(Step::Tuf)
+    );
+    direct_bootstrapped.surface_metadata = None;
+    assert_eq!(
+        next(&release, &direct_bootstrapped, &options())?,
+        run(Step::Publish)
+    );
     Ok(())
 }
 
