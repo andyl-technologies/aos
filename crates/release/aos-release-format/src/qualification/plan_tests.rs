@@ -123,3 +123,94 @@ fn blocked_package_cells_do_not_require_an_execution_image() -> anyhow::Result<(
     );
     Ok(())
 }
+
+#[test]
+fn packages_only_plan_validates_without_images_unless_complete_matrix_required()
+-> anyhow::Result<()> {
+    // Complete-matrix destination (production/stable with soak profile) must
+    // still fail closed when `images` is empty.
+    let (mut complete_plan, _) = crate::verify::tests::qualification_fixture()?;
+    complete_plan.images.clear();
+    let complete_err = complete_plan
+        .validate()
+        .expect_err("complete-matrix plan must reject empty images")
+        .to_string();
+    assert!(
+        complete_err.contains("Linux image matrix"),
+        "unexpected error: {complete_err}"
+    );
+
+    // Testing-tier destination (andyl/experimental with `build` profile,
+    // `require_complete_matrix = false`) accepts `images: []` even when
+    // package rules declare execution images, and manifest/case expansion
+    // skips image-only qualification cases cleanly.
+    let (mut pkg_only_plan, mut manifest) = crate::verify::tests::qualification_fixture()?;
+    pkg_only_plan.registry = crate::registry::EXPERIMENTAL_REGISTRY.into();
+    pkg_only_plan.version = "2026.10.0-dev.20261001.1".into();
+    pkg_only_plan.release_id = "release-2026.10.0-dev.20261001.1".into();
+    pkg_only_plan.source.source_tag = "release/2026.10.0-dev.20261001.1".into();
+    pkg_only_plan.release_class = crate::plan::ReleaseClass::Edge;
+    for signer in &mut pkg_only_plan.signers {
+        if signer.role == crate::signing::SignerRole::TufStable {
+            signer.role = crate::signing::SignerRole::TufEdge;
+        }
+    }
+    if let Some(pred) = &mut pkg_only_plan.qualification_predecessor {
+        pred.registry = crate::registry::EXPERIMENTAL_REGISTRY.into();
+    }
+    pkg_only_plan.destinations = crate::plan::planned_destinations(
+        &pkg_only_plan.qualification,
+        &pkg_only_plan.registry,
+        &[crate::plan::RequestedDestination {
+            surface: crate::plan::SurfaceRole::Production,
+            channel: "edge".into(),
+            effective: None,
+        }],
+        None,
+    )?;
+    pkg_only_plan.qualification.package_rules[0].execution =
+        Some(PackageExecution::RecoveryImage {
+            system_variant: "server".into(),
+        });
+    pkg_only_plan.images.clear();
+    crate::verify::tests::rebind(&mut pkg_only_plan)?;
+
+    assert!(!pkg_only_plan.requires_complete_matrix());
+    pkg_only_plan.validate()?;
+
+    let plan_bytes = crate::canonical::to_vec(&pkg_only_plan)?;
+    let plan_digest = crate::digest::Sha256Digest::of_bytes(&plan_bytes);
+    manifest.registry = pkg_only_plan.registry.clone();
+    manifest.version = pkg_only_plan.version.clone();
+    manifest.release_id = pkg_only_plan.release_id.clone();
+    manifest.release_class = pkg_only_plan.release_class;
+    manifest.plan_digest = plan_digest;
+    manifest.images.clear();
+    manifest.artifacts.retain(|artifact| {
+        !matches!(
+            artifact.kind,
+            crate::artifact::ArtifactKind::Image
+                | crate::artifact::ArtifactKind::OciIndex
+                | crate::artifact::ArtifactKind::OciManifest
+                | crate::artifact::ArtifactKind::OciBlob
+        )
+    });
+    if let Some(plan_artifact) = manifest
+        .artifacts
+        .iter_mut()
+        .find(|artifact| artifact.kind == crate::artifact::ArtifactKind::ReleasePlan)
+    {
+        plan_artifact.size_bytes = u64::try_from(plan_bytes.len())?;
+        plan_artifact.sha256 = plan_digest;
+    }
+    manifest.validate(&pkg_only_plan)?;
+
+    let staging_cases = crate::release_tests::cases(
+        &pkg_only_plan,
+        &manifest,
+        Some("production/edge"),
+        crate::qualification::QualificationPhase::Staging,
+    )?;
+    assert!(staging_cases.is_empty());
+    Ok(())
+}

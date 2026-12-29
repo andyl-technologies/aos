@@ -128,17 +128,24 @@ pub(in crate::workflow::new) async fn prepare(
         .await?;
     live.verify_surfaces(config).await?;
     let base = registry_base(args, config, live).await?;
-    let images: Vec<ImagePlan> = match &args.images {
-        Some(images_path) => {
-            let images_path = images_path.clone();
-            tokio::task::spawn_blocking(move || -> Result<Vec<ImagePlan>> {
-                let bytes = capture::control_file(&images_path, "image decisions")?;
-                canonical::from_slice(&bytes, "image decisions")
-            })
-            .await
-            .context("joining image decisions reader worker")??
+    if args.packages_only && args.images.is_some() {
+        bail!("--packages-only and --images are mutually exclusive");
+    }
+    let images: Vec<ImagePlan> = if args.packages_only {
+        Vec::new()
+    } else {
+        match &args.images {
+            Some(images_path) => {
+                let images_path = images_path.clone();
+                tokio::task::spawn_blocking(move || -> Result<Vec<ImagePlan>> {
+                    let bytes = capture::control_file(&images_path, "image decisions")?;
+                    canonical::from_slice(&bytes, "image decisions")
+                })
+                .await
+                .context("joining image decisions reader worker")??
+            }
+            None => derive_images(&contract, live)?,
         }
-        None => derive_images(&contract, live)?,
     };
     let inputs = RequestInputs {
         version: args.version.clone(),

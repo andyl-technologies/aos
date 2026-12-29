@@ -443,3 +443,124 @@ fn bootstrap_blocker_requires_evidence_only_for_unbootstrapped_first_releases() 
     assert!(bootstrap_blocker(&unbootstrapped, SurfaceRole::Staging)?.is_none());
     Ok(())
 }
+
+#[test]
+fn observe_release_tracks_container_auto_signable_and_packages_only() -> Result<()> {
+    use aos_release_coordinator::config::RoleConfig;
+    use aos_release_format::plan::{PLAN_REQUEST, PlanningSource, ReleasePlanRequest};
+    use aos_release_format::signing::SignerRequirement;
+
+    use super::super::testing::{config_fixture, sample_plan};
+    use super::super::workdir::{self, ReleaseIndex, WORK_INDEX};
+
+    let build_session =
+        |with_container_signer: bool, with_images: bool, with_existing_bundle: bool| -> Result<_> {
+            let mut fixture = config_fixture()?;
+            let mut plan = sample_plan("release-2026.9.0-dev.20260929.1")?;
+            fs::create_dir_all(fixture.directory.path().join("keys"))?;
+            for (idx, spec) in fixture.config.trusted_keys.iter().enumerate() {
+                if let Some((_, path)) = spec.split_once('=') {
+                    let key_bytes = SigningKey::from_bytes(&[u8::try_from(idx + 1)?; 32])
+                        .verifying_key()
+                        .to_bytes();
+                    fs::write(path, key_bytes)?;
+                }
+            }
+            if with_container_signer {
+                let container_pub = fixture.directory.path().join("container.pub");
+                fs::write(&container_pub, "andyl:Ed25519:AAAA")?;
+                fixture.config.signer.roles.insert(
+                    "container".to_owned(),
+                    RoleConfig {
+                        key_id: Some("container-v1".to_owned()),
+                        public_key: Some(container_pub),
+                        verification_identity: Some("slot-container".to_owned()),
+                        ..RoleConfig::default()
+                    },
+                );
+                plan.signers.push(SignerRequirement {
+                    role: SignerRole::Container,
+                    key_ids: vec!["container-v1".to_owned()],
+                    threshold: 1,
+                    provider_revision: "provider-2026-09".to_owned(),
+                });
+            }
+            if !with_images {
+                plan.images.clear();
+            }
+            let work = WorkDir::new(&fixture.config.work_root.join(&plan.release_id))?;
+            fs::create_dir_all(work.root())?;
+            if with_existing_bundle {
+                fs::create_dir_all(work.container())?;
+            }
+            workdir::write_new_json(&work.plan(), &plan)?;
+            let req = ReleasePlanRequest {
+                schema_version: PLAN_REQUEST.to_owned(),
+                qualification_predecessor: plan.qualification_predecessor.clone(),
+                release_id: plan.release_id.clone(),
+                version: plan.version.clone(),
+                release_class: plan.release_class,
+                registry: plan.registry.clone(),
+                registry_tier: plan.registry_tier,
+                registry_base_commit: plan.registry_base_commit.clone(),
+                registry_base_generation: plan.registry_base_generation,
+                first_release: plan.first_release,
+                source: PlanningSource {
+                    protected_branch: plan.source.protected_branch.clone(),
+                    source_tag: plan.source.source_tag.clone(),
+                    contributor_authorization_digest: plan.source.contributor_authorization_digest,
+                },
+                images: plan.images.clone(),
+                containers: plan.containers.clone(),
+                signers: plan.signers.clone(),
+                surfaces: plan.surfaces.clone(),
+                destinations: Vec::new(),
+                change_scope: plan.change_scope.clone(),
+                profile_overrides: plan.profile_overrides.clone(),
+                retention: plan.retention.clone(),
+                public_evidence_policy_digest: plan.public_evidence_policy_digest,
+                restricted_operator_policy_digest: plan.restricted_operator_policy_digest,
+            };
+            workdir::write_new_json(&work.request(), &req)?;
+            work.create_index(&ReleaseIndex {
+                schema_version: WORK_INDEX.to_owned(),
+                release_id: plan.release_id.clone(),
+                version: plan.version.clone(),
+                registry: plan.registry.clone(),
+                created_at: "2026-09-29T00:00:00Z".to_owned(),
+                config_digest: workdir::digest_string(b"config"),
+                latest_journal: None,
+            })?;
+            let session = Session::from_work(fixture.path, fixture.config, work)?;
+            Ok((fixture.directory, session))
+        };
+
+    // Configured container signer + absent inputs/container/ -> auto-signable.
+    let (_g1, auto_session) = build_session(true, true, false)?;
+    let obs = release(&auto_session)?;
+    assert!(obs.release.container_required);
+    assert!(!obs.release.container_input);
+    assert!(obs.release.container_auto_signable);
+
+    // Pre-placed inputs/container/ -> preserved untouched (not auto-signable).
+    let (_g2, external_session) = build_session(true, true, true)?;
+    let obs = release(&external_session)?;
+    assert!(obs.release.container_required);
+    assert!(obs.release.container_input);
+    assert!(!obs.release.container_auto_signable);
+
+    // Missing container signer -> waits for manual inputs/container/.
+    let (_g3, no_signer_session) = build_session(false, true, false)?;
+    let obs = release(&no_signer_session)?;
+    assert!(obs.release.container_required);
+    assert!(!obs.release.container_input);
+    assert!(!obs.release.container_auto_signable);
+
+    // Package-only release (`images: []`) -> container is neither required nor built.
+    let (_g4, pkg_only_session) = build_session(true, false, false)?;
+    let obs = release(&pkg_only_session)?;
+    assert!(!obs.release.container_required);
+    assert!(!obs.release.container_auto_signable);
+    assert!(obs.release.images.is_empty());
+    Ok(())
+}

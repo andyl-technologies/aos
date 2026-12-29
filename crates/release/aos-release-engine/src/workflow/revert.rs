@@ -130,6 +130,7 @@ pub(super) async fn run(
                 version: target_version.to_string(),
                 release_id: Some(target_id.to_string()),
                 images: args.images.clone(),
+                packages_only: false,
                 branch_prefix: args.branch_prefix.clone(),
                 override_dir: args.override_dir.clone(),
                 first_release: false,

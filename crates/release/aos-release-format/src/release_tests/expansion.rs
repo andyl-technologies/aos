@@ -250,7 +250,9 @@ pub(super) fn expand(
                                     anyhow::anyhow!("package lacks its criticality classification")
                                 })?;
                             let mut subjects = artifact.artifact_ids.clone();
-                            if let Some(execution) = &rule.execution {
+                            if let Some(execution) = &rule.execution
+                                && !(manifest.images.is_empty() && !plan.requires_complete_matrix())
+                            {
                                 let system_variant = execution.system_variant();
                                 let image = manifest
                                     .images
@@ -303,6 +305,9 @@ pub(super) fn expand(
                 }
             }
             QualificationScope::Images => {
+                if manifest.images.is_empty() && !plan.requires_complete_matrix() {
+                    continue;
+                }
                 for target in contract
                     .targets
                     .iter()
@@ -361,6 +366,13 @@ pub(super) fn expand(
                         .artifacts
                         .iter()
                         .any(|artifact| artifact.kind == ArtifactKind::OciIndex);
+                    if !has_index
+                        && manifest.images.is_empty()
+                        && plan.containers.is_empty()
+                        && !plan.requires_complete_matrix()
+                    {
+                        continue;
+                    }
                     if target.required && (!has_manifest || !has_index) {
                         bail!(
                             "missing required OCI index/platform manifest for {}",

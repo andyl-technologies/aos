@@ -135,6 +135,11 @@ impl RpcService {
             ));
         }
         let release = (!req.release.is_empty()).then(|| req.release.clone());
+        let all_images = self
+            .db
+            .list_system_images(registry.id)
+            .await
+            .map_err(RpcError::internal)?;
         let mut channel_releases = None;
         if !req.channel.is_empty() {
             let selected = self
@@ -145,17 +150,7 @@ impl RpcService {
                 .into_iter()
                 .find(|candidate| candidate.name == req.channel)
                 .ok_or_else(|| RpcError::not_found("channel"))?;
-            let releases = selected
-                .partitions
-                .into_iter()
-                .flatten()
-                .collect::<HashSet<_>>();
-            if releases.is_empty() {
-                return Err(RpcError::FailedPrecondition(
-                    "channel has no assigned release partitions".to_string(),
-                ));
-            }
-            channel_releases = Some(releases);
+            channel_releases = Some(select_channel_image_releases(&selected, &all_images)?);
         }
         let target = parse_image_target(&req.target)?;
         let cache_delivery = registry.visibility == "public";
@@ -171,12 +166,7 @@ impl RpcService {
             Vec::new()
         };
         let mut messages = Vec::new();
-        for image in self
-            .db
-            .list_system_images(registry.id)
-            .await
-            .map_err(RpcError::internal)?
-        {
+        for image in all_images {
             if release
                 .as_ref()
                 .is_some_and(|value| value != &image.release)
@@ -269,18 +259,24 @@ impl RpcService {
         let channel_label = (!req.channel.is_empty()).then(|| req.channel.clone());
         let mut release = req.release;
         if let Some(channel) = channel_label.as_deref() {
-            release = self
+            let selected = self
                 .db
                 .list_channels(registry.id)
                 .await
                 .map_err(RpcError::internal)?
                 .into_iter()
                 .find(|candidate| candidate.name == channel)
-                .ok_or_else(|| RpcError::not_found("channel"))?
-                .frontier
-                .ok_or_else(|| {
-                    RpcError::FailedPrecondition("channel has no release frontier".to_string())
-                })?;
+                .ok_or_else(|| RpcError::not_found("channel"))?;
+            let frontier = selected.frontier.clone().ok_or_else(|| {
+                RpcError::FailedPrecondition("channel has no release frontier".to_string())
+            })?;
+            let all_images = self
+                .db
+                .list_system_images(registry.id)
+                .await
+                .map_err(RpcError::internal)?;
+            release = resolve_channel_image_release(&selected, &frontier, &all_images)
+                .ok_or_else(|| RpcError::not_found("system image"))?;
         }
         let mut response = self
             .list_images(
@@ -726,4 +722,136 @@ impl RpcService {
             },
         })
     }
+}
+
+/// Resolves the set of release versions whose system images represent `selected`.
+///
+/// When at least one release assigned to the channel's partitions carries
+/// indexed system images, returns the exact assigned partition set. When the
+/// channel has advanced to package-only release(s) carrying no system images,
+/// falls back to the single highest-SemVer release in the same registry whose
+/// SemVer is `<=` the channel's frontier and that does carry system images,
+/// preserving every image's immutable release identity and download URL.
+fn select_channel_image_releases(
+    selected: &aos_hub_db::db::ChannelSummary,
+    all_images: &[aos_hub_db::db::IndexedSystemImage],
+) -> Result<HashSet<String>, RpcError> {
+    let assigned = selected
+        .partitions
+        .iter()
+        .flatten()
+        .cloned()
+        .collect::<HashSet<_>>();
+    if assigned.is_empty() {
+        return Err(RpcError::FailedPrecondition(
+            "channel has no assigned release partitions".to_string(),
+        ));
+    }
+    if all_images
+        .iter()
+        .any(|image| assigned.contains(&image.release))
+    {
+        return Ok(assigned);
+    }
+    let fallback = channel_frontier_release(selected)
+        .and_then(|frontier| latest_image_release_at_or_below(&frontier, all_images));
+    Ok(fallback.into_iter().collect())
+}
+
+/// Returns the channel's recorded frontier release, or the highest SemVer among
+/// its assigned partitions if `frontier` is absent.
+fn channel_frontier_release(channel: &aos_hub_db::db::ChannelSummary) -> Option<String> {
+    if let Some(frontier) = &channel.frontier {
+        return Some(frontier.clone());
+    }
+    channel
+        .partitions
+        .iter()
+        .flatten()
+        .filter_map(|release| {
+            semver::Version::parse(release)
+                .ok()
+                .map(|version| (version, release.as_str()))
+        })
+        .max_by(|(left, _), (right, _)| left.cmp(right))
+        .map(|(_, release)| release.to_owned())
+}
+
+/// Resolves the single release whose system images answer `ResolveImage` for
+/// `selected`.
+///
+/// Checks the channel's assigned partition releases first (selecting the
+/// highest-SemVer assigned release that carries indexed system images,
+/// matching [`select_channel_image_releases`]), and falls back to
+/// [`latest_image_release_at_or_below`] only when none of the assigned
+/// releases carry any system images.
+fn resolve_channel_image_release(
+    selected: &aos_hub_db::db::ChannelSummary,
+    frontier: &str,
+    all_images: &[aos_hub_db::db::IndexedSystemImage],
+) -> Option<String> {
+    let assigned = selected
+        .partitions
+        .iter()
+        .flatten()
+        .map(String::as_str)
+        .collect::<HashSet<_>>();
+    if !assigned.is_empty() {
+        let mut best_assigned: Option<(Option<semver::Version>, &str)> = None;
+        for image in all_images {
+            if !assigned.contains(image.release.as_str()) {
+                continue;
+            }
+            let candidate_ver = semver::Version::parse(&image.release).ok();
+            let is_better = match &best_assigned {
+                None => true,
+                Some((best_ver, best_str)) => match (&candidate_ver, best_ver) {
+                    (Some(cand), Some(best)) => cand > best,
+                    (Some(_), None) => true,
+                    (None, Some(_)) => false,
+                    (None, None) => image.release.as_str() > *best_str,
+                },
+            };
+            if is_better {
+                best_assigned = Some((candidate_ver, image.release.as_str()));
+            }
+        }
+        if let Some((_, release)) = best_assigned {
+            return Some(release.to_owned());
+        }
+    } else if all_images.iter().any(|image| image.release == frontier) {
+        return Some(frontier.to_owned());
+    }
+    latest_image_release_at_or_below(frontier, all_images)
+}
+
+/// Returns the highest-SemVer release in `images` whose SemVer is `<= frontier`.
+///
+/// When `frontier` is a stable (non-prerelease) version, prerelease candidates
+/// are excluded so a stable channel frontier never falls back to a prerelease
+/// image (for example, `1.0.0 < 1.1.0-dev.1 < 1.1.0`).
+fn latest_image_release_at_or_below(
+    frontier: &str,
+    images: &[aos_hub_db::db::IndexedSystemImage],
+) -> Option<String> {
+    let frontier_version = semver::Version::parse(frontier).ok()?;
+    let mut best: Option<(semver::Version, &str)> = None;
+    for image in images {
+        let Ok(candidate) = semver::Version::parse(&image.release) else {
+            continue;
+        };
+        if frontier_version.pre.is_empty() && !candidate.pre.is_empty() {
+            continue;
+        }
+        if candidate > frontier_version {
+            continue;
+        }
+        if best
+            .as_ref()
+            .is_none_or(|(best_version, _)| candidate > *best_version)
+        {
+            best = Some((candidate, image.release.as_str()));
+        }
+    }
+    best.map(|(_, release)| release.to_owned())
 }

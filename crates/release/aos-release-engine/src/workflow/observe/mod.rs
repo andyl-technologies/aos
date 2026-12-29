@@ -137,17 +137,22 @@ pub(super) fn release(session: &Session) -> Result<Observation> {
     }
 
     let contract = &plan.qualification;
+    let container_required = plan.containers.is_empty()
+        && !plan.images.is_empty()
+        && contract
+            .targets
+            .iter()
+            .any(|target| target.kind == TargetKind::Container && target.required);
+    let container_input = work.container().is_dir();
+    let container_auto_signable =
+        container_required && !container_input && has_container_signer(&session.config, plan);
     let release = ReleaseFacts {
         global: journal.as_ref().map(|(_, journal)| journal.summary.global),
         images,
         containers,
-        container_required: plan.containers.is_empty()
-            && !plan.images.is_empty()
-            && contract
-                .targets
-                .iter()
-                .any(|target| target.kind == TargetKind::Container && target.required),
-        container_input: work.container().is_dir(),
+        container_required,
+        container_input,
+        container_auto_signable,
         source_registry_input: work.source_registry().is_dir(),
         registry_prepared,
         transaction_review_required: plan.destinations.iter().any(|destination| {
@@ -382,6 +387,22 @@ fn observe_halt_blocker(work: &WorkDir, destination: &str) -> Result<Option<Stri
         return Ok(Some(format!("{reason} (halted by {operator} at {at})")));
     }
     Ok(None)
+}
+
+/// Returns whether the maintainer config and frozen plan both authorize a
+/// single-key `SignerRole::Container` signer for automated OCI signing.
+fn has_container_signer(
+    config: &crate::config::MaintainerConfig,
+    plan: &aos_release_format::plan::ReleasePlan,
+) -> bool {
+    let Ok(key) = keys::single(config, SignerRole::Container) else {
+        return false;
+    };
+    plan.signers.iter().any(|requirement| {
+        requirement.role == SignerRole::Container
+            && requirement.threshold == 1
+            && requirement.key_ids.as_slice() == [key.key_id.as_str()]
+    })
 }
 
 /// Returns the planned release-evidence threshold.

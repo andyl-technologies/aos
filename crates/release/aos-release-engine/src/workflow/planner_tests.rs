@@ -1109,3 +1109,73 @@ fn halted_destination_immediately_blocks_ring_expansion_and_promotion() -> anyho
     assert!(waits(&decision, "aos maintain release revert"));
     Ok(())
 }
+
+#[test]
+fn packages_only_workflow_skips_images_and_containers_through_verification() -> anyhow::Result<()> {
+    let mut release = built_release();
+    release.images.clear();
+    release.containers.clear();
+    release.container_required = false;
+    release.container_input = false;
+    release.container_auto_signable = false;
+
+    assert_eq!(
+        next(&release, &staging(), &options())?,
+        run(Step::PrepareRegistry)
+    );
+    release.registry_prepared = true;
+    assert_eq!(
+        next(&release, &staging(), &options())?,
+        run(Step::FinalizeRegistry)
+    );
+    release.registry_finalized = true;
+    assert_eq!(
+        next(&release, &staging(), &options())?,
+        run(Step::FinalizeCache)
+    );
+    release.cache = true;
+    assert_eq!(
+        next(&release, &staging(), &options())?,
+        run(Step::GenerateAdvisoryDisposition)
+    );
+    release.advisory_input = true;
+    assert_eq!(next(&release, &staging(), &options())?, run(Step::Assemble));
+    release.assembled = true;
+    assert_eq!(next(&release, &staging(), &options())?, run(Step::Finalize));
+    release.global = Some(ReleaseState::Finalized);
+    assert_eq!(next(&release, &staging(), &options())?, run(Step::Verify));
+    Ok(())
+}
+
+#[test]
+fn automated_container_preparation_preserves_external_bundle_and_waits_without_signer()
+-> anyhow::Result<()> {
+    // When `inputs/container/` is absent and a container signer is configured,
+    // `advance` schedules `Step::PrepareContainer` automatically.
+    let mut release = built_release();
+    release.container_required = true;
+    release.container_input = false;
+    release.container_auto_signable = true;
+    assert_eq!(
+        next(&release, &staging(), &options())?,
+        run(Step::PrepareContainer)
+    );
+
+    // Once `inputs/container/` is already present (whether pre-placed externally
+    // or installed by `PrepareContainer`), `advance` skips `PrepareContainer`
+    // and preserves the bundle untouched.
+    release.container_input = true;
+    release.container_auto_signable = false;
+    assert_eq!(
+        next(&release, &staging(), &options())?,
+        run(Step::PrepareRegistry)
+    );
+
+    // When `inputs/container/` is absent and no container signer is configured,
+    // `advance` still stops with the manual Waiting gate.
+    release.container_input = false;
+    release.container_auto_signable = false;
+    let decision = next(&release, &staging(), &options())?;
+    assert!(waits(&decision, "inputs/container/"));
+    Ok(())
+}

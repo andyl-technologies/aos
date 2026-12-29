@@ -113,6 +113,9 @@ fn built_step(release: &ReleaseFacts, options: &Options) -> Result<Next> {
         return Ok(Next::Run(Step::FinalizeContainers(pending_containers)));
     }
     if release.containers.is_empty() && release.container_required && !release.container_input {
+        if release.container_auto_signable {
+            return Ok(Next::Run(Step::PrepareContainer));
+        }
         return Ok(Next::Wait(
             "this legacy plan lacks ReleasePlan.containers; declare planned containers in \
              plan.json (recommended) or place a signed OCI release bundle at inputs/container/, \

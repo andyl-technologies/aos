@@ -88,6 +88,8 @@ pub(super) enum Step {
     FinalizeImages(Vec<FinalizeImageTarget>),
     /// Sign and finalize one or more planned OCI container bundles via `sign-exchange-v1`.
     FinalizeContainers(Vec<FinalizeContainerTarget>),
+    /// Build and sign the multi-platform OCI container bundle into `inputs/container/`.
+    PrepareContainer,
     /// `step prepare-registry`.
     PrepareRegistry,
     /// Record the operator's acceptance of the reviewed transaction.
@@ -165,6 +167,7 @@ impl Step {
                     format!("finalize-container ({listing})")
                 }
             },
+            Self::PrepareContainer => "build and sign OCI container".to_owned(),
             Self::PrepareRegistry => "prepare-registry".to_owned(),
             Self::AcceptTransaction => "accept registry transaction".to_owned(),
             Self::FinalizeRegistry => "finalize-registry".to_owned(),
@@ -267,6 +270,9 @@ pub(super) struct ReleaseFacts {
     pub(super) container_required: bool,
     /// Whether legacy `inputs/container/` exists.
     pub(super) container_input: bool,
+    /// Whether `inputs/container/` can be built and signed automatically via
+    /// the configured [`aos_release_format::signing::SignerRole::Container`] signer.
+    pub(super) container_auto_signable: bool,
     /// Whether `inputs/source-registry/` exists.
     pub(super) source_registry_input: bool,
     /// Whether the transaction and prepared registry exist.

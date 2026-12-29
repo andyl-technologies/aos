@@ -51,7 +51,7 @@ pub(super) fn validate(release: &ContainerRelease, plan: &ReleasePlan) -> Result
 /// Returns an error for a manifest without a platform, outside the release
 /// matrix, duplicated, or on a deferred platform, or for a released Linux
 /// platform without a manifest.
-fn require_released_platforms<'a>(
+pub(super) fn require_released_platforms<'a>(
     platforms: impl IntoIterator<Item = Option<&'a aos_oci_types::Platform>>,
     contract: &QualificationContract,
 ) -> Result<()> {
@@ -93,7 +93,7 @@ pub(super) fn release_platform(platform: &aos_oci_types::Platform) -> Result<Pla
     }
 }
 
-fn validate_image_attribute(attribute: &str, images: &[ImagePlan]) -> Result<()> {
+pub(super) fn validate_image_attribute(attribute: &str, images: &[ImagePlan]) -> Result<()> {
     let variant = attribute
         .strip_prefix("systems.")
         .and_then(|rest| rest.strip_suffix(".build.containers.aos"));

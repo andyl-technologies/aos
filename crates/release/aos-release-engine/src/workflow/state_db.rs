@@ -98,6 +98,7 @@ impl ReleaseStage {
             Step::Build => Self::Build,
             Step::FinalizeImages(_)
             | Step::FinalizeContainers(_)
+            | Step::PrepareContainer
             | Step::PrepareRegistry
             | Step::AcceptTransaction
             | Step::FinalizeRegistry
