@@ -6,50 +6,45 @@
 
 use super::*;
 
-impl Database {
-    pub(super) async fn load_direct_baselines(
-        &self,
-        deployment: &str,
-        admission: &DirectUploadAdmission,
-        complete: Option<&DirectCompleteRequest>,
-    ) -> Result<Vec<DirectDestinationBaselineEvidence>> {
-        let rows = self.backend.query(
-            "SELECT placement_id, complete_operation_id, baseline_digest, evidence_json, activated_at
-             FROM direct_upload_baselines WHERE deployment_id = ?1 AND session_id = ?2
-             ORDER BY placement_id", &vals![deployment, admission.session_id],
-        ).await?;
-        if rows.is_empty() {
-            return Ok(Vec::new());
-        }
-        let complete = complete.context("direct baseline Complete original unavailable")?;
-        ensure!(
-            rows.len() == admission.placements.len(),
-            "direct baseline required set changed"
-        );
-        rows.iter()
-            .zip(&admission.placements)
-            .map(|(row, placement)| {
-                let evidence: DirectDestinationBaselineEvidence = document(&row.get::<String>(3)?)?;
-                evidence.validate()?;
-                evidence.binding.validate_for(
-                    admission,
-                    complete,
-                    deployment,
-                    &placement.protected_profile_digest,
-                )?;
-                ensure!(
-                    evidence.binding.placement == placement.public_ref(deployment)?
-                        && row.get::<i64>(0)? == integer(placement.placement_id)?
-                        && row.get::<String>(1)? == complete.operation_id
-                        && row.get::<String>(2)? == evidence.fingerprint()?
-                        && row.get::<i64>(4)? > 0,
-                    "direct baseline retained scalar mismatch"
-                );
-                Ok(evidence)
-            })
-            .collect()
+pub(super) fn validate_direct_baseline_rows(
+    deployment: &str,
+    admission: &DirectUploadAdmission,
+    complete: Option<&DirectCompleteRequest>,
+    rows: &[Row],
+) -> Result<Vec<DirectDestinationBaselineEvidence>> {
+    if rows.is_empty() {
+        return Ok(Vec::new());
     }
+    let complete = complete.context("direct baseline Complete original unavailable")?;
+    ensure!(
+        rows.len() == admission.placements.len(),
+        "direct baseline required set changed"
+    );
+    rows.iter()
+        .zip(&admission.placements)
+        .map(|(row, placement)| {
+            let evidence: DirectDestinationBaselineEvidence = document(&row.get::<String>(3)?)?;
+            evidence.validate()?;
+            evidence.binding.validate_for(
+                admission,
+                complete,
+                deployment,
+                &placement.protected_profile_digest,
+            )?;
+            ensure!(
+                evidence.binding.placement == placement.public_ref(deployment)?
+                    && row.get::<i64>(0)? == integer(placement.placement_id)?
+                    && row.get::<String>(1)? == complete.operation_id
+                    && row.get::<String>(2)? == evidence.fingerprint()?
+                    && row.get::<i64>(4)? > 0,
+                "direct baseline retained scalar mismatch"
+            );
+            Ok(evidence)
+        })
+        .collect()
+}
 
+impl Database {
     /// Retains first destination observations with target accounting activation.
     ///
     /// The configured authority independently verifies each held reservation and

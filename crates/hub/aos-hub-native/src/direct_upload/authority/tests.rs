@@ -267,6 +267,7 @@ async fn sixty_four_real_admissions_share_one_signed_discovery_and_new_invocatio
         http,
         clock_uncertainty_seconds: 1,
         discovery: Arc::new(tokio::sync::OnceCell::new()),
+        publication_preparations: None,
         lookup_slots: Arc::new(tokio::sync::Semaphore::new(8)),
     };
     let service = DirectUploadService::new(db.clone(), Arc::new(authority.clone()));

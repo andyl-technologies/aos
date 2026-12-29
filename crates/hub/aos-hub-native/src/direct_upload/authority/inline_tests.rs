@@ -42,6 +42,10 @@ impl Drop for InlineFixture {
 
 impl InlineFixture {
     async fn setup(pointers: &[(&str, &str)]) -> Self {
+        Self::setup_with_legacy(pointers, &[]).await
+    }
+
+    async fn setup_with_legacy(pointers: &[(&str, &str)], legacy_paths: &[&str]) -> Self {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let origin = format!("https://localhost:{}", address.port());
@@ -232,6 +236,18 @@ impl InlineFixture {
         })
         .await
         .unwrap();
+        for path in legacy_paths {
+            db.create_surface_object(&aos_hub_db::db::SetSurfaceObject {
+                surface: SurfaceTarget::Registry(registry_id),
+                object_key: (*path).into(),
+                content_hash: Some("4".repeat(64)),
+                size: Some(1),
+                object_kind: "mutable_pointer".into(),
+                mutable_publication_id: Some(PUBLICATION_ID.into()),
+            })
+            .await
+            .unwrap();
+        }
         let manifest_session = db
             .begin_registry_publication_manifest_session(
                 PUBLICATION_ID,
@@ -327,6 +343,7 @@ impl InlineFixture {
             http,
             clock_uncertainty_seconds: clock_uncertainty,
             discovery: Arc::new(tokio::sync::OnceCell::new()),
+            publication_preparations: None,
             lookup_slots: Arc::new(tokio::sync::Semaphore::new(8)),
         };
         let service = DirectUploadService::new(db.clone(), Arc::new(authority.clone()));
@@ -1324,5 +1341,94 @@ async fn inline_commit_phase_fails_closed_on_invalid_shape_and_staged_commit_rej
             .unwrap_err()
             .to_string(),
         "direct original target scope changed"
+    );
+}
+
+#[tokio::test]
+async fn inline_authorize_deduplicates_publication_phase_while_enforcing_per_item_checks() {
+    let fixture = InlineFixture::setup_with_legacy(
+        &[
+            ("HEAD", "1"),
+            ("refs/heads/main", "2"),
+            ("refs/heads/bad-manifest", "3"),
+            ("refs/heads/bad-accounting", "4"),
+            ("refs/heads/later", "5"),
+        ],
+        &["refs/heads/bad-accounting"],
+    )
+    .await;
+
+    // Corrupt item 2's expected_sha256 relative to the admitted manifest.
+    // Item 3 was pre-created without verified v7 accounting origin.
+    let mut batch = fixture.intents[..4].to_vec();
+    batch[2].expected_sha256 = "f".repeat(64);
+    let bad_manifest_op = batch[2].client_operation_id.clone();
+    let bad_accounting_op = batch[3].client_operation_id.clone();
+
+    let reply = fixture
+        .dispatch_inline(DirectInlineLogicalRequest::Authorize { intents: batch }, 10)
+        .await;
+    assert_eq!(
+        reply.admissions.len(),
+        2,
+        "valid sibling pointers authorize"
+    );
+    assert_eq!(reply.permissions.len(), 2);
+    assert_eq!(reply.errors.len(), 2);
+    let error_ids: std::collections::BTreeSet<&str> = reply
+        .errors
+        .iter()
+        .map(|item| item.item_id.as_str())
+        .collect();
+    assert!(error_ids.contains(bad_manifest_op.as_str()));
+    assert!(error_ids.contains(bad_accounting_op.as_str()));
+
+    // Revoking Publish permission rejects the remaining item on the next
+    // invocation rather than reusing any cached state.
+    fixture
+        .db
+        .revoke_membership("user", fixture.user_id, "instance")
+        .await
+        .unwrap();
+    let denied_reply = fixture
+        .dispatch_inline(
+            DirectInlineLogicalRequest::Authorize {
+                intents: vec![fixture.intents[4].clone()],
+            },
+            11,
+        )
+        .await;
+    assert!(denied_reply.admissions.is_empty());
+    assert_eq!(denied_reply.errors.len(), 1);
+    assert_eq!(denied_reply.errors[0].code, DirectItemErrorCode::Denied);
+
+    // Restoring permission and closing the publication phase still fails closed
+    // on a fresh invocation.
+    fixture
+        .db
+        .grant_membership("user", fixture.user_id, "instance", "owner")
+        .await
+        .unwrap();
+    let now = fixture.authority.current_time().unwrap();
+    assert!(
+        fixture
+            .db
+            .advance_registry_publication(PUBLICATION_ID, "writing_pointers", "failed", now)
+            .await
+            .unwrap()
+    );
+    let closed_reply = fixture
+        .dispatch_inline(
+            DirectInlineLogicalRequest::Authorize {
+                intents: vec![fixture.intents[4].clone()],
+            },
+            12,
+        )
+        .await;
+    assert!(closed_reply.admissions.is_empty());
+    assert_eq!(closed_reply.errors.len(), 1);
+    assert_eq!(
+        closed_reply.errors[0].item_id,
+        fixture.intents[4].client_operation_id
     );
 }

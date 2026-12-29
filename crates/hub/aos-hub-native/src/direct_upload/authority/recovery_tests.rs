@@ -556,6 +556,7 @@ async fn recovery_contract(postgres_url: Option<String>) {
         http: http.clone(),
         clock_uncertainty_seconds: guard_clock_uncertainty,
         discovery: Arc::new(tokio::sync::OnceCell::new()),
+        publication_preparations: None,
         lookup_slots: Arc::new(tokio::sync::Semaphore::new(8)),
     };
     let actor = authority.current_actor(&claims).await.unwrap();
@@ -740,6 +741,7 @@ async fn recovery_contract(postgres_url: Option<String>) {
         http,
         clock_uncertainty_seconds: guard_clock_uncertainty,
         discovery: Arc::new(tokio::sync::OnceCell::new()),
+        publication_preparations: None,
         lookup_slots: Arc::new(tokio::sync::Semaphore::new(8)),
     };
     let service = Arc::new(DirectUploadService::new(db.clone(), Arc::new(cold)));

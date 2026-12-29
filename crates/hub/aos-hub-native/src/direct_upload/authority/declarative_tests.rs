@@ -416,6 +416,7 @@ async fn declarative_managed_r2_lifecycle_works_with_distinct_probe_and_public_o
         http,
         clock_uncertainty_seconds: runtime.clock_uncertainty_seconds,
         discovery: Arc::new(tokio::sync::OnceCell::new()),
+        publication_preparations: None,
         lookup_slots: Arc::new(tokio::sync::Semaphore::new(8)),
     };
     let service = DirectUploadService::new(db.clone(), Arc::new(authority));

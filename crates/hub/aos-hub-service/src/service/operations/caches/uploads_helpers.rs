@@ -110,7 +110,19 @@ impl RpcService {
             .verified_registry_object_accounting_eligibility(object.surface_object_id)
             .await
             .map_err(|error| RpcError::FailedPrecondition(format!("{error:#}")))?;
+        self.prepare_registry_publication_phase(publication, registry, &object.object_kind)
+            .await
+    }
 
+    /// Validates publication-wide staged state, immutable completion barrier,
+    /// publish lease, and `preparing -> writing_pointers` transition for one
+    /// `(publication, object_kind)` pair.
+    pub(in crate::service) async fn prepare_registry_publication_phase(
+        &self,
+        publication: &aos_hub_db::db::RegistryPublicationRecord,
+        registry: &aos_hub_db::db::RegistryRecord,
+        object_kind: &str,
+    ) -> Result<(), RpcError> {
         if let Some(state) = self
             .db
             .staged_publication_state(&publication.publication_id)
@@ -122,12 +134,12 @@ impl RpcService {
                 "staged release inventory is retired".into(),
             ));
         }
-        if object.object_kind == "immutable" && publication.state != "preparing" {
+        if object_kind == "immutable" && publication.state != "preparing" {
             return Err(RpcError::FailedPrecondition(
                 "immutable upload phase is closed".into(),
             ));
         }
-        if object.object_kind != "mutable_pointer" {
+        if object_kind != "mutable_pointer" {
             return Ok(());
         }
         if let Some(state) = self

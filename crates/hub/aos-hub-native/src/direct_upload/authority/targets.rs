@@ -12,11 +12,15 @@ pub(super) use super::super::native_targets::{Target, TargetOwner};
 
 impl NativeDirectUploadAuthority {
     fn target_authority(&self) -> super::super::native_targets::NativeUploadTargets {
-        super::super::native_targets::NativeUploadTargets::new(
+        let targets = super::super::native_targets::NativeUploadTargets::new(
             Arc::clone(&self.db),
             Arc::clone(&self.rpc),
             self.deployment.clone(),
-        )
+        );
+        match &self.publication_preparations {
+            Some(preparations) => targets.with_publication_preparations(Arc::clone(preparations)),
+            None => targets,
+        }
     }
 
     pub(super) async fn ensure_new_effect_accounting(

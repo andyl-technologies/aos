@@ -1,7 +1,8 @@
-//! Bounded overlapping canonical source reads for exact immutable copy fences.
+//! Batched canonical source reads for exact immutable copy fences.
+
+use std::collections::{BTreeMap, HashMap};
 
 use anyhow::{ensure, Context as _, Result};
-use futures_util::{stream, Stream, StreamExt as _, TryStreamExt as _};
 use sha2::Digest as _;
 
 use super::{validate_direct_presence_provenance, DirectPresenceProvenance};
@@ -20,56 +21,50 @@ pub(super) struct VerifiedCopy {
     pub(super) cursor: (i64, i64),
 }
 
-struct SourceGroup {
-    deployment: String,
-    session: String,
-    copies: Vec<Row>,
-}
-
-/// Loads at most four full sources concurrently, preserving catalogue order.
+/// Batch-loads distinct canonical sources for one page, preserving catalogue order.
 ///
-/// Consecutive placements for one source share a load. Each source still passes
-/// the ordinary complete reader and every copy passes canonical provenance
-/// validation; concurrency neither caches permissions nor skips SQL fences.
+/// Each distinct session on the page passes the complete canonical reader once,
+/// and every copy passes `validate_direct_presence_provenance` in exact
+/// catalogue order. Full canonical records are dropped when the page finishes;
+/// batching neither caches permissions nor skips SQL fences.
 ///
 /// # Errors
 /// Refuses malformed copy rows, missing or inconsistent canonical sources, or
-/// SQL failures. Source validation errors are yielded by the returned stream.
-pub(super) fn copies(
-    db: &Database,
-    rows: Vec<Row>,
-) -> Result<impl Stream<Item = Result<VerifiedCopy>> + '_> {
-    let mut groups: Vec<SourceGroup> = Vec::new();
-    for row in rows {
-        let session: String = row.get(2)?;
-        let deployment: String = row.get(10)?;
-        if let Some(last) = groups.last_mut()
-            && last.deployment == deployment && last.session == session {
-                last.copies.push(row);
-                continue;
-            }
-        groups.push(SourceGroup {
-            deployment,
-            session,
-            copies: vec![row],
-        });
+/// SQL failures.
+pub(super) async fn copies(db: &Database, rows: Vec<Row>) -> Result<Vec<VerifiedCopy>> {
+    if rows.is_empty() {
+        return Ok(Vec::new());
     }
 
-    Ok(stream::iter(groups)
-        .map(move |group| async move {
-            let record = db
-                .direct_upload_session(&group.deployment, &group.session)
-                .await?
-                .context("direct copy source disappeared")?;
-            group
-                .copies
-                .iter()
-                .map(|row| verify(&record, row))
-                .collect::<Result<Vec<_>>>()
-        })
-        .buffered(4)
-        .map_ok(|copies| stream::iter(copies.into_iter().map(Ok)))
-        .try_flatten())
+    let mut sessions_by_deployment: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for row in &rows {
+        let session: String = row.get(2)?;
+        let deployment: String = row.get(10)?;
+        sessions_by_deployment
+            .entry(deployment)
+            .or_default()
+            .push(session);
+    }
+
+    let mut records: HashMap<String, HashMap<String, DirectUploadSessionRecord>> =
+        HashMap::with_capacity(sessions_by_deployment.len());
+    for (deployment, sessions) in &sessions_by_deployment {
+        let refs: Vec<&str> = sessions.iter().map(String::as_str).collect();
+        let loaded = db.direct_upload_sessions_batch(deployment, &refs).await?;
+        records.insert(deployment.clone(), loaded);
+    }
+
+    let mut verified = Vec::with_capacity(rows.len());
+    for row in &rows {
+        let session: String = row.get(2)?;
+        let deployment: String = row.get(10)?;
+        let record = records
+            .get(&deployment)
+            .and_then(|deployment_records| deployment_records.get(&session))
+            .context("direct copy source disappeared")?;
+        verified.push(verify(record, row)?);
+    }
+    Ok(verified)
 }
 
 fn verify(record: &DirectUploadSessionRecord, row: &Row) -> Result<VerifiedCopy> {
