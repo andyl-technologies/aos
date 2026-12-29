@@ -71,13 +71,14 @@ impl DirectUploadCoordinator {
             })
             .await
             .map_err(|_| DirectClientError::Invalid)??;
+            let part_size = self.part_size_for(size);
             if !budget
-                .reserve(size, self.part_size())
+                .reserve(size, part_size)
                 .map_err(|_| DirectClientError::Invalid)?
             {
                 return Err(DirectClientError::Invalid);
             }
-            let source = AdmittedSource::admit(file, size, &sha, self.part_size())
+            let source = AdmittedSource::admit(file, size, &sha, part_size)
                 .await
                 .map_err(|_| DirectClientError::Invalid)?;
             files.push(DirectStageFile {

@@ -178,8 +178,16 @@ impl SqliteDirectCheckpoints {
                 sqlite::read(transaction, "publication_header", "publication", 0, 0)?
                     .ok_or(DirectClientError::Checkpoint)?;
             original.validate()?;
+            // Sealed manifest sessions intentionally mask persisted lease
+            // tokens to `""` and `lease_expires_at` to `0` on replay; accepting
+            // sessions still require a valid non-empty lease identity.
+            let valid_lease = if value.state == "sealed" {
+                value.lease_token.is_empty() || valid_direct_identity(&value.lease_token)
+            } else {
+                valid_direct_identity(&value.lease_token)
+            };
             if !valid_direct_identity(&value.publication_id)
-                || !valid_direct_identity(&value.lease_token)
+                || !valid_lease
                 || value.manifest_digest != original.manifest_digest
                 || value.object_count != original.object_count
                 || value.admitted_object_count > value.object_count
@@ -194,9 +202,14 @@ impl SqliteDirectCheckpoints {
                 sqlite::read(transaction, "publication_admission", "publication", 0, 0)?;
             if let Some(previous) = previous
                 && (value.publication_id != previous.publication_id
+                    || value.manifest_digest != previous.manifest_digest
+                    || value.object_count != previous.object_count
                     || value.admitted_object_count < previous.admitted_object_count
                     || value.next_chunk_index < previous.next_chunk_index
-                    || (previous.state == "sealed" && value != previous))
+                    || (previous.state == "sealed"
+                        && (value.state != "sealed"
+                            || value.admitted_object_count != previous.admitted_object_count
+                            || value.next_chunk_index != previous.next_chunk_index)))
             {
                 return Err(DirectClientError::Checkpoint);
             }

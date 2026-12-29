@@ -818,9 +818,10 @@ impl Transport for WorkerTransport<'_> {
             .headers()
             .get(DIRECT_LOGICAL_SIGNATURE_HEADER)?
             .ok_or_else(|| anyhow::anyhow!("direct Native reply authentication absent"))?;
-        let bytes = crate::hybrid::read_bounded_response(response, MAX_DIRECT_CONTROL_BYTES)
-            .await?
-            .ok_or_else(|| anyhow::anyhow!("direct Native logical reply exceeds bound"))?;
+        let bytes =
+            crate::hybrid::read_bounded_response(response, MAX_DIRECT_LOGICAL_CONTROL_BYTES)
+                .await?
+                .ok_or_else(|| anyhow::anyhow!("direct Native logical reply exceeds bound"))?;
         Ok(SignedDirectControl {
             body: bytes,
             signature,

@@ -412,7 +412,7 @@ async fn signed_structural_stage_proof_cannot_advance_without_independent_readba
 }
 
 #[tokio::test]
-async fn full_logical_batch_uses_one_invocation_and_eight_independent_reads_at_a_time() {
+async fn full_logical_batch_uses_one_invocation_and_thirty_two_independent_reads_at_a_time() {
     let db = Arc::new(Database::open_in_memory().await.unwrap());
     let original = original(&db).await;
     let user = i64::try_from(original.admission.actor_slot.numeric_id.get()).unwrap();
@@ -502,7 +502,9 @@ async fn full_logical_batch_uses_one_invocation_and_eight_independent_reads_at_a
     )
     .unwrap();
     let mut authority = RefusedStorageAuthority::new(11);
-    authority.stage_barrier = Some(Arc::new(tokio::sync::Barrier::new(8)));
+    authority.stage_barrier = Some(Arc::new(tokio::sync::Barrier::new(
+        MAX_AUTHORITY_ITEM_CONCURRENCY,
+    )));
     let authority = Arc::new(authority);
     let service = DirectUploadService::new(db, authority.clone());
 
@@ -517,7 +519,10 @@ async fn full_logical_batch_uses_one_invocation_and_eight_independent_reads_at_a
     .unwrap();
     assert_eq!(authority.invocation_calls.load(Ordering::SeqCst), 1);
     assert_eq!(authority.stage_calls.load(Ordering::SeqCst), 64);
-    assert_eq!(authority.peak_stage.load(Ordering::SeqCst), 8);
+    assert_eq!(
+        authority.peak_stage.load(Ordering::SeqCst),
+        MAX_AUTHORITY_ITEM_CONCURRENCY
+    );
     assert_eq!(reply.errors.len(), 64);
     assert!(reply.sessions.is_empty());
 }

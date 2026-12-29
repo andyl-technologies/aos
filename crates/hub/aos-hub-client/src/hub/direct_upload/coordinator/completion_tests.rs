@@ -309,24 +309,21 @@ async fn reopened_content_barrier_skips_confirmed_completions_and_preserves_visi
     let visibility_original = visibility.0.clone();
     let worker = std::thread::spawn(move || {
         let mut captured = Vec::new();
-        // Only the pending original repeats across all unfinished states.
-        // A fresh ordinary barrier checks Visibility and both Content originals.
-        for (original, status, state) in [
-            (&content.0, &content.1, DirectSessionState::Committed),
-            (&pending.0, &pending.1, DirectSessionState::Freezing),
-            (
-                &pending.0,
-                &pending.1,
-                DirectSessionState::CompletingStaging,
-            ),
-            (&pending.0, &pending.1, DirectSessionState::StagedVerified),
-            (&pending.0, &pending.1, DirectSessionState::Committed),
-            (&visibility.0, &visibility.1, DirectSessionState::Committed),
-            (&content.0, &content.1, DirectSessionState::Committed),
-            (&pending.0, &pending.1, DirectSessionState::Committed),
-        ] {
+        // Pass 1 of finish_staged_content dispatches both single-part Content
+        // originals in parallel, never Visibility.
+        let mut first_pass = std::collections::BTreeSet::new();
+        for _ in 0..2 {
             let (mut stream, batch) = request(&listener);
-            assert_eq!(batch.items, vec![original.clone()]);
+            assert_eq!(batch.items.len(), 1);
+            let item = &batch.items[0];
+            assert!(first_pass.insert(item.session.session_id.clone()));
+            let (status, state) = if item == &content.0 {
+                (&content.1, DirectSessionState::Committed)
+            } else if item == &pending.0 {
+                (&pending.1, DirectSessionState::Freezing)
+            } else {
+                panic!("unexpected original in content barrier first pass: {item:?}");
+            };
             reply(
                 &mut stream,
                 &batch,
@@ -338,6 +335,57 @@ async fn reopened_content_barrier_skips_confirmed_completions_and_preserves_visi
             );
             captured.push(batch);
         }
+        assert_eq!(first_pass.len(), 2);
+
+        // Only the pending original repeats across the remaining unfinished states.
+        for state in [
+            DirectSessionState::CompletingStaging,
+            DirectSessionState::StagedVerified,
+            DirectSessionState::Committed,
+        ] {
+            let (mut stream, batch) = request(&listener);
+            assert_eq!(batch.items, vec![pending.0.clone()]);
+            reply(
+                &mut stream,
+                &batch,
+                DirectSessionStatus {
+                    state,
+                    resource_version: WireInteger::new(2),
+                    ..pending.1.clone()
+                },
+            );
+            captured.push(batch);
+        }
+
+        // A fresh ordinary barrier checks Visibility and both Content originals
+        // in parallel.
+        let mut final_pass = std::collections::BTreeSet::new();
+        for _ in 0..3 {
+            let (mut stream, batch) = request(&listener);
+            assert_eq!(batch.items.len(), 1);
+            let item = &batch.items[0];
+            assert!(final_pass.insert(item.session.session_id.clone()));
+            let status = if item == &visibility.0 {
+                &visibility.1
+            } else if item == &content.0 {
+                &content.1
+            } else if item == &pending.0 {
+                &pending.1
+            } else {
+                panic!("unexpected original in final barrier: {item:?}");
+            };
+            reply(
+                &mut stream,
+                &batch,
+                DirectSessionStatus {
+                    state: DirectSessionState::Committed,
+                    resource_version: WireInteger::new(2),
+                    ..status.clone()
+                },
+            );
+            captured.push(batch);
+        }
+        assert_eq!(final_pass.len(), 3);
         captured
     });
 
@@ -353,14 +401,27 @@ async fn reopened_content_barrier_skips_confirmed_completions_and_preserves_visi
     normal.finish(Duration::from_secs(5)).await.unwrap();
     let captured = worker.join().unwrap();
     assert_eq!(captured.len(), 8);
-    assert_eq!(captured[0].items, vec![content_original.clone()]);
-    for batch in &captured[1..5] {
+    let content_pass_items: Vec<_> = captured[..2]
+        .iter()
+        .map(|batch| batch.items[0].clone())
+        .collect();
+    assert!(content_pass_items.contains(&content_original));
+    assert!(content_pass_items.contains(&pending_original));
+    let first_pending = captured[..2]
+        .iter()
+        .find(|batch| batch.items == vec![pending_original.clone()])
+        .unwrap();
+    for batch in &captured[2..5] {
         assert_eq!(batch.items, vec![pending_original.clone()]);
-        assert_eq!(batch, &captured[1]);
+        assert_eq!(batch, first_pending);
     }
-    assert_eq!(captured[5].items, vec![visibility_original]);
-    assert_eq!(captured[6].items, vec![content_original]);
-    assert_eq!(captured[7].items, vec![pending_original]);
+    let final_items: Vec<_> = captured[5..8]
+        .iter()
+        .map(|batch| batch.items[0].clone())
+        .collect();
+    assert!(final_items.contains(&visibility_original));
+    assert!(final_items.contains(&content_original));
+    assert!(final_items.contains(&pending_original));
     drop(normal);
     std::fs::remove_dir_all(directory).unwrap();
 }
@@ -525,6 +586,7 @@ async fn content_completion_page_does_not_hold_back_metadata_pages() {
             .await,
         );
     }
+    // Hold the content page open while every metadata page completes.
     let worker = std::thread::spawn(move || {
         let committed = |stream: &mut TcpStream, batch: &DirectBatch<DirectCompleteRequest>| {
             let original = originals
@@ -542,15 +604,20 @@ async fn content_completion_page_does_not_hold_back_metadata_pages() {
             );
         };
 
-        // Hold the content page open while every metadata page completes.
-        let mut held = request(&listener);
-        assert_eq!(held.1.items[0].session.session_id, "content-0");
-        for _ in 0..9 {
+        let mut held = None;
+        let mut metadata_committed = 0;
+        while metadata_committed < 9 {
             let (mut stream, batch) = request(&listener);
-            assert!(batch.items[0].session.session_id.starts_with("metadata-"));
-            committed(&mut stream, &batch);
+            if batch.items[0].session.session_id == "content-0" {
+                assert!(held.replace((stream, batch)).is_none());
+            } else {
+                assert!(batch.items[0].session.session_id.starts_with("metadata-"));
+                committed(&mut stream, &batch);
+                metadata_committed += 1;
+            }
         }
-        committed(&mut held.0, &held.1);
+        let (mut stream, batch) = held.expect("content page must be dispatched");
+        committed(&mut stream, &batch);
     });
     coordinator.finish(Duration::from_secs(10)).await.unwrap();
     worker.join().unwrap();
@@ -877,6 +944,286 @@ async fn only_blocked_originals_fail_closed_after_bounded_patience() {
         elapsed >= super::barrier::BLOCKED_PATIENCE && elapsed < Duration::from_secs(10),
         "the barrier fails closed after its bounded patience, not its deadline"
     );
+    drop(coordinator);
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+async fn retain_multipart_completion(
+    coordinator: &DirectUploadCoordinator,
+    profile: &DirectProviderProfile,
+    session_id: &str,
+    object_id: u64,
+    path: &str,
+) -> (DirectCompleteRequest, DirectSessionStatus) {
+    let part_size = coordinator.part_size();
+    let byte_size = part_size + 3;
+    let target = DirectUploadTarget::PublicationObject {
+        publication_id: "publication-1".into(),
+        surface_object_id: WireInteger::new(object_id),
+        path: path.into(),
+    };
+    let target_bytes = encode_direct_control(&target).unwrap();
+    let intent = DirectUploadIntent {
+        version: 1,
+        client_operation_id: commitment(
+            "object-operation",
+            &[coordinator.store.run_id().as_bytes(), &target_bytes],
+        ),
+        target: target.clone(),
+        expected_sha256: "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad".into(),
+        byte_size: WireInteger::new(byte_size),
+        part_size: WireInteger::new(part_size),
+        dependency_phase: DirectDependencyPhase::Content,
+        transfer_mode: DirectTransferMode::DirectRequired,
+    };
+    let placement = DirectPlacementRef {
+        placement_id: profile.placement_id,
+        placement_fingerprint: "ab".repeat(32),
+        placement_resource_version: profile.placement_resource_version,
+        write_spec_version: profile.write_spec_version,
+        binding_id: profile.binding_id,
+        binding_resource_version: profile.binding_resource_version,
+        binding_write_revision: profile.binding_write_revision,
+        profile_fingerprint: profile.profile_fingerprint.clone(),
+        private_policy_digest: profile.private_policy_digest.clone(),
+        checksum_algorithm: profile.checksum_algorithm,
+    };
+    let session = DirectSessionRef {
+        session_id: session_id.into(),
+        logical_fingerprint: intent.fingerprint().unwrap(),
+    };
+    let original_status = DirectSessionStatus {
+        session: session.clone(),
+        resource_version: WireInteger::new(1),
+        intent: intent.clone(),
+        placements: vec![placement.clone()],
+        state: DirectSessionState::Active,
+        parts: Vec::new(),
+        next_cursor: None,
+        outstanding_grants: false,
+    };
+    coordinator.store.admit_intent(&intent).await.unwrap();
+    coordinator
+        .store
+        .admit_session(&original_status)
+        .await
+        .unwrap();
+    let parts = [
+        DirectManifestPart {
+            part: DirectPart {
+                part_number: 1,
+                offset: WireInteger::new(0),
+                byte_size: WireInteger::new(part_size),
+                sha256: intent.expected_sha256.clone(),
+                checksum: DirectPartChecksum {
+                    algorithm: DirectChecksumAlgorithm::Sha256,
+                    value: intent.expected_sha256.clone(),
+                },
+            },
+            etag: "\"original-etag-1\"".into(),
+        },
+        DirectManifestPart {
+            part: DirectPart {
+                part_number: 2,
+                offset: WireInteger::new(part_size),
+                byte_size: WireInteger::new(3),
+                sha256: intent.expected_sha256.clone(),
+                checksum: DirectPartChecksum {
+                    algorithm: DirectChecksumAlgorithm::Sha256,
+                    value: intent.expected_sha256.clone(),
+                },
+            },
+            etag: "\"original-etag-2\"".into(),
+        },
+    ];
+    for observed in &parts {
+        coordinator
+            .store
+            .record_server_part(&session, &placement, observed)
+            .await
+            .unwrap();
+    }
+    let manifest_digest = canonical_manifest_digest(&intent, &placement, &parts).unwrap();
+    let manifests = vec![DirectManifestCommitment {
+        placement,
+        manifest_digest,
+        part_count: 2,
+    }];
+    let manifest_bytes = encode_direct_control(&manifests).unwrap();
+    let manifest_commitment = hex::encode(Sha256::digest(&manifest_bytes));
+    let original_complete = DirectCompleteRequest {
+        session: session.clone(),
+        operation_id: commitment(
+            "complete",
+            &[
+                session.session_id.as_bytes(),
+                session.logical_fingerprint.as_bytes(),
+                manifest_commitment.as_bytes(),
+            ],
+        ),
+        expected_resource_version: WireInteger::new(1),
+        manifests,
+    };
+
+    coordinator
+        .store
+        .admit_complete(&original_complete)
+        .await
+        .unwrap();
+    (original_complete, original_status)
+}
+
+#[tokio::test]
+async fn single_part_content_completion_pages_overlap_in_parallel() {
+    let Fixture {
+        directory,
+        checkpoint,
+        listener,
+        hub,
+        profile,
+        capabilities,
+    } = fixture();
+    let coordinator =
+        DirectUploadCoordinator::open(&hub, capabilities, &checkpoint, ProviderOptions::default())
+            .await
+            .unwrap();
+    let mut originals = Vec::new();
+    for index in 0..9 {
+        originals.push(
+            retain_completion(
+                &coordinator,
+                &profile,
+                &format!("content-{index}"),
+                index + 1,
+                &format!("nar/{index}.nar"),
+                DirectDependencyPhase::Content,
+            )
+            .await,
+        );
+    }
+
+    let worker = std::thread::spawn(move || {
+        let mut seen = std::collections::BTreeSet::new();
+        // Hold all eight parallel pages open before replying to prove single-part
+        // Content completions overlap up to MAX_PARALLEL_COMPLETION_BATCHES.
+        for count in [8, 1] {
+            let requests: Vec<_> = (0..count).map(|_| request(&listener)).collect();
+            for (mut stream, batch) in requests {
+                assert_eq!(batch.items.len(), 1);
+                let original = originals
+                    .iter()
+                    .find(|(item, _)| item.session == batch.items[0].session)
+                    .unwrap();
+                assert_eq!(batch.items[0], original.0);
+                assert!(seen.insert(original.0.session.session_id.clone()));
+                reply(
+                    &mut stream,
+                    &batch,
+                    DirectSessionStatus {
+                        state: DirectSessionState::Committed,
+                        resource_version: WireInteger::new(2),
+                        ..original.1.clone()
+                    },
+                );
+            }
+        }
+        assert_eq!(seen.len(), 9);
+    });
+
+    coordinator
+        .finish_staged_content(Duration::from_secs(10))
+        .await
+        .unwrap();
+    worker.join().unwrap();
+    drop(coordinator);
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[tokio::test]
+async fn multipart_content_completion_pages_remain_serial_beside_single_part_content() {
+    let Fixture {
+        directory,
+        checkpoint,
+        listener,
+        hub,
+        profile,
+        capabilities,
+    } = fixture();
+    let coordinator =
+        DirectUploadCoordinator::open(&hub, capabilities, &checkpoint, ProviderOptions::default())
+            .await
+            .unwrap();
+    // Place two multipart originals first in journal order, followed by two
+    // single-part Content originals. Only the first multipart may start before
+    // it receives a reply, while single-part pages proceed after it.
+    let mut originals = vec![
+        retain_multipart_completion(&coordinator, &profile, "a-multipart-0", 1, "nar/big-0.nar")
+            .await,
+        retain_multipart_completion(&coordinator, &profile, "b-multipart-1", 2, "nar/big-1.nar")
+            .await,
+    ];
+    for index in 0..2 {
+        originals.push(
+            retain_completion(
+                &coordinator,
+                &profile,
+                &format!("c-small-{index}"),
+                index + 3,
+                &format!("nar/small-{index}.nar"),
+                DirectDependencyPhase::Content,
+            )
+            .await,
+        );
+    }
+
+    let worker = std::thread::spawn(move || {
+        let committed = |stream: &mut TcpStream, batch: &DirectBatch<DirectCompleteRequest>| {
+            let original = originals
+                .iter()
+                .find(|(item, _)| item.session == batch.items[0].session)
+                .unwrap();
+            reply(
+                stream,
+                batch,
+                DirectSessionStatus {
+                    state: DirectSessionState::Committed,
+                    resource_version: WireInteger::new(2),
+                    ..original.1.clone()
+                },
+            );
+        };
+
+        // First multipart arrives and is held open; the second multipart must
+        // NOT arrive while the first is still pending.
+        let mut first_multipart = request(&listener);
+        assert_eq!(
+            first_multipart.1.items[0].session.session_id,
+            "a-multipart-0"
+        );
+        std::thread::sleep(Duration::from_millis(150));
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock,
+            "second multipart page must wait for first multipart page to finish"
+        );
+        committed(&mut first_multipart.0, &first_multipart.1);
+
+        // Once the first multipart completes, the second multipart and both
+        // single-part Content pages arrive concurrently.
+        let remaining: Vec<_> = (0..3).map(|_| request(&listener)).collect();
+        let mut seen = std::collections::BTreeSet::new();
+        for (mut stream, batch) in remaining {
+            assert!(seen.insert(batch.items[0].session.session_id.clone()));
+            committed(&mut stream, &batch);
+        }
+        assert_eq!(seen.len(), 3);
+    });
+
+    coordinator
+        .finish_staged_content(Duration::from_secs(10))
+        .await
+        .unwrap();
+    worker.join().unwrap();
     drop(coordinator);
     std::fs::remove_dir_all(directory).unwrap();
 }

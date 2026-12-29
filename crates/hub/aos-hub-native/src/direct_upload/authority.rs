@@ -121,7 +121,9 @@ impl super::DirectUploadTransportFactory for NativeDirectUploadRuntime {
             http,
             clock_uncertainty_seconds: self.clock_uncertainty_seconds,
             discovery: Arc::new(tokio::sync::OnceCell::new()),
-            lookup_slots: Arc::new(tokio::sync::Semaphore::new(8)),
+            lookup_slots: Arc::new(tokio::sync::Semaphore::new(
+                aos_hub_service::direct_upload::MAX_AUTHORITY_ITEM_CONCURRENCY,
+            )),
         };
         let transport = super::DirectUploadTransport::new(
             DirectUploadService::new(db, Arc::new(authority)),
@@ -166,7 +168,9 @@ impl DirectUploadAuthority for NativeDirectUploadAuthority {
     fn invocation(&self) -> Arc<dyn DirectUploadAuthority> {
         let mut scoped = self.clone();
         scoped.discovery = Arc::new(tokio::sync::OnceCell::new());
-        scoped.lookup_slots = Arc::new(tokio::sync::Semaphore::new(8));
+        scoped.lookup_slots = Arc::new(tokio::sync::Semaphore::new(
+            aos_hub_service::direct_upload::MAX_AUTHORITY_ITEM_CONCURRENCY,
+        ));
         Arc::new(scoped)
     }
 
@@ -295,7 +299,9 @@ impl DirectUploadAuthority for NativeDirectUploadAuthority {
         let now = self.current_time()?;
         self.current_profiles(context, now).await?;
         let expires_at = WireInteger::new(u64::try_from(
-            target.expires_at.min(now.saturating_add(3600)),
+            target
+                .expires_at
+                .min(now.saturating_add(super::DIRECT_UPLOAD_SESSION_TTL_SECONDS)),
         )?);
         let mut admission = DirectUploadAdmission {
             session_id: session_id.clone(),

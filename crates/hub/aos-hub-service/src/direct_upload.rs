@@ -16,7 +16,7 @@ use aos_hub_model::auth::jwt::Claims;
 ///
 /// Native discovery advertises at most one execution wave so queued items do
 /// not consume the same foreground deadline before their validation starts.
-pub const MAX_AUTHORITY_ITEM_CONCURRENCY: usize = 8;
+pub const MAX_AUTHORITY_ITEM_CONCURRENCY: usize = 32;
 
 mod inline;
 

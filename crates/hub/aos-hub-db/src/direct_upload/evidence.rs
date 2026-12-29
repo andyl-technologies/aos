@@ -337,7 +337,7 @@ impl DirectUploadLogicalReply {
                 "direct baseline permission original intent mismatch"
             );
         }
-        encode_direct_control(self)?;
+        encode_direct_logical_control(self)?;
         Ok(())
     }
 }

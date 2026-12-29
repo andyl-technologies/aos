@@ -115,7 +115,7 @@ async fn upload_with_coordinator(
         for object in selected {
             let byte_size = u64::try_from(object.byte_size)
                 .context("publication direct object size is invalid")?;
-            if byte_size <= coordinator.part_size() {
+            if byte_size <= coordinator.part_size_for(byte_size) {
                 single_part.push(object);
             } else {
                 multipart.push(object);
@@ -134,21 +134,14 @@ async fn upload_with_coordinator(
             while let Some(object) = pending.peek().copied() {
                 let byte_size = u64::try_from(object.byte_size)
                     .context("publication direct object size is invalid")?;
+                let part_size = coordinator.part_size_for(byte_size);
                 // Large descriptors do not retain whole-file body buffers. Reserve
                 // the actual fixed-width part catalogue and descriptor count.
-                if !budget.reserve(byte_size, coordinator.part_size())? {
+                if !budget.reserve(byte_size, part_size)? {
                     break;
                 }
-                files.push(
-                    admit_file(
-                        root,
-                        publication_id,
-                        &declared,
-                        object,
-                        coordinator.part_size(),
-                    )
-                    .await?,
-                );
+                files
+                    .push(admit_file(root, publication_id, &declared, object, &coordinator).await?);
                 pending.next();
             }
             coordinator.stage(files).await?;
@@ -156,15 +149,8 @@ async fn upload_with_coordinator(
         }
 
         if !single_part.is_empty() {
-            let prepare = |object| {
-                admit_file(
-                    root,
-                    publication_id,
-                    &declared,
-                    object,
-                    coordinator.part_size(),
-                )
-            };
+            let prepare =
+                |object| admit_file(root, publication_id, &declared, object, &coordinator);
             if mutable_pointers {
                 coordinator
                     .stage_metadata_batches(single_part, prepare)
@@ -199,7 +185,7 @@ async fn admit_file(
     publication_id: &str,
     declared: &std::collections::BTreeMap<&str, &hub_types::RegistryPublicationObjectInput>,
     object: &hub_types::RegistryPublicationObject,
-    part_size: u64,
+    coordinator: &DirectUploadCoordinator,
 ) -> Result<DirectStageFile> {
     let input = declared
         .get(object.path.as_str())
@@ -214,6 +200,7 @@ async fn admit_file(
     );
     let byte_size =
         u64::try_from(object.byte_size).context("publication direct object size is invalid")?;
+    let part_size = coordinator.part_size_for(byte_size);
     let path = input.path.clone();
     let source_root = root.try_clone()?;
     let file = tokio::task::spawn_blocking(move || open_publication_object(&source_root, &path))

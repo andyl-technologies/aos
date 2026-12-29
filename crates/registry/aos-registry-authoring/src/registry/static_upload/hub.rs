@@ -119,11 +119,12 @@ pub(super) async fn stage_if_selected(
             continue;
         }
         let byte_size = u64::try_from(object.byte_size)?;
-        if !budget.reserve(byte_size, coordinator.part_size())? {
+        let part_size = coordinator.part_size_for(byte_size);
+        if !budget.reserve(byte_size, part_size)? {
             coordinator.stage_paths(std::mem::take(&mut wave)).await?;
             budget = SourceWaveBudget::default();
             anyhow::ensure!(
-                budget.reserve(byte_size, coordinator.part_size())?,
+                budget.reserve(byte_size, part_size)?,
                 "static source budget refused an empty wave"
             );
             staged = true;

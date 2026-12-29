@@ -152,13 +152,16 @@ impl NativeDirectUploadReapHook {
     /// fails. Individual settlement errors are logged and skipped so one bad
     /// row cannot stall other sessions.
     pub async fn settle_blocked_unknown_native_uploads(&self, now: i64, limit: u32) -> Result<u64> {
+        let started = aos_hub_model::clock::Instant::now();
         let rows = self
             .db
             .list_blocked_unknown_native_direct_uploads("", limit)
             .await?;
         let mut settled = 0u64;
         for row in &rows {
-            match self.on_blocked_unknown_native_upload(row, now).await {
+            let elapsed = i64::try_from(started.elapsed().as_secs()).unwrap_or(0);
+            let item_now = now.saturating_add(elapsed);
+            match self.on_blocked_unknown_native_upload(row, item_now).await {
                 Ok(true) => settled = settled.saturating_add(1),
                 Ok(false) => {}
                 Err(error) => {

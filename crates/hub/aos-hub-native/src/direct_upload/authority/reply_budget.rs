@@ -57,7 +57,7 @@ impl ReplyBudget {
             .placement_bytes
             .checked_add(ITEM_METADATA_RESERVE_BYTES)
             .context("direct reply item budget overflow")?;
-        let count = (MAX_DIRECT_CONTROL_BYTES - ENVELOPE_RESERVE_BYTES) / item_bytes;
+        let count = (MAX_DIRECT_LOGICAL_CONTROL_BYTES - ENVELOPE_RESERVE_BYTES) / item_bytes;
         ensure!(count > 0, "direct placement reply exceeds control budget");
         Ok(count
             .min(MAX_DIRECT_BATCH_ITEMS)
@@ -88,6 +88,34 @@ impl ReplyBudget {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn maximum_items_reaches_authority_concurrency_for_single_placement_and_shrinks_for_large() {
+        let typical_single = ReplyBudget {
+            placement_bytes: 4 * 1024,
+            placements: 1,
+        };
+        assert_eq!(
+            typical_single.maximum_items().unwrap(),
+            aos_hub_service::direct_upload::MAX_AUTHORITY_ITEM_CONCURRENCY as u32
+        );
+        assert_eq!(typical_single.maximum_items().unwrap(), 32);
+
+        let multi_large = ReplyBudget {
+            placement_bytes: 24 * 1024,
+            placements: 4,
+        };
+        let items = multi_large.maximum_items().unwrap() as usize;
+        assert!(
+            items > 0 && items < aos_hub_service::direct_upload::MAX_AUTHORITY_ITEM_CONCURRENCY
+        );
+
+        let oversized = ReplyBudget {
+            placement_bytes: MAX_DIRECT_LOGICAL_CONTROL_BYTES,
+            placements: 1,
+        };
+        assert!(oversized.maximum_items().is_err());
+    }
 
     #[test]
     fn inline_items_shrink_with_placement_snapshots_and_may_vanish() {

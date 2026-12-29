@@ -1020,7 +1020,7 @@ pub(crate) async fn run_serve(
                 let oci_untracked_repair_controller = Arc::clone(&oci_untracked_repair_controller);
                 let conditional_delete_probes = Arc::clone(&conditional_delete_probes);
                 async move {
-                    if let Err(error) = direct_upload_reaper.reap(now_secs()).await {
+                    if let Err(error) = direct_upload_reaper.reap_with_clock(now_secs).await {
                         tracing::warn!(
                             error = %format!("{error:#}"),
                             "expired direct upload reaper pass failed"

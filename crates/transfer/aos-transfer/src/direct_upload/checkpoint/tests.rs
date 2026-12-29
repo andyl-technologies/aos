@@ -651,18 +651,211 @@ async fn publication_admission_retains_exact_owner_monotonic_progress_private_le
     progress.state = "sealed".into();
     let sealed = store.retain_publication_admission(&progress).await.unwrap();
     assert_eq!(sealed.reply(), progress);
-    let changed = aos_hub_api::RegistryPublicationManifestSession {
+
+    // An expired manifest lease may rotate under the same sealed publication
+    // without relaxing identity, manifest/count, progress, or sealed state.
+    let rotated = aos_hub_api::RegistryPublicationManifestSession {
         lease_token: "replacement-after-seal".into(),
+        lease_expires_at: 400,
         ..progress.clone()
     };
-    assert!(store.retain_publication_admission(&changed).await.is_err());
+    let rotated_retained = store.retain_publication_admission(&rotated).await.unwrap();
+    assert!(!format!("{rotated_retained:?}").contains("replacement-after-seal"));
+    assert_eq!(rotated_retained.reply(), rotated);
+
+    let unsealed = aos_hub_api::RegistryPublicationManifestSession {
+        state: "accepting".into(),
+        ..rotated.clone()
+    };
     assert_eq!(
         store
-            .retain_publication_admission(&progress)
+            .retain_publication_admission(&unsealed)
+            .await
+            .unwrap_err(),
+        DirectClientError::Checkpoint
+    );
+    let changed_manifest = aos_hub_api::RegistryPublicationManifestSession {
+        manifest_digest: "ff".repeat(32),
+        ..rotated.clone()
+    };
+    assert_eq!(
+        store
+            .retain_publication_admission(&changed_manifest)
+            .await
+            .unwrap_err(),
+        DirectClientError::Checkpoint
+    );
+    let changed_count = aos_hub_api::RegistryPublicationManifestSession {
+        object_count: rotated.object_count + 1,
+        admitted_object_count: rotated.object_count + 1,
+        ..rotated.clone()
+    };
+    assert_eq!(
+        store
+            .retain_publication_admission(&changed_count)
+            .await
+            .unwrap_err(),
+        DirectClientError::Checkpoint
+    );
+    let changed_chunk = aos_hub_api::RegistryPublicationManifestSession {
+        next_chunk_index: rotated.next_chunk_index + 1,
+        ..rotated.clone()
+    };
+    assert_eq!(
+        store
+            .retain_publication_admission(&changed_chunk)
+            .await
+            .unwrap_err(),
+        DirectClientError::Checkpoint
+    );
+    let changed_owner = aos_hub_api::RegistryPublicationManifestSession {
+        publication_id: "second-owner-after-seal".into(),
+        ..rotated.clone()
+    };
+    assert_eq!(
+        store
+            .retain_publication_admission(&changed_owner)
+            .await
+            .unwrap_err(),
+        DirectClientError::Checkpoint
+    );
+
+    assert_eq!(
+        store
+            .retain_publication_admission(&rotated)
             .await
             .unwrap()
             .reply(),
-        progress
+        rotated
+    );
+
+    // Server replays of already-sealed manifest sessions mask lease_token to
+    // "" and lease_expires_at to 0; retaining that masked reply must succeed.
+    let masked = aos_hub_api::RegistryPublicationManifestSession {
+        lease_token: String::new(),
+        lease_expires_at: 0,
+        ..rotated.clone()
+    };
+    assert_eq!(
+        store
+            .retain_publication_admission(&masked)
+            .await
+            .unwrap()
+            .reply(),
+        masked
+    );
+}
+
+#[tokio::test]
+async fn sealed_publication_resume_accepts_masked_lease_while_accepting_requires_nonempty_lease() {
+    // 1. Freshly resuming an already-sealed publication whose Begin reply
+    //    masks lease_token to "" and lease_expires_at to 0.
+    let fresh_dir = directory();
+    let fresh_path = fresh_dir.path().join("fresh-sealed.sqlite");
+    let namespace = "15".repeat(32);
+    let fresh_store = SqliteDirectCheckpoints::open(&fresh_path, &namespace, true)
+        .await
+        .unwrap();
+    fresh_store
+        .retain_publication_header(&publication_header())
+        .await
+        .unwrap();
+
+    // Empty lease_token must still be rejected while state == "accepting".
+    let accepting_empty_lease = aos_hub_api::RegistryPublicationManifestSession {
+        lease_token: String::new(),
+        lease_expires_at: 0,
+        ..publication_session()
+    };
+    assert_eq!(
+        fresh_store
+            .retain_publication_admission(&accepting_empty_lease)
+            .await
+            .unwrap_err(),
+        DirectClientError::Checkpoint
+    );
+
+    let mut sealed_masked = publication_session();
+    sealed_masked.admitted_object_count = sealed_masked.object_count;
+    sealed_masked.next_chunk_index = 196;
+    sealed_masked.state = "sealed".into();
+    sealed_masked.lease_token = String::new();
+    sealed_masked.lease_expires_at = 0;
+
+    assert_eq!(
+        fresh_store
+            .retain_publication_admission(&sealed_masked)
+            .await
+            .unwrap()
+            .reply(),
+        sealed_masked
+    );
+    // Replaying the masked sealed record across restart stays valid.
+    drop(fresh_store);
+    let reopened = SqliteDirectCheckpoints::open(&fresh_path, &namespace, false)
+        .await
+        .unwrap();
+    assert_eq!(
+        reopened
+            .retain_publication_admission(&sealed_masked)
+            .await
+            .unwrap()
+            .reply(),
+        sealed_masked
+    );
+
+    // 2. Transitioning a retained `accepting` record directly to `sealed` with
+    //    a masked empty lease_token succeeds while immutable fields remain fenced.
+    let transition_dir = directory();
+    let transition_path = transition_dir.path().join("accepting-to-sealed.sqlite");
+    let transition_store = SqliteDirectCheckpoints::open(&transition_path, &namespace, true)
+        .await
+        .unwrap();
+    transition_store
+        .retain_publication_header(&publication_header())
+        .await
+        .unwrap();
+    transition_store
+        .retain_publication_admission(&publication_session())
+        .await
+        .unwrap();
+    assert_eq!(
+        transition_store
+            .retain_publication_admission(&sealed_masked)
+            .await
+            .unwrap()
+            .reply(),
+        sealed_masked
+    );
+
+    // Mutating admitted_object_count (or any non-lease field) after seal fails.
+    let mut bad_admitted = sealed_masked.clone();
+    bad_admitted.admitted_object_count -= 1;
+    assert_eq!(
+        transition_store
+            .retain_publication_admission(&bad_admitted)
+            .await
+            .unwrap_err(),
+        DirectClientError::Checkpoint
+    );
+    let mut bad_chunk = sealed_masked.clone();
+    bad_chunk.next_chunk_index += 1;
+    assert_eq!(
+        transition_store
+            .retain_publication_admission(&bad_chunk)
+            .await
+            .unwrap_err(),
+        DirectClientError::Checkpoint
+    );
+    let mut bad_state = sealed_masked;
+    bad_state.state = "accepting".into();
+    bad_state.lease_token = "reopened-lease".into();
+    assert_eq!(
+        transition_store
+            .retain_publication_admission(&bad_state)
+            .await
+            .unwrap_err(),
+        DirectClientError::Checkpoint
     );
 }
 

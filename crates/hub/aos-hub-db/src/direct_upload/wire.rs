@@ -39,6 +39,38 @@ impl std::error::Error for DirectLogicalReplyExpired {}
 /// Dedicated exact-body signature header for the private logical request/reply.
 pub const DIRECT_LOGICAL_SIGNATURE_HEADER: &str = "x-aos-direct-upload-logical-signature";
 
+/// Maximum encoded bytes of a private Worker-to-Native logical control envelope.
+///
+/// Public client-to-Worker controls stay bounded by [`MAX_DIRECT_CONTROL_BYTES`]
+/// (256 KiB) for backward compatibility with existing clients, while private
+/// logical replies carry both full placement snapshots and public status
+/// projections for up to 32 concurrent items.
+pub const MAX_DIRECT_LOGICAL_CONTROL_BYTES: usize = 512 * 1024;
+
+/// Encodes one private logical control within [`MAX_DIRECT_LOGICAL_CONTROL_BYTES`].
+///
+/// # Errors
+/// Returns an error if serialization fails or exceeds [`MAX_DIRECT_LOGICAL_CONTROL_BYTES`].
+pub fn encode_direct_logical_control<T: Serialize>(value: &T) -> Result<Vec<u8>> {
+    let mut output =
+        aos_core::io::LimitedWriter::new(Vec::new(), MAX_DIRECT_LOGICAL_CONTROL_BYTES as u64);
+    serde_json::to_writer(&mut output, value)
+        .map_err(|_| anyhow::anyhow!("direct logical control exceeds limit or is invalid"))?;
+    Ok(output.into_inner())
+}
+
+/// Decodes one private logical control after enforcing [`MAX_DIRECT_LOGICAL_CONTROL_BYTES`].
+///
+/// # Errors
+/// Returns an error for an oversized or malformed logical control payload.
+pub fn decode_direct_logical_control<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T> {
+    ensure!(
+        bytes.len() <= MAX_DIRECT_LOGICAL_CONTROL_BYTES,
+        "direct logical control exceeds limit"
+    );
+    serde_json::from_slice(bytes).map_err(|_| anyhow::anyhow!("invalid direct logical control"))
+}
+
 /// Exact original public request and deployment/executor audience commitment.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -279,7 +311,7 @@ fn sign_control<T: Serialize>(
     domain: &[u8],
     value: &T,
 ) -> Result<SignedDirectControl> {
-    let body = encode_direct_control(value)?;
+    let body = encode_direct_logical_control(value)?;
     let signature = key
         .sign_body(&domain_body(domain, &body))
         .map_err(|_| anyhow::anyhow!("direct logical signing failed"))?;
@@ -293,14 +325,14 @@ fn verify_control<T: serde::de::DeserializeOwned + Serialize>(
     body: &[u8],
 ) -> Result<T> {
     ensure!(
-        body.len() <= MAX_DIRECT_CONTROL_BYTES,
+        body.len() <= MAX_DIRECT_LOGICAL_CONTROL_BYTES,
         "direct logical control exceeds limit"
     );
     key.verify_body(signature, &domain_body(domain, body))
         .map_err(|_| anyhow::anyhow!("direct logical authentication failed"))?;
-    let value: T = decode_direct_control(body)?;
+    let value: T = decode_direct_logical_control(body)?;
     ensure!(
-        encode_direct_control(&value)? == body,
+        encode_direct_logical_control(&value)? == body,
         "noncanonical direct logical control"
     );
     Ok(value)
@@ -582,7 +614,7 @@ fn validate_phase(envelope: &DirectLogicalRequestEnvelope) -> Result<()> {
             }
         }
     }
-    encode_direct_control(envelope)?;
+    encode_direct_logical_control(envelope)?;
     Ok(())
 }
 

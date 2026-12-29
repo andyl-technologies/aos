@@ -149,7 +149,7 @@ impl NativeUploadTargets {
                 Target {
                     scope: cache.scope_key.clone(),
                     path: path.clone(),
-                    expires_at: now.saturating_add(3600),
+                    expires_at: now.saturating_add(super::DIRECT_UPLOAD_SESSION_TTL_SECONDS),
                     placements,
                     owner: TargetOwner::Cache(cache),
                 }
@@ -212,7 +212,7 @@ impl NativeUploadTargets {
                 Target {
                     scope,
                     path: path.clone(),
-                    expires_at: now.saturating_add(3600),
+                    expires_at: now.saturating_add(super::DIRECT_UPLOAD_SESSION_TTL_SECONDS),
                     placements,
                     owner: TargetOwner::Publication,
                 }

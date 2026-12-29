@@ -26,6 +26,16 @@ use super::{super::HubClient, DirectHubControl};
 
 pub use inline::{DirectInlineFile, DirectInlineOutcome};
 
+/// Default multipart part size for objects below [`LARGE_OBJECT_PART_THRESHOLD_BYTES`].
+const DEFAULT_PART_BYTES: u64 = 8 * 1024 * 1024;
+
+/// Object size at or above which [`DirectUploadCoordinator::part_size_for`]
+/// switches to [`LARGE_OBJECT_PART_BYTES`] to cut part grants and reports by 4x.
+const LARGE_OBJECT_PART_THRESHOLD_BYTES: u64 = 256 * 1024 * 1024;
+
+/// Preferred multipart part size for objects at or above [`LARGE_OBJECT_PART_THRESHOLD_BYTES`].
+const LARGE_OBJECT_PART_BYTES: u64 = 32 * 1024 * 1024;
+
 /// One original admitted descriptor to stage under its canonical logical owner.
 #[derive(Debug)]
 pub struct DirectStageFile {
@@ -166,9 +176,28 @@ impl DirectUploadCoordinator {
         )
     }
 
-    /// Returns conservative geometry admitted by the current owner policy.
+    /// Returns conservative baseline geometry admitted by the current owner policy.
+    ///
+    /// Prefer [`Self::part_size_for`] when the object's exact byte size is known
+    /// so large objects benefit from 32 MiB parts.
     pub fn part_size(&self) -> u64 {
-        (8 * 1024 * 1024)
+        self.part_size_for(0)
+    }
+
+    /// Returns adaptive multipart part geometry admitted by the current owner
+    /// policy for an object of `byte_size` bytes.
+    ///
+    /// Objects below 256 MiB keep 8 MiB parts; objects of 256 MiB or larger use
+    /// 32 MiB parts so multi-GiB files take 4x fewer parts and grant/report
+    /// round trips. Both sizes are clamped to the server-advertised
+    /// `[minimum_part_bytes, maximum_part_bytes]` bounds.
+    pub fn part_size_for(&self, byte_size: u64) -> u64 {
+        let preferred = if byte_size >= LARGE_OBJECT_PART_THRESHOLD_BYTES {
+            LARGE_OBJECT_PART_BYTES
+        } else {
+            DEFAULT_PART_BYTES
+        };
+        preferred
             .max(self.capabilities.minimum_part_bytes.get())
             .min(self.capabilities.maximum_part_bytes.get())
     }
@@ -251,7 +280,7 @@ impl DirectUploadCoordinator {
                 || !target_matches(&intent.target, &self.capabilities.target)
                 || intent.byte_size.get() < self.capabilities.minimum_object_bytes.get()
                 || intent.byte_size.get() > self.capabilities.maximum_object_bytes.get()
-                || intent.part_size.get() != self.part_size()
+                || intent.part_size.get() != self.part_size_for(intent.byte_size.get())
             {
                 return Err(DirectClientError::Invalid);
             }
@@ -976,6 +1005,81 @@ impl Drop for PhaseClock<'_> {
             std::sync::atomic::Ordering::Relaxed,
             |old| Some(old.saturating_add(millis)),
         );
+    }
+}
+
+#[cfg(test)]
+mod part_size_tests {
+    use super::completion_tests::{Fixture, fixture};
+    use super::*;
+
+    #[tokio::test]
+    async fn adaptive_part_size_uses_8_mib_below_threshold_and_32_mib_for_large_objects() {
+        let Fixture {
+            directory,
+            checkpoint,
+            hub,
+            capabilities,
+            ..
+        } = fixture();
+        let coordinator = DirectUploadCoordinator::open(
+            &hub,
+            capabilities,
+            &checkpoint,
+            ProviderOptions::default(),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(coordinator.part_size(), 8 * 1024 * 1024);
+        assert_eq!(coordinator.part_size_for(0), 8 * 1024 * 1024);
+        assert_eq!(
+            coordinator.part_size_for(LARGE_OBJECT_PART_THRESHOLD_BYTES - 1),
+            8 * 1024 * 1024
+        );
+        assert_eq!(
+            coordinator.part_size_for(LARGE_OBJECT_PART_THRESHOLD_BYTES),
+            32 * 1024 * 1024
+        );
+        assert_eq!(
+            coordinator.part_size_for(4 * 1024 * 1024 * 1024),
+            32 * 1024 * 1024
+        );
+
+        drop(coordinator);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[tokio::test]
+    async fn adaptive_part_size_clamps_to_advertised_minimum_and_maximum_bounds() {
+        let Fixture {
+            directory,
+            checkpoint,
+            hub,
+            mut capabilities,
+            ..
+        } = fixture();
+        capabilities.minimum_part_bytes = WireInteger::new(16 * 1024 * 1024);
+        capabilities.maximum_part_bytes = WireInteger::new(24 * 1024 * 1024);
+
+        let coordinator = DirectUploadCoordinator::open(
+            &hub,
+            capabilities,
+            &checkpoint,
+            ProviderOptions::default(),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(coordinator.part_size(), 16 * 1024 * 1024);
+        assert_eq!(coordinator.part_size_for(1024), 16 * 1024 * 1024);
+        assert_eq!(
+            coordinator.part_size_for(LARGE_OBJECT_PART_THRESHOLD_BYTES),
+            24 * 1024 * 1024
+        );
+
+        drop(coordinator);
+        std::fs::remove_dir_all(directory).unwrap();
     }
 }
 

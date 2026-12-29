@@ -12,7 +12,7 @@ use crate::direct_upload::{PartSource, ProviderContext, ProviderError, provider:
 
 const MAX_ACTIVE_BULK_FILES: usize = 8;
 const MAX_ACTIVE_METADATA_FILES: usize = 32;
-const MAX_PARTS_PER_FILE: usize = 4;
+const MAX_PARTS_PER_FILE: usize = 8;
 const MAX_PROVIDER_REQUESTS: usize = 32;
 const MAX_PART_RETRY_ROUNDS: usize = 3;
 
