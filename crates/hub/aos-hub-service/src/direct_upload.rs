@@ -156,7 +156,7 @@ impl DirectUploadService {
                     .collect::<Vec<_>>()
                     .await;
                 for (intent, result) in results {
-                    append_record(
+                    append_admission(
                         &mut reply,
                         &context.deployment_id,
                         &intent.client_operation_id,
@@ -893,6 +893,33 @@ async fn retain_prepared_baselines<S>(
             (session, result)
         })
         .collect()
+}
+
+/// Appends one `Admission` (`BeginBatch`) outcome to the logical reply.
+///
+/// Terminal sessions (`Committed` and `Aborted`) already reached their final
+/// logical state and must not trigger Worker staging side effects (`Admit` or
+/// `create-stage`), so only their authoritative status is returned.
+fn append_admission(
+    reply: &mut DirectUploadLogicalReply,
+    deployment: &str,
+    item_id: &str,
+    result: Result<DirectUploadSessionRecord>,
+) -> Result<()> {
+    match result {
+        Ok(record) => {
+            let terminal = matches!(
+                record.state,
+                DirectSessionState::Committed | DirectSessionState::Aborted
+            );
+            reply.sessions.push(record.status(deployment)?);
+            if !terminal {
+                reply.admissions.push(record.admission);
+            }
+        }
+        Err(error) => push_error(reply, item_id, &error),
+    }
+    Ok(())
 }
 
 fn append_record(

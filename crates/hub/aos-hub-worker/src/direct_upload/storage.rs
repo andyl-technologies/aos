@@ -935,12 +935,30 @@ fn journal_key(env: &Env) -> Result<StorageWorkKey> {
     )?)
 }
 
+/// Returns whether an exact replay of `operation` (preserving any `nonce`) is
+/// strictly idempotent on the Durable Object journal and therefore safe to retry
+/// after a transient transport error or HTTP 502/503/504 response.
+fn is_retryable_idempotent(operation: &Operation) -> bool {
+    matches!(
+        operation,
+        Operation::Admit
+            | Operation::Begin { .. }
+            | Operation::ReadEffect { .. }
+            | Operation::ReadAbort
+            | Operation::ReadOriginal
+            | Operation::PartPage { .. }
+            | Operation::InspectCreateStages
+            | Operation::ListStagingLeaks
+    )
+}
+
 pub(crate) async fn call(
     env: &Env,
     admission: &DirectUploadAdmission,
     operation: Operation,
 ) -> Result<Reply> {
     let deployment = env.var("HUB_DEPLOYMENT_ID")?.to_string();
+    let allow_retry = is_retryable_idempotent(&operation);
     let message = JournalRequest {
         admission: admission.clone(),
         expires_at: WireInteger::new(
@@ -951,31 +969,71 @@ pub(crate) async fn call(
         operation,
     };
     let body = encode_direct_control(&message)?;
-    let headers = Headers::new();
-    headers.set(
-        SIGNATURE,
-        &journal_key(env)?.sign_body(&[DOMAIN, &body].concat())?,
-    )?;
-    let mut init = RequestInit::new();
-    init.with_method(Method::Post)
-        .with_headers(headers)
-        .with_body(Some(JsValue::from(js_sys::Uint8Array::from(
-            body.as_slice(),
-        ))));
+    let signature = journal_key(env)?.sign_body(&[DOMAIN, &body].concat())?;
+    let object_address = address(&deployment, admission)?;
     let namespace = env.durable_object(BINDING)?;
-    let mut response = namespace
-        .id_from_name(&address(&deployment, admission)?)?
-        .get_stub()?
-        .fetch_with_request(Request::new_with_init(
-            "https://direct-upload/journal",
-            &init,
-        )?)
-        .await?;
-    ensure!(
-        response.status_code() == 200,
-        "direct original journal refused"
-    );
-    response.json().await.map_err(Into::into)
+
+    super::batches::retry_transient_journal_call(
+        allow_retry,
+        || {
+            let namespace = &namespace;
+            let object_address = &object_address;
+            let signature = &signature;
+            let body = &body;
+            async move {
+                let request = (|| -> Result<Request> {
+                    let headers = Headers::new();
+                    headers.set(SIGNATURE, signature)?;
+                    let mut init = RequestInit::new();
+                    init.with_method(Method::Post)
+                        .with_headers(headers)
+                        .with_body(Some(JsValue::from(js_sys::Uint8Array::from(
+                            body.as_slice(),
+                        ))));
+                    Ok(Request::new_with_init(
+                        "https://direct-upload/journal",
+                        &init,
+                    )?)
+                })();
+                let request = match request {
+                    Ok(request) => request,
+                    Err(error) => return super::batches::JournalAttempt::Fatal(error),
+                };
+
+                let stub = match namespace
+                    .id_from_name(object_address)
+                    .and_then(|id| id.get_stub())
+                {
+                    Ok(stub) => stub,
+                    Err(error) => return super::batches::JournalAttempt::Fatal(error.into()),
+                };
+
+                let mut response = match stub.fetch_with_request(request).await {
+                    Ok(response) => response,
+                    Err(error) => return super::batches::JournalAttempt::Transient(error.into()),
+                };
+
+                let status = response.status_code();
+                if status == 200 {
+                    return match response.json().await {
+                        Ok(reply) => super::batches::JournalAttempt::Ok(reply),
+                        Err(error) => super::batches::JournalAttempt::Fatal(error.into()),
+                    };
+                }
+
+                let error = anyhow::anyhow!("direct original journal refused");
+                if super::batches::is_transient_journal_status(status) {
+                    super::batches::JournalAttempt::Transient(error)
+                } else {
+                    super::batches::JournalAttempt::Fatal(error)
+                }
+            }
+        },
+        |delay| async move {
+            worker::Delay::from(delay).await;
+        },
+    )
+    .await
 }
 
 pub(crate) async fn effect<F, Fut, T>(

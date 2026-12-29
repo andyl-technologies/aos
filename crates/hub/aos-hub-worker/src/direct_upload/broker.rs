@@ -13,7 +13,8 @@ use worker::{Env, Headers, Method, Request, RequestInit, Response};
 
 use super::{
     batches::{
-        bounded, created_state, frozen_state, item_error, merge_reply, merge_status, part_response,
+        bounded, created_state, execute_begin_admissions, foreground_parallelism, frozen_state,
+        item_error, merge_reply, merge_status, part_response,
     },
     complete,
     config::QualifiedConfig,
@@ -123,53 +124,24 @@ async fn execute(request: &mut Request, env: &Env) -> Result<DirectUploadRespons
             .await
             .map_err(control::before_begin)?
             .reply;
-            response.sessions = reply.sessions.clone();
-            response.errors = reply.errors.clone();
-            let outcomes = bounded(
-                reply.admissions.iter().map(|admission| async {
+            let signal = request.inner().signal();
+            execute_begin_admissions(&reply, maximum, &mut response, |admission, state| {
+                let signal = signal.clone();
+                let qualified = &qualified;
+                let context = &context;
+                async move {
                     let result = async {
-                        begin_with_signal(
-                            env,
-                            &qualified,
-                            admission,
-                            &context,
-                            Some(request.inner().signal()),
-                        )
-                        .await?;
-                        let state = reply
-                            .sessions
-                            .iter()
-                            .find(|status| {
-                                status.intent.client_operation_id
-                                    == admission.intent.client_operation_id
-                            })
-                            .ok_or_else(|| anyhow::anyhow!("direct creation status absent"))?
-                            .state;
+                        begin_with_signal(env, qualified, admission, context, Some(signal)).await?;
                         retained_created_state(env, admission, state).await
                     }
                     .await;
                     if result.is_err() {
                         worker::console_error!("direct_upload_begin_refused");
                     }
-                    (&admission.intent.client_operation_id, result)
-                }),
-                maximum,
-            )
-            .await;
-            for (identity, result) in outcomes {
-                match result {
-                    Ok(state) => {
-                        if let Some(status) = response
-                            .sessions
-                            .iter_mut()
-                            .find(|status| status.intent.client_operation_id == *identity)
-                        {
-                            status.state = state;
-                        }
-                    }
-                    Err(error) => response.errors.push(item_error(identity, &error)),
+                    result
                 }
-            }
+            })
+            .await;
         }
         DirectUploadRequest::StatusBatch(batch) => {
             let sessions = batch
@@ -692,12 +664,23 @@ pub(super) fn current(
     Ok(())
 }
 
+/// Returns the bounded per-request foreground Worker item fanout.
+///
+/// Horizontal Cloudflare Queue verification consumers (`verification.rs`) and
+/// shared provider capacity (`config.rs`) continue using the full configured
+/// `HUB_DIRECT_VERIFY_MAX_PARALLEL_OBJECTS` /
+/// `HUB_DIRECT_UPLOAD_MAX_PROVIDER_REQUESTS` limits, while foreground HTTP
+/// requests (`BeginBatch`, `CompleteBatch`, and status/part/abort batches) cap
+/// single-invocation DO/R2 fanout via [`foreground_parallelism`] so overlapping
+/// client batches do not stampede subrequest pools into transient 503s.
 pub(super) fn parallelism(qualified: &QualifiedConfig) -> usize {
-    qualified
+    let configured = qualified
         .runtime
         .maximum_parallel_objects
         .get()
-        .min(qualified.runtime.maximum_parallel_provider_requests.get()) as usize
+        .min(qualified.runtime.maximum_parallel_provider_requests.get())
+        as usize;
+    foreground_parallelism(configured)
 }
 
 pub(super) fn authorization(
