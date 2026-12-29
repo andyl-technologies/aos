@@ -299,7 +299,9 @@ impl DirectUploadAuthority for NativeDirectUploadAuthority {
         let now = self.current_time()?;
         self.current_profiles(context, now).await?;
         let expires_at = WireInteger::new(u64::try_from(
-            target.expires_at.min(now.saturating_add(3600)),
+            target
+                .expires_at
+                .min(now.saturating_add(super::DIRECT_UPLOAD_SESSION_TTL_SECONDS)),
         )?);
         let mut admission = DirectUploadAdmission {
             session_id: session_id.clone(),

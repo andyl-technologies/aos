@@ -25,6 +25,14 @@ use aos_hub_model::auth::jwt::JwtKeys;
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::response::{IntoResponse as _, Response};
 
+/// Default lifetime (4 hours) for an admitted direct-upload session.
+///
+/// Large cold publications can stage tens of thousands of objects before the
+/// final completion barrier commits earlier sessions; a 4-hour TTL keeps
+/// earlier sessions valid across multi-hour publications while bounding
+/// abandoned sessions for the background reaper.
+pub(crate) const DIRECT_UPLOAD_SESSION_TTL_SECONDS: i64 = 4 * 3600;
+
 /// Configured runtime factory using the router's actual current RPC authority.
 pub trait DirectUploadTransportFactory: Send + Sync {
     /// Builds dispatch using the same IAM, leases and storage dependencies as RPC.

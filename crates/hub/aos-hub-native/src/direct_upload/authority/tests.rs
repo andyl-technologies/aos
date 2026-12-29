@@ -288,6 +288,16 @@ async fn sixty_four_real_admissions_share_one_signed_discovery_and_new_invocatio
     );
     assert_eq!(reply.admissions.len(), 64);
     assert_eq!(calls.load(Ordering::SeqCst), 1);
+    let now_for_ttl = current_time().unwrap();
+    let admitted_ttl = reply.admissions[0]
+        .expires_at
+        .get()
+        .saturating_sub(now_for_ttl);
+    assert!(
+        admitted_ttl > 3600
+            && admitted_ttl <= super::super::DIRECT_UPLOAD_SESSION_TTL_SECONDS as u64,
+        "admitted session TTL should use the 4-hour direct-upload lifetime, got {admitted_ttl}s"
+    );
     assert_large_placement_reply_budget(&reply, &first.context, 1);
     assert_large_placement_reply_budget(&reply, &first.context, 4);
     assert_large_placement_reply_budget(&reply, &first.context, MAX_DIRECT_PLACEMENTS);

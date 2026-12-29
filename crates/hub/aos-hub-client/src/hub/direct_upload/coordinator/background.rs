@@ -43,15 +43,17 @@ use super::*;
 
 /// Completion pages the background pump keeps in flight at once.
 ///
-/// Staging keeps up to eight batches in flight; this lower bound leaves most
-/// control capacity to staging while still outpacing typical verification.
-pub(super) const MAX_BACKGROUND_COMPLETION_PAGES: usize = 1;
+/// Staging keeps up to eight batches in flight; running up to four concurrent
+/// background completion pages keeps verification commits overlapping staging
+/// on large publications without starving staging controls.
+pub(super) const MAX_BACKGROUND_COMPLETION_PAGES: usize = 4;
 
 /// Originals the pump tracks at once; later ones are left to the barrier.
 ///
-/// Each entry retains one compact completion request, so this bounds memory
-/// when the server's verification falls far behind staging.
-const MAX_BACKGROUND_ORIGINALS: usize = 4096;
+/// Each entry retains one compact completion request, so 32,768 covers
+/// multi-ten-thousand-object publications in memory without dropping earlier
+/// staged originals onto the final barrier.
+const MAX_BACKGROUND_ORIGINALS: usize = 32_768;
 
 /// Upper bound on one background page, independent of the barrier timeout.
 const BACKGROUND_PAGE_TIMEOUT: Duration = Duration::from_secs(120);

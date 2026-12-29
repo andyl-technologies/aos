@@ -463,3 +463,100 @@ async fn staging_failure_drains_a_dispatched_background_page() {
     drop(coordinator);
     std::fs::remove_dir_all(directory).unwrap();
 }
+
+#[tokio::test]
+async fn background_completion_overlaps_up_to_four_concurrent_pages() {
+    let Fixture {
+        directory,
+        checkpoint,
+        listener,
+        hub,
+        profile,
+        capabilities,
+    } = fixture();
+    let mut coordinator =
+        DirectUploadCoordinator::open(&hub, capabilities, &checkpoint, ProviderOptions::default())
+            .await
+            .unwrap();
+    fast_background(&mut coordinator);
+    let total = background::MAX_BACKGROUND_COMPLETION_PAGES + 2;
+    let mut originals = Vec::new();
+    for index in 0..total {
+        originals.push(
+            retain_completion(
+                &coordinator,
+                &profile,
+                &format!("bg-content-{index}"),
+                index as u64 + 1,
+                &format!("nar/bg-content-{index}.nar"),
+                DirectDependencyPhase::Content,
+            )
+            .await,
+        );
+    }
+    coordinator
+        .background
+        .enqueue(originals.iter().map(retained).collect());
+
+    let expected = originals.clone();
+    let worker = std::thread::spawn(move || {
+        // Hold MAX_BACKGROUND_COMPLETION_PAGES (4) pages open simultaneously
+        // before replying to prove the background pump runs 4 pages in parallel
+        // and does not exceed its bound.
+        let first_wave: Vec<_> = (0..background::MAX_BACKGROUND_COMPLETION_PAGES)
+            .map(|_| request(&listener))
+            .collect();
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock,
+            "background completion exceeded MAX_BACKGROUND_COMPLETION_PAGES"
+        );
+        let mut seen = std::collections::BTreeSet::new();
+        for (mut stream, batch) in first_wave {
+            assert_eq!(batch.items.len(), 1);
+            let original = expected
+                .iter()
+                .find(|item| item.0 == batch.items[0])
+                .expect("background resend changed an original");
+            assert!(seen.insert(original.0.session.session_id.clone()));
+            reply(
+                &mut stream,
+                &batch,
+                status(original, DirectSessionState::Committed),
+            );
+        }
+        // Remaining 2 pages arrive after the first wave completes.
+        for _ in 0..(total - background::MAX_BACKGROUND_COMPLETION_PAGES) {
+            let (mut stream, batch) = request(&listener);
+            assert_eq!(batch.items.len(), 1);
+            let original = expected
+                .iter()
+                .find(|item| item.0 == batch.items[0])
+                .expect("background resend changed an original");
+            assert!(seen.insert(original.0.session.session_id.clone()));
+            reply(
+                &mut stream,
+                &batch,
+                status(original, DirectSessionState::Committed),
+            );
+        }
+        assert_eq!(seen.len(), total);
+        listener
+    });
+
+    coordinator
+        .with_background_completion(async {
+            committed_count(&coordinator, total).await;
+            Ok::<_, DirectClientError>(())
+        })
+        .await
+        .unwrap();
+    let listener = worker.join().unwrap();
+
+    assert_eq!(coordinator.background.commits(), total as u64);
+    coordinator.finish(Duration::from_secs(5)).await.unwrap();
+    assert_no_request(&listener);
+    drop(coordinator);
+    std::fs::remove_dir_all(directory).unwrap();
+}
