@@ -214,3 +214,52 @@ async fn serial_lane_runs_one_batch_beside_overlapping_parallel_batches() {
         MAX_PARALLEL_BATCHES - 1
     );
 }
+
+#[tokio::test]
+async fn active_failure_cancels_backpressured_admission_and_drains_dispatched_neighbors() {
+    let dispatched = AtomicUsize::new(0);
+    let drained = AtomicUsize::new(0);
+    let both_started = Barrier::new(2);
+    let neighbor_release = tokio::sync::Notify::new();
+
+    let batches: Vec<_> = (0..4).map(|index| (Lane::Parallel, index)).collect();
+    let result = tokio::time::timeout(
+        Duration::from_secs(5),
+        run_lanes_admitted::<_, (), _, _, _, _, DirectClientError>(
+            batches,
+            2,
+            |&index| async move {
+                if index < 2 {
+                    Ok(())
+                } else {
+                    // Simulate a full uncommitted window that never frees.
+                    std::future::pending::<Result<(), DirectClientError>>().await
+                }
+            },
+            |index, ()| {
+                let dispatched = &dispatched;
+                let drained = &drained;
+                let both_started = &both_started;
+                let neighbor_release = &neighbor_release;
+                async move {
+                    dispatched.fetch_add(1, Ordering::SeqCst);
+                    both_started.wait().await;
+                    if index == 0 {
+                        neighbor_release.notify_one();
+                        Err(DirectClientError::Denied)
+                    } else {
+                        neighbor_release.notified().await;
+                        drained.fetch_add(1, Ordering::SeqCst);
+                        Ok(())
+                    }
+                }
+            },
+        ),
+    )
+    .await
+    .expect("active failure must abort backpressured admission without hanging");
+
+    assert_eq!(result, Err(DirectClientError::Denied));
+    assert_eq!(dispatched.load(Ordering::SeqCst), 2);
+    assert_eq!(drained.load(Ordering::SeqCst), 1);
+}

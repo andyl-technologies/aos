@@ -62,23 +62,6 @@ where
     F: FnMut(T) -> Fut,
     Fut: Future<Output = Result<(), DirectClientError>>,
 {
-    run_fallible(batches, maximum, dispatch).await
-}
-
-/// Runs independent batches in the parallel lane with a caller error type.
-///
-/// # Errors
-/// Has the same refusal and draining behavior as [`run`].
-pub(super) async fn run_fallible<T, F, Fut, E>(
-    batches: Vec<T>,
-    maximum: usize,
-    dispatch: F,
-) -> Result<(), E>
-where
-    F: FnMut(T) -> Fut,
-    Fut: Future<Output = Result<(), E>>,
-    E: From<DirectClientError>,
-{
     let batches = batches
         .into_iter()
         .map(|batch| (Lane::Parallel, batch))
@@ -103,6 +86,41 @@ pub(super) async fn run_lanes<T, F, Fut, E>(
 ) -> Result<(), E>
 where
     F: FnMut(T) -> Fut,
+    Fut: Future<Output = Result<(), E>>,
+    E: From<DirectClientError>,
+{
+    run_lanes_admitted(
+        batches,
+        maximum,
+        |_| std::future::ready(Ok(())),
+        |batch, ()| dispatch(batch),
+    )
+    .await
+}
+
+/// Runs batches like [`run_lanes`], awaiting an admission permit before each
+/// batch is dispatched.
+///
+/// While waiting for `admit` (for example, uncommitted-window backpressure),
+/// already-dispatched batches keep draining via `tokio::select!`. If any
+/// dispatched batch fails while the next batch is waiting for admission, the
+/// waiting admission is dropped immediately without dispatching that batch, and
+/// every remaining dispatched neighbor drains cleanly before returning the
+/// earliest error.
+///
+/// # Errors
+/// Refuses an invalid concurrency bound or returns the earliest admission or
+/// dispatch error after every dispatched neighbor drains.
+pub(super) async fn run_lanes_admitted<T, P, A, AdmitFut, F, Fut, E>(
+    batches: Vec<(Lane, T)>,
+    maximum: usize,
+    mut admit: A,
+    mut dispatch: F,
+) -> Result<(), E>
+where
+    A: FnMut(&T) -> AdmitFut,
+    AdmitFut: Future<Output = Result<P, E>>,
+    F: FnMut(T, P) -> Fut,
     Fut: Future<Output = Result<(), E>>,
     E: From<DirectClientError>,
 {
@@ -136,8 +154,38 @@ where
             let Some((lane, (index, batch))) = next else {
                 break;
             };
+
+            let admission = admit(&batch);
+            tokio::pin!(admission);
+            let permit = loop {
+                tokio::select! {
+                    biased;
+                    Some((done_index, done_lane, result)) = active.next(), if !active.is_empty() => {
+                        if done_lane == Lane::Serial {
+                            serial_active = false;
+                        }
+                        record_failure(&mut failure, done_index, result);
+                        if failure.is_some() {
+                            break None;
+                        }
+                    }
+                    result = &mut admission => {
+                        match result {
+                            Ok(permit) => break Some(permit),
+                            Err(error) => {
+                                record_failure(&mut failure, index, Err(error));
+                                break None;
+                            }
+                        }
+                    }
+                }
+            };
+            let Some(permit) = permit else {
+                break;
+            };
+
             serial_active |= lane == Lane::Serial;
-            active.push(indexed(index, lane, dispatch(batch)));
+            active.push(indexed(index, lane, dispatch(batch, permit)));
         }
 
         let Some((index, lane, result)) = active.next().await else {
@@ -150,18 +198,22 @@ where
         // A completed batch frees one position without waiting for slower
         // neighbors. After a refusal, drain every dispatched effect before
         // returning; undispatched batches remain untouched for exact retry.
-        if let Err(error) = result
-            && failure
-                .as_ref()
-                .is_none_or(|(earliest, _)| index < *earliest)
-        {
-            failure = Some((index, error));
-        }
+        record_failure(&mut failure, index, result);
     }
 
     match failure {
         Some((_, error)) => Err(error),
         None => Ok(()),
+    }
+}
+
+fn record_failure<E>(failure: &mut Option<(usize, E)>, index: usize, result: Result<(), E>) {
+    if let Err(error) = result
+        && failure
+            .as_ref()
+            .is_none_or(|(earliest, _)| index < *earliest)
+    {
+        *failure = Some((index, error));
     }
 }
 
