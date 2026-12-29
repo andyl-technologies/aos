@@ -42,8 +42,8 @@ pub const MAX_METADATA_BYTES: usize = 128 * 1024;
 pub const MAX_METADATA_INSPECTION_BATCH: usize = 32;
 /// Maximum OCI blob range returned for legacy layer metadata inspection.
 pub const MAX_OCI_RANGE_BYTES: usize = 128 * 1024;
-/// Maximum canonical signed release catalog size fetched across the hybrid boundary (8 MiB).
-pub const MAX_RELEASE_CATALOG_BYTES: usize = 8 * 1024 * 1024;
+/// Maximum canonical signed release catalog size fetched across the hybrid boundary (64 MiB).
+pub const MAX_RELEASE_CATALOG_BYTES: usize = 64 * 1024 * 1024;
 /// Maximum OCI bytes hashed beside storage in one resumable inventory step.
 pub const MAX_OCI_HASH_RANGE_BYTES: usize = 8 * 1024 * 1024;
 /// Maximum staged chunks admitted in one storage-local OCI composition.
@@ -2703,6 +2703,54 @@ mod tests {
             path,
             start: 3,
             end: 3 + MAX_OCI_RANGE_BYTES as u64,
+        };
+        assert_eq!(
+            work.validate("deployment-1", 101),
+            Err(StorageWorkError::InvalidPlan)
+        );
+    }
+
+    #[test]
+    fn release_catalog_range_plan_admits_up_to_64mib_and_rejects_oversized() {
+        assert_eq!(MAX_RELEASE_CATALOG_BYTES, 64 * 1024 * 1024);
+
+        let mut work = plan(100);
+        let path = "releases/stable/2026.9.0/release-catalog.json".to_owned();
+
+        // Ranges above the historical 8 MiB ceiling and up to the exact 64 MiB
+        // boundary are admitted when the chunk stays within MAX_OCI_RANGE_BYTES.
+        let above_8mib = 9 * 1024 * 1024_u64;
+        work.operation = StorageWorkOperation::InspectReleaseCatalogRange {
+            path: path.clone(),
+            start: above_8mib,
+            end: above_8mib + MAX_OCI_RANGE_BYTES as u64 - 1,
+        };
+        assert!(work.validate("deployment-1", 101).is_ok());
+
+        let last_valid = MAX_RELEASE_CATALOG_BYTES as u64 - 1;
+        work.operation = StorageWorkOperation::InspectReleaseCatalogRange {
+            path: path.clone(),
+            start: last_valid - 127,
+            end: last_valid,
+        };
+        assert!(work.validate("deployment-1", 101).is_ok());
+
+        // Reaching MAX_RELEASE_CATALOG_BYTES + 1 bytes fails closed.
+        work.operation = StorageWorkOperation::InspectReleaseCatalogRange {
+            path: path.clone(),
+            start: last_valid,
+            end: MAX_RELEASE_CATALOG_BYTES as u64,
+        };
+        assert_eq!(
+            work.validate("deployment-1", 101),
+            Err(StorageWorkError::InvalidPlan)
+        );
+
+        // Single-RPC chunk size remains bounded by MAX_OCI_RANGE_BYTES.
+        work.operation = StorageWorkOperation::InspectReleaseCatalogRange {
+            path,
+            start: 0,
+            end: MAX_OCI_RANGE_BYTES as u64,
         };
         assert_eq!(
             work.validate("deployment-1", 101),

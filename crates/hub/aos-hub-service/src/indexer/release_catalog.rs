@@ -39,6 +39,11 @@ use super::images::{
 use super::load::{LoadedContainerRelease, LoadedTree};
 use super::native_documentation::{MAX_IMAGE_NARINFO_BYTES, parse_documentation_narinfo};
 
+// Keep the producer catalog size ceiling and Hub hybrid storage-work ceiling
+// strictly identical so full-tree releases cannot drift out of sync.
+const _: () =
+    assert!(MAX_RELEASE_CATALOG_BYTES == aos_hub_db::storage_work::MAX_RELEASE_CATALOG_BYTES);
+
 /// Maximum concurrent fallback `HEAD` checks when verifying catalog
 /// documentation NAR sizes outside a SQL-committed publication.
 const DOC_CROSSCHECK_CONCURRENCY: usize = 16;
@@ -510,4 +515,18 @@ async fn verify_catalog_native_documentation(
                 .collect(),
         })
         .collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn release_catalog_size_limits_match_between_producer_and_hub_storage_work() {
+        assert_eq!(
+            MAX_RELEASE_CATALOG_BYTES,
+            aos_hub_db::storage_work::MAX_RELEASE_CATALOG_BYTES
+        );
+        assert_eq!(MAX_RELEASE_CATALOG_BYTES, 64 * 1024 * 1024);
+    }
 }

@@ -57,8 +57,8 @@ pub const SIGNED_RELEASE_CATALOG_V1: &str = "aos.release.catalog-envelope/v1";
 /// Dedicated SSHSIG namespace binding signatures strictly to release catalogs.
 pub const RELEASE_CATALOG_SIGNATURE_NAMESPACE: &str = "aos-release-catalog-v1";
 
-/// Hard upper bound on serialized `release-catalog.json` bytes (8 MiB).
-pub const MAX_RELEASE_CATALOG_BYTES: usize = 8 * 1024 * 1024;
+/// Hard upper bound on serialized `release-catalog.json` bytes (64 MiB).
+pub const MAX_RELEASE_CATALOG_BYTES: usize = 64 * 1024 * 1024;
 
 /// Returns the served surface path for a release's signed catalog document.
 #[must_use]
@@ -263,7 +263,8 @@ impl ReleaseCatalogV1 {
         let bytes = canonical::to_vec(self)?;
         ensure!(
             bytes.len() <= MAX_RELEASE_CATALOG_BYTES,
-            "release catalog payload exceeds the {} byte limit",
+            "release catalog payload ({} bytes) exceeds the {} byte limit",
+            bytes.len(),
             MAX_RELEASE_CATALOG_BYTES
         );
         Ok(bytes)
@@ -712,7 +713,8 @@ impl SignedReleaseCatalogV1 {
         let encoded = canonical::to_vec(&envelope)?;
         ensure!(
             encoded.len() <= MAX_RELEASE_CATALOG_BYTES,
-            "signed release catalog envelope exceeds the {} byte limit",
+            "signed release catalog envelope ({} bytes) exceeds the {} byte limit",
+            encoded.len(),
             MAX_RELEASE_CATALOG_BYTES
         );
         Ok(envelope)
@@ -728,7 +730,8 @@ impl SignedReleaseCatalogV1 {
         let bytes = canonical::to_vec(self)?;
         ensure!(
             bytes.len() <= MAX_RELEASE_CATALOG_BYTES,
-            "signed release catalog envelope exceeds the {} byte limit",
+            "signed release catalog envelope ({} bytes) exceeds the {} byte limit",
+            bytes.len(),
             MAX_RELEASE_CATALOG_BYTES
         );
         Ok(bytes)
@@ -755,7 +758,8 @@ impl SignedReleaseCatalogV1 {
     ) -> Result<(Self, String)> {
         ensure!(
             bytes.len() <= MAX_RELEASE_CATALOG_BYTES,
-            "signed release catalog exceeds the {} byte limit",
+            "signed release catalog ({} bytes) exceeds the {} byte limit",
+            bytes.len(),
             MAX_RELEASE_CATALOG_BYTES
         );
         ensure!(
@@ -1172,5 +1176,79 @@ document_size = 32
         let mut bad_v3_meta = with_v3;
         bad_v3_meta.system_images[0].metadata.byte_size = 999;
         assert!(bad_v3_meta.validate().is_err());
+    }
+
+    #[test]
+    fn release_catalog_size_limit_admits_above_8mib_and_reports_oversized_length() {
+        assert_eq!(MAX_RELEASE_CATALOG_BYTES, 64 * 1024 * 1024);
+
+        let key = SigningKey::from_bytes(&[75; 32]);
+        let trusted = vec![sshsig::trusted_key_line("release", &key.verifying_key())];
+        let commit = "e".repeat(64);
+        let (pkg, doc) = sample_package_with_doc();
+
+        // A ~9 MiB catalog exceeds the historical 8 MiB ceiling and must
+        // encode, sign, and verify cleanly under the 64 MiB limit.
+        let large_catalog = ReleaseCatalogV1 {
+            schema_version: RELEASE_CATALOG_V1.into(),
+            registry: "andyl/main".into(),
+            release_id: "release-2026.9.0".into(),
+            version: "2026.9.0".into(),
+            release_class: ReleaseClass::Stable,
+            registry_commit: commit.clone(),
+            default_release: None,
+            registry_metadata: Some(CatalogRegistryMetadataV1 {
+                name: "andyl/main".into(),
+                description: Some("Large full-tree catalog".into()),
+                readme: Some("x".repeat(9 * 1024 * 1024)),
+                default_release: None,
+            }),
+            packages: vec![pkg],
+            native_documentation: vec![doc],
+            container_release: None,
+            system_images: Vec::new(),
+        };
+
+        let signed = SignedReleaseCatalogV1::sign_with_key(large_catalog.clone(), &key).unwrap();
+        let bytes = signed.to_canonical_bytes().unwrap();
+        assert!(bytes.len() > 8 * 1024 * 1024);
+        assert!(bytes.len() <= MAX_RELEASE_CATALOG_BYTES);
+
+        let (verified, _) = SignedReleaseCatalogV1::parse_and_verify(
+            &bytes,
+            &["andyl/main"],
+            "2026.9.0",
+            &commit,
+            Some(ReleaseClass::Stable),
+            &trusted,
+        )
+        .unwrap();
+        assert_eq!(verified.payload.version, "2026.9.0");
+
+        // Oversized input (> MAX_RELEASE_CATALOG_BYTES) must fail closed and
+        // include both the observed byte length and the active limit.
+        let oversized_len = MAX_RELEASE_CATALOG_BYTES + 1;
+        let oversized_raw = vec![b' '; oversized_len];
+        let parse_err = SignedReleaseCatalogV1::parse_and_verify(
+            &oversized_raw,
+            &["andyl/main"],
+            "2026.9.0",
+            &commit,
+            Some(ReleaseClass::Stable),
+            &trusted,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(parse_err.contains(&format!("{oversized_len} bytes")));
+        assert!(parse_err.contains(&format!("{MAX_RELEASE_CATALOG_BYTES} byte limit")));
+
+        // An oversized payload also reports its encoded byte length on
+        // `canonical_bytes()`.
+        let mut oversized_catalog = large_catalog;
+        oversized_catalog.registry_metadata.as_mut().unwrap().readme =
+            Some("y".repeat(MAX_RELEASE_CATALOG_BYTES));
+        let encode_err = oversized_catalog.canonical_bytes().unwrap_err().to_string();
+        assert!(encode_err.contains("release catalog payload ("));
+        assert!(encode_err.contains(&format!("{MAX_RELEASE_CATALOG_BYTES} byte limit")));
     }
 }

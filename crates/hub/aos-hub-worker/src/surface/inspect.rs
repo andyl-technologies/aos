@@ -512,7 +512,9 @@ async fn inspect_bounded_range(
     if release_catalog {
         anyhow::ensure!(
             read.total <= aos_hub_db::storage_work::MAX_RELEASE_CATALOG_BYTES as u64,
-            "release catalog exceeds its 8 MiB storage-work size limit"
+            "release catalog ({} bytes) exceeds its {} byte storage-work size limit",
+            read.total,
+            aos_hub_db::storage_work::MAX_RELEASE_CATALOG_BYTES
         );
     }
     let etag = read
