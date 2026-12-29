@@ -1,13 +1,15 @@
 //! Replays bounded completion pages while preserving original dependency phases.
 //!
-//! Independent single-part metadata pages overlap: a new page starts as soon as
-//! any in-flight page replies, so one slow page never idles the others. Content
-//! and multipart originals are split from each page and retain serial
-//! completion among themselves: at most one such page is in flight, alongside
-//! the metadata pages. The server owns the dependency checks between phases,
-//! so content never needs to wait for metadata. After any error no further
-//! page starts, and every dispatched neighbor drains before the error returns;
-//! only validated Committed replies enter the coordinator's committed set.
+//! Independent single-part pages (both `Content` and metadata/visibility)
+//! overlap: a new page starts as soon as any in-flight page replies, so one
+//! slow page never idles the others. Multipart originals are split from each
+//! page and retain serial completion among themselves: at most one multipart
+//! page is in flight, alongside the overlapping single-part pages. The server
+//! owns the dependency checks between phases, so single-part `Content` pages
+//! are mutually independent and never need to serialize behind one another or
+//! wait for metadata. After any error no further page starts, and every
+//! dispatched neighbor drains before the error returns; only validated
+//! Committed replies enter the coordinator's committed set.
 //!
 //! The first pass reads every retained original from the journal and resends
 //! each one this coordinator has not yet seen Committed, whether from staging,
@@ -34,9 +36,11 @@ use futures_util::stream::{FuturesUnordered, StreamExt as _};
 
 use super::*;
 
-// One admitted descriptor wave also bounds retained completion work. Final
-// promotion has its own server-owned dependency checks and shared provider pool.
+// Bounded concurrent completion waves. Final promotion has its own
+// server-owned dependency checks and shared provider pool; single-part pages
+// hold no open source file descriptors and overlap up to these caps.
 const MAX_PARALLEL_COMPLETION_BATCHES: usize = 8;
+const MAX_IN_FLIGHT_COMPLETION_ITEMS: usize = MAX_PARALLEL_COMPLETION_BATCHES * 32;
 
 /// Pause between passes that still made progress.
 const PASS_INITIAL_DELAY: Duration = Duration::from_millis(250);
@@ -95,7 +99,7 @@ type InFlightWave<'a> =
 struct InFlight<'a> {
     waves: FuturesUnordered<InFlightWave<'a>>,
     queued: usize,
-    /// Content or multipart pages in flight; never more than one.
+    /// Multipart pages in flight; never more than one.
     serial: usize,
     failure: Option<DirectClientError>,
 }
@@ -147,7 +151,7 @@ impl<'a> InFlight<'a> {
         while self.failure.is_none()
             && !self.waves.is_empty()
             && (self.waves.len() == MAX_PARALLEL_COMPLETION_BATCHES
-                || self.queued + items > MAX_DIRECT_BATCH_ITEMS
+                || self.queued + items > MAX_IN_FLIGHT_COMPLETION_ITEMS
                 || (serial && self.serial > 0))
         {
             self.next(confirmed, pending).await;
@@ -348,7 +352,7 @@ impl DirectUploadCoordinator {
         Ok(())
     }
 
-    /// Starts one page, split into overlapping metadata and a serial remainder.
+    /// Starts one page, split into overlapping single-part and serial multipart lanes.
     async fn dispatch<'a>(
         &'a self,
         deadline: tokio::time::Instant,
@@ -357,11 +361,10 @@ impl DirectUploadCoordinator {
         confirmed: &mut BTreeSet<String>,
         pending: &mut Vec<Unconfirmed>,
     ) -> Result<(), DirectClientError> {
-        let (metadata, serial): (Vec<_>, Vec<_>) = items.into_iter().partition(|item| {
-            item.intent.dependency_phase != DirectDependencyPhase::Content
-                && item.intent.byte_size.get() <= item.intent.part_size.get()
-        });
-        for (items, serial) in [(serial, true), (metadata, false)] {
+        let (parallel, serial): (Vec<_>, Vec<_>) = items
+            .into_iter()
+            .partition(|item| item.intent.byte_size.get() <= item.intent.part_size.get());
+        for (items, serial) in [(serial, true), (parallel, false)] {
             if items.is_empty() {
                 continue;
             }

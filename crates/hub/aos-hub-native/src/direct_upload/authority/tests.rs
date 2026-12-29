@@ -288,12 +288,52 @@ async fn sixty_four_real_admissions_share_one_signed_discovery_and_new_invocatio
     );
     assert_eq!(reply.admissions.len(), 64);
     assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_large_placement_reply_budget(&reply, &first.context, 1);
     assert_large_placement_reply_budget(&reply, &first.context, 4);
     assert_large_placement_reply_budget(&reply, &first.context, MAX_DIRECT_PLACEMENTS);
     let mut expected_budget = super::reply_budget::ReplyBudget::default();
     for placement in &reply.admissions[0].placements {
         expected_budget.include(placement, "deployment-1").unwrap();
     }
+    assert_eq!(
+        expected_budget.maximum_items().unwrap(),
+        aos_hub_service::direct_upload::MAX_AUTHORITY_ITEM_CONCURRENCY as u32
+    );
+    let mut wave_reply = reply.clone();
+    wave_reply
+        .admissions
+        .truncate(aos_hub_service::direct_upload::MAX_AUTHORITY_ITEM_CONCURRENCY);
+    wave_reply
+        .sessions
+        .truncate(aos_hub_service::direct_upload::MAX_AUTHORITY_ITEM_CONCURRENCY);
+    wave_reply.validate("deployment-1").unwrap();
+    let wave_envelope = DirectLogicalReplyEnvelope {
+        context: first.context.clone(),
+        reply: wave_reply,
+    };
+    let wave_key = StorageWorkKey::new([22; 32]).unwrap();
+    let signed_wave = sign_direct_logical_reply(&wave_key, &wave_envelope).unwrap();
+    assert!(signed_wave.body.len() <= MAX_DIRECT_LOGICAL_CONTROL_BYTES);
+    let verified_wave = verify_direct_logical_reply(
+        &wave_key,
+        &signed_wave.signature,
+        &signed_wave.body,
+        &first.context,
+        first.context.issued_at.get(),
+    )
+    .unwrap();
+    assert_eq!(verified_wave, wave_envelope);
+    let public_wave = DirectUploadResponse {
+        operation_id: "ab".repeat(32),
+        sessions: verified_wave.reply.sessions.clone(),
+        grants: Vec::new(),
+        errors: Vec::new(),
+    };
+    let encoded_public_wave = encode_direct_control(&public_wave).unwrap();
+    assert!(
+        encoded_public_wave.len() <= MAX_DIRECT_CONTROL_BYTES,
+        "32-item public response must remain within the 256 KiB public client bound"
+    );
     eprintln!(
         "64 production Native admissions: {:?}, signed profile requests: 1",
         started.elapsed()
@@ -376,9 +416,15 @@ async fn sixty_four_real_admissions_share_one_signed_discovery_and_new_invocatio
         caps.maximum_batch_items,
         expected_budget.maximum_items().unwrap()
     );
-    assert!(
-        caps.maximum_batch_items <= 8,
-        "foreground batches must fit one Native authority execution wave"
+    assert_eq!(
+        caps.maximum_control_bytes as usize, MAX_DIRECT_CONTROL_BYTES,
+        "public discovery keeps the 256 KiB client control bound for backward compatibility"
+    );
+    assert_eq!(MAX_DIRECT_CONTROL_BYTES, 256 * 1024);
+    assert_eq!(
+        caps.maximum_batch_items,
+        aos_hub_service::direct_upload::MAX_AUTHORITY_ITEM_CONCURRENCY as u32,
+        "foreground batches should advertise one full Native authority execution wave when placement snapshots fit"
     );
 
     // Cache targets never publish inline. The same placements would admit an
@@ -460,4 +506,17 @@ fn assert_large_placement_reply_budget(
     )
     .unwrap();
     assert_eq!(verified, envelope);
+    assert!(signed.body.len() <= MAX_DIRECT_LOGICAL_CONTROL_BYTES);
+
+    let public_response = DirectUploadResponse {
+        operation_id: "cd".repeat(32),
+        sessions: verified.reply.sessions.clone(),
+        grants: Vec::new(),
+        errors: Vec::new(),
+    };
+    let encoded_public = encode_direct_control(&public_response).unwrap();
+    assert!(
+        encoded_public.len() <= MAX_DIRECT_CONTROL_BYTES,
+        "public client reply for {maximum} items with {placement_count} placements must stay within the 256 KiB public bound"
+    );
 }

@@ -23,6 +23,7 @@
 //! expired rows beyond the first `page_size * max_pages` active entries are
 //! never permanently starved.
 
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Result, ensure};
@@ -341,11 +342,37 @@ impl DirectUploadReaper {
     /// durable cursor from `instance_config`, advancing it, and persisting the
     /// updated cursor back to `instance_config` so restarts resume cleanly.
     ///
+    /// Per-session hook and SQL timestamps advance automatically with elapsed
+    /// wall-clock seconds so long sweeps never mint expired storage-work plans.
+    ///
     /// # Errors
     ///
     /// Returns an error if `now` or the configuration is invalid, or if listing
     /// candidate pages from the database fails.
     pub async fn reap(&self, now: i64) -> Result<DirectUploadReapReport> {
+        let started = aos_hub_model::clock::Instant::now();
+        self.reap_with_clock(move || {
+            let elapsed = i64::try_from(started.elapsed().as_secs()).unwrap_or(0);
+            now.saturating_add(elapsed)
+        })
+        .await
+    }
+
+    /// Executes one bounded reap sweep using a live Unix-second clock `now_fn`.
+    ///
+    /// The expiry horizon for the sweep is anchored to the initial `now_fn()`
+    /// reading so cursor passes remain deterministic, while every per-session
+    /// fence check, cleanup hook, and lease operation samples `now_fn()` fresh
+    /// so hybrid storage-work plans stay within their short validity window.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the initial timestamp or configuration is invalid,
+    /// or if listing candidate pages from the database fails.
+    pub async fn reap_with_clock<F>(&self, now_fn: F) -> Result<DirectUploadReapReport>
+    where
+        F: Fn() -> i64 + Sync,
+    {
         let mut cursor = match load_durable_reap_cursor(&self.db).await {
             Ok(Some(persisted)) => persisted,
             Ok(None) => self
@@ -364,9 +391,9 @@ impl DirectUploadReaper {
                     .unwrap_or_default()
             }
         };
-        let report = reap_expired_direct_uploads_with_cursor_and_owner(
+        let report = reap_expired_direct_uploads_with_clock(
             &self.db,
-            now,
+            now_fn,
             self.config,
             self.hook.as_deref(),
             &self.owner_id,
@@ -474,6 +501,9 @@ pub async fn reap_expired_direct_uploads_with_cursor(
 /// and `native_direct_uploads` rows at Unix timestamp `now`, acquiring durable
 /// claim leases under `owner_id` and resuming from/updating `cursor`.
 ///
+/// Per-session hook and SQL timestamps advance with elapsed wall-clock seconds
+/// from `now` while keeping the sweep's expiry horizon anchored at `now`.
+///
 /// # Errors
 ///
 /// Returns an error for an invalid timestamp, invalid [`DirectUploadReapConfig`],
@@ -486,16 +516,80 @@ pub async fn reap_expired_direct_uploads_with_cursor_and_owner(
     owner_id: &str,
     cursor: &mut DirectUploadReapCursor,
 ) -> Result<DirectUploadReapReport> {
+    let started = aos_hub_model::clock::Instant::now();
+    reap_expired_direct_uploads_with_clock(
+        db,
+        move || {
+            let elapsed = i64::try_from(started.elapsed().as_secs()).unwrap_or(0);
+            now.saturating_add(elapsed)
+        },
+        config,
+        hook,
+        owner_id,
+        cursor,
+    )
+    .await
+}
+
+/// Reaps one bounded sweep of expired non-terminal `direct_upload_sessions`
+/// and `native_direct_uploads` rows using a live Unix-second clock `now_fn`.
+///
+/// The scan's expiry horizon (`cutoff`) is computed once from the initial
+/// `now_fn()` reading so cursor pagination stays deterministic. Every
+/// per-session fence inspection, cleanup hook, claim lease, and settlement step
+/// samples `now_fn()` monotonically so short-lived hybrid storage-work plans
+/// never expire mid-sweep.
+///
+/// # Errors
+///
+/// Returns an error for an invalid initial timestamp, invalid
+/// [`DirectUploadReapConfig`], invalid `owner_id`, or a database error while
+/// listing candidate pages.
+pub async fn reap_expired_direct_uploads_with_clock<F>(
+    db: &Database,
+    now_fn: F,
+    config: DirectUploadReapConfig,
+    hook: Option<&dyn DirectUploadReapHook>,
+    owner_id: &str,
+    cursor: &mut DirectUploadReapCursor,
+) -> Result<DirectUploadReapReport>
+where
+    F: Fn() -> i64 + Sync,
+{
     config.validate()?;
-    ensure!(now > 0, "direct upload reap timestamp must be positive");
+    let scan_start = now_fn();
+    ensure!(
+        scan_start > 0,
+        "direct upload reap timestamp must be positive"
+    );
     ensure!(
         !owner_id.is_empty() && owner_id.len() <= 128,
         "direct upload reaper owner id is invalid"
     );
-    let cutoff = now.saturating_sub(config.safety_grace_seconds);
+    let cutoff = scan_start.saturating_sub(config.safety_grace_seconds);
     if cutoff <= 0 {
         return Ok(DirectUploadReapReport::default());
     }
+
+    // Keep per-session timestamps monotonic and >= scan_start so SQL checks
+    // (`now >= cutoff`) always hold even if a caller's clock jitters backwards.
+    let last_now = AtomicI64::new(scan_start);
+    let fresh_now = || {
+        let sampled = now_fn();
+        let mut current = last_now.load(Ordering::Relaxed);
+        loop {
+            let next = sampled.max(current);
+            match last_now.compare_exchange_weak(
+                current,
+                next,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return next,
+                Err(observed) => current = observed,
+            }
+        }
+    };
 
     let mut report = DirectUploadReapReport::default();
 
@@ -554,7 +648,11 @@ pub async fn reap_expired_direct_uploads_with_cursor_and_owner(
             // into `abort_pending`, so an unknown `create-stage` cannot be
             // prematurely claimed or reaped.
             if let Some(hook) = hook {
-                match hook.pre_claim_direct_session_allowed(candidate, now).await {
+                let fence_now = fresh_now();
+                match hook
+                    .pre_claim_direct_session_allowed(candidate, fence_now)
+                    .await
+                {
                     Ok(true) => {}
                     Ok(false) => {
                         report.direct_sessions_fenced =
@@ -574,11 +672,12 @@ pub async fn reap_expired_direct_uploads_with_cursor_and_owner(
                 }
             }
 
+            let claim_now = fresh_now();
             let claimed = match db
                 .claim_expired_direct_upload_session_for_abort_leased(
                     candidate,
                     direct_horizon,
-                    now,
+                    claim_now,
                     owner_id,
                     config.lease_seconds,
                 )
@@ -601,8 +700,9 @@ pub async fn reap_expired_direct_uploads_with_cursor_and_owner(
                 }
             };
             let receipt_digest = if let Some(hook) = hook {
+                let cleanup_now = fresh_now();
                 match hook
-                    .on_expired_direct_session_with_receipt(&claimed, now)
+                    .on_expired_direct_session_with_receipt(&claimed, cleanup_now)
                     .await
                 {
                     Ok(digest) => digest,
@@ -620,11 +720,12 @@ pub async fn reap_expired_direct_uploads_with_cursor_and_owner(
             } else {
                 None
             };
+            let finalize_now = fresh_now();
             let settled = db
                 .reap_expired_direct_upload_session_with_evidence(
                     &claimed,
                     direct_horizon,
-                    now,
+                    finalize_now,
                     Some(owner_id),
                     receipt_digest.as_deref(),
                 )
@@ -730,10 +831,11 @@ pub async fn reap_expired_direct_uploads_with_cursor_and_owner(
                 continue;
             }
 
+            let claim_now = fresh_now();
             let claimed = match db
                 .claim_expired_native_direct_upload_for_abort_leased(
                     candidate,
-                    now,
+                    claim_now,
                     owner_id,
                     config.lease_seconds,
                 )
@@ -755,23 +857,25 @@ pub async fn reap_expired_direct_uploads_with_cursor_and_owner(
                     continue;
                 }
             };
-            if let Some(hook) = hook
-                && let Err(error) = hook.on_expired_native_upload(&claimed, now).await
-            {
-                tracing::warn!(
-                    deployment_id = %claimed.deployment_id,
-                    session_id = %claimed.session_id,
-                    error = %format!("{error:#}"),
-                    "native direct upload cleanup hook failed; retaining non-terminal abort state for retry"
-                );
-                report.hook_failures = report.hook_failures.saturating_add(1);
-                continue;
+            if let Some(hook) = hook {
+                let cleanup_now = fresh_now();
+                if let Err(error) = hook.on_expired_native_upload(&claimed, cleanup_now).await {
+                    tracing::warn!(
+                        deployment_id = %claimed.deployment_id,
+                        session_id = %claimed.session_id,
+                        error = %format!("{error:#}"),
+                        "native direct upload cleanup hook failed; retaining non-terminal abort state for retry"
+                    );
+                    report.hook_failures = report.hook_failures.saturating_add(1);
+                    continue;
+                }
             }
+            let finalize_now = fresh_now();
             let settled = db
                 .reap_expired_native_direct_upload_leased(
                     &claimed,
                     meta.cache_ticket_id.as_deref(),
-                    now,
+                    finalize_now,
                     Some(owner_id),
                 )
                 .await;
@@ -816,9 +920,19 @@ pub async fn reap_expired_direct_uploads_with_cursor_and_owner(
     // 3. Bounded evidence-driven settlement pass for `abort_unknown` direct
     //    sessions, `blocked_unknown` native uploads, and due staging leaks (`UP-19`).
     if let Some(hook) = hook {
-        settle_abort_unknown_direct_sessions(db, now, config, hook, cursor, &mut report).await?;
-        settle_blocked_unknown_native_uploads(db, now, config, hook, cursor, &mut report).await?;
-        sweep_due_direct_upload_staging_leaks(db, now, config, hook, &mut report).await?;
+        settle_abort_unknown_direct_sessions(db, &fresh_now, config, hook, cursor, &mut report)
+            .await?;
+        settle_blocked_unknown_native_uploads(db, &fresh_now, config, hook, cursor, &mut report)
+            .await?;
+        sweep_due_direct_upload_staging_leaks(
+            db,
+            scan_start,
+            &fresh_now,
+            config,
+            hook,
+            &mut report,
+        )
+        .await?;
     }
 
     Ok(report)
@@ -828,23 +942,25 @@ pub async fn reap_expired_direct_uploads_with_cursor_and_owner(
 /// owning session is terminal and whose `safe_sweep_at` wait has elapsed (`UP-19`).
 async fn sweep_due_direct_upload_staging_leaks(
     db: &Database,
-    now: i64,
+    horizon_now: i64,
+    fresh_now: &(dyn Fn() -> i64 + Sync),
     config: DirectUploadReapConfig,
     hook: &dyn DirectUploadReapHook,
     report: &mut DirectUploadReapReport,
 ) -> Result<()> {
     let leaks = db
-        .list_due_direct_upload_staging_leaks(now, config.page_size)
+        .list_due_direct_upload_staging_leaks(horizon_now, config.page_size)
         .await?;
     for leak in &leaks {
-        match hook.sweep_staging_leak(leak, now).await {
+        let item_now = fresh_now();
+        match hook.sweep_staging_leak(leak, item_now).await {
             Ok(true) => {
                 if db
                     .mark_direct_upload_staging_leak_swept(
                         &leak.deployment_id,
                         &leak.session_id,
                         leak.placement_id,
-                        now,
+                        fresh_now(),
                     )
                     .await?
                 {
@@ -872,7 +988,7 @@ async fn sweep_due_direct_upload_staging_leaks(
 /// hook returns confirmed provider/guard cleanup evidence.
 async fn settle_abort_unknown_direct_sessions(
     db: &Database,
-    now: i64,
+    fresh_now: &(dyn Fn() -> i64 + Sync),
     config: DirectUploadReapConfig,
     hook: &dyn DirectUploadReapHook,
     cursor: &mut DirectUploadReapCursor,
@@ -891,8 +1007,9 @@ async fn settle_abort_unknown_direct_sessions(
     let page_len = page.len();
     for candidate in &page {
         after_id.clone_from(&candidate.session_id);
+        let confirm_now = fresh_now();
         let receipt_digest = match hook
-            .confirm_abort_unknown_direct_session(candidate, now)
+            .confirm_abort_unknown_direct_session(candidate, confirm_now)
             .await
         {
             Ok(Some(digest)) => digest,
@@ -909,7 +1026,7 @@ async fn settle_abort_unknown_direct_sessions(
             }
         };
         match db
-            .settle_abort_unknown_direct_upload_session(candidate, &receipt_digest, now)
+            .settle_abort_unknown_direct_upload_session(candidate, &receipt_digest, fresh_now())
             .await
         {
             Ok(true) => {
@@ -942,7 +1059,7 @@ async fn settle_abort_unknown_direct_sessions(
 /// `StatusBatch` poll.
 async fn settle_blocked_unknown_native_uploads(
     db: &Database,
-    now: i64,
+    fresh_now: &(dyn Fn() -> i64 + Sync),
     config: DirectUploadReapConfig,
     hook: &dyn DirectUploadReapHook,
     cursor: &mut DirectUploadReapCursor,
@@ -961,7 +1078,10 @@ async fn settle_blocked_unknown_native_uploads(
     let page_len = page.len();
     for candidate in &page {
         after_id.clone_from(&candidate.session_id);
-        match hook.on_blocked_unknown_native_upload(candidate, now).await {
+        match hook
+            .on_blocked_unknown_native_upload(candidate, fresh_now())
+            .await
+        {
             Ok(true) => {
                 report.native_unknown_settled = report.native_unknown_settled.saturating_add(1);
             }
@@ -2655,5 +2775,257 @@ mod tests {
         assert_eq!(report2.direct_sessions_reaped, 1);
         assert_eq!(report2.staging_leaks_swept, 1);
         assert_eq!(*hook.swept.lock().unwrap(), vec!["ended-native-leak:8192"]);
+    }
+
+    #[tokio::test]
+    async fn multi_session_scan_mints_fresh_storage_work_timestamps_as_clock_advances() {
+        use aos_hub_db::storage_work::{StorageWorkOperation, StorageWorkPlan};
+
+        struct AdvancingClockHook {
+            db: Arc<Database>,
+            clock: Arc<AtomicI64>,
+            fence_timestamps: Mutex<Vec<i64>>,
+            cleanup_timestamps: Mutex<Vec<i64>>,
+        }
+
+        #[async_trait]
+        impl DirectUploadReapHook for AdvancingClockHook {
+            async fn pre_claim_direct_session_allowed(
+                &self,
+                session: &ExpiredDirectUploadSession,
+                now: i64,
+            ) -> Result<bool> {
+                let wall = self.clock.load(Ordering::SeqCst);
+                let record = self
+                    .db
+                    .direct_upload_session(&session.deployment_id, &session.session_id)
+                    .await?
+                    .expect("expired session must exist");
+                let plan = StorageWorkPlan {
+                    version: 1,
+                    plan_id: "1".repeat(32),
+                    operation_id: Some(format!("fence-{}", session.session_id)),
+                    deployment_id: session.deployment_id.clone(),
+                    issued_at: now,
+                    expires_at: now + 30,
+                    placement_id: 1,
+                    placement_resource_version: 1,
+                    binding_id: 1,
+                    binding_resource_version: 1,
+                    binding_kind: "deployment_r2".into(),
+                    binding_snapshot_revision: None,
+                    credential_references: Vec::new(),
+                    placement_prefix: "cache".into(),
+                    operation: StorageWorkOperation::CheckDirectUploadReapFence {
+                        admission: record.admission,
+                    },
+                };
+                // Validate at the current wall-clock time; a stale scan-start
+                // timestamp would fail with StorageWorkError::InvalidTime once
+                // the scan advances past the 30-second validity window.
+                plan.validate(&session.deployment_id, wall)?;
+                self.fence_timestamps.lock().unwrap().push(now);
+                // Simulate a slow Worker RPC advancing wall-clock past the
+                // 30-second storage-work plan validity window.
+                self.clock.fetch_add(45, Ordering::SeqCst);
+                Ok(true)
+            }
+
+            async fn on_expired_direct_session(
+                &self,
+                session: &ExpiredDirectUploadSession,
+                now: i64,
+            ) -> Result<()> {
+                let wall = self.clock.load(Ordering::SeqCst);
+                let record = self
+                    .db
+                    .direct_upload_session(&session.deployment_id, &session.session_id)
+                    .await?
+                    .expect("claimed session must exist");
+                let plan = StorageWorkPlan {
+                    version: 1,
+                    plan_id: "2".repeat(32),
+                    operation_id: Some(format!("reap-{}", session.session_id)),
+                    deployment_id: session.deployment_id.clone(),
+                    issued_at: now,
+                    expires_at: now + 30,
+                    placement_id: 1,
+                    placement_resource_version: 1,
+                    binding_id: 1,
+                    binding_resource_version: 1,
+                    binding_kind: "deployment_r2".into(),
+                    binding_snapshot_revision: None,
+                    credential_references: Vec::new(),
+                    placement_prefix: "cache".into(),
+                    operation: StorageWorkOperation::ReapDirectUpload {
+                        admission: record.admission,
+                        abort_operation_id: "ab".repeat(32),
+                    },
+                };
+                plan.validate(&session.deployment_id, wall)?;
+                self.cleanup_timestamps.lock().unwrap().push(now);
+                // Advance time again between sessions.
+                self.clock.fetch_add(45, Ordering::SeqCst);
+                Ok(())
+            }
+
+            async fn on_expired_native_upload(
+                &self,
+                _upload: &NativeDirectUploadRecord,
+                _now: i64,
+            ) -> Result<()> {
+                Ok(())
+            }
+        }
+
+        let db = Arc::new(Database::open_in_memory().await.unwrap());
+        db.install_write_failure_test_tickets().await.unwrap();
+        let user = db
+            .create_user("clock-reap@example.test", None)
+            .await
+            .unwrap();
+        let actor_slot = DirectActorSlot {
+            kind: DirectActorKind::User,
+            numeric_id: WireInteger::new(user as u64),
+            incarnation: db
+                .principal_incarnation(aos_hub_model::domain::Principal::user(user))
+                .await
+                .unwrap()
+                .unwrap(),
+        };
+        let credential = |purpose: &str| DirectCredentialRevision {
+            purpose: purpose.into(),
+            credential_id: "profile".into(),
+            generation: WireInteger::new(1),
+            secret_version_ref: "profile:1".into(),
+            credential_fingerprint: "a".repeat(64),
+        };
+
+        // Insert 4 overdue sessions (expires_at = 100) plus 1 session whose
+        // expiry (expires_at = 250) falls AFTER the scan's initial horizon
+        // (scan_start = 500, grace = 300 -> horizon = 200), even though the
+        // clock will reach 500 + 8 * 45 = 860 during the scan.
+        for (index, expires_at) in [(0, 100u64), (1, 100), (2, 100), (3, 100), (4, 250)] {
+            let ticket_id = format!("clock-reap-ticket-{index}");
+            let path = format!("nar/clock-reap-{index}.nar");
+            let ticket = db
+                .begin_cache_write_ticket(
+                    &ticket_id,
+                    1,
+                    1,
+                    1,
+                    1,
+                    1,
+                    &path,
+                    1024,
+                    "single",
+                    Some(1),
+                    0,
+                    0,
+                    expires_at as i64,
+                    10,
+                    None,
+                    None,
+                    None,
+                    &[],
+                )
+                .await
+                .unwrap();
+            let mut admission = DirectUploadAdmission {
+                session_id: format!("clock-reap-session-{index}"),
+                principal_id: actor_slot.principal_id("deployment").unwrap(),
+                actor_slot: actor_slot.clone(),
+                intent: DirectUploadIntent {
+                    version: 1,
+                    client_operation_id: format!("{index:064x}"),
+                    target: DirectUploadTarget::CacheObject {
+                        cache_id: "cache:00000000000000000000000000000001".into(),
+                        path,
+                    },
+                    expected_sha256: "c".repeat(64),
+                    byte_size: WireInteger::new(1024),
+                    part_size: WireInteger::new(8 * 1024 * 1024),
+                    dependency_phase: DirectDependencyPhase::Content,
+                    transfer_mode: DirectTransferMode::DirectRequired,
+                },
+                logical_fingerprint: String::new(),
+                expires_at: WireInteger::new(expires_at),
+                placements: vec![DirectPlacement {
+                    placement_id: WireInteger::new(1),
+                    placement_resource_version: WireInteger::new(1),
+                    write_spec_version: WireInteger::new(1),
+                    binding_id: WireInteger::new(1),
+                    binding_resource_version: WireInteger::new(1),
+                    binding_write_revision: WireInteger::new(1),
+                    final_key: format!("cache/nar/clock-reap-{index}.nar"),
+                    staging_prefix: ".aos-direct-upload".into(),
+                    private_stage_policy: DirectPrivateStagePolicyRef {
+                        policy_id: "private".into(),
+                        policy_digest: "d".repeat(64),
+                        namespace: "bucket".into(),
+                    },
+                    protected_profile_digest: "e".repeat(64),
+                    checksum_algorithm: DirectChecksumAlgorithm::Sha256,
+                    physical: DirectPhysicalContext::DeploymentR2 {
+                        deployment_id: "deployment".into(),
+                        bucket_namespace: "bucket".into(),
+                    },
+                    write_credential: credential("write"),
+                    read_credential: credential("read"),
+                    presign_credential: credential("presign"),
+                }],
+            };
+            admission.logical_fingerprint = admission.fingerprint("deployment").unwrap();
+            db.admit_direct_upload(
+                "deployment",
+                &admission,
+                "cache:00000000000000000000000000000001",
+                &DirectSqlOwner::Cache {
+                    cache_id: 1,
+                    ticket_id: ticket.ticket_id,
+                },
+                10,
+            )
+            .await
+            .unwrap();
+        }
+
+        let clock = Arc::new(AtomicI64::new(500));
+        let hook = Arc::new(AdvancingClockHook {
+            db: Arc::clone(&db),
+            clock: Arc::clone(&clock),
+            fence_timestamps: Mutex::new(Vec::new()),
+            cleanup_timestamps: Mutex::new(Vec::new()),
+        });
+        let reaper = DirectUploadReaper::new(Arc::clone(&db)).with_hook(hook.clone());
+        let report = reaper
+            .reap_with_clock(|| clock.load(Ordering::SeqCst))
+            .await
+            .unwrap();
+
+        assert_eq!(report.direct_sessions_scanned, 4);
+        assert_eq!(report.direct_sessions_reaped, 4);
+        assert_eq!(report.hook_failures, 0);
+        assert_eq!(report.direct_sessions_failed, 0);
+
+        // Every fence check and cleanup call received the exact live timestamp
+        // at dispatch time rather than the stale scan-start value of 500.
+        assert_eq!(
+            *hook.fence_timestamps.lock().unwrap(),
+            vec![500, 590, 680, 770]
+        );
+        assert_eq!(
+            *hook.cleanup_timestamps.lock().unwrap(),
+            vec![545, 635, 725, 815]
+        );
+
+        // Session 4 (expires_at = 250) stays untouched in this pass because the
+        // pass horizon remained frozen at 500 - 300 = 200.
+        let spared = db
+            .direct_upload_session("deployment", "clock-reap-session-4")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(spared.state, DirectSessionState::Creating);
     }
 }

@@ -158,7 +158,8 @@ pub(super) async fn upload_blobs_if_required(
         let Some(upload_id) = allocation else {
             continue;
         };
-        if !budget.reserve(descriptor.size, coordinator.part_size())? {
+        let part_size = coordinator.part_size_for(descriptor.size);
+        if !budget.reserve(descriptor.size, part_size)? {
             stage_wave(
                 &coordinator,
                 std::mem::take(&mut wave),
@@ -168,7 +169,7 @@ pub(super) async fn upload_blobs_if_required(
             staged = true;
             budget = SourceWaveBudget::default();
             anyhow::ensure!(
-                budget.reserve(descriptor.size, coordinator.part_size())?,
+                budget.reserve(descriptor.size, part_size)?,
                 "OCI source budget refused an empty wave"
             );
         }
@@ -179,7 +180,7 @@ pub(super) async fn upload_blobs_if_required(
             file,
             descriptor.size,
             &descriptor.digest.encoded(),
-            coordinator.part_size(),
+            part_size,
         )
         .await?;
         wave.push(DirectStageFile {

@@ -55,8 +55,13 @@ pub(super) async fn push(
                 let name = format!("sha256-{sha}.{}", compression_ext(compression));
                 let narinfo = build_narinfo(info, &file_hash, size, &name, compression);
                 let source =
-                    AdmittedSource::admit(file, size, &sha, coordinator.part_size()).await?;
-                let metadata = metadata_source(narinfo.as_bytes(), coordinator.part_size()).await?;
+                    AdmittedSource::admit(file, size, &sha, coordinator.part_size_for(size))
+                        .await?;
+                let metadata = metadata_source(
+                    narinfo.as_bytes(),
+                    coordinator.part_size_for(narinfo.len() as u64),
+                )
+                .await?;
                 Ok::<_, anyhow::Error>([
                     DirectStageFile {
                         target: DirectUploadTarget::CacheObject {

@@ -32,11 +32,11 @@ pub(super) const MAX_PARALLEL_BATCHES: usize = 8;
 
 /// Maximum single-part batches in flight when a wave carries Content.
 ///
-/// Overlapping up to four single-part Content batches hides per-batch
+/// Overlapping up to eight single-part Content batches hides per-batch
 /// Begin/Grant/Report/Complete control round-trip latency while sharing the
 /// coordinator's bounded provider pool; multipart objects stay in the serial
 /// lane and metadata keeps [`MAX_PARALLEL_BATCHES`].
-pub(super) const MAX_PARALLEL_CONTENT_BATCHES: usize = 4;
+pub(super) const MAX_PARALLEL_CONTENT_BATCHES: usize = 8;
 
 /// Scheduling class of one packed staging batch.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -121,7 +121,9 @@ impl super::DirectUploadTransportFactory for NativeDirectUploadRuntime {
             http,
             clock_uncertainty_seconds: self.clock_uncertainty_seconds,
             discovery: Arc::new(tokio::sync::OnceCell::new()),
-            lookup_slots: Arc::new(tokio::sync::Semaphore::new(8)),
+            lookup_slots: Arc::new(tokio::sync::Semaphore::new(
+                aos_hub_service::direct_upload::MAX_AUTHORITY_ITEM_CONCURRENCY,
+            )),
         };
         let transport = super::DirectUploadTransport::new(
             DirectUploadService::new(db, Arc::new(authority)),
@@ -166,7 +168,9 @@ impl DirectUploadAuthority for NativeDirectUploadAuthority {
     fn invocation(&self) -> Arc<dyn DirectUploadAuthority> {
         let mut scoped = self.clone();
         scoped.discovery = Arc::new(tokio::sync::OnceCell::new());
-        scoped.lookup_slots = Arc::new(tokio::sync::Semaphore::new(8));
+        scoped.lookup_slots = Arc::new(tokio::sync::Semaphore::new(
+            aos_hub_service::direct_upload::MAX_AUTHORITY_ITEM_CONCURRENCY,
+        ));
         Arc::new(scoped)
     }
 

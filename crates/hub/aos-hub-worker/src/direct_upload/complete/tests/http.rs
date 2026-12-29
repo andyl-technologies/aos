@@ -138,7 +138,7 @@ pub(super) struct HttpTransport {
 impl Transport for HttpTransport {
     async fn post(&self, phase: &str, signed: SignedDirectControl) -> Result<SignedDirectControl> {
         ensure!(
-            signed.body.len() <= MAX_DIRECT_CONTROL_BYTES,
+            signed.body.len() <= MAX_DIRECT_LOGICAL_CONTROL_BYTES,
             "fixture request exceeds control bound"
         );
         let mut stream = TcpStream::connect(self.address).await?;
@@ -167,7 +167,7 @@ async fn read_message(stream: &mut TcpStream) -> Result<(String, Vec<u8>)> {
     let headers = String::from_utf8(headers)?;
     let length = header(&headers, "content-length")?.parse::<usize>()?;
     ensure!(
-        length <= MAX_DIRECT_CONTROL_BYTES,
+        length <= MAX_DIRECT_LOGICAL_CONTROL_BYTES,
         "fixture HTTP body exceeds control bound"
     );
     let mut body = vec![0; length];

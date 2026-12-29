@@ -204,7 +204,7 @@ impl DirectUploadTransport {
                 .await;
         }
 
-        let body = axum::body::to_bytes(request.into_body(), MAX_DIRECT_CONTROL_BYTES)
+        let body = axum::body::to_bytes(request.into_body(), MAX_DIRECT_LOGICAL_CONTROL_BYTES)
             .await
             .map_err(|_| StatusCode::PAYLOAD_TOO_LARGE)?;
         let envelope = verify_direct_logical_request(

@@ -160,7 +160,7 @@ async fn stage_file(
     let DirectCapabilitiesTarget::Cache { cache_id } = coordinator.target() else {
         anyhow::bail!("direct cache discovery returned a different owner");
     };
-    let source = AdmittedSource::admit(file, size, sha, coordinator.part_size()).await?;
+    let source = AdmittedSource::admit(file, size, sha, coordinator.part_size_for(size)).await?;
     coordinator
         .stage(vec![DirectStageFile {
             target: DirectUploadTarget::CacheObject {

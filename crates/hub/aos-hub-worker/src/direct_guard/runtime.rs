@@ -457,7 +457,7 @@ async fn retain_native_control(
     use sha2::{Digest as _, Sha256};
 
     ensure!(
-        body.len() <= MAX_DIRECT_CONTROL_BYTES,
+        body.len() <= MAX_DIRECT_LOGICAL_CONTROL_BYTES,
         "direct Native evidence exceeds bound"
     );
     let prefix = format!(

@@ -146,7 +146,7 @@ async fn single_part_content_batches_begin_concurrently() {
             .await
             .unwrap();
     let mut files = Vec::new();
-    for object_id in 1..=staging::MAX_PARALLEL_BATCHES as u64 {
+    for object_id in 1..=(staging::MAX_PARALLEL_CONTENT_BATCHES as u64 + 1) {
         files.push(content_file(&source, object_id, ABC_SHA256).await);
     }
 
@@ -206,7 +206,7 @@ async fn multipart_content_keeps_one_batch_beside_overlapping_single_part_batche
         content_file(&large, 1, &large_sha256).await,
         content_file(&large, 2, &large_sha256).await,
     ];
-    for object_id in 3..=8 {
+    for object_id in 3..=(staging::MAX_PARALLEL_CONTENT_BATCHES as u64 + 2) {
         files.push(content_file(&small, object_id, ABC_SHA256).await);
     }
 
