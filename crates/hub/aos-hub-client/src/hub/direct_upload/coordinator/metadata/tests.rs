@@ -78,7 +78,13 @@ async fn metadata_crosses_descriptor_waves_without_exceeding_sixty_four_sources(
             Ok(())
         }
     };
-    let uploads = run_batches((0..256).collect(), 8, staging::MAX_PARALLEL_BATCHES, prepare, stage);
+    let uploads = run_batches(
+        (0..256).collect(),
+        8,
+        staging::MAX_PARALLEL_BATCHES,
+        prepare,
+        stage,
+    );
     let release_after_later_waves = async {
         while staged.load(Ordering::SeqCst) < 128 {
             tokio::task::yield_now().await;

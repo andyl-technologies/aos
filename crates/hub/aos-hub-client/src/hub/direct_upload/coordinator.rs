@@ -218,27 +218,35 @@ impl DirectUploadCoordinator {
     /// unchanged.
     ///
     /// While the wave stages, retained completions of earlier waves are resent
-    /// in the background so their commits overlap later uploads. Background
-    /// work stops and drains before this returns, and never changes its result.
+    /// in the background so their commits overlap later uploads, and new batch
+    /// admission pauses whenever the uncommitted window is full until commits
+    /// drain slots. Background work stops and drains before this returns; a
+    /// non-transient background failure wakes backpressured admissions and
+    /// fails closed.
     ///
     /// # Errors
     /// Refuses changed source/owner/geometry, stale discovery, persistence,
-    /// provider control fences, malformed replies or exhausted bounded retries.
+    /// provider control fences, malformed replies, non-transient background
+    /// completion failures or exhausted bounded retries.
     pub async fn stage(&self, files: Vec<DirectStageFile>) -> Result<(), DirectClientError> {
-        self.with_background_completion(
-            self.stage_with_parallelism(files, staging::MAX_PARALLEL_BATCHES),
-        )
+        self.with_background_completion(self.stage_with_parallelism(
+            files,
+            staging::MAX_PARALLEL_BATCHES,
+            None,
+        ))
         .await
     }
 
     /// Stages one wave with at most `parallelism` single-part batches in flight.
     ///
-    /// Lazily admitted batches pass one, so their control-byte splits stay
-    /// serial and nested scheduling cannot multiply in-flight batches.
+    /// Lazily admitted batches pass one and a pre-acquired [`WindowPermit`], so
+    /// their control-byte splits stay serial and nested scheduling cannot
+    /// multiply in-flight batches or double-reserve window capacity.
     async fn stage_with_parallelism(
         &self,
         files: Vec<DirectStageFile>,
         parallelism: usize,
+        mut permit: Option<background::WindowPermit<'_>>,
     ) -> Result<(), DirectClientError> {
         let _phase_clock = PhaseClock {
             started: std::time::Instant::now(),
@@ -319,7 +327,13 @@ impl DirectUploadCoordinator {
         }
         // A resumed original needs no new staging effect; its pending
         // completion may already be re-driven while this wave stages.
-        self.background.enqueue(resumed);
+        if let Some(permit) = permit.as_mut() {
+            let resumed_permit = permit.split(resumed.len());
+            self.background
+                .record_staged(Vec::new(), resumed, resumed_permit);
+        } else {
+            self.background.enqueue(resumed);
+        }
 
         // Dependency ordering does not determine transfer geometry. Multipart
         // objects retain serial batch admission and their original bulk
@@ -335,24 +349,51 @@ impl DirectUploadCoordinator {
         let mut batches = self.pack_batches(multipart, staging::Lane::Serial)?;
         batches.extend(self.pack_batches(single_part, staging::Lane::Parallel)?);
 
-        staging::run_lanes(batches, parallelism, |wave| async move {
-            let statuses = self.stage_batch(wave).await?;
-            if statuses.iter().any(|status| {
-                !matches!(
-                    status.state,
-                    DirectSessionState::Freezing
-                        | DirectSessionState::CompletingStaging
-                        | DirectSessionState::StagedVerified
-                        | DirectSessionState::Promoting
-                        | DirectSessionState::Committed
-                )
-            }) {
-                return Err(DirectClientError::Blocked);
-            }
-            self.note_staged(&statuses).await;
-            Ok(())
-        })
-        .await
+        if let Some(mut permit) = permit {
+            let batches: Vec<_> = batches
+                .into_iter()
+                .map(|(lane, wave)| {
+                    let wave_permit = permit.split(wave.len());
+                    (lane, (wave, wave_permit))
+                })
+                .collect();
+            drop(permit);
+            staging::run_lanes(batches, parallelism, |(wave, wave_permit)| async move {
+                self.background.check_terminal_error()?;
+                self.stage_and_note_batch(wave, wave_permit).await
+            })
+            .await
+        } else {
+            staging::run_lanes_admitted(
+                batches,
+                parallelism,
+                |wave| self.background.acquire_capacity(wave.len()),
+                |wave, wave_permit| self.stage_and_note_batch(wave, wave_permit),
+            )
+            .await
+        }
+    }
+
+    async fn stage_and_note_batch(
+        &self,
+        wave: Vec<DirectUploadObject>,
+        permit: background::WindowPermit<'_>,
+    ) -> Result<(), DirectClientError> {
+        let statuses = self.stage_batch(wave).await?;
+        if statuses.iter().any(|status| {
+            !matches!(
+                status.state,
+                DirectSessionState::Freezing
+                    | DirectSessionState::CompletingStaging
+                    | DirectSessionState::StagedVerified
+                    | DirectSessionState::Promoting
+                    | DirectSessionState::Committed
+            )
+        }) {
+            return Err(DirectClientError::Blocked);
+        }
+        self.note_staged(&statuses, permit).await;
+        Ok(())
     }
 
     /// Stages one packed batch, resuming it in place after unanswered controls.

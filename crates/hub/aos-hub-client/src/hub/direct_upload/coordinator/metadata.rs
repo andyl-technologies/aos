@@ -35,13 +35,17 @@ impl DirectUploadCoordinator {
         E: From<DirectClientError>,
     {
         let prepare = &prepare;
-        self.stage_rolling(descriptions, staging::MAX_PARALLEL_BATCHES, |description| async move {
-            let file = prepare(description).await?;
-            if file.phase == DirectDependencyPhase::Content {
-                return Err(DirectClientError::Invalid.into());
-            }
-            Ok(file)
-        })
+        self.stage_rolling(
+            descriptions,
+            staging::MAX_PARALLEL_BATCHES,
+            |description| async move {
+                let file = prepare(description).await?;
+                if file.phase == DirectDependencyPhase::Content {
+                    return Err(DirectClientError::Invalid.into());
+                }
+                Ok(file)
+            },
+        )
         .await
     }
 
@@ -73,6 +77,10 @@ impl DirectUploadCoordinator {
     }
 
     /// Stages single-part files with at most `parallel` batches in flight.
+    ///
+    /// Each batch waits for uncommitted-window capacity before opening its
+    /// source descriptors, while the background completion pump drains earlier
+    /// batches concurrently.
     async fn stage_rolling<T, F, Fut, E>(
         &self,
         descriptions: Vec<T>,
@@ -86,10 +94,19 @@ impl DirectUploadCoordinator {
     {
         let batch_items = self.capabilities.maximum_batch_items as usize;
         let prepare = &prepare;
-        let staging = run_batches(
+        let staging = run_batches_admitted(
             descriptions,
             batch_items,
             parallel,
+            |batch| {
+                let count = batch.len();
+                async move {
+                    self.background
+                        .acquire_capacity(count)
+                        .await
+                        .map_err(E::from)
+                }
+            },
             |description| async move {
                 let file = prepare(description).await?;
                 if file.source.byte_size() > file.source.part_size() {
@@ -99,12 +116,17 @@ impl DirectUploadCoordinator {
             },
             // A control-byte limit may split this admitted batch again. Keep
             // those pieces serial so nested scheduling cannot multiply slots.
-            |files| async move { self.stage_with_parallelism(files, 1).await.map_err(E::from) },
+            |files, permit| async move {
+                self.stage_with_parallelism(files, 1, Some(permit))
+                    .await
+                    .map_err(E::from)
+            },
         );
         self.with_background_completion(staging).await
     }
 }
 
+#[cfg(test)]
 async fn run_batches<T, S, F, Fut, G, Staged, E>(
     descriptions: Vec<T>,
     batch_items: usize,
@@ -116,6 +138,34 @@ where
     F: Fn(T) -> Fut,
     Fut: Future<Output = Result<S, E>>,
     G: Fn(Vec<S>) -> Staged,
+    Staged: Future<Output = Result<(), E>>,
+    E: From<DirectClientError>,
+{
+    run_batches_admitted(
+        descriptions,
+        batch_items,
+        parallel,
+        |_| std::future::ready(Ok(())),
+        prepare,
+        |files, ()| stage(files),
+    )
+    .await
+}
+
+async fn run_batches_admitted<T, S, P, A, AdmitFut, F, Fut, G, Staged, E>(
+    descriptions: Vec<T>,
+    batch_items: usize,
+    parallel: usize,
+    mut admit: A,
+    prepare: F,
+    stage: G,
+) -> Result<(), E>
+where
+    A: FnMut(&Vec<T>) -> AdmitFut,
+    AdmitFut: Future<Output = Result<P, E>>,
+    F: Fn(T) -> Fut,
+    Fut: Future<Output = Result<S, E>>,
+    G: Fn(Vec<S>, P) -> Staged,
     Staged: Future<Output = Result<(), E>>,
     E: From<DirectClientError>,
 {
@@ -135,20 +185,25 @@ where
         if batch.is_empty() {
             break;
         }
-        batches.push(batch);
+        batches.push((staging::Lane::Parallel, batch));
     }
 
-    staging::run_fallible(batches, maximum, |batch| {
-        let prepare = &prepare;
-        let stage = &stage;
-        async move {
-            let mut files = Vec::with_capacity(batch.len());
-            for description in batch {
-                files.push(prepare(description).await?);
+    staging::run_lanes_admitted(
+        batches,
+        maximum,
+        |batch| admit(batch),
+        |batch, permit| {
+            let prepare = &prepare;
+            let stage = &stage;
+            async move {
+                let mut files = Vec::with_capacity(batch.len());
+                for description in batch {
+                    files.push(prepare(description).await?);
+                }
+                stage(files, permit).await
             }
-            stage(files).await
-        }
-    })
+        },
+    )
     .await
 }
 
