@@ -95,9 +95,13 @@ static GENERATION33_COVERAGE: LazyLock<Result<String, String>> = LazyLock::new(|
     let base = GENERATION32_COVERAGE.as_ref().map_err(Clone::clone)?;
     Ok([base.as_str(), include_str!("coverage-v33-delta.tsv")].concat())
 });
-static COVERAGE: LazyLock<Result<String, String>> = LazyLock::new(|| {
+static GENERATION34_COVERAGE: LazyLock<Result<String, String>> = LazyLock::new(|| {
     let base = GENERATION33_COVERAGE.as_ref().map_err(Clone::clone)?;
     Ok([base.as_str(), include_str!("coverage-v34-delta.tsv")].concat())
+});
+static COVERAGE: LazyLock<Result<String, String>> = LazyLock::new(|| {
+    let base = GENERATION34_COVERAGE.as_ref().map_err(Clone::clone)?;
+    Ok([base.as_str(), include_str!("coverage-v35-delta.tsv")].concat())
 });
 
 /// Expands a compact coverage contract (`table\t*\tfamily\tdefault_policy` plus
@@ -422,17 +426,30 @@ impl ObjectRequirementsCoverage {
         )
     }
 
-    /// Admits the current generation-thirty-four coverage, including direct
+    /// Admits the generation-thirty-four coverage, including direct
     /// single-surface `testing`-tier `production/edge` release publications.
     ///
     /// # Errors
     /// Refuses changed columns or inconsistent confidentiality policies.
     pub fn current34() -> Result<Self> {
+        Self::from_generation_contract(
+            coverage_document(&GENERATION34_COVERAGE)?,
+            generation_contract_document(34)?,
+            34,
+        )
+    }
+
+    /// Admits the current generation-thirty-five coverage, including
+    /// publication activity tracking and pointer restore backup records.
+    ///
+    /// # Errors
+    /// Refuses changed columns or inconsistent confidentiality policies.
+    pub fn current35() -> Result<Self> {
         Self::from_contract(coverage_document(&COVERAGE)?)
     }
 
     fn from_contract(coverage: &str) -> Result<Self> {
-        Self::from_generation_contract(coverage, generation_contract_document(34)?, 34)
+        Self::from_generation_contract(coverage, generation_contract_document(35)?, 35)
     }
 
     fn from_generation_contract(coverage: &str, source: &str, generation: usize) -> Result<Self> {

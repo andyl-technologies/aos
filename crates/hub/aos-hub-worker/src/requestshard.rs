@@ -99,7 +99,10 @@ pub(crate) fn invalidates_browse_directory(method: &str, path: &str) -> bool {
     if matches!(method, "GET" | "HEAD" | "OPTIONS") || !is_connect_path(path) {
         return false;
     }
-    if path.contains("/UploadObject/") || path.contains("/UploadPart/") {
+    if path.contains("/UploadObject/")
+        || path.contains("/UploadPart/")
+        || path.starts_with("/aos.hub.v1.DirectUploadService/")
+    {
         return false;
     }
     let operation = path.rsplit('/').next().unwrap_or_default();
@@ -929,6 +932,18 @@ mod tests {
             "PUT",
             "/aos.hub.v1.PublishService/UploadObject/publication/42"
         ));
+        for direct_path in [
+            "/aos.hub.v1.DirectUploadService/BeginBatch",
+            "/aos.hub.v1.DirectUploadService/GrantPartsBatch",
+            "/aos.hub.v1.DirectUploadService/ReportPartsBatch",
+            "/aos.hub.v1.DirectUploadService/CompleteBatch",
+            "/aos.hub.v1.DirectUploadService/AbortBatch",
+        ] {
+            assert!(
+                !invalidates_browse_directory("POST", direct_path),
+                "direct upload RPC {direct_path} must not invalidate browse directory KV"
+            );
+        }
     }
 
     #[test]

@@ -122,7 +122,38 @@ pub fn body_sha256(bytes: &[u8]) -> String {
 pub struct HybridOriginRequest;
 
 const MAX_LIFETIME_SECONDS: i64 = 30;
+/// Extended ingress assertion lifetime (in seconds) for heavy publication
+/// control RPCs that legitimately run multi-second database transactions.
+pub const LONG_RPC_LIFETIME_SECONDS: i64 = 120;
 const FUTURE_SKEW_SECONDS: i64 = 5;
+
+/// Returns whether `path_and_query` identifies a heavy publication control RPC
+/// permitted to use the extended [`LONG_RPC_LIFETIME_SECONDS`] origin fetch
+/// timeout and ingress assertion window.
+#[must_use]
+pub fn is_long_publication_control_rpc(path_and_query: &str) -> bool {
+    let path = path_and_query.split('?').next().unwrap_or(path_and_query);
+    matches!(
+        path,
+        "/aos.hub.v1.PublishService/CommitRegistryPublication"
+            | "/aos.hub.v1.PublishService/SealRegistryPublicationManifest"
+            | "/aos.hub.v1.PublishService/BeginRegistryPublicationManifest"
+            | "/aos.hub.v1.PublishService/PublishReleaseTimestamp"
+            | "/aos.hub.v1.PublishService/FinalizeStagedRelease"
+            | "/aos.hub.v1.DirectUploadService/CompleteBatch"
+    )
+}
+
+/// Returns the maximum allowed ingress assertion lifetime (in seconds) for
+/// `(method, path_and_query)`.
+#[must_use]
+pub fn max_assertion_lifetime_secs(method: &str, path_and_query: &str) -> i64 {
+    if method == "POST" && is_long_publication_control_rpc(path_and_query) {
+        LONG_RPC_LIFETIME_SECONDS
+    } else {
+        MAX_LIFETIME_SECONDS
+    }
+}
 
 fn map_envelope_error(err: aos_crypto::EnvelopeError) -> HybridIngressError {
     match err {
@@ -907,7 +938,8 @@ impl HybridIngressKey {
         if assertion.issued_at > now.saturating_add(FUTURE_SKEW_SECONDS)
             || assertion.expires_at < now
             || assertion.expires_at < assertion.issued_at
-            || assertion.expires_at.saturating_sub(assertion.issued_at) > MAX_LIFETIME_SECONDS
+            || assertion.expires_at.saturating_sub(assertion.issued_at)
+                > max_assertion_lifetime_secs(&assertion.method, &assertion.path_and_query)
         {
             return Err(HybridIngressError::InvalidTime);
         }
@@ -1142,7 +1174,8 @@ pub fn decode_hybrid_ingress_observation(
 
 fn validate_intrinsic_lifetime(request: &HybridIngressAssertion) -> Result<(), HybridIngressError> {
     if request.expires_at < request.issued_at
-        || request.expires_at.saturating_sub(request.issued_at) > MAX_LIFETIME_SECONDS
+        || request.expires_at.saturating_sub(request.issued_at)
+            > max_assertion_lifetime_secs(&request.method, &request.path_and_query)
     {
         return Err(HybridIngressError::InvalidTime);
     }
@@ -1785,6 +1818,64 @@ mod tests {
         assert_eq!(
             HybridIngressKey::with_previous_keys(&new_secret, ["too-short"]).unwrap_err(),
             HybridIngressError::WeakKey
+        );
+    }
+
+    #[test]
+    fn heavy_publication_control_rpcs_allow_120s_assertion_window_while_other_routes_keep_30s() {
+        let key = HybridIngressKey::new([7; 32]).unwrap();
+        for path in [
+            "/aos.hub.v1.PublishService/CommitRegistryPublication",
+            "/aos.hub.v1.PublishService/SealRegistryPublicationManifest",
+            "/aos.hub.v1.PublishService/BeginRegistryPublicationManifest",
+            "/aos.hub.v1.PublishService/PublishReleaseTimestamp",
+            "/aos.hub.v1.PublishService/FinalizeStagedRelease",
+            "/aos.hub.v1.DirectUploadService/CompleteBatch",
+        ] {
+            let mut long_req = assertion();
+            long_req.method = "POST".into();
+            long_req.path_and_query = path.into();
+            long_req.issued_at = 1_000;
+            long_req.expires_at = 1_120;
+            let signed = key.sign(&long_req).unwrap();
+            assert_eq!(
+                key.verify(&signed, "deployment-1", "POST", path, b"body", 1_100),
+                Ok(long_req.clone()),
+                "heavy publication RPC {path} must accept a 120s assertion"
+            );
+
+            let mut too_long = long_req;
+            too_long.expires_at = 1_121;
+            let signed_too_long = key.sign(&too_long).unwrap();
+            assert_eq!(
+                key.verify(
+                    &signed_too_long,
+                    "deployment-1",
+                    "POST",
+                    path,
+                    b"body",
+                    1_100
+                ),
+                Err(HybridIngressError::InvalidTime),
+                "heavy publication RPC {path} must reject lifetimes above 120s"
+            );
+        }
+
+        // Ordinary routes remain capped at 30s.
+        let mut ordinary = assertion();
+        ordinary.issued_at = 1_000;
+        ordinary.expires_at = 1_031;
+        let signed = key.sign(&ordinary).unwrap();
+        assert_eq!(
+            key.verify(
+                &signed,
+                "deployment-1",
+                "POST",
+                &ordinary.path_and_query,
+                b"body",
+                1_010
+            ),
+            Err(HybridIngressError::InvalidTime)
         );
     }
 }

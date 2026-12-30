@@ -359,7 +359,9 @@ pub(crate) fn check_begin_allowed(
     }
     if let Some(active) = active_pending {
         let same_idempotent_attempt = active.operation_id == effect.operation_id
-            && (active.nonce == nonce || has_terminal_receipt);
+            && (active.nonce == nonce
+                || has_terminal_receipt
+                || (side == EffectSide::Abort && has_abort));
         ensure!(
             same_idempotent_attempt,
             "direct journal has pending effects"
@@ -770,6 +772,19 @@ impl Effect {
         nonce: &str,
         dispatched_at: Option<u64>,
     ) -> Result<(Self, Option<serde_json::Value>)> {
+        self.begin_for_side_at(expected, nonce, dispatched_at, false)
+    }
+
+    /// Begins an effect attempt, optionally permitting an idempotent retry of a
+    /// previously failed `EffectSide::Abort` cleanup attempt once `abort/v1` is
+    /// retained so transient abort errors never permanently wedge reaping.
+    pub(crate) fn begin_for_side_at(
+        &self,
+        expected: &Self,
+        nonce: &str,
+        dispatched_at: Option<u64>,
+        allow_retry_pending: bool,
+    ) -> Result<(Self, Option<serde_json::Value>)> {
         ensure!(
             self.operation_id == expected.operation_id
                 && self.intent_digest == expected.intent_digest
@@ -784,7 +799,7 @@ impl Effect {
             return Ok((self.clone(), None));
         }
         ensure!(
-            self.pending_attempt.is_none() || self.immutable_read,
+            self.pending_attempt.is_none() || self.immutable_read || allow_retry_pending,
             "direct effect outcome unknown"
         );
         ensure!(
@@ -1962,5 +1977,74 @@ mod tests {
             evaluate_cleanup_alarm_with_leaks(5_000, Some(3_000), Some(1_000), true, 0, 0),
             CleanupAlarmAction::DeleteAll
         );
+    }
+
+    #[test]
+    fn abort_side_effect_recovers_previously_failed_pending_attempt_without_wedging() {
+        let abort_effect = Effect::new("33".repeat(32), &"abort-stage-intent", false).unwrap();
+        let nonce_1 = "aa".repeat(32);
+        let nonce_2 = "bb".repeat(32);
+
+        // First abort attempt starts and fails before Finish (leaving `pending_attempt = Some(nonce_1)`).
+        let (pending_after_fail, terminal) = abort_effect
+            .begin_for_side_at(&abort_effect, &nonce_1, Some(100), true)
+            .unwrap();
+        assert!(terminal.is_none());
+        assert_eq!(
+            pending_after_fail.pending_attempt.as_deref(),
+            Some(nonce_1.as_str())
+        );
+
+        let active = PendingMutation {
+            operation_id: abort_effect.operation_id.clone(),
+            nonce: nonce_1.clone(),
+            dispatched_at: Some(100),
+        };
+
+        // Completion side still fails closed on a pending mutation with a different nonce.
+        assert_eq!(
+            refusal_category(
+                &check_begin_allowed(
+                    None,
+                    false,
+                    Some(&active),
+                    &abort_effect,
+                    &nonce_2,
+                    EffectSide::Completion,
+                    false,
+                )
+                .unwrap_err()
+            ),
+            "effect_busy"
+        );
+        assert!(
+            pending_after_fail
+                .begin_at(&abort_effect, &nonce_2, Some(110))
+                .is_err()
+        );
+
+        // Abort side with `abort/v1` retained CAN recover the failed pending
+        // `abort-stage` attempt with a fresh nonce and settle cleanly.
+        check_begin_allowed(
+            None,
+            true,
+            Some(&active),
+            &abort_effect,
+            &nonce_2,
+            EffectSide::Abort,
+            false,
+        )
+        .unwrap();
+        let (retried, terminal) = pending_after_fail
+            .begin_for_side_at(&abort_effect, &nonce_2, Some(110), true)
+            .unwrap();
+        assert!(terminal.is_none());
+        assert_eq!(retried.pending_attempt.as_deref(), Some(nonce_2.as_str()));
+        assert_eq!(retried.attempt_count, 2);
+        let finished = retried
+            .finish(&nonce_2, serde_json::json!({ "provider_closed": true }))
+            .unwrap();
+        assert!(finished.pending_attempt.is_none());
+        assert!(finished.terminal.is_some());
     }
 }

@@ -1130,30 +1130,35 @@ impl Database {
             ],
             1,
         ));
-        for bucket in input.first_partition..=input.last_partition {
-            statements.push(CheckedStatement::exact(
+        // The preceding `UPDATE channels` already validated `advance_evidence`
+        // and locked the `channels` row inside this same transaction. Batch
+        // the entire partition range (`0..=255`) into a single multi-row
+        // upsert instead of issuing up to 256 sequential statements.
+        let expected_buckets = u64::try_from(
+            input
+                .last_partition
+                .checked_sub(input.first_partition)
+                .and_then(|span| span.checked_add(1))
+                .context("channel partition range overflow")?,
+        )
+        .context("channel partition count overflow")?;
+        let values_sql = (input.first_partition..=input.last_partition)
+            .map(|bucket| {
                 format!(
-                    "INSERT INTO channel_partitions (channel_id, bucket, release)
-                     SELECT channel.id, ?6, bundle.release_id
-                       FROM channels channel
-                       JOIN release_bundles bundle
-                         ON bundle.registry_id = channel.registry_id
-                        AND bundle.manifest_digest = ?3
-                      WHERE channel.registry_id = ?1 AND channel.name = ?2
-                        AND {advance_evidence}
-                     ON CONFLICT(channel_id, bucket) DO UPDATE SET release = excluded.release"
-                ),
-                vals![
-                    input.registry_id,
-                    input.channel,
-                    input.manifest_digest,
-                    input.publication_receipt_digest,
-                    input.deployment_id,
-                    bucket
-                ],
-                1,
-            ));
-        }
+                    "((SELECT id FROM channels WHERE registry_id = ?1 AND name = ?2), {bucket}, ?3)"
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        statements.push(CheckedStatement::exact(
+            format!(
+                "INSERT INTO channel_partitions (channel_id, bucket, release)
+                 VALUES {values_sql}
+                 ON CONFLICT(channel_id, bucket) DO UPDATE SET release = excluded.release"
+            ),
+            vals![input.registry_id, input.channel, bundle_release_id],
+            expected_buckets,
+        ));
         statements.extend(floor_statements);
         statements.extend(self.channel_oci_tag_advance_statements(
             input,

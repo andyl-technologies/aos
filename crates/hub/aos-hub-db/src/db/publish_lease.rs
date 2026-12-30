@@ -100,7 +100,7 @@ impl Database {
                     "UPDATE registry_publication_placements
                         SET state = 'failed', observed_at = ?3
                       WHERE registry_id = ?1
-                        AND state NOT IN ('ready', 'failed')
+                        AND state <> 'failed'
                         AND EXISTS (
                           SELECT 1 FROM publish_leases pl
                            WHERE pl.registry_id = ?1
@@ -119,9 +119,11 @@ impl Database {
                 Statement::new(
                     "UPDATE registry_placement_publication_watermarks
                         SET pending_publication_id = NULL,
+                            mutable_publication_id = NULL,
                             observed_at = ?3,
                             resource_version = resource_version + 1
-                      WHERE pending_publication_id IS NOT NULL
+                      WHERE (pending_publication_id IS NOT NULL
+                          OR mutable_publication_id IS NOT NULL)
                         AND EXISTS (
                           SELECT 1 FROM publish_leases pl
                            WHERE pl.registry_id = ?1
@@ -130,9 +132,10 @@ impl Database {
                         )
                         AND EXISTS (
                           SELECT 1 FROM registry_publications pub
-                           WHERE pub.publication_id = registry_placement_publication_watermarks.pending_publication_id
-                             AND pub.registry_id = ?1
+                           WHERE pub.registry_id = ?1
                              AND pub.state = 'failed'
+                             AND (pub.publication_id = registry_placement_publication_watermarks.pending_publication_id
+                               OR pub.publication_id = registry_placement_publication_watermarks.mutable_publication_id)
                         )",
                     vals![registry_id, token_id, now],
                 )
@@ -901,6 +904,421 @@ mod tests {
             !db.renew_publish_lease(registry_id, "worker-1", 652)
                 .await
                 .unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn fail_retry_and_takeover_clear_ready_placements_and_mutable_watermarks() {
+        use crate::db::{
+            NewRegistryPublication, NewSurfacePlacementSpec, RegistryPublicationManifestObject,
+            SetRegistryPublicationPlacement, SurfaceTarget,
+        };
+
+        let db = Database::open_in_memory().await.unwrap();
+        let registry_id = db
+            .register_registry("watermark-fail-clear", &[], false)
+            .await
+            .unwrap();
+        let binding = db
+            .ensure_instance_default_binding("local_fs", Some("/tmp/watermark-fail-clear"), None)
+            .await
+            .unwrap();
+        let placement = db
+            .create_surface_placement(&NewSurfacePlacementSpec {
+                surface: SurfaceTarget::Registry(registry_id),
+                name: "primary".into(),
+                binding_id: binding.id,
+                prefix: "watermark-fail-clear".into(),
+                kind: "complete".into(),
+                desired_state: "active".into(),
+                hash_range: None,
+                desired_read_enabled: true,
+                read_order: 0,
+                requires_conditional_writes: false,
+            })
+            .await
+            .unwrap();
+        let placement = db
+            .observe_surface_placement(placement.id, "ready", "complete", 1)
+            .await
+            .unwrap();
+
+        let head_hash = "a".repeat(64);
+        db.create_registry_publication(&NewRegistryPublication {
+            publication_id: "pub-partial".into(),
+            registry_id,
+            generation: "gen-partial".into(),
+            manifest_digest: head_hash.clone(),
+            refs_digest: "b".repeat(64),
+            default_commit: None,
+            parent_publication_id: None,
+        })
+        .await
+        .unwrap();
+        db.admit_registry_publication_manifest_objects(
+            registry_id,
+            "pub-partial",
+            &[RegistryPublicationManifestObject {
+                object_key: "HEAD".into(),
+                expected_hash: head_hash.clone(),
+                expected_size: 16,
+                object_kind: "mutable_pointer".into(),
+            }],
+        )
+        .await
+        .unwrap();
+        db.set_registry_publication_placement(&SetRegistryPublicationPlacement {
+            publication_id: "pub-partial".into(),
+            placement_id: placement.id,
+            required: true,
+            state: "preparing".into(),
+            observed_at: 100,
+        })
+        .await
+        .unwrap();
+        let head_obj = db
+            .surface_object_named(SurfaceTarget::Registry(registry_id), "HEAD")
+            .await
+            .unwrap()
+            .unwrap();
+        db.record_registry_publication_object_presence(
+            "pub-partial",
+            head_obj.id,
+            placement.id,
+            &head_hash,
+            16,
+            Some("\"etag-1\""),
+            100,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            db.acquire_publish_lease(registry_id, "pub-partial", 100)
+                .await
+                .unwrap(),
+            None
+        );
+        assert!(
+            db.advance_registry_publication_fenced(
+                "pub-partial",
+                "preparing",
+                "writing_pointers",
+                100,
+                Some("pub-partial"),
+            )
+            .await
+            .unwrap()
+        );
+
+        // Concurrent/repeated `begin_registry_pointer_advance` with the same
+        // starting versions succeeds idempotently.
+        let started_first = db
+            .begin_registry_pointer_advance(
+                "pub-partial",
+                placement.id,
+                placement.resource_version,
+                placement.watermark_resource_version.unwrap(),
+                101,
+            )
+            .await
+            .unwrap();
+        let started_replay = db
+            .begin_registry_pointer_advance(
+                "pub-partial",
+                placement.id,
+                placement.resource_version,
+                placement.watermark_resource_version.unwrap(),
+                101,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            started_first.watermark_resource_version,
+            started_replay.watermark_resource_version
+        );
+
+        // Finalize this placement (`pp.state = 'ready'`, `mutable_publication_id = 'pub-partial'`),
+        // then fail the still-uncommitted publication.
+        let finalized = db
+            .finalize_registry_pointer_advance(
+                "pub-partial",
+                placement.id,
+                started_first.resource_version,
+                started_first.watermark_resource_version.unwrap(),
+                102,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            finalized.mutable_publication_id.as_deref(),
+            Some("pub-partial")
+        );
+
+        // Verify `promote_registry_publication_mutable_objects` promotes once
+        // and stays idempotent on replay without bumping `resource_version`.
+        db.promote_registry_publication_mutable_objects("pub-partial")
+            .await
+            .unwrap();
+        let promoted_once = db.surface_object(head_obj.id).await.unwrap().unwrap();
+        assert_eq!(
+            promoted_once.mutable_publication_id.as_deref(),
+            Some("pub-partial")
+        );
+        db.promote_registry_publication_mutable_objects("pub-partial")
+            .await
+            .unwrap();
+        let promoted_twice = db.surface_object(head_obj.id).await.unwrap().unwrap();
+        assert_eq!(
+            promoted_once.resource_version,
+            promoted_twice.resource_version
+        );
+
+        // Failing the uncommitted publication MUST mark the `ready` placement
+        // `failed` and clear `mutable_publication_id` to NULL.
+        db.fail_registry_publication("pub-partial", 103)
+            .await
+            .unwrap();
+        let progress = db
+            .registry_publication_placement_records("pub-partial")
+            .await
+            .unwrap();
+        assert_eq!(progress.len(), 1);
+        assert_eq!(progress[0].state, "failed");
+        let after_fail = db.surface_placement(placement.id).await.unwrap().unwrap();
+        assert_eq!(after_fail.mutable_publication_id, None);
+        assert_eq!(after_fail.watermark_pending_publication_id, None);
+
+        // Retrying the failed publication resets placements to `preparing` and
+        // bumps `last_activity_at` so abandoned-publication recovery spares it.
+        db.retry_failed_registry_publication("pub-partial", 5_000)
+            .await
+            .unwrap();
+        let progress = db
+            .registry_publication_placement_records("pub-partial")
+            .await
+            .unwrap();
+        assert_eq!(progress[0].state, "preparing");
+
+        // Backdate `created_at` well before cutoff `1_000`: because
+        // `last_activity_at = 5_000 > 1_000`, the sweeper MUST spare it.
+        db.backend
+            .execute(
+                "UPDATE registry_publications SET created_at = 100 WHERE publication_id = 'pub-partial'",
+                &[],
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            db.fail_abandoned_registry_publications_at(10_000, 1_000, 100)
+                .await
+                .unwrap(),
+            0
+        );
+
+        // With `last_activity_at` also stale, an incarnation-formatted lease
+        // (`inc:0:pub-partial`) MUST still spare it in both SELECT and UPDATE.
+        db.backend
+            .execute(
+                "UPDATE registry_publications SET last_activity_at = 100 WHERE publication_id = 'pub-partial'",
+                &[],
+            )
+            .await
+            .unwrap();
+        db.release_publish_lease(registry_id, "pub-partial")
+            .await
+            .unwrap();
+        let inc_token =
+            crate::db::format_incarnation_publish_lease_token(0, "pub-partial").unwrap();
+        assert_eq!(
+            db.acquire_publish_lease(registry_id, &inc_token, 9_900)
+                .await
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            db.fail_abandoned_registry_publications_at(10_000, 1_000, 100)
+                .await
+                .unwrap(),
+            0
+        );
+
+        // Releasing the lease and advancing back into `writing_pointers` +
+        // finalizing placement, then taking over the expired lease from a new
+        // holder MUST also clear the `ready` placement and `mutable_publication_id`.
+        assert!(
+            db.advance_registry_publication_fenced(
+                "pub-partial",
+                "preparing",
+                "writing_pointers",
+                9_901,
+                Some(&inc_token),
+            )
+            .await
+            .unwrap()
+        );
+        let p = db.surface_placement(placement.id).await.unwrap().unwrap();
+        let p = db
+            .begin_registry_pointer_advance(
+                "pub-partial",
+                p.id,
+                p.resource_version,
+                p.watermark_resource_version.unwrap(),
+                9_902,
+            )
+            .await
+            .unwrap();
+        let p = db
+            .finalize_registry_pointer_advance(
+                "pub-partial",
+                p.id,
+                p.resource_version,
+                p.watermark_resource_version.unwrap(),
+                9_903,
+            )
+            .await
+            .unwrap();
+        assert_eq!(p.mutable_publication_id.as_deref(), Some("pub-partial"));
+
+        let next_token = crate::db::format_incarnation_publish_lease_token(0, "pub-next").unwrap();
+        assert_eq!(
+            db.acquire_publish_lease(registry_id, &next_token, 10_500)
+                .await
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            db.registry_publication("pub-partial")
+                .await
+                .unwrap()
+                .unwrap()
+                .state,
+            "failed"
+        );
+        let progress = db
+            .registry_publication_placement_records("pub-partial")
+            .await
+            .unwrap();
+        assert_eq!(progress[0].state, "failed");
+        let after_takeover = db.surface_placement(placement.id).await.unwrap().unwrap();
+        assert_eq!(after_takeover.mutable_publication_id, None);
+        assert_eq!(after_takeover.watermark_pending_publication_id, None);
+    }
+
+    #[tokio::test]
+    async fn fail_abandoned_spares_active_manifest_session_and_non_terminal_direct_upload() {
+        use crate::db::{NewRegistryPublication, RegistryPublicationManifestObject, SurfaceTarget};
+
+        let db = Database::open_in_memory().await.unwrap();
+        let registry_id = db
+            .register_registry("abandoned-guards", &[], false)
+            .await
+            .unwrap();
+
+        for (pub_id, ch) in [("pub-manifest-live", '1'), ("pub-direct-live", '2')] {
+            db.create_registry_publication(&NewRegistryPublication {
+                publication_id: pub_id.into(),
+                registry_id,
+                generation: format!("gen-{pub_id}"),
+                manifest_digest: ch.to_string().repeat(64),
+                refs_digest: "e".repeat(64),
+                default_commit: None,
+                parent_publication_id: None,
+            })
+            .await
+            .unwrap();
+            db.backend
+                .execute(
+                    "UPDATE registry_publications SET created_at = 100 WHERE publication_id = ?1",
+                    &vals![pub_id],
+                )
+                .await
+                .unwrap();
+        }
+
+        // Active manifest session lease (`lease_expires_at = 9_900 + 300 > 10_000`) protects `pub-manifest-live`.
+        db.begin_registry_publication_manifest_session(
+            "pub-manifest-live",
+            registry_id,
+            &"1".repeat(64),
+            1,
+            "live-manifest-lease",
+            9_900,
+        )
+        .await
+        .unwrap();
+
+        // Non-terminal direct upload session (`state = 'admitted'`) protects `pub-direct-live`.
+        let head_hash = "2".repeat(64);
+        db.admit_registry_publication_manifest_objects(
+            registry_id,
+            "pub-direct-live",
+            &[RegistryPublicationManifestObject {
+                object_key: "HEAD".into(),
+                expected_hash: head_hash.clone(),
+                expected_size: 16,
+                object_kind: "mutable_pointer".into(),
+            }],
+        )
+        .await
+        .unwrap();
+        let head_obj = db
+            .surface_object_named(SurfaceTarget::Registry(registry_id), "HEAD")
+            .await
+            .unwrap()
+            .unwrap();
+        let scope_key = db.registry_authorization_scope(registry_id).await.unwrap();
+        db.backend
+            .execute(
+                "INSERT INTO direct_upload_sessions
+                   (session_id, deployment_id, principal_id, client_operation_id,
+                    target_kind, publication_id, surface_object_id, object_path,
+                    owner_scope_key, intent_json, admission_json, logical_fingerprint,
+                    source_sha256, declared_size, part_size, declared_dependency_phase,
+                    state, expires_at, created_at, updated_at, resource_version)
+                 VALUES
+                   ('sess-live', 'dep-1', 'principal-1', 'op-live',
+                    'publication_object', 'pub-direct-live', ?1, 'HEAD',
+                    ?2, '{}', '{}', ?3,
+                    ?3, 16, 16, 'visibility',
+                    'admitted', 200, 100, 100, 1)",
+                &vals![head_obj.id, scope_key, head_hash],
+            )
+            .await
+            .unwrap();
+
+        // Both publications must be spared at `now = 10_000, cutoff = 1_000`.
+        assert_eq!(
+            db.fail_abandoned_registry_publications_at(10_000, 1_000, 100)
+                .await
+                .unwrap(),
+            0
+        );
+
+        // Once the manifest lease expires (and its updated_at <= cutoff) and the
+        // direct upload session transitions to `aborted`, both are recovered.
+        db.backend
+            .execute(
+                "UPDATE registry_publication_manifest_sessions
+                    SET lease_expires_at = 500, updated_at = 100
+                  WHERE publication_id = 'pub-manifest-live'",
+                &[],
+            )
+            .await
+            .unwrap();
+        db.backend
+            .execute(
+                "UPDATE direct_upload_sessions
+                    SET state = 'aborted', updated_at = 100
+                  WHERE session_id = 'sess-live'",
+                &[],
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            db.fail_abandoned_registry_publications_at(10_000, 1_000, 100)
+                .await
+                .unwrap(),
+            2
         );
     }
 }

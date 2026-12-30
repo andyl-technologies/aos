@@ -658,7 +658,6 @@ pub(crate) async fn reap_expired_session(
     abort_operation_id: &str,
 ) -> Result<Vec<(u64, String)>> {
     let deployment = env.var("HUB_DEPLOYMENT_ID")?.to_string();
-    let origin = env.var("HUB_DIRECT_UPLOAD_PUBLIC_ORIGIN")?.to_string();
     admission.validate(&deployment)?;
 
     ensure!(
@@ -690,6 +689,10 @@ pub(crate) async fn reap_expired_session(
                         );
                         crate::hybrid_object::delete_staging_with_operation(env, &key, &op_id)
                             .await?;
+                        ensure!(
+                            managed::head(env, &key).await?.is_none(),
+                            "direct reap staging object still present after delete"
+                        );
                     }
                 }
             }
@@ -697,22 +700,34 @@ pub(crate) async fn reap_expired_session(
         }
     };
 
-    let abort = DirectAbortRequest {
-        session: DirectSessionRef {
-            session_id: admission.session_id.clone(),
-            logical_fingerprint: admission.logical_fingerprint.clone(),
-        },
-        operation_id: abort_operation_id.to_owned(),
-        expected_resource_version: WireInteger::new(1),
+    // Adopt any already-retained `abort/v1` (e.g., from a client abort with
+    // `expected_resource_version >= 2` or an earlier reap attempt) instead of
+    // conflicting on a hardcoded `resource_version = 1`.
+    let abort = match storage::call(env, admission, Operation::ReadAbort).await? {
+        Reply::Abort {
+            abort: Some(existing),
+        } => existing,
+        Reply::Abort { abort: None } => {
+            let abort = DirectAbortRequest {
+                session: DirectSessionRef {
+                    session_id: admission.session_id.clone(),
+                    logical_fingerprint: admission.logical_fingerprint.clone(),
+                },
+                operation_id: abort_operation_id.to_owned(),
+                expected_resource_version: WireInteger::new(1),
+            };
+            storage::call(
+                env,
+                admission,
+                Operation::RetainAbort {
+                    abort: abort.clone(),
+                },
+            )
+            .await?;
+            abort
+        }
+        _ => anyhow::bail!("direct reap abort lookup differs"),
     };
-    storage::call(
-        env,
-        admission,
-        Operation::RetainAbort {
-            abort: abort.clone(),
-        },
-    )
-    .await?;
 
     let mut external_open_uploads = Vec::new();
     for placement in &admission.placements {
@@ -745,6 +760,10 @@ pub(crate) async fn reap_expired_session(
                                     env, &key, &guard_op,
                                 )
                                 .await?;
+                                ensure!(
+                                    managed::head(env, &key).await?.is_none(),
+                                    "direct reap closed staging object still present after delete"
+                                );
                             }
                             return Ok(AbortPlacementReceipt::ClosedStage {
                                 placement_id: placement.placement_id,
@@ -755,6 +774,17 @@ pub(crate) async fn reap_expired_session(
                         if let Some(CreatedStage::Managed { receipt }) = created {
                             if let Some(upload_id) = receipt.upload_id {
                                 managed::abort_checked(env, &key, &upload_id, || Ok(())).await?;
+                                if managed::head(env, &key).await?.is_some() {
+                                    let guard_op = format!("direct-reap-stage:{operation_id}");
+                                    crate::hybrid_object::delete_staging_with_operation(
+                                        env, &key, &guard_op,
+                                    )
+                                    .await?;
+                                    ensure!(
+                                        managed::head(env, &key).await?.is_none(),
+                                        "direct reap staging object still present after abort"
+                                    );
+                                }
                                 return Ok(AbortPlacementReceipt::Multipart {
                                     placement_id: placement.placement_id,
                                     upload_id,
@@ -768,6 +798,10 @@ pub(crate) async fn reap_expired_session(
                                         env, &key, &guard_op,
                                     )
                                     .await?;
+                                    ensure!(
+                                        managed::head(env, &key).await?.is_none(),
+                                        "direct reap empty staging object still present after delete"
+                                    );
                                 }
                                 return Ok(AbortPlacementReceipt::EmptyObject {
                                     placement_id: placement.placement_id,
@@ -782,6 +816,10 @@ pub(crate) async fn reap_expired_session(
                                 env, &key, &guard_op,
                             )
                             .await?;
+                            ensure!(
+                                managed::head(env, &key).await?.is_none(),
+                                "direct reap staging object still present after delete"
+                            );
                         }
                         Ok(AbortPlacementReceipt::ClosedStage {
                             placement_id: placement.placement_id,
@@ -806,6 +844,7 @@ pub(crate) async fn reap_expired_session(
     }
 
     if let Some(complete) = complete.as_ref() {
+        let origin = env.var("HUB_DIRECT_UPLOAD_PUBLIC_ORIGIN")?.to_string();
         let now = u64::try_from(aos_hub_model::clock::now_unix_secs())?;
         let body_digest = journal::digest(&(&admission.session_id, abort_operation_id))?;
         let authority = url::Url::parse(&origin)?

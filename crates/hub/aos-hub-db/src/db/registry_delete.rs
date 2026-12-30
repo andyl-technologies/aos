@@ -550,6 +550,14 @@ impl Database {
                 vals![registry_id],
             )
             .unchecked(),
+            Statement::new(
+                "DELETE FROM registry_publication_pointer_backups
+                 WHERE publication_id IN (
+                   SELECT publication_id FROM registry_publications
+                   WHERE registry_id = ?1)",
+                vals![registry_id],
+            )
+            .unchecked(),
         ]);
         // Terminal direct-upload history pins publication objects, OCI uploads,
         // placements, and the registry scope via ON DELETE RESTRICT. Active

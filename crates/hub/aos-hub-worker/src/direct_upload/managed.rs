@@ -5,7 +5,7 @@
 //! A native backpressured stream hashes each copied part independently; object
 //! bytes never enter a Rust part buffer or the Native control transport.
 
-use anyhow::{ensure, Result};
+use anyhow::{Result, ensure};
 use aos_hub_db::direct_upload::*;
 use js_sys::{Array, Function, Object, Promise, Reflect};
 use serde::{Deserialize, Serialize};
@@ -144,21 +144,55 @@ pub(crate) async fn complete_checked<F: Fn() -> Result<()>>(
     identity(&invoke_await_checked(&upload, "complete", &[encoded.into()], before_complete).await?)
 }
 
+/// Reports whether an R2 multipart SDK rejection message positively identifies
+/// an already-absent multipart upload (`NoSuchUpload` or R2 error code `10024`).
+#[must_use]
+pub(crate) fn is_r2_no_such_upload_message(message: &str) -> bool {
+    message.contains("NoSuchUpload")
+        || (message.contains("10024")
+            && message
+                .to_ascii_lowercase()
+                .contains("multipart upload does not exist"))
+}
+
 /// Rechecks the immutable Abort cutoff at the actual provider dispatch.
+///
+/// Treats R2's positive absence error (`NoSuchUpload` / code `10024`) as
+/// idempotent absence so reapers and retried aborts settle cleanly when R2
+/// already expired or closed the multipart upload.
 pub(crate) async fn abort_checked<F: Fn() -> Result<()>>(
     env: &Env,
     key: &str,
     upload_id: &str,
     before_dispatch: F,
 ) -> Result<()> {
-    invoke_await_checked(
-        &resume(&bucket(env)?, key, upload_id)?,
-        "abort",
-        &[],
-        before_dispatch,
+    let _capacity = super::provider_capacity::acquire_class_checked(
+        1,
+        super::provider_capacity::Class::Foreground,
+        &before_dispatch,
     )
     .await?;
-    Ok(())
+    let upload = resume(&bucket(env)?, key, upload_id)?;
+    before_dispatch()?;
+    super::provider_capacity::record_dispatch();
+    let promise = invoke(&upload, "abort", &[])?
+        .dyn_into::<Promise>()
+        .map_err(|_| refused())?;
+    match JsFuture::from(promise).await {
+        Ok(_) => Ok(()),
+        Err(value) => {
+            let message = Reflect::get(&value, &JsValue::from_str("message"))
+                .ok()
+                .and_then(|value| value.as_string())
+                .or_else(|| value.as_string())
+                .unwrap_or_default();
+            if is_r2_no_such_upload_message(&message) {
+                Ok(())
+            } else {
+                Err(refused())
+            }
+        }
+    }
 }
 
 /// Deletes the exact acknowledged empty stage under its original dispatch cutoff.
@@ -477,10 +511,7 @@ pub(crate) async fn rejected_closed_part_checked<F: Fn() -> Result<()>>(
             // Only the SDK's positively identified provider denial is negative
             // evidence. Network failures, cancellation and unfamiliar codes
             // retain unknown classification without diagnostic disclosure.
-            if message.contains("NoSuchUpload")
-                || (message.contains("10024")
-                    && message.contains("multipart upload does not exist"))
-            {
+            if is_r2_no_such_upload_message(&message) {
                 Ok("negative")
             } else {
                 Ok("unknown_sdk_rejection")

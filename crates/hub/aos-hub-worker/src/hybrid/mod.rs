@@ -159,14 +159,20 @@ pub(crate) fn load_storage_work_key(env: &Env) -> Result<StorageWorkKey> {
     Ok(key)
 }
 
-pub(super) fn origin_fetch_timeout(env: &Env) -> Duration {
-    let secs = env
+pub(super) fn origin_fetch_timeout_for_route(env: &Env, method: &str, path: &str) -> Duration {
+    let configured = env
         .var("HUB_ORIGIN_FETCH_TIMEOUT_SECS")
         .ok()
         .and_then(|value| value.to_string().trim().parse::<u64>().ok())
         .map(|secs| secs.clamp(MIN_ORIGIN_FETCH_TIMEOUT_SECS, MAX_ORIGIN_FETCH_TIMEOUT_SECS))
         .unwrap_or(DEFAULT_ORIGIN_FETCH_TIMEOUT_SECS);
-    Duration::from_secs(secs)
+    if method == "POST" && aos_hub_db::hybrid_ingress::is_long_publication_control_rpc(path) {
+        let long_secs = u64::try_from(aos_hub_db::hybrid_ingress::LONG_RPC_LIFETIME_SECONDS)
+            .unwrap_or(MAX_ORIGIN_FETCH_TIMEOUT_SECS);
+        Duration::from_secs(configured.max(long_secs).min(MAX_ORIGIN_FETCH_TIMEOUT_SECS))
+    } else {
+        Duration::from_secs(configured)
+    }
 }
 
 /// Dispatches hybrid control and authenticated storage-work requests.

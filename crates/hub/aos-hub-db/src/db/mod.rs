@@ -634,6 +634,9 @@ pub fn portable_relational_id(incarnation: uuid::Uuid) -> i64 {
 /// (`registry_index_jobs`).
 /// Version 34 appends direct single-surface `testing`-tier `production/edge`
 /// release publications (`release_direct_publications`).
+/// Version 35 appends composite publication-object and direct-upload indexes,
+/// `registry_publications.last_activity_at`, and legacy pointer restore backup
+/// tracking (`registry_publication_pointer_backups`).
 pub const MIGRATIONS: &[&str] = &[
     include_str!("schema.sql"),
     include_str!("002-r2-gc-incarnation.sql"),
@@ -669,6 +672,7 @@ pub const MIGRATIONS: &[&str] = &[
     include_str!("migration-0023-direct-upload-reaper-leases-promoting.sql"),
     include_str!("migration-0024-registry-index-jobs.sql"),
     include_str!("migration-0025-release-direct-publications.sql"),
+    include_str!("migration-0026-publication-commit-hardening.sql"),
 ];
 
 /// Immutable lineage prefix shared across all canonical serving schema versions.
@@ -687,7 +691,7 @@ pub const MIN_SERVING_SCHEMA_VERSION: usize = 1;
 ///
 /// Historical development ledgers are incompatible even when their integer
 /// version happens to match a production migration.
-pub const SCHEMA_IDENTITY: &str = "aos-hub/canonical-serving/34";
+pub const SCHEMA_IDENTITY: &str = "aos-hub/canonical-serving/35";
 
 /// Returns every migration's individual SQL statements, in order.
 ///
@@ -2156,7 +2160,8 @@ pub fn snapshot_schema_identity(generation: usize) -> Result<&'static str> {
         31 => Ok("aos-hub/canonical-serving/31"),
         32 => Ok("aos-hub/canonical-serving/32"),
         33 => Ok("aos-hub/canonical-serving/33"),
-        34 => Ok(SCHEMA_IDENTITY),
+        34 => Ok("aos-hub/canonical-serving/34"),
+        35 => Ok(SCHEMA_IDENTITY),
         _ => anyhow::bail!("unsupported snapshot schema generation"),
     }
 }

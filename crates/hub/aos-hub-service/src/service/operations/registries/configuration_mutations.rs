@@ -1046,6 +1046,16 @@ impl RpcService {
         auth: Option<&str>,
         req: pb::CommitRegistryPublicationRequest,
     ) -> Result<pb::RegistryPublication, RpcError> {
+        self.commit_registry_publication_with_options(auth, req, true)
+            .await
+    }
+
+    pub(in crate::service) async fn commit_registry_publication_with_options(
+        &self,
+        auth: Option<&str>,
+        req: pb::CommitRegistryPublicationRequest,
+        refresh_index: bool,
+    ) -> Result<pb::RegistryPublication, RpcError> {
         let claims = self.require_claims(auth)?;
         let publication = self
             .db
@@ -1109,19 +1119,28 @@ impl RpcService {
             }
             self.lease.release(registry.id, &lease_token).await;
             self.lease.release(registry.id, &req.publication_id).await;
-            self.db
-                .restore_ready_registry_publication_object_evidence(
-                    &req.publication_id,
-                    clock::now_unix_secs(),
-                )
+            if !self
+                .db
+                .registry_publication_evidence_is_complete(&req.publication_id)
                 .await
-                .map_err(RpcError::internal)?;
+                .map_err(RpcError::internal)?
+            {
+                self.db
+                    .restore_ready_registry_publication_object_evidence(
+                        &req.publication_id,
+                        clock::now_unix_secs(),
+                    )
+                    .await
+                    .map_err(RpcError::internal)?;
+            }
             self.db
                 .refresh_registry_publication_delivery_manifests(&req.publication_id)
                 .await
                 .map_err(RpcError::internal)?;
-            self.refresh_registry_index_after_publication(&registry, &req.publication_id)
-                .await;
+            if refresh_index {
+                self.refresh_registry_index_after_publication(&registry, &req.publication_id)
+                    .await;
+            }
             return self
                 .registry_publication_response(&req.publication_id, true)
                 .await;
@@ -1142,20 +1161,30 @@ impl RpcService {
             ));
         }
 
+        if !matches!(publication.state.as_str(), "preparing" | "writing_pointers") {
+            return Err(RpcError::FailedPrecondition(
+                "publication is not ready to commit".into(),
+            ));
+        }
+
+        // Acquire or renew the publication lease for both `preparing` and
+        // `writing_pointers` before finalizing watermarks and promoting mutable
+        // pointers so a long pointer upload phase never enters commit near
+        // lease expiry.
         let db_lease_token = self
             .lease
             .is_database_backed()
             .then_some(lease_token.as_str());
+        let now = clock::now_unix_secs();
+        self.lease
+            .acquire(registry.id, &lease_token, now)
+            .await
+            .map_err(RpcError::publish_lease)?;
         if publication.state == "preparing" {
             // A publication whose exact objects already exist needs no upload
             // request. Open its pointer phase here so reuse-only generations
             // follow the same watermark protocol as generations that wrote a
             // pointer body.
-            let now = clock::now_unix_secs();
-            self.lease
-                .acquire(registry.id, &lease_token, now)
-                .await
-                .map_err(RpcError::publish_lease)?;
             if !self
                 .db
                 .advance_registry_publication_fenced(
@@ -1180,10 +1209,6 @@ impl RpcService {
                     ));
                 }
             }
-        } else if publication.state != "writing_pointers" {
-            return Err(RpcError::FailedPrecondition(
-                "publication is not ready to commit".into(),
-            ));
         }
 
         for progress in self
@@ -1235,6 +1260,14 @@ impl RpcService {
             .promote_registry_publication_mutable_objects(&req.publication_id)
             .await
             .map_err(RpcError::internal)?;
+        // Refresh the lease immediately before the fenced head commit so slow
+        // pointer promotion across large publications cannot outrun the 300s
+        // lease TTL.
+        let commit_now = clock::now_unix_secs();
+        self.lease
+            .acquire(registry.id, &lease_token, commit_now)
+            .await
+            .map_err(RpcError::publish_lease)?;
         let state = self
             .db
             .registry_publication_state(registry.id)
@@ -1246,7 +1279,7 @@ impl RpcService {
                 registry.id,
                 &req.publication_id,
                 state.resource_version,
-                clock::now_unix_secs(),
+                commit_now,
                 db_lease_token,
             )
             .await
@@ -1255,14 +1288,16 @@ impl RpcService {
             .refresh_registry_publication_delivery_manifests(&req.publication_id)
             .await
             .map_err(RpcError::internal)?;
-        if let Some(parent_id) = publication.parent_publication_id.as_deref() {
-            self.cleanup_pointer_restore_backups(&req.publication_id, parent_id)
-                .await;
-        }
         self.lease.release(registry.id, &lease_token).await;
         self.lease.release(registry.id, &req.publication_id).await;
-        self.refresh_registry_index_after_publication(&registry, &req.publication_id)
-            .await;
+        if publication.parent_publication_id.is_some() {
+            self.cleanup_pointer_restore_backups(&req.publication_id)
+                .await;
+        }
+        if refresh_index {
+            self.refresh_registry_index_after_publication(&registry, &req.publication_id)
+                .await;
+        }
         self.registry_publication_response(&req.publication_id, true)
             .await
     }
@@ -1638,36 +1673,89 @@ impl RpcService {
                     let backup_path = pointer_restore_backup_path(&prev_id, &ptr.object_key);
                     let _ = writer.delete(&backup_path).await;
                 }
+                let _ = self
+                    .db
+                    .delete_registry_publication_pointer_backups_for_placement(
+                        failed_publication_id,
+                        placement.id,
+                    )
+                    .await;
             }
         }
         Ok(restored_placements)
     }
 
-    async fn cleanup_pointer_restore_backups(&self, publication_id: &str, parent_id: &str) {
-        let Ok(parent_pointers) = self.db.registry_publication_upload_objects(parent_id).await
-        else {
-            return;
-        };
-        let Ok(placements) = self
+    async fn cleanup_pointer_restore_backups(&self, publication_id: &str) {
+        let Ok(backups) = self
             .db
-            .registry_publication_placement_records(publication_id)
+            .list_registry_publication_pointer_backups(publication_id)
             .await
         else {
             return;
         };
-        for progress in placements {
-            let Ok(Some(placement)) = self.db.surface_placement(progress.placement_id).await else {
-                continue;
+        if backups.is_empty() {
+            return;
+        }
+
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let db = Arc::clone(&self.db);
+            let surface_write = Arc::clone(&self.surface_write);
+            let publication_id = publication_id.to_owned();
+            tokio::spawn(async move {
+                delete_tracked_pointer_restore_backups(
+                    db.as_ref(),
+                    surface_write.as_ref(),
+                    &publication_id,
+                    backups,
+                )
+                .await;
+            });
+        }
+
+        #[cfg(target_arch = "wasm32")]
+        {
+            delete_tracked_pointer_restore_backups(
+                self.db.as_ref(),
+                self.surface_write.as_ref(),
+                publication_id,
+                backups,
+            )
+            .await;
+        }
+    }
+}
+
+async fn delete_tracked_pointer_restore_backups(
+    db: &aos_hub_db::db::Database,
+    surface_write: &dyn crate::surface_write::SurfaceWriteProvider,
+    publication_id: &str,
+    backups: Vec<(i64, String)>,
+) {
+    let mut cached_writer: Option<(i64, Box<dyn crate::surface_write::SurfaceWrite>)> = None;
+    for (placement_id, backup_path) in backups {
+        let needs_load = cached_writer
+            .as_ref()
+            .is_none_or(|(cached_id, _)| *cached_id != placement_id);
+        if needs_load {
+            cached_writer = match db.surface_placement(placement_id).await {
+                Ok(Some(placement)) => surface_write
+                    .placement_writer(&placement)
+                    .await
+                    .ok()
+                    .map(|writer| (placement_id, writer)),
+                _ => None,
             };
-            let Ok(writer) = self.surface_write.placement_writer(&placement).await else {
-                continue;
-            };
-            for ptr in parent_pointers
-                .iter()
-                .filter(|object| object.object_kind == "mutable_pointer")
-            {
-                let backup_path = pointer_restore_backup_path(parent_id, &ptr.object_key);
-                let _ = writer.delete(&backup_path).await;
+        }
+        if let Some((_, writer)) = cached_writer.as_ref() {
+            if writer.delete(&backup_path).await.is_ok() {
+                let _ = db
+                    .delete_registry_publication_pointer_backup(
+                        publication_id,
+                        placement_id,
+                        &backup_path,
+                    )
+                    .await;
             }
         }
     }

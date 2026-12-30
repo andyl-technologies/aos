@@ -1,0 +1,6 @@
+# Generation-thirty-five publication activity tracking and pointer restore backups.
+registry_publications	retain	last_activity_at	integer	yes	0	retain
+registry_publication_pointer_backups	retain	publication_id	text	no	1	retain
+registry_publication_pointer_backups	retain	placement_id	integer	no	2	retain
+registry_publication_pointer_backups	retain	backup_path	text	no	3	retain
+registry_publication_pointer_backups	retain	created_at	integer	no	0	retain

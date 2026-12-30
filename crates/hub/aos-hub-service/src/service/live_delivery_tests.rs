@@ -908,3 +908,315 @@ async fn failed_publication_restores_previous_pointers_and_fences_stale_pointer_
         "refused stale pointer write must never overwrite newer bytes"
     );
 }
+
+#[tokio::test]
+async fn commit_renews_lease_deduplicates_index_and_timestamp_skips_unchanged() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use aos_hub_db::db::{
+        NewRegistryPublication, NewSurfacePlacementSpec, RegistryPublicationManifestObject,
+        SetRegistryPublicationPlacement, SurfaceTarget,
+    };
+    use sha2::{Digest as _, Sha256};
+
+    use crate::lease::DatabasePublishLease;
+    use crate::reindex::Reindexer;
+
+    struct CountingReindexer(Arc<AtomicUsize>);
+
+    #[async_trait::async_trait]
+    impl Reindexer for CountingReindexer {
+        async fn reindex(
+            &self,
+            _registry: &aos_hub_db::db::RegistryRecord,
+        ) -> anyhow::Result<Option<String>> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(Some("1".repeat(40)))
+        }
+    }
+
+    let (mut service, db) = super::cache_upload_tests::delivery_test_service().await;
+    let reindex_calls = Arc::new(AtomicUsize::new(0));
+    service.lease = Arc::new(DatabasePublishLease::new(Arc::clone(&db)));
+    service.reindexer = Arc::new(CountingReindexer(Arc::clone(&reindex_calls)));
+
+    let user = db
+        .user_by_email("writer@example.test")
+        .await
+        .unwrap()
+        .unwrap();
+    let (_token_id, secret) = db
+        .create_token(
+            aos_hub_model::domain::Principal::user(user),
+            "instance",
+            &[
+                aos_hub_model::domain::Permission::Publish,
+                aos_hub_model::domain::Permission::Read,
+            ],
+            Some("commit hardening fixture"),
+            None,
+        )
+        .await
+        .unwrap();
+    let validated = db.validate_token(&secret).await.unwrap().unwrap();
+    let auth = format!(
+        "Bearer {}",
+        service.jwt_keys.mint(&validated, 3600).unwrap()
+    );
+    let registry_id = db
+        .register_registry("commit-hardening", &[], false)
+        .await
+        .unwrap();
+    let binding = db
+        .ensure_instance_default_binding("local_fs", Some("/tmp/commit-hardening"), None)
+        .await
+        .unwrap();
+    let placement = db
+        .create_surface_placement(&NewSurfacePlacementSpec {
+            surface: SurfaceTarget::Registry(registry_id),
+            name: "primary".into(),
+            binding_id: binding.id,
+            prefix: "commit-hardening".into(),
+            kind: "complete".into(),
+            desired_state: "active".into(),
+            hash_range: None,
+            desired_read_enabled: true,
+            read_order: 0,
+            requires_conditional_writes: false,
+        })
+        .await
+        .unwrap();
+    let placement = db
+        .observe_surface_placement(placement.id, "ready", "complete", 1)
+        .await
+        .unwrap();
+
+    let commit_oid = "1".repeat(40);
+    let head_bytes = b"ref: refs/heads/main\n";
+    let head_hash = hex::encode(Sha256::digest(head_bytes));
+    let snap_bytes = b"{\"version\":1}";
+    let snap_hash = hex::encode(Sha256::digest(snap_bytes));
+    let ts_v1_bytes = b"{\"version\":1,\"ts\":1}";
+    let ts_v1_hash = hex::encode(Sha256::digest(ts_v1_bytes));
+
+    db.create_registry_publication(&NewRegistryPublication {
+        publication_id: "pub-1".into(),
+        registry_id,
+        generation: "gen-1".into(),
+        manifest_digest: "a".repeat(64),
+        refs_digest: "b".repeat(64),
+        default_commit: Some(commit_oid.clone()),
+        parent_publication_id: None,
+    })
+    .await
+    .unwrap();
+    db.admit_registry_publication_manifest_objects(
+        registry_id,
+        "pub-1",
+        &[
+            RegistryPublicationManifestObject {
+                object_key: "HEAD".into(),
+                expected_hash: head_hash.clone(),
+                expected_size: i64::try_from(head_bytes.len()).unwrap(),
+                object_kind: "mutable_pointer".into(),
+            },
+            RegistryPublicationManifestObject {
+                object_key: "tuf/1.snapshot.json".into(),
+                expected_hash: snap_hash.clone(),
+                expected_size: i64::try_from(snap_bytes.len()).unwrap(),
+                object_kind: "immutable".into(),
+            },
+            RegistryPublicationManifestObject {
+                object_key: "tuf/timestamp.json".into(),
+                expected_hash: ts_v1_hash.clone(),
+                expected_size: i64::try_from(ts_v1_bytes.len()).unwrap(),
+                object_kind: "mutable_pointer".into(),
+            },
+        ],
+    )
+    .await
+    .unwrap();
+    db.set_registry_publication_placement(&SetRegistryPublicationPlacement {
+        publication_id: "pub-1".into(),
+        placement_id: placement.id,
+        required: true,
+        state: "preparing".into(),
+        observed_at: 100,
+    })
+    .await
+    .unwrap();
+    for (key, hash, len) in [
+        ("HEAD", &head_hash, head_bytes.len()),
+        ("tuf/1.snapshot.json", &snap_hash, snap_bytes.len()),
+        ("tuf/timestamp.json", &ts_v1_hash, ts_v1_bytes.len()),
+    ] {
+        let obj = db
+            .surface_object_named(SurfaceTarget::Registry(registry_id), key)
+            .await
+            .unwrap()
+            .unwrap();
+        db.record_registry_publication_object_presence(
+            "pub-1",
+            obj.id,
+            placement.id,
+            hash,
+            i64::try_from(len).unwrap(),
+            Some("\"etag-pub1\""),
+            100,
+        )
+        .await
+        .unwrap();
+    }
+
+    // Move `pub-1` into `writing_pointers` with an ALREADY-EXPIRED lease so
+    // `commit_registry_publication` MUST acquire/renew the lease in
+    // `writing_pointers` before committing.
+    let lease_token = service.publication_lease_token("pub-1").await.unwrap();
+    assert_eq!(
+        db.acquire_publish_lease(registry_id, &lease_token, 100)
+            .await
+            .unwrap(),
+        None
+    );
+    assert!(
+        db.advance_registry_publication_fenced(
+            "pub-1",
+            "preparing",
+            "writing_pointers",
+            100,
+            Some(&lease_token),
+        )
+        .await
+        .unwrap()
+    );
+    // Commit succeeds cleanly even though the prior lease timestamp (100)
+    // expired long ago; `commit_registry_publication` renews it for
+    // `writing_pointers` and again right before `commit_ready_registry_publication_fenced`.
+    let committed = service
+        .commit_registry_publication(
+            Some(&auth),
+            super::pb::CommitRegistryPublicationRequest {
+                publication_id: "pub-1".into(),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(committed.state, "ready");
+    assert_eq!(reindex_calls.load(Ordering::SeqCst), 1);
+
+    // Idempotent retry on `ready` publication skips duplicate index refresh
+    // when a succeeded `registry_index_jobs` row already exists.
+    let replayed = service
+        .commit_registry_publication(
+            Some(&auth),
+            super::pb::CommitRegistryPublicationRequest {
+                publication_id: "pub-1".into(),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(replayed.state, "ready");
+    assert_eq!(
+        reindex_calls.load(Ordering::SeqCst),
+        1,
+        "idempotent CommitRegistryPublication retry must not enqueue/run a duplicate index job"
+    );
+
+    // Publish a TUF timestamp-only publication whose `default_commit` is
+    // unchanged from `pub-1`: `publish_release_timestamp` must commit cleanly
+    // WITHOUT triggering another Git reindex.
+    let ts_v2_bytes = b"{\"version\":2,\"ts\":2}";
+    let ts_v2_hash = hex::encode(Sha256::digest(ts_v2_bytes));
+    db.create_registry_publication(&NewRegistryPublication {
+        publication_id: "pub-ts-2".into(),
+        registry_id,
+        generation: "gen-ts-2".into(),
+        manifest_digest: "c".repeat(64),
+        refs_digest: "b".repeat(64),
+        default_commit: Some(commit_oid),
+        parent_publication_id: Some("pub-1".into()),
+    })
+    .await
+    .unwrap();
+    db.admit_registry_publication_manifest_objects(
+        registry_id,
+        "pub-ts-2",
+        &[
+            RegistryPublicationManifestObject {
+                object_key: "HEAD".into(),
+                expected_hash: head_hash.clone(),
+                expected_size: i64::try_from(head_bytes.len()).unwrap(),
+                object_kind: "mutable_pointer".into(),
+            },
+            RegistryPublicationManifestObject {
+                object_key: "tuf/1.snapshot.json".into(),
+                expected_hash: snap_hash.clone(),
+                expected_size: i64::try_from(snap_bytes.len()).unwrap(),
+                object_kind: "immutable".into(),
+            },
+            RegistryPublicationManifestObject {
+                object_key: "tuf/timestamp.json".into(),
+                expected_hash: ts_v2_hash.clone(),
+                expected_size: i64::try_from(ts_v2_bytes.len()).unwrap(),
+                object_kind: "mutable_pointer".into(),
+            },
+        ],
+    )
+    .await
+    .unwrap();
+    db.set_registry_publication_placement(&SetRegistryPublicationPlacement {
+        publication_id: "pub-ts-2".into(),
+        placement_id: placement.id,
+        required: true,
+        state: "preparing".into(),
+        observed_at: 200,
+    })
+    .await
+    .unwrap();
+    for (key, hash, len) in [
+        ("HEAD", &head_hash, head_bytes.len()),
+        ("tuf/1.snapshot.json", &snap_hash, snap_bytes.len()),
+        ("tuf/timestamp.json", &ts_v2_hash, ts_v2_bytes.len()),
+    ] {
+        let obj = db
+            .surface_object_named(SurfaceTarget::Registry(registry_id), key)
+            .await
+            .unwrap()
+            .unwrap();
+        db.record_registry_publication_object_presence(
+            "pub-ts-2",
+            obj.id,
+            placement.id,
+            hash,
+            i64::try_from(len).unwrap(),
+            Some("\"etag-pub2\""),
+            200,
+        )
+        .await
+        .unwrap();
+    }
+
+    let ts_state = service
+        .publish_release_timestamp(
+            Some(&auth),
+            super::pb::PublishReleaseTimestampRequest {
+                registry: "commit-hardening".into(),
+                snapshot_digest: format!("sha256:{snap_hash}"),
+                snapshot_version: 1,
+                timestamp_version: 1,
+                timestamp_digest: format!("sha256:{ts_v2_hash}"),
+                publication_id: "pub-ts-2".into(),
+                timestamp_path: "tuf/timestamp.json".into(),
+                snapshot_path: "tuf/1.snapshot.json".into(),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(ts_state.timestamp_version, 1);
+    assert_eq!(
+        reindex_calls.load(Ordering::SeqCst),
+        1,
+        "timestamp-only publication with unchanged default_commit must skip inline indexing"
+    );
+}
