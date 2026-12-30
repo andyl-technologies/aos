@@ -30,6 +30,17 @@ use aos_hub_db::db::VersionDetail;
 use aos_registry_format::manifest::PackageToml;
 use maud::{Html, html};
 
+/// Strips the canonical `release-` or legacy `aos-` bundle prefix to match the
+/// bare SemVer stored in `releases.semver` and `registry_system_images.release`.
+#[must_use]
+pub(crate) fn normalize_release_semver(value: &str) -> &str {
+    value
+        .strip_prefix("release-")
+        .or_else(|| value.strip_prefix("aos-"))
+        .filter(|rest| !rest.is_empty())
+        .unwrap_or(value)
+}
+
 /// Number of newest releases offered directly in the selector.
 const RECENT_RELEASES: usize = 10;
 
@@ -202,11 +213,12 @@ impl ReleaseContext {
         self.channels
             .iter()
             .filter_map(|channel| {
-                let frontier = channel.frontier.as_deref()?;
+                let raw = channel.frontier.as_deref()?;
+                let normalized = normalize_release_semver(raw);
                 self.releases
                     .iter()
-                    .any(|release| release.semver == frontier)
-                    .then_some((channel.name.as_str(), frontier))
+                    .find(|release| release.semver == raw || release.semver == normalized)
+                    .map(|release| (channel.name.as_str(), release.semver.as_str()))
             })
             .collect()
     }
@@ -333,13 +345,14 @@ fn find_release<'a>(
     name: &str,
 ) -> Option<&'a ReleaseRow> {
     let channel = channels.iter().find(|channel| channel.name == name);
-    let name = match channel {
+    let target = match channel {
         Some(channel) => channel.frontier.as_deref()?,
         None => name,
     };
-    releases
-        .iter()
-        .find(|release| release.semver == name || release.commit_oid == name)
+    let normalized = normalize_release_semver(target);
+    releases.iter().find(|release| {
+        release.semver == target || release.semver == normalized || release.commit_oid == target
+    })
 }
 
 /// Orders releases by semantic precedence, newest first.
@@ -830,5 +843,37 @@ mod tests {
         }
         assert!(nav.contains("/-/releases\""));
         assert!(!nav.contains("HEAD"));
+    }
+
+    #[test]
+    fn prefixed_channel_frontiers_and_release_queries_resolve_to_bare_semver() {
+        let releases = vec![release("2026.12.0-dev.1", "commit-dev-1", true)];
+        let channels = vec![channel("edge", Some("release-2026.12.0-dev.1"))];
+
+        let by_channel = ReleaseContext::select_among(
+            releases.clone(),
+            channels.clone(),
+            None,
+            Some("edge"),
+            false,
+        )
+        .unwrap();
+        assert_eq!(by_channel.selected(), Some("2026.12.0-dev.1"));
+        assert_eq!(
+            by_channel.channel_targets(),
+            vec![("edge", "2026.12.0-dev.1")]
+        );
+
+        let by_prefixed_release = ReleaseContext::select_among(
+            releases,
+            channels,
+            None,
+            Some("release-2026.12.0-dev.1"),
+            false,
+        )
+        .unwrap();
+        assert_eq!(by_prefixed_release.selected(), Some("2026.12.0-dev.1"));
+        assert_eq!(normalize_release_semver("release-"), "release-");
+        assert_eq!(normalize_release_semver("aos-"), "aos-");
     }
 }

@@ -106,25 +106,45 @@ pub async fn discover_publication_transport(
     hub: &HubClient,
     options: &DirectUploadOptions,
 ) -> Result<PublicationTransferDiscovery, DirectClientError> {
-    let hub = authenticate(hub, options).await?;
-    let control = DirectHubControl::new(&hub)?.with_metrics(options.metrics.clone());
-    let reply = control
+    let mut authed = authenticate(hub, options).await?;
+    let mut control = DirectHubControl::new(&authed)?.with_metrics(options.metrics.clone());
+    let reply = match control
         .publication_call(
             hub_rpc::WhoAmI,
             &WhoAmIRequest {},
             aos_hub_api::direct_upload::MAX_DIRECT_CONTROL_BYTES,
         )
-        .await?;
+        .await
+    {
+        Ok(reply) => reply,
+        Err(DirectClientError::Denied) if options.authentication.is_some() => {
+            invalidate_token(hub, options, authed.token.as_deref()).await;
+            let fresh = authenticate(hub, options).await?;
+            if fresh.token == authed.token {
+                return Err(DirectClientError::Denied);
+            }
+            authed = fresh;
+            control = DirectHubControl::new(&authed)?.with_metrics(options.metrics.clone());
+            control
+                .publication_call(
+                    hub_rpc::WhoAmI,
+                    &WhoAmIRequest {},
+                    aos_hub_api::direct_upload::MAX_DIRECT_CONTROL_BYTES,
+                )
+                .await?
+        }
+        Err(error) => return Err(error),
+    };
     match reply.transfer_mode.as_str() {
         "" | "legacy" => Ok(PublicationTransferDiscovery {
             identity: None,
             legacy_identity: legacy_identity(&reply)?,
-            hub,
+            hub: authed,
         }),
         "direct_required" => Ok(PublicationTransferDiscovery {
             identity: Some(identity(reply)?),
             legacy_identity: None,
-            hub,
+            hub: authed,
         }),
         _ => Err(DirectClientError::Invalid),
     }
@@ -278,13 +298,70 @@ impl PublicationControl {
     ) -> Result<Self, DirectClientError> {
         let hub = authenticate(original, options).await?;
         let control = DirectHubControl::new(&hub)?.with_metrics(options.metrics.clone());
-        let identity = prove(&control).await?;
+        let (control, identity) = match prove(&control).await {
+            Ok(identity) => (control, identity),
+            Err(DirectClientError::Denied) if options.authentication.is_some() => {
+                invalidate_token(original, options, hub.token.as_deref()).await;
+                let fresh = authenticate(original, options).await?;
+                if fresh.token == hub.token {
+                    return Err(DirectClientError::Denied);
+                }
+                let renewed = DirectHubControl::new(&fresh)?.with_metrics(options.metrics.clone());
+                let identity = prove(&renewed).await?;
+                (renewed, identity)
+            }
+            Err(error) => return Err(error),
+        };
         Ok(Self {
             original: original.clone(),
             options: options.clone(),
             identity,
             state: tokio::sync::Mutex::new(control),
         })
+    }
+
+    async fn refresh_after_denial(
+        &self,
+        state: &mut DirectHubControl,
+    ) -> Result<(), DirectClientError> {
+        let rejected = state.token.clone();
+        invalidate_token(&self.original, &self.options, rejected.as_deref()).await;
+        let fresh = authenticate(&self.original, &self.options).await?;
+        if fresh.token == rejected {
+            return Err(DirectClientError::Denied);
+        }
+        let renewed = DirectHubControl::new(&fresh)?.with_metrics(self.options.metrics.clone());
+        if prove(&renewed).await? != self.identity {
+            return Err(DirectClientError::Invalid);
+        }
+        *state = renewed;
+        Ok(())
+    }
+
+    /// Executes one authenticated publication RPC, evicting any cached token
+    /// and retrying once on an early `401/Denied` after proving the same actor.
+    pub(super) async fn call_once<M: PublicationRpc>(
+        &self,
+        method: M,
+        request: &M::Request,
+        maximum_reply: usize,
+    ) -> Result<M::Response, DirectClientError> {
+        let mut state = self.state.lock().await;
+        let hub = authenticate(&self.original, &self.options).await?;
+        if hub.token != state.token {
+            let renewed = DirectHubControl::new(&hub)?.with_metrics(self.options.metrics.clone());
+            if prove(&renewed).await? != self.identity {
+                return Err(DirectClientError::Invalid);
+            }
+            *state = renewed;
+        }
+        match state.publication_call(method, request, maximum_reply).await {
+            Err(DirectClientError::Denied) if self.options.authentication.is_some() => {
+                self.refresh_after_denial(&mut state).await?;
+                state.publication_call(method, request, maximum_reply).await
+            }
+            result => result,
+        }
     }
 
     pub(super) async fn call<M: PublicationRpc>(
@@ -294,22 +371,36 @@ impl PublicationControl {
         maximum_reply: usize,
     ) -> Result<M::Response, DirectClientError> {
         let mut state = self.state.lock().await;
-        for attempt in 0..3 {
-            let hub = authenticate(&self.original, &self.options).await?;
-            if hub.token != state.token {
-                let renewed =
-                    DirectHubControl::new(&hub)?.with_metrics(self.options.metrics.clone());
-                if prove(&renewed).await? != self.identity {
-                    return Err(DirectClientError::Invalid);
+        let mut retried_denied = false;
+        let mut transient_attempts = 0_u8;
+        let mut just_refreshed = false;
+        loop {
+            if !just_refreshed {
+                let hub = authenticate(&self.original, &self.options).await?;
+                if hub.token != state.token {
+                    let renewed =
+                        DirectHubControl::new(&hub)?.with_metrics(self.options.metrics.clone());
+                    if prove(&renewed).await? != self.identity {
+                        return Err(DirectClientError::Invalid);
+                    }
+                    *state = renewed;
                 }
-                *state = renewed;
             }
+            just_refreshed = false;
             // This pool owns the bearer whose identity was proved. Neither
             // ordinary auth caches nor provider callbacks can mutate it here.
             match state.publication_call(method, request, maximum_reply).await {
-                Err(DirectClientError::ControlUnavailable | DirectClientError::Blocked)
-                    if attempt < 2 =>
+                Err(DirectClientError::Denied)
+                    if !retried_denied && self.options.authentication.is_some() =>
                 {
+                    retried_denied = true;
+                    self.refresh_after_denial(&mut state).await?;
+                    just_refreshed = true;
+                }
+                Err(DirectClientError::ControlUnavailable | DirectClientError::Blocked)
+                    if transient_attempts < 2 =>
+                {
+                    transient_attempts += 1;
                     // Only original request bytes replay, under Native metadata
                     // generation/manifest/chunk CAS; no provider control occurs.
                     tokio::time::sleep(std::time::Duration::from_millis(100)).await;
@@ -317,7 +408,6 @@ impl PublicationControl {
                 result => return result,
             }
         }
-        Err(DirectClientError::ControlUnavailable)
     }
 
     pub(super) async fn call_optional_unimplemented<M: PublicationRpc>(
@@ -327,27 +417,52 @@ impl PublicationControl {
         maximum_reply: usize,
     ) -> Result<Option<M::Response>, DirectClientError> {
         let mut state = self.state.lock().await;
-        for attempt in 0..3 {
-            let hub = authenticate(&self.original, &self.options).await?;
-            if hub.token != state.token {
-                let renewed =
-                    DirectHubControl::new(&hub)?.with_metrics(self.options.metrics.clone());
-                if prove(&renewed).await? != self.identity {
-                    return Err(DirectClientError::Invalid);
+        let mut retried_denied = false;
+        let mut transient_attempts = 0_u8;
+        let mut just_refreshed = false;
+        loop {
+            if !just_refreshed {
+                let hub = authenticate(&self.original, &self.options).await?;
+                if hub.token != state.token {
+                    let renewed =
+                        DirectHubControl::new(&hub)?.with_metrics(self.options.metrics.clone());
+                    if prove(&renewed).await? != self.identity {
+                        return Err(DirectClientError::Invalid);
+                    }
+                    *state = renewed;
                 }
-                *state = renewed;
             }
+            just_refreshed = false;
             match state
                 .publication_call_optional_unimplemented(method, request, maximum_reply)
                 .await
             {
-                Err(DirectClientError::ControlUnavailable) if attempt < 2 => {
+                Err(DirectClientError::Denied)
+                    if !retried_denied && self.options.authentication.is_some() =>
+                {
+                    retried_denied = true;
+                    self.refresh_after_denial(&mut state).await?;
+                    just_refreshed = true;
+                }
+                Err(DirectClientError::ControlUnavailable) if transient_attempts < 2 => {
+                    transient_attempts += 1;
                     tokio::time::sleep(std::time::Duration::from_millis(100)).await;
                 }
                 result => return result,
             }
         }
-        Err(DirectClientError::ControlUnavailable)
+    }
+}
+
+async fn invalidate_token(
+    original: &HubClient,
+    options: &DirectUploadOptions,
+    rejected_token: Option<&str>,
+) {
+    if let Some(provider) = &options.authentication {
+        provider
+            .invalidate_token(&original.base, rejected_token)
+            .await;
     }
 }
 

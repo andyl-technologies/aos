@@ -195,3 +195,72 @@ async fn transport_discovery_preserves_successful_legacy_but_never_errors_unknow
     assert!(!format!("{error:?} {error}").contains("private-error-canary"));
     worker.join().unwrap();
 }
+
+#[tokio::test]
+async fn denied_control_call_evicts_token_and_fails_closed_if_renewed_actor_changes() {
+    struct CachedAuth(std::sync::Mutex<Option<String>>, AtomicUsize);
+    impl std::fmt::Debug for CachedAuth {
+        fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("CachedAuth([private])")
+        }
+    }
+    #[async_trait::async_trait]
+    impl super::super::DirectHubAuthentication for CachedAuth {
+        async fn authenticate(&self, base: &str) -> Result<HubClient, DirectClientError> {
+            let mut guard = self.0.lock().unwrap();
+            let token = match guard.as_ref() {
+                Some(existing) => existing.clone(),
+                None => {
+                    let seq = self.1.fetch_add(1, Ordering::SeqCst);
+                    let fresh = format!("cached-jwt-{seq}");
+                    *guard = Some(fresh.clone());
+                    fresh
+                }
+            };
+            HubClient::connect_with_token(base, &token).map_err(|_| DirectClientError::Invalid)
+        }
+
+        async fn invalidate_token(&self, _base: &str, rejected: Option<&str>) {
+            let mut guard = self.0.lock().unwrap();
+            if rejected.is_none() || guard.as_deref() == rejected {
+                *guard = None;
+            }
+        }
+    }
+
+    let a = "aa".repeat(32);
+    let b = "bb".repeat(32);
+    let (origin, requests, worker) = server(vec![
+        (200, proof("direct_required", &a)),
+        (401, b"{}".to_vec()),
+        (200, proof("direct_required", &b)),
+    ]);
+    let hub = HubClient::connect_with_token(&origin, "seed-jwt").unwrap();
+    let options = DirectUploadOptions {
+        authentication: Some(Arc::new(CachedAuth(
+            std::sync::Mutex::new(None),
+            AtomicUsize::new(0),
+        ))),
+        ..Default::default()
+    };
+    let control = PublicationControl::new(&hub, &options).await.unwrap();
+    let error = control
+        .call(
+            hub_rpc::CommitRegistryPublication,
+            &CommitRegistryPublicationRequest::default(),
+            256 * 1024,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error, DirectClientError::Invalid);
+    worker.join().unwrap();
+    let requests = requests
+        .into_iter()
+        .map(|bytes| String::from_utf8(bytes).unwrap().to_lowercase())
+        .collect::<Vec<_>>();
+    assert_eq!(requests.len(), 3);
+    assert!(requests[0].contains("authorization: bearer cached-jwt-0"));
+    assert!(requests[1].contains("authorization: bearer cached-jwt-0"));
+    assert!(requests[2].contains("authorization: bearer cached-jwt-1"));
+    assert!(requests[2].starts_with("post /aos.hub.v1.identityservice/whoami "));
+}

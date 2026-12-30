@@ -27,6 +27,15 @@ pub trait DirectHubAuthentication: Send + Sync + fmt::Debug {
     /// Returns a value-free failure if the original credential provider cannot
     /// renew access. Implementations must not consult a different active origin.
     async fn authenticate(&self, canonical_hub: &str) -> Result<HubClient, DirectClientError>;
+
+    /// Evicts any locally cached credential rejected with an authentication
+    /// denial so the next [`authenticate`](Self::authenticate) acquires a fresh
+    /// grant.
+    ///
+    /// When `rejected_token` is `Some`, implementations should only clear their
+    /// cache if it still holds that exact bearer, avoiding redundant exchanges
+    /// after another caller has already refreshed the credential.
+    async fn invalidate_token(&self, _canonical_hub: &str, _rejected_token: Option<&str>) {}
 }
 
 struct State {
@@ -87,6 +96,13 @@ impl RefreshingControl {
             || state.capabilities.valid_until.get().saturating_sub(now)
                 <= DISCOVERY_RENEWAL_MARGIN_SECONDS
         {
+            if denied_epoch == Some(state.epoch)
+                && let Some(provider) = &self.authentication
+            {
+                provider
+                    .invalidate_token(&self.base, state.control.token.as_deref())
+                    .await;
+            }
             let hub = match &self.authentication {
                 Some(provider) => provider.authenticate(&self.base).await?,
                 None => self.initial_hub.clone(),

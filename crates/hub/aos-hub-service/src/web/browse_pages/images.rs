@@ -15,7 +15,9 @@ use super::setup::shell_argument;
 use super::{IMAGES_PER_PAGE, RegistrySetup};
 use crate::web::console::manage::ui;
 use crate::web::console_render::{Pager, SessionIndicator, urlencode};
-use crate::web::release_browse::{ReleaseContext, release_href, release_order};
+use crate::web::release_browse::{
+    ReleaseContext, normalize_release_semver, release_href, release_order,
+};
 use crate::web::render::human_size;
 
 /// Every place an image can run, with its query token and display name.
@@ -73,7 +75,11 @@ impl<'a> ImageBrowse<'a> {
     ) -> bool {
         let targets = targets(image);
         let is = |filter: Option<&str>, value: &str| filter.is_none_or(|filter| filter == value);
-        let matches_fields = is(self.release, &image.release)
+        let matches_release = self.release.is_none_or(|filter| {
+            filter == image.release
+                || normalize_release_semver(filter) == normalize_release_semver(&image.release)
+        });
+        let matches_fields = matches_release
             && is(self.architecture, &image.delivery.architecture)
             && is(self.format, &image.format)
             && self
@@ -140,7 +146,7 @@ pub fn images_page(
     let no_channels = BTreeSet::new();
     let channels_of = |image: &IndexedSystemImage| {
         release_channels
-            .get(image.release.as_str())
+            .get(normalize_release_semver(&image.release))
             .unwrap_or(&no_channels)
     };
 
@@ -241,7 +247,10 @@ fn release_channels(channels: &[ChannelSummary]) -> BTreeMap<&str, BTreeSet<&str
             .iter()
             .chain(channel.partitions.iter().flatten())
         {
-            by_release.entry(release).or_default().insert(&channel.name);
+            by_release
+                .entry(normalize_release_semver(release))
+                .or_default()
+                .insert(&channel.name);
         }
     }
     by_release
@@ -851,5 +860,33 @@ mod tests {
             "href=\"/-/images/{}/releases/edge/2026.9.0-dev.1/images/server/x86_64-linux/raw\"",
             private.id
         )));
+    }
+
+    #[test]
+    fn prefixed_channel_assignments_match_bare_semver_images_and_filter() {
+        let images = vec![indexed_image("qcow2", "2026.12.0-dev.1")];
+        let channels = vec![ChannelSummary {
+            name: "edge".into(),
+            frontier: Some("release-2026.12.0-dev.1".into()),
+            partitions: vec![Some("release-2026.12.0-dev.1".into()); 256],
+        }];
+
+        let html = images_page(
+            &registry(),
+            None,
+            &images,
+            &channels,
+            Some("https://download.example/demo"),
+            "https://hub.example",
+            &ImageBrowse {
+                channel: Some("edge"),
+                ..ImageBrowse::default()
+            },
+            &all_release_context(),
+            Instant::now(),
+            &anon(),
+        );
+        assert!(html.contains("aos-2026.12.0-dev.1.qcow2"), "{html}");
+        assert!(html.contains("/demo/-/channels/edge"), "{html}");
     }
 }

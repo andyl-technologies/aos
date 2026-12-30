@@ -16,6 +16,9 @@ use super::{
 
 const MAX_OBJECTS: usize = aos_hub_api::limits::MAX_PUBLICATION_OBJECTS;
 const MAX_INVENTORY_REPLY: usize = aos_hub_api::limits::MAX_CONNECT_RPC_FRAME_BYTES;
+const COMMIT_RETRY_ATTEMPTS: usize = 5;
+const COMMIT_RETRY_BASE_BACKOFF: std::time::Duration = std::time::Duration::from_millis(500);
+const COMMIT_RETRY_MAX_BACKOFF: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Hashes the existing canonical sorted publication tuple manifest.
 ///
@@ -484,7 +487,9 @@ fn merge_delta_publication_response(
 /// Commits the original publication only after the caller's staging barrier.
 ///
 /// This repeats one metadata-only publication owner, never a new provider
-/// effect or generation. Native remains responsible for final graph authority.
+/// effect or generation. Transient `ControlUnavailable` responses
+/// (`502`/`503`/`504`/timeout) are retried idempotently with bounded
+/// exponential backoff. Native remains responsible for final graph authority.
 ///
 /// # Errors
 /// Refuses changed owner, invalid final state, failed authentication or control.
@@ -493,6 +498,15 @@ pub async fn commit_direct_publication(
     prepared: &PreparedDirectPublication,
     options: &DirectUploadOptions,
 ) -> Result<RegistryPublication, DirectClientError> {
+    commit_direct_publication_with_backoff(hub, prepared, options, COMMIT_RETRY_BASE_BACKOFF).await
+}
+
+async fn commit_direct_publication_with_backoff(
+    hub: &HubClient,
+    prepared: &PreparedDirectPublication,
+    options: &DirectUploadOptions,
+    base_backoff: std::time::Duration,
+) -> Result<RegistryPublication, DirectClientError> {
     let control = PublicationControl::new(hub, options).await?;
     if control.identity.deployment != prepared.deployment_id
         || control.identity.principal != prepared.principal_id
@@ -500,15 +514,33 @@ pub async fn commit_direct_publication(
         return Err(DirectClientError::Invalid);
     }
     let publication_id = &prepared.publication.publication_id;
-    let reply: RegistryPublication = control
-        .call(
-            hub_rpc::CommitRegistryPublication,
-            &CommitRegistryPublicationRequest {
-                publication_id: publication_id.to_owned(),
-            },
-            MAX_INVENTORY_REPLY,
-        )
-        .await?;
+    let commit_req = CommitRegistryPublicationRequest {
+        publication_id: publication_id.to_owned(),
+    };
+    let mut attempt = 0_usize;
+    let reply: RegistryPublication = loop {
+        attempt += 1;
+        match control
+            .call_once(
+                hub_rpc::CommitRegistryPublication,
+                &commit_req,
+                MAX_INVENTORY_REPLY,
+            )
+            .await
+        {
+            Ok(reply) => break reply,
+            Err(DirectClientError::ControlUnavailable) if attempt < COMMIT_RETRY_ATTEMPTS => {
+                let shift = u32::try_from(attempt.saturating_sub(1))
+                    .unwrap_or(16)
+                    .min(16);
+                let delay = base_backoff
+                    .saturating_mul(1_u32 << shift)
+                    .min(COMMIT_RETRY_MAX_BACKOFF);
+                tokio::time::sleep(delay).await;
+            }
+            Err(error) => return Err(error),
+        }
+    };
     if reply.publication_id.as_str() != publication_id.as_str()
         || reply.state != "ready"
         || reply.registry != prepared.publication.registry
@@ -566,5 +598,149 @@ mod tests {
         assert_ne!(publication_inventory_digest(&objects).unwrap(), original);
         objects.push(objects[0].clone());
         assert!(publication_inventory_digest(&objects).is_err());
+    }
+
+    fn test_prepared_publication() -> PreparedDirectPublication {
+        PreparedDirectPublication {
+            publication: RegistryPublication {
+                publication_id: "pub-123".into(),
+                registry: "andyl/main".into(),
+                generation: "11".repeat(32),
+                manifest_digest: "22".repeat(32),
+                refs_digest: "33".repeat(32),
+                default_commit: "44".repeat(32),
+                parent_publication_id: "pub-122".into(),
+                state: "ready".into(),
+                objects: vec![RegistryPublicationObject {
+                    object_id: 1,
+                    path: "HEAD".into(),
+                    sha256: "55".repeat(32),
+                    byte_size: 24,
+                    kind: "mutable_pointer".into(),
+                    media_type: "text/plain".into(),
+                    upload_url: String::new(),
+                    verified: true,
+                }],
+                ..Default::default()
+            },
+            deployment_id: "deployment".into(),
+            principal_id: "aa".repeat(32),
+        }
+    }
+
+    async fn spawn_commit_server(
+        replies: Vec<(u16, Vec<u8>)>,
+    ) -> (
+        String,
+        std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let captured = requests.clone();
+        let handle = tokio::spawn(async move {
+            for (status, body) in replies {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut request = Vec::new();
+                loop {
+                    let mut buf = [0_u8; 4096];
+                    let n = stream.read(&mut buf).await.unwrap();
+                    assert!(n > 0);
+                    request.extend_from_slice(&buf[..n]);
+                    if let Some(end) = request.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let headers = String::from_utf8_lossy(&request[..end]).to_lowercase();
+                        let len = headers
+                            .lines()
+                            .find_map(|line| line.strip_prefix("content-length: "))
+                            .unwrap_or("0")
+                            .parse::<usize>()
+                            .unwrap();
+                        if request.len() >= end + 4 + len {
+                            break;
+                        }
+                    }
+                }
+                let first_line = String::from_utf8_lossy(&request)
+                    .lines()
+                    .next()
+                    .unwrap_or_default()
+                    .to_owned();
+                captured.lock().unwrap().push(first_line);
+                let head = format!(
+                    "HTTP/1.1 {status} Reply\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                stream.write_all(head.as_bytes()).await.unwrap();
+                let _ = stream.write_all(&body).await;
+            }
+        });
+        (origin, requests, handle)
+    }
+
+    #[tokio::test]
+    async fn commit_direct_publication_retries_transient_5xx_idempotently_and_bounds_attempts() {
+        let prepared = test_prepared_publication();
+        let whoami = serde_json::to_vec(&WhoAmIResponse {
+            deployment_id: prepared.deployment_id.clone(),
+            principal_id: prepared.principal_id.clone(),
+            transfer_mode: "direct_required".into(),
+            ..Default::default()
+        })
+        .unwrap();
+        let ready = serde_json::to_vec(&prepared.publication).unwrap();
+
+        // 502 -> 503 -> 504 -> 200 succeeds cleanly on attempt 4.
+        let (origin, requests, server) = spawn_commit_server(vec![
+            (200, whoami.clone()),
+            (502, b"{}".to_vec()),
+            (503, b"{}".to_vec()),
+            (504, b"{}".to_vec()),
+            (200, ready),
+        ])
+        .await;
+        let hub = HubClient::connect_with_token(&origin, "token").unwrap();
+        let committed = commit_direct_publication_with_backoff(
+            &hub,
+            &prepared,
+            &DirectUploadOptions::default(),
+            std::time::Duration::from_millis(1),
+        )
+        .await
+        .unwrap();
+        server.await.unwrap();
+        assert_eq!(
+            committed.publication_id,
+            prepared.publication.publication_id
+        );
+        let seen = requests.lock().unwrap().clone();
+        assert_eq!(seen.len(), 5);
+        assert!(seen[0].contains("/WhoAmI "));
+        assert!(
+            seen[1..]
+                .iter()
+                .all(|line| line.contains("/CommitRegistryPublication "))
+        );
+
+        // Persistent 503 stops after COMMIT_RETRY_ATTEMPTS and returns ControlUnavailable.
+        let mut failing_replies = vec![(200, whoami)];
+        for _ in 0..COMMIT_RETRY_ATTEMPTS {
+            failing_replies.push((503, b"{}".to_vec()));
+        }
+        let (origin, requests, server) = spawn_commit_server(failing_replies).await;
+        let hub = HubClient::connect_with_token(&origin, "token").unwrap();
+        let err = commit_direct_publication_with_backoff(
+            &hub,
+            &prepared,
+            &DirectUploadOptions::default(),
+            std::time::Duration::from_millis(1),
+        )
+        .await
+        .unwrap_err();
+        server.await.unwrap();
+        assert_eq!(err, DirectClientError::ControlUnavailable);
+        assert_eq!(requests.lock().unwrap().len(), 1 + COMMIT_RETRY_ATTEMPTS);
     }
 }

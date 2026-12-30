@@ -17,6 +17,10 @@ struct HeldControl {
 }
 
 async fn held_control(method: &'static str) -> HeldControl {
+    held_service_control("aos.hub.v1.DirectUploadService", method).await
+}
+
+async fn held_service_control(service: &'static str, method: &'static str) -> HeldControl {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let hub = HubClient::connect_anonymous(&format!("http://{}", listener.local_addr().unwrap()))
         .unwrap();
@@ -29,10 +33,7 @@ async fn held_control(method: &'static str) -> HeldControl {
         let mut input = tokio::io::BufReader::new(socket);
         let mut first = String::new();
         input.read_line(&mut first).await.unwrap();
-        assert_eq!(
-            first,
-            format!("POST /aos.hub.v1.DirectUploadService/{method} HTTP/1.1\r\n")
-        );
+        assert_eq!(first, format!("POST /{service}/{method} HTTP/1.1\r\n"));
 
         let mut length = None;
         loop {
@@ -60,7 +61,7 @@ async fn held_control(method: &'static str) -> HeldControl {
     let result = tokio::spawn(async move {
         control
             .post_bytes(
-                &format!("aos.hub.v1.DirectUploadService/{method}"),
+                &format!("{service}/{method}"),
                 &serde_json::json!({"operationId": "fixture", "items": []}),
                 4096,
             )
@@ -127,4 +128,30 @@ async fn stalled_completion_still_has_a_bounded_deadline() {
 
     held.release.send(()).unwrap();
     held.server.await.unwrap();
+}
+
+#[tokio::test]
+async fn heavy_publication_controls_receive_complete_timeout_deadline() {
+    for method in [
+        "BeginRegistryPublicationManifest",
+        "SealRegistryPublicationManifest",
+        "CommitRegistryPublication",
+        "GetRegistryPublication",
+    ] {
+        let held = held_service_control("aos.hub.v1.PublishService", method).await;
+        held.received.await.unwrap();
+
+        tokio::time::pause();
+        tokio::time::advance(CONTROL_TIMEOUT + Duration::from_secs(1)).await;
+        tokio::task::yield_now().await;
+        assert!(
+            !held.result.is_finished(),
+            "{method} must outlive CONTROL_TIMEOUT for large publication inventories"
+        );
+        tokio::time::resume();
+
+        held.release.send(()).unwrap();
+        assert_eq!(held.result.await.unwrap().unwrap(), b"{}");
+        held.server.await.unwrap();
+    }
 }

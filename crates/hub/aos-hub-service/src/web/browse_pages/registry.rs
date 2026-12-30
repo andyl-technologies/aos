@@ -12,7 +12,7 @@ use super::setup::key_name_and_blob;
 use crate::web::console::manage::ui::{self, Tone};
 use crate::web::console_render::{SessionIndicator, urlencode};
 use crate::web::host_delivery::HostDelivery;
-use crate::web::release_browse::{ReleaseContext, release_href};
+use crate::web::release_browse::{ReleaseContext, normalize_release_semver, release_href};
 use crate::web::release_pages::rollout_distribution;
 use crate::web::render::key_fingerprint;
 
@@ -181,7 +181,7 @@ fn summary_strip(
                         @for (index, channel) in channels.iter().enumerate() {
                             @if index > 0 { ", " }
                             a.mono href=(format!("/{slug}/-/channels/{}", urlencode(&channel.name))) { (channel.name) }
-                            @if let Some(frontier) = channel.frontier.as_deref() {
+                            @if let Some(frontier) = channel.frontier.as_deref().map(normalize_release_semver) {
                                 span.dim.mono { " (" (frontier) ")" }
                             }
                         }
@@ -521,5 +521,33 @@ mod tests {
         assert!(html.contains("--trust-key andyl-main:Ed25519:BBBB"));
         assert!(html.contains("aos.apm.registries.&quot;andyl-main&quot;"));
         assert!(html.contains("andyl-main:Ed25519:BBBB"));
+    }
+
+    #[tokio::test]
+    async fn registry_home_normalizes_prefixed_channel_frontiers() {
+        let registry = registry();
+        let setup = setup(&registry, "https://cdn.example/demo", &[]);
+        let channels = vec![ChannelSummary {
+            name: "edge".into(),
+            frontier: Some("release-2026.12.0-dev.1".into()),
+            partitions: vec![Some("release-2026.12.0-dev.1".into()); 256],
+        }];
+
+        let html = registry_home(
+            &registry,
+            None,
+            &channels,
+            &[],
+            &setup,
+            &release_context("2026.12.0-dev.1"),
+            false,
+            Instant::now(),
+            &anon(),
+            None,
+        );
+
+        assert!(html.contains(" (2026.12.0-dev.1)"), "{html}");
+        assert!(html.contains("href=\"/demo/-/releases/2026.12.0-dev.1\""));
+        assert!(!html.contains("release-2026.12.0-dev.1"), "{html}");
     }
 }

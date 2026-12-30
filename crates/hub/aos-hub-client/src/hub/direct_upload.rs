@@ -89,7 +89,7 @@ fn control_transport_failure(
 pub struct DirectHubControl {
     http: reqwest::Client,
     base: String,
-    token: Option<String>,
+    pub(super) token: Option<String>,
     maximum_control_bytes: usize,
     metrics: std::sync::Arc<aos_transfer::direct_upload::DirectTransferMetrics>,
 }
@@ -280,6 +280,7 @@ impl DirectHubControl {
         self.metrics.record_control_attempt(kind);
         let started = std::time::Instant::now();
         let response = http_req
+            .timeout(COMPLETE_TIMEOUT)
             .send()
             .await
             .map_err(|error| control_transport_failure(kind, "response", started, &error))?;
@@ -378,7 +379,14 @@ impl DirectHubControl {
             Some(DIRECT_INLINE_METHOD) => Kind::Inline,
             _ => Kind::MetadataRead,
         };
-        if matches!(kind, Kind::Complete) {
+        if matches!(
+            kind,
+            Kind::Complete
+                | Kind::ManifestBegin
+                | Kind::ManifestSeal
+                | Kind::PublicationCommit
+                | Kind::MetadataRead
+        ) {
             request = request.timeout(COMPLETE_TIMEOUT);
         }
 
