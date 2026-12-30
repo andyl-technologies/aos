@@ -746,4 +746,193 @@ mod tests {
         assert_eq!(got, vec![rec]);
         Ok(())
     }
+
+    #[test]
+    fn wal_segment_caller_token_validates_attributes_and_fails_closed()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let issuer_sk = SigningKey::from_bytes(&[0x41; 32]);
+        let rogue_issuer_sk = SigningKey::from_bytes(&[0x42; 32]);
+        let gw_sk = SigningKey::from_bytes(&[0x43; 32]);
+        let caller_sk = SigningKey::from_bytes(&[0x44; 32]);
+        let issuer_pub = issuer_sk.verifying_key().to_bytes().to_vec();
+        let catalog_id = vec![0x55u8; 16];
+
+        let gw_token = issue_token_ed25519(
+            &issuer_sk,
+            RootBlock {
+                subject: b"gateway-reapi".to_vec(),
+                grants: vec![
+                    Grant {
+                        domain: Domain::Public,
+                        pattern: Pattern {
+                            segments: vec![
+                                Segment::Literal(b"wal".to_vec()),
+                                Segment::Literal(b"surface-reapi".to_vec()),
+                            ],
+                            rest: false,
+                        },
+                        verbs: vec![Verb::Commit],
+                    },
+                    Grant {
+                        domain: Domain::Public,
+                        pattern: Pattern {
+                            segments: vec![Segment::Literal(b"catalog".to_vec())],
+                            rest: true,
+                        },
+                        verbs: vec![Verb::Commit],
+                    },
+                ],
+                expiry: 5_000,
+                holder: gw_sk.verifying_key().to_bytes().to_vec(),
+                claims: vec![(WRITER_ID_CLAIM_KEY.to_vec(), b"surface-reapi".to_vec())],
+            },
+        )?;
+
+        let mk_caller_token = |signer: &SigningKey,
+                               domain: Domain,
+                               verbs: Vec<Verb>,
+                               expiry: u64|
+         -> Result<terrane_authz::Token, Box<dyn std::error::Error>> {
+            Ok(issue_token_ed25519(
+                signer,
+                RootBlock {
+                    subject: b"ci-main".to_vec(),
+                    grants: vec![Grant {
+                        domain,
+                        pattern: Pattern::parse(b"heads/surface/reapi").ok_or("pattern parse")?,
+                        verbs,
+                    }],
+                    expiry,
+                    holder: caller_sk.verifying_key().to_bytes().to_vec(),
+                    claims: vec![
+                        (b"ref".to_vec(), b"refs/heads/main".to_vec()),
+                        (b"source".to_vec(), b"built".to_vec()),
+                    ],
+                },
+            )?)
+        };
+
+        let valid_caller = mk_caller_token(&issuer_sk, Domain::Public, vec![Verb::Commit], 5_000)?;
+        let expected_caller_id = valid_caller.id()?;
+
+        let entry = WalEntry {
+            ns: b"reapi-ac".to_vec(),
+            key: b"sha256/0000/00000000000000000001".to_vec(),
+            content_id: Digest::new([0x77; 32]),
+            metadata: b"meta".to_vec(),
+            attested_at: 2_000,
+            kind: EntryKind::Live,
+        };
+
+        let build_seg = |caller_token: Option<terrane_authz::Token>| -> Result<WalSegment, Box<dyn std::error::Error>> {
+            let mut hdr = SegmentHeader {
+                catalog_id: catalog_id.clone(),
+                domain: Domain::Public,
+                writer_id: b"surface-reapi".to_vec(),
+                seq: 1,
+                prev_wal_hash: GENESIS_HASH,
+                base_l1_epoch: 0,
+                delta_packs: Vec::new(),
+                token: gw_token.clone(),
+                segment_merkle_root: merkle_root(std::slice::from_ref(&entry))?,
+                filter_summary: Vec::new(),
+                signer: gw_sk.verifying_key().to_bytes().to_vec(),
+                caller_token: caller_token.map(Box::new),
+                signature: Vec::new(),
+            };
+            let pre = segment_preimage(&hdr)?;
+            hdr.signature = gw_sk.sign(&pre).to_bytes().to_vec();
+            Ok(WalSegment {
+                header: hdr,
+                entries: vec![entry.clone()],
+            })
+        };
+
+        let env = terrane_authz::Envelope {
+            method: Vec::new(),
+            target: Vec::new(),
+            body_hash: vec![0u8; 32],
+            timestamp: 0,
+            nonce: vec![0u8; 16],
+            selector_hash: Vec::new(),
+        };
+        let auth_scheme = Ed25519TokenScheme::new(&env);
+
+        // 1. Valid caller token round-trips via CBOR and attributes writer_token_id + origin_claims.
+        let seg = build_seg(Some(valid_caller.clone()))?;
+        let encoded = seg.encode()?;
+        let decoded = WalSegment::decode(&encoded)?;
+        assert_eq!(decoded, seg);
+        assert_eq!(WalSegment::from_cbor(&seg.to_cbor())?, seg);
+
+        let pulled = PulledSegment {
+            segment: decoded,
+            key_seq: 1,
+            server_created_at: 2_000,
+        };
+        assert!(validate_segment(
+            &Ed25519StrictScheme,
+            &auth_scheme,
+            std::slice::from_ref(&issuer_pub),
+            Budget::standard(),
+            &catalog_id,
+            &Domain::Public,
+            &pulled,
+        ));
+
+        let attributed = attribute_segment(&pulled);
+        assert_eq!(attributed.len(), 1);
+        let rec = record_of_attributed(&auth_scheme, &attributed[0])?;
+        assert_eq!(rec.val.writer_token_id, expected_caller_id);
+        assert_eq!(
+            rec.val.origin_claims,
+            vec![
+                (b"ref".to_vec(), b"refs/heads/main".to_vec()),
+                (b"source".to_vec(), b"built".to_vec()),
+            ]
+        );
+
+        let overlaid = overlay_attributed(&auth_scheme, &[], &attributed)?;
+        assert_eq!(overlaid, vec![rec]);
+
+        // 2. Fail-closed checks: untrusted issuer, expired, read-only, wrong domain.
+        let rogue_caller =
+            mk_caller_token(&rogue_issuer_sk, Domain::Public, vec![Verb::Commit], 5_000)?;
+        let expired_caller =
+            mk_caller_token(&issuer_sk, Domain::Public, vec![Verb::Commit], 1_999)?;
+        let readonly_caller = mk_caller_token(&issuer_sk, Domain::Public, vec![Verb::Read], 5_000)?;
+        let wrong_domain_caller = mk_caller_token(
+            &issuer_sk,
+            Domain::private_from_str("other")?,
+            vec![Verb::Commit],
+            5_000,
+        )?;
+
+        for bad_caller in [
+            rogue_caller,
+            expired_caller,
+            readonly_caller,
+            wrong_domain_caller,
+        ] {
+            let bad_seg = build_seg(Some(bad_caller))?;
+            let bad_pulled = PulledSegment {
+                segment: bad_seg,
+                key_seq: 1,
+                server_created_at: 2_000,
+            };
+            assert!(
+                !validate_segment(
+                    &Ed25519StrictScheme,
+                    &auth_scheme,
+                    std::slice::from_ref(&issuer_pub),
+                    Budget::standard(),
+                    &catalog_id,
+                    &Domain::Public,
+                    &bad_pulled,
+                ),
+                "invalid caller_token must fail closed in validate_segment"
+            );
+        }
+        Ok(())
+    }
 }

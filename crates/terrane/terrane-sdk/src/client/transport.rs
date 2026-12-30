@@ -2578,6 +2578,7 @@ impl WriteTransport for Arc<GatewayWriteTransport> {
                 segment_merkle_root: root,
                 filter_summary: Vec::new(),
                 signer: signer.clone(),
+                caller_token: None,
                 signature: Vec::new(),
             };
             let preimage = segment_preimage(&header).map_err(|err| {

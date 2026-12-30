@@ -11,7 +11,7 @@
 //!                    uint(seq), bytes(prevWalHash(32)), uint(baseL1Epoch),
 //!                    [[bytes(packId(32)), bytes(nonce(16))], ...],
 //!                    token, bytes(merkleRoot(32)), bytes(filterSummary),
-//!                    bytes(signer(32))]
+//!                    bytes(signer(32)) (, callerToken)?]
 //! segment_header  = [unsigned_header, bytes(signature(64))]
 //! segment         = [segment_header, [wal_entry, ...]]
 //! ```
@@ -22,9 +22,9 @@ use terrane_authz::token::{
     MAX_LINKS, domain_from_cbor, domain_to_cbor, encode_token, token_from_cbor, token_to_cbor,
 };
 use terrane_authz::{
-    AuthzRequest, CATALOG_SPACE, HEADS_SPACE, JOBS_SPACE, REFS_SPACE, TAGS_SPACE, Token,
-    TokenSignatureScheme, Verb, WriterBinding, split_components, valid_writer_id, well_formed,
-    within_limits,
+    AuthzRequest, CATALOG_SPACE, Caveat, HEADS_SPACE, JOBS_SPACE, REFS_SPACE, TAGS_SPACE, Token,
+    TokenSignatureScheme, Verb, WriterBinding, permits, split_components, valid_writer_id,
+    well_formed, within_limits,
 };
 use terrane_cbor::{CborError, CborValue, Decoder, Encoder, encode as cbor_encode};
 use terrane_core::base::{Digest, valid_utf8_name};
@@ -622,6 +622,10 @@ pub struct SegmentHeader {
     pub filter_summary: Vec<u8>,
     /// Public key of the segment signer (must equal `token.holder()`).
     pub signer: Vec<u8>,
+    /// Optional issuer-signed caller capability token delegated through a
+    /// protocol surface gateway, supplying per-entry verified `origin_claims`
+    /// and `writer_token_id` while [`Self::token`] authorizes the WAL slot.
+    pub caller_token: Option<Box<Token>>,
     /// Signature over [`segment_preimage`].
     pub signature: Vec<u8>,
 }
@@ -648,7 +652,16 @@ pub fn dedup_delta_packs(delta_packs: &[(Digest, Vec<u8>)]) -> Vec<(Digest, Vec<
 }
 
 impl SegmentHeader {
-    /// Converts the unsigned fields of this header into its canonical 11-item [`CborValue`].
+    /// Returns the token whose verified root claims and token ID attribute
+    /// entries in this segment: [`Self::caller_token`] when delegated by a
+    /// surface gateway, otherwise [`Self::token`].
+    #[must_use]
+    pub fn attribution_token(&self) -> &Token {
+        self.caller_token.as_deref().unwrap_or(&self.token)
+    }
+
+    /// Converts the unsigned fields of this header into its canonical 11- or
+    /// 12-item [`CborValue`].
     #[must_use]
     pub fn unsigned_to_cbor(&self) -> CborValue {
         let delta_packs = self
@@ -662,7 +675,7 @@ impl SegmentHeader {
             })
             .collect();
 
-        CborValue::Array(vec![
+        let mut fields = vec![
             CborValue::Bytes(self.catalog_id.clone()),
             domain_to_cbor(&self.domain),
             CborValue::Bytes(self.writer_id.clone()),
@@ -674,7 +687,11 @@ impl SegmentHeader {
             CborValue::Bytes(self.segment_merkle_root.as_bytes().to_vec()),
             CborValue::Bytes(self.filter_summary.clone()),
             CborValue::Bytes(self.signer.clone()),
-        ])
+        ];
+        if let Some(caller) = &self.caller_token {
+            fields.push(token_to_cbor(caller));
+        }
+        CborValue::Array(fields)
     }
 
     /// Converts this header into its canonical 2-item `[unsigned_header, signature]` [`CborValue`].
@@ -703,7 +720,7 @@ impl SegmentHeader {
         let items = outer[0].as_array().ok_or(CatalogError::InvalidLayout {
             kind: "segment_header",
         })?;
-        if items.len() != 11 {
+        if items.len() != 11 && items.len() != 12 {
             return Err(CatalogError::InvalidLayout {
                 kind: "segment_header",
             });
@@ -808,6 +825,25 @@ impl SegmentHeader {
             });
         }
 
+        let caller_token = if items.len() == 12 {
+            let ct = token_from_cbor(&items[11])?;
+            if !well_formed(&ct) || !items[11].is_well_formed() {
+                return Err(CatalogError::MalformedValue {
+                    kind: "segment_header.caller_token",
+                });
+            }
+            let re_encoded_ct = cbor_encode(&token_to_cbor(&ct))?;
+            let raw_ct = cbor_encode(&items[11])?;
+            if re_encoded_ct != raw_ct {
+                return Err(CatalogError::MalformedValue {
+                    kind: "segment_header.caller_token",
+                });
+            }
+            Some(Box::new(ct))
+        } else {
+            None
+        };
+
         Ok(Self {
             catalog_id,
             domain,
@@ -820,6 +856,7 @@ impl SegmentHeader {
             segment_merkle_root,
             filter_summary,
             signer,
+            caller_token,
             signature,
         })
     }
@@ -829,7 +866,11 @@ fn write_unsigned_segment_header_cbor(
     enc: &mut Encoder,
     header: &SegmentHeader,
 ) -> Result<(), CatalogError> {
-    enc.write_array_header(11);
+    enc.write_array_header(if header.caller_token.is_some() {
+        12
+    } else {
+        11
+    });
     enc.write_bytes(&header.catalog_id);
     write_domain_cbor(enc, &header.domain)?;
     enc.write_bytes(&header.writer_id);
@@ -846,6 +887,9 @@ fn write_unsigned_segment_header_cbor(
     enc.write_bytes(header.segment_merkle_root.as_bytes());
     enc.write_bytes(&header.filter_summary);
     enc.write_bytes(&header.signer);
+    if let Some(caller) = &header.caller_token {
+        enc.write_value(&token_to_cbor(caller))?;
+    }
     Ok(())
 }
 
@@ -871,7 +915,7 @@ fn read_segment_header_cbor(dec: &mut Decoder<'_>) -> Result<SegmentHeader, Cata
     let items_len = dec
         .read_array_len()
         .map_err(|e| map_cbor_err(e, "segment_header"))?;
-    if items_len != 11 {
+    if items_len != 11 && items_len != 12 {
         return Err(CatalogError::InvalidLayout {
             kind: "segment_header",
         });
@@ -931,6 +975,14 @@ fn read_segment_header_cbor(dec: &mut Decoder<'_>) -> Result<SegmentHeader, Cata
         .read_bytes_borrowed()
         .map_err(|e| map_cbor_err(e, "segment_header"))?
         .to_vec();
+    let caller_tok_val = if items_len == 12 {
+        Some(
+            dec.read_value()
+                .map_err(|e| map_cbor_err(e, "segment_header.caller_token"))?,
+        )
+    } else {
+        None
+    };
     let signature = dec
         .read_bytes_borrowed()
         .map_err(|e| map_cbor_err(e, "segment_header"))?
@@ -966,6 +1018,26 @@ fn read_segment_header_cbor(dec: &mut Decoder<'_>) -> Result<SegmentHeader, Cata
         });
     }
 
+    let caller_token = match caller_tok_val {
+        Some(ct_val) => {
+            let ct = token_from_cbor(&ct_val)?;
+            if !well_formed(&ct) || !ct_val.is_well_formed() {
+                return Err(CatalogError::MalformedValue {
+                    kind: "segment_header.caller_token",
+                });
+            }
+            let re_encoded_ct = cbor_encode(&token_to_cbor(&ct))?;
+            let raw_ct = cbor_encode(&ct_val)?;
+            if re_encoded_ct != raw_ct {
+                return Err(CatalogError::MalformedValue {
+                    kind: "segment_header.caller_token",
+                });
+            }
+            Some(Box::new(ct))
+        }
+        None => None,
+    };
+
     Ok(SegmentHeader {
         catalog_id,
         domain,
@@ -978,6 +1050,7 @@ fn read_segment_header_cbor(dec: &mut Decoder<'_>) -> Result<SegmentHeader, Cata
         segment_merkle_root,
         filter_summary,
         signer,
+        caller_token,
         signature,
     })
 }
@@ -1210,6 +1283,7 @@ impl MicroBatch {
             segment_merkle_root,
             filter_summary,
             signer,
+            caller_token: None,
             signature: Vec::new(),
         };
         let preimage = segment_preimage(&header)?;
@@ -1233,6 +1307,16 @@ pub fn within_budget(budget: Budget, segment: &WalSegment) -> bool {
     };
     let max_by_depth = 1usize.checked_shl(budget.max_depth).unwrap_or(usize::MAX);
 
+    let caller_token_ok = match &segment.header.caller_token {
+        None => true,
+        Some(ct) => {
+            let Ok(encoded_ct) = encode_token(ct) else {
+                return false;
+            };
+            ct.links.len() <= budget.max_token_links && within_limits(ct, encoded_ct.len())
+        }
+    };
+
     encoded_seg.len() <= budget.max_segment_bytes
         && segment.entries.len() <= budget.max_entries
         && segment.entries.len() <= max_by_depth
@@ -1246,6 +1330,7 @@ pub fn within_budget(budget: Budget, segment: &WalSegment) -> bool {
         && segment.header.filter_summary.len() <= budget.max_filter_bytes
         && segment.header.token.links.len() <= budget.max_token_links
         && within_limits(&segment.header.token, encoded_tok.len())
+        && caller_token_ok
         && segment.entries.iter().all(|e| {
             valid_catalog_namespace(&e.ns)
                 && !e.key.contains(&0x00)
@@ -1403,6 +1488,29 @@ where
         return false;
     }
 
+    if let Some(caller) = &h.caller_token {
+        if !well_formed(caller)
+            || !caller.verified(auth_scheme, issuers)
+            || pulled.server_created_at >= caller.root.expiry
+        {
+            return false;
+        }
+        let scope = caller.scope();
+        let before_ok = scope.caveats.iter().all(|c| match c {
+            Caveat::Before(t) => pulled.server_created_at < *t,
+            Caveat::Ref(_) | Caveat::Provenance(_) => true,
+        });
+        let commit_in_domain = !scope.layers.is_empty()
+            && scope.layers.iter().all(|layer| {
+                layer
+                    .iter()
+                    .any(|g| g.domain == *domain && permits(&g.verbs, Verb::Commit))
+            });
+        if !before_ok || !commit_in_domain {
+            return false;
+        }
+    }
+
     let Ok(root) = merkle_root(&seg.entries) else {
         return false;
     };
@@ -1551,6 +1659,7 @@ pub struct AttributedEntry {
 pub fn attribute_segment(ps: &PulledSegment) -> Vec<AttributedEntry> {
     let h = &ps.segment.header;
     let sh = segment_hash(&ps.segment).unwrap_or(GENESIS_HASH);
+    let attribution_token = h.attribution_token();
     ps.segment
         .entries
         .iter()
@@ -1560,7 +1669,7 @@ pub fn attribute_segment(ps: &PulledSegment) -> Vec<AttributedEntry> {
             seq: h.seq,
             segment_hash: sh,
             server_created_at: ps.server_created_at,
-            token: h.token.clone(),
+            token: attribution_token.clone(),
             signer: h.signer.clone(),
             entry: entry.clone(),
             effective_attested_at: effective_attested_at(entry, ps.server_created_at),

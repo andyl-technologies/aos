@@ -54,6 +54,7 @@ zstd.workspace = true
 h2 = "0.4"
 lzma-rs.workspace = true
 rcgen.workspace = true
+terrane-compact.workspace = true
 
 [lints]
 workspace = true

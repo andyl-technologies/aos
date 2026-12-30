@@ -734,6 +734,7 @@ fn mk_wal_segment(
                 .collect(),
             filter_summary: Vec::new(),
             signer: Vec::new(),
+            caller_token: None,
             signature: Vec::new(),
         },
         entries: Vec::new(),

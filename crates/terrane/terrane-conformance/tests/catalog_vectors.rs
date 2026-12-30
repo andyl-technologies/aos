@@ -806,6 +806,7 @@ fn mk_signed_wal_segment(
         delta_packs,
         filter_summary: b"f".to_vec(),
         signer: writer_pk.clone(),
+        caller_token: None,
         signature: Vec::new(),
     };
     let pre = terrane_catalog::segment_preimage(&header).expect("segment preimage");
@@ -1145,6 +1146,7 @@ fn eval_wal(j: &Value) -> Result<Value, ConformanceError> {
                     delta_packs: Vec::new(),
                     filter_summary: b"bloom".to_vec(),
                     signer: writer_pk.clone(),
+                    caller_token: None,
                     signature: Vec::new(),
                 };
                 let sig = symbolic_sign(
@@ -1283,6 +1285,7 @@ fn eval_wal(j: &Value) -> Result<Value, ConformanceError> {
                     delta_packs: deltas,
                     filter_summary: b"f".to_vec(),
                     signer: writer_pk.clone(),
+                    caller_token: None,
                     signature: Vec::new(),
                 };
                 hdr.signature = if corrupt_sig {
@@ -4326,6 +4329,7 @@ fn eval_multimap(j: &Value) -> Result<Value, ConformanceError> {
                             delta_packs: Vec::new(),
                             filter_summary: Vec::new(),
                             signer: Vec::new(),
+                            caller_token: None,
                             signature: Vec::new(),
                         };
                         CatalogEvent::WriterAppendWal {

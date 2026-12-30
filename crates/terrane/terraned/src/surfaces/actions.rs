@@ -222,6 +222,7 @@ pub(super) async fn handle_actions(
             precomputed_body_hash,
             preverified_writer,
             preverified_domain,
+            selector_bytes: &[],
         };
         if let Err(err) = check_auth(
             SurfaceId::Actions,

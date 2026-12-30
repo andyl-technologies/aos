@@ -2912,6 +2912,7 @@ fn parse_gateway_body(token: Option<&Token>, j: &Value) -> Result<Vec<u8>, Confo
             segment_merkle_root: root,
             filter_summary: Vec::new(),
             signer: signer.clone(),
+            caller_token: None,
             signature: Vec::new(),
         };
         let pre =

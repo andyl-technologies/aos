@@ -262,6 +262,7 @@ fn build_signed_wal_segment(
         segment_merkle_root: root,
         filter_summary: Vec::new(),
         signer: holder_key.verifying_key().to_bytes().to_vec(),
+        caller_token: None,
         signature: Vec::new(),
     };
     let Ok(pre) = segment_preimage(&header) else {
@@ -5756,6 +5757,7 @@ async fn gateway_selector_ordering_exact_private_cache_control_closure_and_priva
             .unwrap_or_else(|e| panic!("merkle: {e}")),
         filter_summary: Vec::new(),
         signer: holder_key.verifying_key().to_bytes().to_vec(),
+        caller_token: None,
         signature: Vec::new(),
     };
     let bad_pre = segment_preimage(&bad_hdr).unwrap_or_else(|e| panic!("pre: {e}"));
@@ -5827,6 +5829,7 @@ async fn gateway_selector_ordering_exact_private_cache_control_closure_and_priva
             .unwrap_or_else(|e| panic!("merkle: {e}")),
         filter_summary: Vec::new(),
         signer: holder_key.verifying_key().to_bytes().to_vec(),
+        caller_token: None,
         signature: Vec::new(),
     };
     let good_pre = segment_preimage(&good_hdr).unwrap_or_else(|e| panic!("pre: {e}"));

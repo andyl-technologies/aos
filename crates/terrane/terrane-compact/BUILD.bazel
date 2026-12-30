@@ -64,6 +64,13 @@ rust_binary(
     ]),
 )
 
+alias(
+    name = "terrane_compact_for_tests",
+    testonly = True,
+    actual = ":terrane_compact",
+    visibility = ["//crates/terrane/terraned:__pkg__"],
+)
+
 rust_test(
     name = "terrane_compact_test",
     crate = ":terrane_compact",

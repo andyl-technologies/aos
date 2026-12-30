@@ -793,8 +793,42 @@ impl<B: ObjectStore> Compactor<B> {
         }
     }
 
+    /// Releases an active `<domain>/leases/compact` lease cleanly without
+    /// deleting the object, CAS-swapping `expires_at` to `store_now` under
+    /// `OpenMode::CreateSwap` so a subsequent compactor with a distinct holder
+    /// ID can immediately take over with a strictly greater monotonic `epoch`.
+    ///
+    /// Never issues `DELETE`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CompactError`] on fencing expiry, `STORE` UUID rotation,
+    /// CAS conflict ([`CompactError::LeaseLost`]), or store I/O failure.
+    pub async fn release_lease(&self, active: &ActiveCompactLease) -> Result<(), CompactError> {
+        if self.config.dry_run {
+            return Ok(());
+        }
+        let store_now = self.verify_store_uuid(active).await?;
+        let released = CompactLease {
+            expires_at: store_now.min(active.lease.expires_at),
+            ..active.lease.clone()
+        };
+        let lease_key = self.lease_key()?;
+        let encoded = Bytes::from(released.encode()?);
+        match self
+            .store
+            .backend()
+            .swap(&lease_key, &active.etag, encoded)
+            .await?
+        {
+            SwapOutcome::Swapped { .. } => Ok(()),
+            SwapOutcome::Mismatch => Err(CompactError::LeaseLost),
+        }
+    }
+
     /// Runs a single compaction (or timestamp-refresh) tick, acquiring a fresh
-    /// per-domain compaction lease first.
+    /// per-domain compaction lease and cleanly releasing it via a non-deleting
+    /// CAS swap before returning.
     ///
     /// # Errors
     ///
@@ -802,7 +836,17 @@ impl<B: ObjectStore> Compactor<B> {
     /// rotation, or store I/O failures.
     pub async fn run_once(&self) -> Result<CompactReport, CompactError> {
         let mut lease = None;
-        self.run_once_with_lease(&mut lease).await
+        let result = self.run_once_with_lease(&mut lease).await;
+        if let Some(active) = lease.as_ref()
+            && let Err(err) = self.release_lease(active).await
+        {
+            tracing::warn!(
+                error = %err,
+                epoch = active.lease.epoch,
+                "best-effort compaction lease release after run_once failed"
+            );
+        }
+        result
     }
 
     async fn dry_run_lease(&self) -> Result<ActiveCompactLease, CompactError> {
@@ -4328,6 +4372,258 @@ mod tests {
             !kept.contains(&(b"ml-weights".to_vec(), b"layer-self-ref".to_vec())),
             "self-referencing entry must be evicted when quota_bytes is exceeded"
         );
+        Ok(())
+    }
+
+    struct DeleteTrackingStore {
+        inner: Arc<MemoryBucket>,
+        delete_calls: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    #[async_trait::async_trait]
+    impl ObjectStore for DeleteTrackingStore {
+        async fn get(
+            &self,
+            key: &str,
+        ) -> Result<Option<terrane_store::GetResult>, terrane_store::StoreError> {
+            self.inner.get(key).await
+        }
+
+        async fn get_range(
+            &self,
+            key: &str,
+            offset: u64,
+            len: u64,
+        ) -> Result<Option<Bytes>, terrane_store::StoreError> {
+            self.inner.get_range(key, offset, len).await
+        }
+
+        async fn head(
+            &self,
+            key: &str,
+        ) -> Result<Option<terrane_store::HeadResult>, terrane_store::StoreError> {
+            self.inner.head(key).await
+        }
+
+        async fn create(
+            &self,
+            key: &str,
+            value: Bytes,
+        ) -> Result<CreateOutcome, terrane_store::StoreError> {
+            self.inner.create(key, value).await
+        }
+
+        async fn swap(
+            &self,
+            key: &str,
+            expected_etag: &str,
+            value: Bytes,
+        ) -> Result<SwapOutcome, terrane_store::StoreError> {
+            self.inner.swap(key, expected_etag, value).await
+        }
+
+        async fn delete(&self, key: &str) -> Result<u64, terrane_store::StoreError> {
+            self.delete_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.inner.delete(key).await
+        }
+
+        async fn list_prefix(
+            &self,
+            prefix: &str,
+        ) -> Result<Vec<terrane_store::ListEntry>, terrane_store::StoreError> {
+            self.inner.list_prefix(prefix).await
+        }
+    }
+
+    #[tokio::test]
+    async fn run_once_releases_lease_cleanly_for_consecutive_holders_with_monotonic_epochs_and_zero_deletes()
+    -> TestResult {
+        let bucket = Arc::new(MemoryBucket::with_clock(5_000, 0));
+        let delete_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let store_rec = StoreRecord::new([0xE1; 16]);
+        let _ = bucket
+            .create("STORE", Bytes::from(store_rec.encode()?))
+            .await?;
+
+        let issuer_sk = SigningKey::from_bytes(&[0x61; 32]);
+        let writer_sk = SigningKey::from_bytes(&[0x62; 32]);
+        let token = make_test_writer_token(&issuer_sk, &writer_sk, b"w1")?;
+
+        let seg1 = make_test_wal_segment(
+            &store_rec.catalog_id(),
+            b"w1",
+            &writer_sk,
+            token.clone(),
+            1,
+            GENESIS_HASH,
+            b"entry-1",
+            5_000,
+        )?;
+        let seg1_hash = segment_hash(&seg1)?;
+        let seg1_key = (WalKey::Segment {
+            domain: Domain::Public,
+            writer: b"w1".to_vec(),
+            seq: 1,
+        })
+        .render()?;
+        let _ = bucket
+            .create(&seg1_key, Bytes::from(seg1.encode()?))
+            .await?;
+
+        let keys = CompactorKeys::new([0x63; 32], [0x64; 32])?;
+        let make_compactor = |holder: &str, nonce_seed: u8| {
+            let bucket = Arc::clone(&bucket);
+            let delete_calls = Arc::clone(&delete_calls);
+            let keys = keys.clone();
+            let issuer_pub = issuer_sk.verifying_key().to_bytes().to_vec();
+            let holder = holder.to_owned();
+            async move {
+                let mut config = CompactorConfig::with_defaults(holder, Domain::Public, keys);
+                config.issuer_keys.push(issuer_pub);
+                config.lease_term_secs = 300;
+                config.lease_margin_secs = 30;
+                let wrapped = DeleteTrackingStore {
+                    inner: bucket,
+                    delete_calls,
+                };
+                let nonces = CounterNonceSource::new([nonce_seed; 8], 1);
+                let clock: Arc<dyn Clock> = Arc::new(ManualClock::new(100, 5_000));
+                Compactor::open(wrapped, "public/", &nonces, clock, config).await
+            }
+        };
+
+        // Run 1: distinct holder ID compacts WAL seq 1 and releases lease cleanly.
+        let c1 = make_compactor("terrane-compact-1001-aabbccdd", 1).await?;
+        let r1 = c1.run_once().await?;
+        assert!(r1.compacted);
+        assert_eq!(r1.lease_epoch, 1);
+        assert_eq!(r1.manifest_seq, 1);
+
+        let lease_key = (CatalogKey::CompactLease {
+            domain: Domain::Public,
+        })
+        .render()?;
+        let after_r1 = bucket
+            .get(&lease_key)
+            .await?
+            .ok_or("lease object must not be deleted on release")?;
+        let lease1 = CompactLease::decode(&after_r1.value)?;
+        assert_eq!(lease1.epoch, 1);
+        assert!(
+            CompactLease::is_vacant(&store_rec.uuid, after_r1.store_now, Some(&lease1)),
+            "lease must be immediately vacant after run_once exit"
+        );
+
+        // Run 2 immediately at the exact same timestamp (0s elapsed < 300s lease_term_secs)
+        // with a different holder ID: must succeed with strictly monotonic epoch 2.
+        let seg2 = make_test_wal_segment(
+            &store_rec.catalog_id(),
+            b"w1",
+            &writer_sk,
+            token,
+            2,
+            seg1_hash,
+            b"entry-2",
+            5_000,
+        )?;
+        let seg2_key = (WalKey::Segment {
+            domain: Domain::Public,
+            writer: b"w1".to_vec(),
+            seq: 2,
+        })
+        .render()?;
+        let _ = bucket
+            .create(&seg2_key, Bytes::from(seg2.encode()?))
+            .await?;
+
+        let c2 = make_compactor("terrane-compact-1002-11223344", 2).await?;
+        let r2 = c2.run_once().await?;
+        assert!(r2.compacted);
+        assert_eq!(r2.lease_epoch, 2);
+        assert_eq!(r2.manifest_seq, 2);
+
+        // Run 3 immediately with a third holder ID (timestamp-only refresh): epoch 3.
+        let c3 = make_compactor("terrane-compact-1003-deadbeef", 3).await?;
+        let r3 = c3.run_once().await?;
+        assert!(!r3.compacted);
+        assert!(r3.timestamp_refreshed);
+        assert_eq!(r3.lease_epoch, 3);
+        assert_eq!(r3.manifest_seq, 2);
+
+        let after_r3 = bucket
+            .get(&lease_key)
+            .await?
+            .ok_or("lease object must remain present after third run_once")?;
+        let lease3 = CompactLease::decode(&after_r3.value)?;
+        assert_eq!(lease3.epoch, 3);
+        assert!(CompactLease::is_vacant(
+            &store_rec.uuid,
+            after_r3.store_now,
+            Some(&lease3)
+        ));
+        assert_eq!(
+            delete_calls.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "compactor must NEVER issue DELETE"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn release_lease_fails_closed_on_fencing_expiry_and_cas_mismatch() -> TestResult {
+        let bucket = Arc::new(MemoryBucket::with_clock(6_000, 0));
+        let store_rec = StoreRecord::new([0xE2; 16]);
+        let _ = bucket
+            .create("STORE", Bytes::from(store_rec.encode()?))
+            .await?;
+
+        let issuer_sk = SigningKey::from_bytes(&[0x71; 32]);
+        let keys = CompactorKeys::new([0x72; 32], [0x73; 32])?;
+        let mut config = CompactorConfig::with_defaults("holder-a", Domain::Public, keys);
+        config
+            .issuer_keys
+            .push(issuer_sk.verifying_key().to_bytes().to_vec());
+        config.lease_term_secs = 120;
+        config.lease_margin_secs = 30;
+
+        let clock = Arc::new(ManualClock::new(100, 6_000));
+        let clock_dyn: Arc<dyn Clock> = clock.clone();
+        let nonces = CounterNonceSource::new([0x74; 8], 1);
+        let compactor =
+            Compactor::open(Arc::clone(&bucket), "public/", &nonces, clock_dyn, config).await?;
+
+        // 1. Expired boottime fencing refuses to touch the lease object.
+        let active = compactor.acquire_lease().await?;
+        clock.advance(95); // past 120 - 30 = 90s fencing window
+        let err = compactor.release_lease(&active).await;
+        assert!(matches!(err, Err(CompactError::LeaseFencingExpired)));
+
+        // 2. CAS etag mismatch returns LeaseLost without clobbering a new holder.
+        bucket.advance(200);
+        clock.advance(200);
+        let active2 = compactor.acquire_lease().await?;
+        let lease_key = (CatalogKey::CompactLease {
+            domain: Domain::Public,
+        })
+        .render()?;
+        let takeover = CompactLease {
+            store: store_rec.uuid.to_vec(),
+            holder: b"holder-other".to_vec(),
+            epoch: active2.lease.epoch + 1,
+            expires_at: 6_500,
+            margin: 30,
+        };
+        let _ = bucket
+            .swap(&lease_key, &active2.etag, Bytes::from(takeover.encode()?))
+            .await?;
+
+        let err2 = compactor.release_lease(&active2).await;
+        assert!(matches!(err2, Err(CompactError::LeaseLost)));
+        let stored =
+            CompactLease::decode(&bucket.get(&lease_key).await?.ok_or("lease missing")?.value)?;
+        assert_eq!(stored.holder, b"holder-other");
+        assert_eq!(stored.expires_at, 6_500);
         Ok(())
     }
 }

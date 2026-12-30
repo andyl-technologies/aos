@@ -66,6 +66,7 @@ TERRANED_DEPS = [
 
 TERRANED_TEST_DEPS = [
     ":terraned_lib",
+    "//crates/terrane/terrane-compact:terrane_compact_for_tests",
 ] + TERRANED_DEPS + aos_crates_deps([
     "lzma-rs",
     "rcgen",
@@ -110,6 +111,15 @@ rust_test(
     srcs = ["tests/gateway_http.rs"],
     proc_macro_deps = ["@aos_crates//:async-trait"],
     deps = TERRANED_TEST_DEPS,
+)
+
+rust_test(
+    name = "reapi_provenance_test",
+    srcs = ["tests/reapi_provenance.rs"],
+    proc_macro_deps = ["@aos_crates//:async-trait"],
+    deps = TERRANED_TEST_DEPS + aos_crates_deps([
+        "h2",
+    ]),
 )
 
 aos_rust_clippy(
