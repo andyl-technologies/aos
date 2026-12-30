@@ -540,6 +540,7 @@ impl TerranedState {
         self.known_domains.insert(Domain::Public);
         self.surfaces.staging_age = staging_age;
         self.surfaces.max_pack = max_pack;
+        self.surfaces.nix_config.allow_dangling = false;
         self.surfaces.nix_policy = SurfaceExposurePolicy::default();
         self.surfaces.reapi_policy = SurfaceExposurePolicy::default();
         self.surfaces.oci_policy = SurfaceExposurePolicy::default();
@@ -595,7 +596,10 @@ impl TerranedState {
             };
             if let Some(surface_id) = maybe_id {
                 match surface_id {
-                    SurfaceId::Nix => self.surfaces.nix_policy = policy,
+                    SurfaceId::Nix => {
+                        self.surfaces.nix_policy = policy;
+                        self.surfaces.nix_config.allow_dangling = exposure.allow_dangling;
+                    }
                     SurfaceId::Reapi => self.surfaces.reapi_policy = policy,
                     SurfaceId::Oci => self.surfaces.oci_policy = policy,
                     SurfaceId::Actions => self.surfaces.actions_policy = policy,

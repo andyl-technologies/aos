@@ -849,6 +849,15 @@ in {
                 // lib.optionalAttrs cfg.buildBroker.allowOnDemandSubstitute {
                   AOS_BUILD_BROKER_ALLOW_ON_DEMAND_SUBSTITUTE = "1";
                 }
+                // lib.optionalAttrs (cfg.buildBroker.nixUploadUrl != null) {
+                  AOS_BUILD_BROKER_NIX_UPLOAD_URL = cfg.buildBroker.nixUploadUrl;
+                }
+                // lib.optionalAttrs cfg.buildBroker.readOnlyUpstream {
+                  AOS_BUILD_BROKER_READ_ONLY_UPSTREAM = "1";
+                }
+                // lib.optionalAttrs (cfg.buildBroker.trustedPublicKeys != []) {
+                  AOS_BUILD_BROKER_TRUSTED_PUBLIC_KEYS = lib.concatStringsSep "," cfg.buildBroker.trustedPublicKeys;
+                }
                 // lib.optionalAttrs cfg.netProxy.enable (
                   {
                     AOS_NET_PROXY_ADMIN_SOCKET = "/run/aos-net-proxy/admin.sock";
@@ -960,6 +969,11 @@ in {
                   ++ lib.concatMap (url: ["--substituter-url" url]) cfg.buildBroker.substituterUrls
                   ++ lib.optional cfg.buildBroker.allowOnDemandSubstitute "--allow-on-demand-substitute"
                   ++ lib.optional cfg.buildBroker.readOnlyUpstream "--read-only-upstream"
+                  ++ lib.optionals (cfg.buildBroker.nixUploadUrl != null) [
+                    "--nix-upload-url"
+                    cfg.buildBroker.nixUploadUrl
+                  ]
+                  ++ lib.concatMap (key: ["--trusted-public-key" key]) cfg.buildBroker.trustedPublicKeys
                   ++ lib.optionals cfg.netProxy.enable [
                     "--fetch-proxy-socket"
                     "/run/aos-net-proxy/fetch.sock"

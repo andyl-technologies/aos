@@ -20,7 +20,7 @@ use aos_build_broker::drv::{
 };
 use aos_build_broker::nix_wire::{
     BuildExecutor, DEFAULT_MAX_CONCURRENT_FETCHES, FileBinaryCacheSubstituter, NixWorkerState,
-    RejectingBuildExecutor, SubstituterClient, serve_nix_worker_socket,
+    RejectingBuildExecutor, SubstituterClient, parse_trusted_public_key, serve_nix_worker_socket,
 };
 use aos_build_broker::promote::DEFAULT_MAX_PROMOTE_BYTES;
 use aos_build_broker::reapi_exec::ClosureManifest;
@@ -31,7 +31,7 @@ use aos_build_broker::sandbox_exec::{
 use aos_build_broker::scope::{BuildScope, SessionStoreEntry, UidRange};
 use aos_build_broker::{
     BrokerConfig, BrokerError, BrokerMode, DEFAULT_EPHEMERAL_BASE, DEFAULT_MAX_ACTIVE_BUILDS,
-    DEFAULT_MAX_ADD_TO_STORE_BYTES,
+    DEFAULT_MAX_ADD_TO_STORE_BYTES, validate_nix_upload_url,
 };
 use clap::{Parser, ValueEnum};
 use tokio::net::UnixListener;
@@ -182,6 +182,14 @@ struct Cli {
     #[arg(long, default_value_t = false)]
     read_only_upstream: bool,
 
+    /// Optional HTTP(S) Nix binary-cache base URL receiving canonical `.nar` and `.narinfo` uploads.
+    #[arg(long)]
+    nix_upload_url: Option<String>,
+
+    /// Trusted Nix binary-cache Ed25519 public key (`<name>:<base64-pub>`, repeatable).
+    #[arg(long = "trusted-public-key")]
+    trusted_public_keys: Vec<String>,
+
     /// Optional host group name or numeric GID assigned to listening Unix sockets.
     #[arg(long)]
     socket_group: Option<String>,
@@ -321,6 +329,17 @@ async fn run(cli: Cli) -> Result<(), BrokerError> {
     let socket_group = cli.socket_group.clone();
     let socket_mode = cli.socket_mode.clone();
 
+    let nix_upload_url = cli
+        .nix_upload_url
+        .as_deref()
+        .map(validate_nix_upload_url)
+        .transpose()?;
+    let parsed_trusted_keys: Vec<(String, [u8; 32])> = cli
+        .trusted_public_keys
+        .iter()
+        .map(|raw| parse_trusted_public_key(raw).map_err(BrokerError::Config))
+        .collect::<Result<_, _>>()?;
+
     let cfg = BrokerConfig {
         socket_path: cli.socket,
         mode: cli.mode.into(),
@@ -346,6 +365,8 @@ async fn run(cli: Cli) -> Result<(), BrokerError> {
         max_promote_bytes: cli.max_promote_bytes,
         substituter_urls: cli.substituter_urls,
         read_only_upstream: cli.read_only_upstream,
+        nix_upload_url,
+        trusted_public_keys: cli.trusted_public_keys,
     };
 
     let scope = load_scope_from_config(&cfg)?;
@@ -370,10 +391,12 @@ async fn run(cli: Cli) -> Result<(), BrokerError> {
             )) as Arc<dyn aos_build_broker::reapi_grpc::ReapiUpstreamClient>
         });
     let catalog_publisher: Arc<dyn TerraneCatalogPublisher> =
-        if cfg.wal_dir.is_some() || reapi_upstream.is_some() {
+        if cfg.wal_dir.is_some() || reapi_upstream.is_some() || cfg.nix_upload_url.is_some() {
             Arc::new(
                 TerraneWalCatalogPublisher::new(cfg.wal_dir.clone(), reapi_upstream.clone())
-                    .with_read_only_upstream(cfg.read_only_upstream),
+                    .with_read_only_upstream(cfg.read_only_upstream)
+                    .with_nix_upload_url(cfg.nix_upload_url.clone())
+                    .map_err(BrokerError::Config)?,
             )
         } else {
             Arc::new(NoopCatalogPublisher)
@@ -393,9 +416,10 @@ async fn run(cli: Cli) -> Result<(), BrokerError> {
         None => Arc::new(RejectingBuildExecutor),
     };
     let substituter: Option<Arc<dyn SubstituterClient>> = if !cfg.substituter_urls.is_empty() {
-        Some(Arc::new(FileBinaryCacheSubstituter::from_urls(
-            &cfg.substituter_urls,
-        )))
+        Some(Arc::new(
+            FileBinaryCacheSubstituter::from_urls(&cfg.substituter_urls)
+                .with_trusted_public_keys(parsed_trusted_keys),
+        ))
     } else {
         None
     };

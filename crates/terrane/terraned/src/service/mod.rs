@@ -44,8 +44,8 @@ use terrane_authz::{
 };
 use terrane_catalog::{CatalogTiming, FreshnessMode, QuorumPolicy, Selector, Tier};
 use terrane_config::{
-    Config as DaemonConfig, DEFAULT_MAX_SCAN_LIMIT, Exposure, StoreRouteConfig, SurfaceKind,
-    parse_selector_spec,
+    Config as DaemonConfig, DEFAULT_MAX_SCAN_LIMIT, Exposure, NixSigningKey, StoreRouteConfig,
+    SurfaceKind, parse_selector_spec,
 };
 use terrane_core::base::{Digest, Kind};
 use terrane_core::ident::object_id;
@@ -258,6 +258,10 @@ pub enum TerranedError {
     /// Duplicate exposure declared for the same protocol [`SurfaceKind`].
     #[error("duplicate exposure configured for protocol surface {0:?}")]
     DuplicateSurfaceExposure(SurfaceKind),
+
+    /// Nix binary-cache signing key loading or validation error.
+    #[error("Nix signing key error: {0}")]
+    NixSigningKey(String),
 }
 
 /// Loads PEM certificates and a PEM private key from disk and builds a
@@ -487,6 +491,12 @@ pub struct TerranedConfig {
     pub replay_max_skew_secs: u64,
     /// Prefix-scoped object-store routes from `[catalog].routes`.
     pub store_routes: Vec<StoreRouteConfig>,
+    /// Optional path to a `0600` Nix binary-cache Ed25519 signing key file
+    /// loaded fail-closed when [`Self::nix_signing_key`] is `None`.
+    pub nix_signing_key_file: Option<String>,
+    /// Optional loaded Nix binary-cache Ed25519 signing key used by writable
+    /// gateways to sign committed `.narinfo` records.
+    pub nix_signing_key: Option<NixSigningKey>,
 }
 
 impl std::fmt::Debug for TerranedConfig {
@@ -553,6 +563,11 @@ impl std::fmt::Debug for TerranedConfig {
             .field("shard_cache_bytes", &self.shard_cache_bytes)
             .field("replay_max_skew_secs", &self.replay_max_skew_secs)
             .field("store_routes_count", &self.store_routes.len())
+            .field("nix_signing_key_file", &self.nix_signing_key_file)
+            .field(
+                "nix_signing_key",
+                &self.nix_signing_key.as_ref().map(NixSigningKey::key_name),
+            )
             .finish()
     }
 }
@@ -605,6 +620,8 @@ impl TerranedConfig {
             shard_cache_bytes: None,
             replay_max_skew_secs: MAX_FUTURE_SKEW_SECS,
             store_routes: Vec::new(),
+            nix_signing_key_file: None,
+            nix_signing_key: None,
         }
     }
 
@@ -690,6 +707,7 @@ impl TerranedConfig {
             .and_then(|g| g.replay_max_skew_secs)
             .filter(|&s| s > 0)
             .unwrap_or(MAX_FUTURE_SKEW_SECS);
+        let nix_signing_key_file = gw.and_then(|g| g.nix_signing_key_file.clone());
 
         let (snapshot_keys, ts_keys, min_freshness, policies, store_routes) = match &cfg.catalog {
             Some(cat) => (
@@ -754,6 +772,8 @@ impl TerranedConfig {
             shard_cache_bytes,
             replay_max_skew_secs,
             store_routes,
+            nix_signing_key_file,
+            nix_signing_key: None,
         }
     }
 }
@@ -1127,6 +1147,14 @@ impl TerranedService {
         if config.read_only {
             config.writable = false;
         }
+        if config.nix_signing_key.is_none()
+            && let Some(ref path) = config.nix_signing_key_file
+        {
+            config.nix_signing_key = Some(
+                NixSigningKey::load_file(Path::new(path))
+                    .map_err(|err| TerranedError::NixSigningKey(format!("{path}: {err}")))?,
+            );
+        }
         if config.access_touch_bundle.is_none()
             && let Some(path) = config.access_touch_token_file.as_deref()
             && let Ok(raw) = std::fs::read(path)
@@ -1217,6 +1245,14 @@ impl TerranedService {
         if config.read_only || store.mode() == OpenMode::ReadOnly {
             config.writable = false;
             config.read_only = true;
+        }
+        if config.nix_signing_key.is_none()
+            && let Some(ref path) = config.nix_signing_key_file
+        {
+            config.nix_signing_key = Some(
+                NixSigningKey::load_file(Path::new(path))
+                    .map_err(|err| TerranedError::NixSigningKey(format!("{path}: {err}")))?,
+            );
         }
         if config.access_touch_bundle.is_none()
             && let Some(path) = config.access_touch_token_file.as_deref()

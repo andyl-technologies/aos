@@ -58,8 +58,8 @@ pub use schema::{
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use secret::{
-    MAX_SECRET_FILE_BYTES, SECRET_FILE_MODE, SECRET_SEED_LEN, SecretBytes, SecretError, SecretSeed,
-    load_secret_file, write_secret_file_atomic,
+    MAX_SECRET_FILE_BYTES, NixSigningKey, SECRET_FILE_MODE, SECRET_SEED_LEN, SecretBytes,
+    SecretError, SecretSeed, load_secret_file, write_secret_file_atomic,
 };
 pub use terrane_catalog::CatalogTiming;
 pub use values::{

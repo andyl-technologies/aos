@@ -26,6 +26,8 @@ rust_library(
         "//crates/terrane/terrane-core:terrane_core",
         "//crates/terrane/terrane-format:terrane_format",
     ] + aos_crates_deps([
+        "base64",
+        "ed25519-dalek",
         "rustix",
         "serde",
         "serde_json",

@@ -412,15 +412,18 @@ version = "0.1.0"
 dependencies = [
  "aos-net-proxy",
  "aos-sandbox-core",
+ "axum",
  "base64 0.22.1",
  "blake3",
  "bytes",
  "clap",
+ "ed25519-dalek",
  "h2",
  "hex",
  "http",
  "libc",
  "prost",
+ "reqwest",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -428,8 +431,10 @@ dependencies = [
  "terrane-sdk",
  "thiserror 2.0.18",
  "tokio",
+ "tokio-util",
  "tracing",
  "tracing-subscriber",
+ "url",
 ]
 
 [[package]]
@@ -8120,6 +8125,8 @@ dependencies = [
 name = "terrane-config"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
+ "ed25519-dalek",
  "rustix",
  "serde",
  "serde_json",

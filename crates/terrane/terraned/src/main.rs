@@ -18,7 +18,8 @@ use hyper_util::service::TowerToHyperService;
 use terrane_authz::TokenBundle;
 use terrane_config::daemon_rt::{init_tracing, sd_notify, shutdown_signal, spawn_admin_server};
 use terrane_config::{
-    StoreRouteConfig, StoreRouteMode, StoreUrl, parse_config_toml, parse_store_url, problems,
+    NixSigningKey, StoreRouteConfig, StoreRouteMode, StoreUrl, parse_config_toml, parse_store_url,
+    problems,
 };
 use terrane_edge::sigv4::SigV4Config;
 use terrane_format::domain::Domain;
@@ -105,6 +106,7 @@ struct CliArgs {
     write_gateway_bearer_token: Option<String>,
     surface_bearer_token_file: Option<String>,
     public_url: Option<String>,
+    nix_signing_key_file: Option<String>,
 }
 
 fn parse_reapi_domain(raw: &str) -> Result<Domain, String> {
@@ -167,7 +169,7 @@ fn load_reapi_domain_bundles(
 fn parse_cli_args(args: &[String]) -> Result<Option<CliArgs>, String> {
     if args.iter().any(|a| a == "--help" || a == "-h") {
         println!(
-            "Usage: terraned --config <PATH> [--read-only] [--admin-address <ADDR>] [--reapi-unix-socket <PATH>] [--reapi-unix-mode <OCTAL>] [--reapi-unix-allowed-uid <UID>]... [--reapi-unix-allowed-gid <GID>]... [--reapi-domain-token <DOMAIN>=<PATH>]... [--loopback-nix-listener <ADDR>] [--write-gateway <URL>] [--write-gateway-bearer-token <TOKEN>] [--surface-bearer-token-file <PATH>] [--public-url <URL>]"
+            "Usage: terraned --config <PATH> [--read-only] [--admin-address <ADDR>] [--reapi-unix-socket <PATH>] [--reapi-unix-mode <OCTAL>] [--reapi-unix-allowed-uid <UID>]... [--reapi-unix-allowed-gid <GID>]... [--reapi-domain-token <DOMAIN>=<PATH>]... [--loopback-nix-listener <ADDR>] [--write-gateway <URL>] [--write-gateway-bearer-token <TOKEN>] [--surface-bearer-token-file <PATH>] [--public-url <URL>] [--nix-signing-key-file <PATH>]"
         );
         return Ok(None);
     }
@@ -184,6 +186,7 @@ fn parse_cli_args(args: &[String]) -> Result<Option<CliArgs>, String> {
     let mut write_gateway_bearer_token: Option<String> = None;
     let mut surface_bearer_token_file: Option<String> = None;
     let mut public_url: Option<String> = None;
+    let mut nix_signing_key_file: Option<String> = None;
     let mut idx = 0;
     while idx < args.len() {
         if let Some(val) = args[idx].strip_prefix("--config=") {
@@ -311,6 +314,15 @@ fn parse_cli_args(args: &[String]) -> Result<Option<CliArgs>, String> {
             };
             public_url = Some(val.clone());
             idx += 2;
+        } else if let Some(val) = args[idx].strip_prefix("--nix-signing-key-file=") {
+            nix_signing_key_file = Some(val.to_owned());
+            idx += 1;
+        } else if args[idx] == "--nix-signing-key-file" {
+            let Some(val) = args.get(idx + 1) else {
+                return Err("missing value for --nix-signing-key-file".to_owned());
+            };
+            nix_signing_key_file = Some(val.clone());
+            idx += 2;
         } else {
             return Err(format!("unknown argument: {}", args[idx]));
         }
@@ -336,6 +348,7 @@ fn parse_cli_args(args: &[String]) -> Result<Option<CliArgs>, String> {
         write_gateway_bearer_token,
         surface_bearer_token_file,
         public_url,
+        nix_signing_key_file,
     }))
 }
 
@@ -766,6 +779,21 @@ async fn main() -> ExitCode {
         },
         None => Vec::new(),
     };
+    let effective_nix_signing_key_file = cli.nix_signing_key_file.or_else(|| {
+        cfg.gateway
+            .as_ref()
+            .and_then(|g| g.nix_signing_key_file.clone())
+    });
+    let loaded_nix_signing_key = match effective_nix_signing_key_file.as_deref() {
+        Some(path) => match NixSigningKey::load_file(Path::new(path)) {
+            Ok(key) => Some(key),
+            Err(err) => {
+                eprintln!("terraned: failed to load Nix signing key {path}: {err}");
+                return ExitCode::from(2);
+            }
+        },
+        None => None,
+    };
 
     let tls = match cfg.gateway.as_ref() {
         Some(gw) => match (&gw.tls_cert, &gw.tls_key) {
@@ -858,6 +886,8 @@ async fn main() -> ExitCode {
     gw_config.sigv4 = sigv4;
     gw_config.sigv4_prefix = sigv4_prefix;
     gw_config.reapi_domain_bundles = reapi_domain_bundles;
+    gw_config.nix_signing_key_file = effective_nix_signing_key_file;
+    gw_config.nix_signing_key = loaded_nix_signing_key;
 
     let server_tuning = ServerConnectionTuning {
         max_concurrent_connections: gw_config.max_concurrent_connections,
@@ -1323,6 +1353,8 @@ mod tests {
             "--surface-bearer-token-file=/etc/terrane/bearer.json",
             "--public-url",
             "https://cache.example.org",
+            "--nix-signing-key-file",
+            "/etc/terrane/nix-signing.key",
         ]))
         .unwrap_or_else(|e| panic!("parse_cli_args: {e}"))
         .unwrap_or_else(|| panic!("expected CliArgs"));
@@ -1347,6 +1379,10 @@ mod tests {
         assert_eq!(
             parsed.public_url.as_deref(),
             Some("https://cache.example.org")
+        );
+        assert_eq!(
+            parsed.nix_signing_key_file.as_deref(),
+            Some("/etc/terrane/nix-signing.key")
         );
 
         for bad_bind in ["0.0.0.0:8090", "10.0.0.1:8090", "[::]:8090", "not-an-addr"] {

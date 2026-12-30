@@ -508,6 +508,18 @@ in {
         description = "Treat the upstream REAPI / Terrane CAS as read-only and skip upstream CAS uploads without failing builds.";
       };
 
+      nixUploadUrl = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        description = "Optional HTTP(S) Nix binary-cache base URL receiving canonical `.nar` and `.narinfo` uploads from `aos-build-broker`.";
+      };
+
+      trustedPublicKeys = lib.mkOption {
+        type = lib.types.listOf lib.types.str;
+        default = [];
+        description = "Trusted Nix binary-cache Ed25519 public keys (`<name>:<base64-pub>`) verified by `aos-build-broker` before accepting substituted `.narinfo` records.";
+      };
+
       socketGroup = lib.mkOption {
         type = lib.types.nullOr lib.types.str;
         default = null;

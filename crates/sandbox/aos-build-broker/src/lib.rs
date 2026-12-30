@@ -174,6 +174,12 @@ pub struct BrokerConfig {
     /// When `true`, treat upstream REAPI / remote store as read-only and skip
     /// upstream CAS uploads without failing builds.
     pub read_only_upstream: bool,
+    /// Optional HTTP(S) Nix binary-cache base URL receiving canonical `.nar`
+    /// and `.narinfo` uploads for promoted outputs (for example `http://127.0.0.1:3001`).
+    pub nix_upload_url: Option<String>,
+    /// Trusted Nix binary-cache Ed25519 public keys (`<name>:<base64-pub>`)
+    /// verified before accepting substituted `.narinfo` records.
+    pub trusted_public_keys: Vec<String>,
 }
 
 impl Default for BrokerConfig {
@@ -203,6 +209,8 @@ impl Default for BrokerConfig {
             max_promote_bytes: promote::DEFAULT_MAX_PROMOTE_BYTES,
             substituter_urls: Vec::new(),
             read_only_upstream: false,
+            nix_upload_url: None,
+            trusted_public_keys: Vec::new(),
         }
     }
 }
@@ -241,4 +249,34 @@ pub enum BrokerError {
     /// Invalid broker configuration or manifest.
     #[error("configuration error: {0}")]
     Config(String),
+}
+
+/// Validates and normalizes an HTTP(S) Nix binary-cache upload base URL
+/// (for example `http://127.0.0.1:3001`), rejecting non-HTTP(S) schemes,
+/// missing hosts, query strings, and URL fragments.
+///
+/// # Errors
+///
+/// Returns [`BrokerError::Config`] if `raw` is not a valid `http://` or
+/// `https://` base URL without query or fragment.
+pub fn validate_nix_upload_url(raw: &str) -> Result<String, BrokerError> {
+    let trimmed = raw.trim();
+    let parsed = url::Url::parse(trimmed)
+        .map_err(|err| BrokerError::Config(format!("invalid --nix-upload-url `{raw}`: {err}")))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(BrokerError::Config(format!(
+            "invalid --nix-upload-url `{raw}`: scheme must be http or https"
+        )));
+    }
+    if parsed.host().is_none() {
+        return Err(BrokerError::Config(format!(
+            "invalid --nix-upload-url `{raw}`: missing host"
+        )));
+    }
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        return Err(BrokerError::Config(format!(
+            "invalid --nix-upload-url `{raw}`: query and fragment are not permitted"
+        )));
+    }
+    Ok(trimmed.trim_end_matches('/').to_string())
 }

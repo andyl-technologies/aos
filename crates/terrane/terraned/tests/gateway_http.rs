@@ -178,6 +178,7 @@ fn make_exposure_with_token(
         selector: None,
         freshness: None,
         quota_bytes: None,
+        allow_dangling: false,
     }
 }
 
@@ -8740,4 +8741,410 @@ async fn pr6_actions_v2_absolute_sas_urls_range_downloads_and_bearer_auth() {
         .unwrap_or_else(|e| panic!("collect: {e}"))
         .to_bytes();
     assert_eq!(full.as_ref(), expected_archive.as_slice());
+}
+
+#[tokio::test]
+async fn nix_sidecar_writeback_with_allow_dangling_and_server_side_signing() {
+    use base64::Engine as _;
+    use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+    use ed25519_dalek::{Signature, Verifier as _, VerifyingKey};
+    use terrane_config::write_secret_file_atomic;
+    use terrane_nar::base32 as nar_base32;
+    use terrane_nar::nar::{self as nar_codec, Lit};
+    use terrane_nar::narinfo;
+    use terrane_nar::store_path::DEFAULT_STORE_DIR;
+
+    let store_dir = TempDir::new().unwrap_or_else(|e| panic!("store tempdir: {e}"));
+    let secret_dir = TempDir::new().unwrap_or_else(|e| panic!("secret tempdir: {e}"));
+    let issuer_key = SigningKey::from_bytes(&[0x81; 32]);
+    let holder_key = SigningKey::from_bytes(&[0x82; 32]);
+    let now = SystemClock.realtime_secs();
+    let token = issue_pr6_token(&issuer_key, &holder_key, Domain::Public, now + 86_400);
+
+    // Write a standard 64-byte `[seed || pub]` Nix Ed25519 signing key file with mode 0600.
+    let nix_seed = [0x93u8; 32];
+    let nix_sk = SigningKey::from_bytes(&nix_seed);
+    let nix_pk_bytes = nix_sk.verifying_key().to_bytes();
+    let mut nix_keypair = Vec::with_capacity(64);
+    nix_keypair.extend_from_slice(&nix_seed);
+    nix_keypair.extend_from_slice(&nix_pk_bytes);
+    let nix_key_path = secret_dir.path().join("cache-signing.sec");
+    let nix_key_text = format!(
+        "cache.aos.test-1:{}\n",
+        BASE64_STANDARD.encode(&nix_keypair)
+    );
+    write_secret_file_atomic(&nix_key_path, nix_key_text.as_bytes())
+        .unwrap_or_else(|e| panic!("write nix signing key: {e}"));
+
+    let bearer_rules = vec![SurfaceBearerRule {
+        token: "nix-gw-writer".to_owned(),
+        subject: "sidecar-writer".to_owned(),
+        domain: Domain::Public,
+        surfaces: vec![SurfaceId::Nix],
+        can_read: true,
+        can_commit: true,
+        oci_repos: Vec::new(),
+    }];
+
+    // 1. Start central writable gateway with `allowDangling = true` and `nixSigningKeyFile`.
+    let fs_gw = FsStore::open(store_dir.path()).unwrap_or_else(|e| panic!("fs gw: {e}"));
+    let gw_nonces = Arc::new(CounterNonceSource::new([0x61; 8], 1));
+    let gw_typed = TypedStore::open_create_only(DynStore(Arc::new(fs_gw)), "", gw_nonces.as_ref())
+        .await
+        .unwrap_or_else(|e| panic!("gw typed: {e}"));
+    let mut gw_cfg = TerranedConfig::new(
+        StoreRecord::new([0x81; 16])
+            .encode()
+            .unwrap_or_else(|e| panic!("store record: {e}")),
+        vec![issuer_key.verifying_key().to_bytes().to_vec()],
+    );
+    let mut nix_exp = make_exposure(SurfaceKind::Nix, "heads/surface/nix", Domain::Public, true);
+    nix_exp.allow_dangling = true;
+    gw_cfg.exposures = vec![nix_exp];
+    gw_cfg.exposure_bundles = all_surface_bundles(&token, &holder_key);
+    gw_cfg.surface_bearer_tokens = bearer_rules;
+    gw_cfg.nix_signing_key_file = Some(nix_key_path.to_string_lossy().into_owned());
+    let gw_svc = TerranedService::open(
+        gw_cfg,
+        gw_typed,
+        Arc::new(ManualClock::new(now, now)),
+        gw_nonces,
+    )
+    .await
+    .unwrap_or_else(|e| panic!("open gw: {e}"));
+
+    let gw_listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .unwrap_or_else(|e| panic!("bind gw: {e}"));
+    let gw_addr = gw_listener
+        .local_addr()
+        .unwrap_or_else(|e| panic!("gw addr: {e}"));
+    let gw_app = build_router(gw_svc);
+    let gw_task = tokio::spawn(async move {
+        let _ = axum::serve(gw_listener, gw_app).await;
+    });
+
+    // 2. Start read-only sidecar #1 with `--loopback-nix-listener` + `--write-gateway`.
+    let fs_ro1 = FsStore::open_read_only(store_dir.path()).unwrap_or_else(|e| panic!("fs1: {e}"));
+    let ro1_typed = TypedStore::open_read_only(DynStore(Arc::new(fs_ro1)));
+    let mut ro1_cfg = TerranedConfig::new(
+        StoreRecord::new([0x81; 16])
+            .encode()
+            .unwrap_or_else(|e| panic!("store record: {e}")),
+        vec![issuer_key.verifying_key().to_bytes().to_vec()],
+    );
+    ro1_cfg.writable = false;
+    ro1_cfg.read_only = true;
+    ro1_cfg.write_gateway = Some(format!("http://{gw_addr}"));
+    ro1_cfg.write_gateway_bearer_token = Some("nix-gw-writer".to_owned());
+    ro1_cfg.exposures = vec![make_exposure(
+        SurfaceKind::Nix,
+        "heads/surface/nix",
+        Domain::Public,
+        false,
+    )];
+    let ro1_svc = TerranedService::open(
+        ro1_cfg,
+        ro1_typed,
+        Arc::new(ManualClock::new(now, now)),
+        Arc::new(CounterNonceSource::new([0x62; 8], 1)),
+    )
+    .await
+    .unwrap_or_else(|e| panic!("open ro1: {e}"));
+    let ro1_listener = bind_loopback_nix_listener("127.0.0.1:0")
+        .await
+        .unwrap_or_else(|e| panic!("bind ro1: {e}"));
+    let ro1_addr = ro1_listener
+        .local_addr()
+        .unwrap_or_else(|e| panic!("ro1 addr: {e}"));
+    let (ro1_stop_tx, ro1_stop_rx) = tokio::sync::watch::channel(false);
+    let ro1_task = tokio::spawn(serve_loopback_nix(ro1_listener, ro1_svc, ro1_stop_rx));
+
+    // 3. Start read-only sidecar #2 sharing the same FsStore.
+    let fs_ro2 = FsStore::open_read_only(store_dir.path()).unwrap_or_else(|e| panic!("fs2: {e}"));
+    let ro2_typed = TypedStore::open_read_only(DynStore(Arc::new(fs_ro2)));
+    let mut ro2_cfg = TerranedConfig::new(
+        StoreRecord::new([0x81; 16])
+            .encode()
+            .unwrap_or_else(|e| panic!("store record: {e}")),
+        vec![issuer_key.verifying_key().to_bytes().to_vec()],
+    );
+    ro2_cfg.writable = false;
+    ro2_cfg.read_only = true;
+    ro2_cfg.exposures = vec![make_exposure(
+        SurfaceKind::Nix,
+        "heads/surface/nix",
+        Domain::Public,
+        false,
+    )];
+    let ro2_svc = TerranedService::open(
+        ro2_cfg,
+        ro2_typed,
+        Arc::new(ManualClock::new(now, now)),
+        Arc::new(CounterNonceSource::new([0x63; 8], 1)),
+    )
+    .await
+    .unwrap_or_else(|e| panic!("open ro2: {e}"));
+    let ro2_listener = bind_loopback_nix_listener("127.0.0.1:0")
+        .await
+        .unwrap_or_else(|e| panic!("bind ro2: {e}"));
+    let ro2_addr = ro2_listener
+        .local_addr()
+        .unwrap_or_else(|e| panic!("ro2 addr: {e}"));
+    let (ro2_stop_tx, ro2_stop_rx) = tokio::sync::watch::channel(false);
+    let ro2_task = tokio::spawn(serve_loopback_nix(
+        ro2_listener,
+        ro2_svc.clone(),
+        ro2_stop_rx,
+    ));
+
+    // 4. Upload a derivation output whose `References:` includes an external base store path
+    //    absent from the cache through read-only sidecar #1.
+    let canonical_nar = nar_codec::encode(&Lit::File {
+        executable: true,
+        contents: b"#!/nix/store/11111111111111111111111111111111-base-sh/bin/sh\necho hi\n"
+            .to_vec(),
+    });
+    let nar_sha = sha256_hash(&canonical_nar);
+    let nar_hash_b32 =
+        String::from_utf8(nar_base32::encode(&nar_sha)).unwrap_or_else(|e| panic!("b32: {e}"));
+    let store_hash = "22222222222222222222222222222222";
+    let store_path = format!("/nix/store/{store_hash}-overlay-app-1.0");
+    let external_ref_base = "11111111111111111111111111111111-base-sh";
+    let narinfo_body = format!(
+        "StorePath: {store_path}\n\
+         URL: nar/{nar_hash_b32}.nar\n\
+         Compression: none\n\
+         FileHash: sha256:{nar_hash_b32}\n\
+         FileSize: {}\n\
+         NarHash: sha256:{nar_hash_b32}\n\
+         NarSize: {}\n\
+         References: {external_ref_base}\n",
+        canonical_nar.len(),
+        canonical_nar.len(),
+    );
+
+    let http = reqwest::Client::builder()
+        .no_proxy()
+        .build()
+        .unwrap_or_else(|e| panic!("reqwest: {e}"));
+    let put_nar = http
+        .put(format!("http://{ro1_addr}/nar/{nar_hash_b32}.nar"))
+        .body(canonical_nar.clone())
+        .send()
+        .await
+        .unwrap_or_else(|e| panic!("put nar: {e}"));
+    assert_eq!(put_nar.status(), StatusCode::OK);
+
+    let put_info = http
+        .put(format!("http://{ro1_addr}/{store_hash}.narinfo"))
+        .body(narinfo_body)
+        .send()
+        .await
+        .unwrap_or_else(|e| panic!("put narinfo: {e}"));
+    assert_eq!(
+        put_info.status(),
+        StatusCode::OK,
+        "allowDangling=true must admit external base references without 409 Conflict"
+    );
+
+    // 5. Refresh read-only sidecar #2 from shared FsStore and fetch `.narinfo` + `.nar.zst`.
+    ro2_svc
+        .refresh_from_store()
+        .await
+        .unwrap_or_else(|e| panic!("refresh ro2: {e}"));
+
+    let get_info = http
+        .get(format!("http://{ro2_addr}/{store_hash}.narinfo"))
+        .send()
+        .await
+        .unwrap_or_else(|e| panic!("get narinfo: {e}"));
+    assert_eq!(get_info.status(), StatusCode::OK);
+    let served_narinfo = get_info
+        .bytes()
+        .await
+        .unwrap_or_else(|e| panic!("narinfo bytes: {e}"));
+    let served_str =
+        std::str::from_utf8(&served_narinfo).unwrap_or_else(|e| panic!("narinfo utf8: {e}"));
+    assert!(
+        served_str.contains("Compression: zstd\n"),
+        "expected Compression: zstd in served narinfo:\n{served_str}"
+    );
+    assert!(
+        served_str.contains(&format!("URL: nar/{nar_hash_b32}.nar.zst\n")),
+        "expected zstd URL in served narinfo:\n{served_str}"
+    );
+
+    let (parsed_info, _facts) = narinfo::read(DEFAULT_STORE_DIR, &served_narinfo)
+        .unwrap_or_else(|e| panic!("parse served narinfo: {e:?}"));
+    let sigs = narinfo::values(narinfo::KEY_SIG, &parsed_info.lines);
+    assert_eq!(
+        sigs.len(),
+        1,
+        "expected one server-generated Sig line in narinfo:\n{served_str}"
+    );
+    let sig_str = std::str::from_utf8(&sigs[0]).unwrap_or_else(|e| panic!("sig utf8: {e}"));
+    let (sig_name, sig_b64) = sig_str
+        .split_once(':')
+        .unwrap_or_else(|| panic!("sig missing colon: {sig_str}"));
+    assert_eq!(sig_name, "cache.aos.test-1");
+    let sig_raw = BASE64_STANDARD
+        .decode(sig_b64)
+        .unwrap_or_else(|e| panic!("decode sig b64: {e}"));
+    let sig_arr: [u8; 64] = sig_raw
+        .as_slice()
+        .try_into()
+        .unwrap_or_else(|_| panic!("expected 64-byte signature"));
+    let fp = narinfo::fingerprint(DEFAULT_STORE_DIR, &parsed_info.lines)
+        .unwrap_or_else(|| panic!("fingerprint"));
+    let vk = VerifyingKey::from_bytes(&nix_pk_bytes).unwrap_or_else(|e| panic!("vk: {e}"));
+    vk.verify(&fp, &Signature::from_bytes(&sig_arr))
+        .unwrap_or_else(|e| panic!("Ed25519 signature verification failed: {e}"));
+
+    let get_nar_zst = http
+        .get(format!("http://{ro2_addr}/nar/{nar_hash_b32}.nar.zst"))
+        .send()
+        .await
+        .unwrap_or_else(|e| panic!("get nar.zst: {e}"));
+    assert_eq!(get_nar_zst.status(), StatusCode::OK);
+    let zst_bytes = get_nar_zst
+        .bytes()
+        .await
+        .unwrap_or_else(|e| panic!("zst bytes: {e}"));
+    let decompressed = zstd::stream::decode_all(std::io::Cursor::new(zst_bytes.as_ref()))
+        .unwrap_or_else(|e| panic!("decompress zst: {e}"));
+    assert_eq!(decompressed, canonical_nar);
+
+    let _ = ro1_stop_tx.send(true);
+    let _ = ro2_stop_tx.send(true);
+    let _ = ro1_task.await;
+    let _ = ro2_task.await;
+    gw_task.abort();
+}
+
+#[tokio::test]
+async fn nix_allow_dangling_false_rejects_missing_reference_with_409() {
+    use terrane_nar::base32 as nar_base32;
+    use terrane_nar::nar::{self as nar_codec, Lit};
+
+    let issuer_key = SigningKey::from_bytes(&[0x85; 32]);
+    let holder_key = SigningKey::from_bytes(&[0x86; 32]);
+    let now = 1_700_054_000u64;
+    let token = issue_pr6_token(&issuer_key, &holder_key, Domain::Public, now + 86_400);
+
+    let mut cfg = TerranedConfig::new(
+        StoreRecord::new([0x85; 16])
+            .encode()
+            .unwrap_or_else(|e| panic!("store record: {e}")),
+        vec![issuer_key.verifying_key().to_bytes().to_vec()],
+    );
+    // Default `allow_dangling = false` must enforce closed closure.
+    let nix_exp = make_exposure(SurfaceKind::Nix, "heads/surface/nix", Domain::Public, true);
+    assert!(!nix_exp.allow_dangling);
+    cfg.exposures = vec![nix_exp];
+    cfg.exposure_bundles = all_surface_bundles(&token, &holder_key);
+    cfg.surface_bearer_tokens = vec![SurfaceBearerRule {
+        token: "nix-closed-writer".to_owned(),
+        subject: "closed-writer".to_owned(),
+        domain: Domain::Public,
+        surfaces: vec![SurfaceId::Nix],
+        can_read: true,
+        can_commit: true,
+        oci_repos: Vec::new(),
+    }];
+    let svc = TerranedService::new(
+        cfg,
+        Arc::new(ManualClock::new(now, now)),
+        Arc::new(CounterNonceSource::new([0x64; 8], 1)),
+    )
+    .unwrap_or_else(|e| panic!("svc: {e}"));
+    let app = build_router(svc);
+
+    let canonical_nar = nar_codec::encode(&Lit::File {
+        executable: false,
+        contents: b"needs external dep".to_vec(),
+    });
+    let nar_hash_b32 = String::from_utf8(nar_base32::encode(&sha256_hash(&canonical_nar)))
+        .unwrap_or_else(|e| panic!("b32: {e}"));
+    let store_hash = "33333333333333333333333333333333";
+    let narinfo_body = format!(
+        "StorePath: /nix/store/{store_hash}-closed-check\n\
+         URL: nar/{nar_hash_b32}.nar\n\
+         Compression: none\n\
+         FileHash: sha256:{nar_hash_b32}\n\
+         FileSize: {}\n\
+         NarHash: sha256:{nar_hash_b32}\n\
+         NarSize: {}\n\
+         References: 44444444444444444444444444444444-missing-dep\n",
+        canonical_nar.len(),
+        canonical_nar.len(),
+    );
+
+    let put_nar = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(HttpMethod::PUT)
+                .uri(format!("/nar/{nar_hash_b32}.nar"))
+                .header(header::AUTHORIZATION, "Bearer nix-closed-writer")
+                .body(Body::from(canonical_nar))
+                .unwrap_or_else(|e| panic!("req: {e}")),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("put nar: {e}"));
+    assert_eq!(put_nar.status(), StatusCode::OK);
+
+    let put_info = app
+        .oneshot(
+            Request::builder()
+                .method(HttpMethod::PUT)
+                .uri(format!("/{store_hash}.narinfo"))
+                .header(header::AUTHORIZATION, "Bearer nix-closed-writer")
+                .body(Body::from(narinfo_body))
+                .unwrap_or_else(|e| panic!("req: {e}")),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("put narinfo: {e}"));
+    assert_eq!(
+        put_info.status(),
+        StatusCode::CONFLICT,
+        "allowDangling=false must reject dangling reference with 409 Conflict"
+    );
+}
+
+#[tokio::test]
+async fn nix_signing_key_file_with_insecure_0644_permissions_fails_closed() {
+    use base64::Engine as _;
+    use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let dir = TempDir::new().unwrap_or_else(|e| panic!("tempdir: {e}"));
+    let key_path = dir.path().join("insecure-nix.sec");
+    let seed = [0x99u8; 32];
+    let text = format!("cache.insecure-1:{}\n", BASE64_STANDARD.encode(seed));
+    std::fs::write(&key_path, text.as_bytes()).unwrap_or_else(|e| panic!("write key: {e}"));
+    std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o644))
+        .unwrap_or_else(|e| panic!("chmod 0644: {e}"));
+
+    let issuer_key = SigningKey::from_bytes(&[0x87; 32]);
+    let mut cfg = TerranedConfig::new(
+        StoreRecord::new([0x87; 16])
+            .encode()
+            .unwrap_or_else(|e| panic!("store record: {e}")),
+        vec![issuer_key.verifying_key().to_bytes().to_vec()],
+    );
+    cfg.nix_signing_key_file = Some(key_path.to_string_lossy().into_owned());
+
+    let err = TerranedService::new(
+        cfg,
+        Arc::new(ManualClock::new(1_700_055_000, 1_700_055_000)),
+        Arc::new(CounterNonceSource::new([0x65; 8], 1)),
+    )
+    .err()
+    .unwrap_or_else(|| panic!("expected mode 0644 nixSigningKeyFile to fail closed"));
+    let msg = err.to_string();
+    assert!(
+        msg.contains("0644") || msg.contains("insecure"),
+        "expected insecure permissions error, got: {msg}"
+    );
 }

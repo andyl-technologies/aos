@@ -451,6 +451,23 @@ fn build_broker_optional_args(
     if config.build_broker_allow_on_demand_substitute {
         args.push("--allow-on-demand-substitute".to_string());
     }
+    if let Some(upload_url) = &config.build_broker_nix_upload_url {
+        let trimmed = upload_url.trim();
+        if !trimmed.is_empty() {
+            args.push("--nix-upload-url".to_string());
+            args.push(trimmed.to_string());
+        }
+    }
+    if config.build_broker_read_only_upstream {
+        args.push("--read-only-upstream".to_string());
+    }
+    for key in &config.build_broker_trusted_public_keys {
+        let trimmed = key.trim();
+        if !trimmed.is_empty() {
+            args.push("--trusted-public-key".to_string());
+            args.push(trimmed.to_string());
+        }
+    }
     args
 }
 
@@ -479,16 +496,20 @@ mod tests {
 
     #[test]
     fn broker_optional_args_forward_substituter_urls_and_on_demand_flag() {
-        let mut config = DaemonConfig::from_env();
-        config.net_proxy_allow_fod_network = false;
-        config.net_proxy_fetch_socket = None;
-        config.terrane_reapi_socket = None;
-        config.build_broker_wal_dir = None;
-        config.build_broker_substituter_urls = vec![
-            "https://cache.aos.example".to_string(),
-            "file:///var/cache/nix".to_string(),
-        ];
-        config.build_broker_allow_on_demand_substitute = true;
+        let env = std::collections::BTreeMap::from([
+            (
+                "AOS_BUILD_BROKER_SUBSTITUTER_URLS",
+                "https://cache.aos.example,file:///var/cache/nix",
+            ),
+            ("AOS_BUILD_BROKER_ALLOW_ON_DEMAND_SUBSTITUTE", "1"),
+            ("AOS_BUILD_BROKER_NIX_UPLOAD_URL", "http://127.0.0.1:3001"),
+            ("AOS_BUILD_BROKER_READ_ONLY_UPSTREAM", "1"),
+            (
+                "AOS_BUILD_BROKER_TRUSTED_PUBLIC_KEYS",
+                "cache.aos.example-1:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=, cache.aos.example-2:BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=",
+            ),
+        ]);
+        let config = DaemonConfig::from_env_lookup(|k| env.get(k).map(|v| (*v).to_string()));
 
         let args = build_broker_optional_args(&config, false);
         assert_eq!(
@@ -499,6 +520,13 @@ mod tests {
                 "--substituter-url",
                 "file:///var/cache/nix",
                 "--allow-on-demand-substitute",
+                "--nix-upload-url",
+                "http://127.0.0.1:3001",
+                "--read-only-upstream",
+                "--trusted-public-key",
+                "cache.aos.example-1:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+                "--trusted-public-key",
+                "cache.aos.example-2:BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=",
             ]
         );
     }

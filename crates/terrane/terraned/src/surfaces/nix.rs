@@ -565,9 +565,25 @@ async fn prepare_nix_commit(
         NarSource::ExistingLive { nar_ref, .. } => nar_ref,
     };
 
+    // Sign the canonical Nix fingerprint server-side when the writable gateway
+    // is configured with a Nix Ed25519 signing key, avoiding duplicate identical
+    // `Sig:` lines if the uploader already submitted the same signature.
+    let final_narinfo_bytes = if let Some(signing_key) = &service.inner.config.nix_signing_key {
+        let fp = narinfo::fingerprint(&cfg.store_dir, &info.lines).ok_or(NixError::NotCanonical)?;
+        let sig = signing_key.sign_narinfo_fingerprint(&fp);
+        let existing_sigs = narinfo::values(KEY_SIG, &info.lines);
+        if existing_sigs.iter().any(|existing| existing == &sig) {
+            info.text.clone()
+        } else {
+            narinfo::add_signature(&info, &sig).text
+        }
+    } else {
+        text.to_vec()
+    };
+
     let payload = NixBindingPayload {
         store_path: facts.path.clone(),
-        narinfo: text.to_vec(),
+        narinfo: final_narinfo_bytes.clone(),
         refs: pinned_refs.clone(),
         nar_content_ref: nar_ref,
     };
@@ -576,7 +592,8 @@ async fn prepare_nix_commit(
         .write_content_stream(io::Cursor::new(&payload_bytes))
         .await
         .map_err(|_| NixError::NotCanonical)?;
-    let meta_digest = nix::nix_binding_metadata_digest(&facts.path, text, &pinned_refs);
+    let meta_digest =
+        nix::nix_binding_metadata_digest(&facts.path, &final_narinfo_bytes, &pinned_refs);
     let ref_hashes: Vec<Vec<u8>> = pinned_refs.iter().map(|(rp, _)| rp.hash.clone()).collect();
     let wal_meta = nix::encode_nix_wal_meta_with_details(
         &NixBindingWalMeta {

@@ -323,6 +323,7 @@ fn make_reapi_exposure(domain: Domain, writable: bool, selector: Option<String>)
         selector,
         freshness: None,
         quota_bytes: None,
+        allow_dangling: false,
     }
 }
 

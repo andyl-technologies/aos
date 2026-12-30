@@ -3209,6 +3209,7 @@ mod tests {
             selector: None,
             freshness: None,
             quota_bytes: None,
+            allow_dangling: false,
         }];
         cfg.exposure_bundles.insert(
             SurfaceId::Reapi,

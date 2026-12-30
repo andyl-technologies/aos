@@ -267,11 +267,12 @@ pub fn load_ed25519_seed(path: &Path) -> Result<[u8; 32], CompactError> {
         SecretError::NotRegularFile => CompactError::InvalidConfig {
             reason: "refusing non-regular Ed25519 key file",
         },
-        SecretError::InvalidSeedFormat | SecretError::FileTooLarge | SecretError::InvalidPath => {
-            CompactError::InvalidConfig {
-                reason: "Ed25519 key file must contain 32 raw bytes or 64 hex characters",
-            }
-        }
+        SecretError::InvalidSeedFormat
+        | SecretError::InvalidNixSigningKeyFormat
+        | SecretError::FileTooLarge
+        | SecretError::InvalidPath => CompactError::InvalidConfig {
+            reason: "Ed25519 key file must contain 32 raw bytes or 64 hex characters",
+        },
     })?;
     Ok(*seed.as_bytes())
 }
