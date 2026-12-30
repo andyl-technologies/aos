@@ -7,7 +7,8 @@
 //! request in one transaction through the shared Direct group runner, so the
 //! owner, parent, topology and immutable dependency locks and the publication
 //! pointer barrier are taken once per transaction. A group refused as a whole
-//! retries each original alone, so one ineligible pointer never refuses its
+//! isolates ineligible pointers through binary-split bisection in
+//! `run_direct_inline_plans`, so one ineligible pointer never refuses its
 //! neighbors.
 //!
 //! ```text
@@ -22,10 +23,13 @@
 //! [{"placementId":"2","condition":{"kind":"match","etag":"\"6f1e\""}}]
 //! ```
 
+use std::collections::{BTreeSet, HashMap};
+
 use serde::Deserialize;
 
 use super::*;
 use crate::db::direct_target::DirectPublicationCopy;
+use crate::db::registry_accounting::{PublicationAccountingOwner, SurfaceObjectAccountingSnapshot};
 
 /// Logical state of a retained inline original.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -407,7 +411,9 @@ impl Database {
     /// change the destination identity between the read and retention. A
     /// retained original re-checks its row and current authority only; its
     /// condition is never re-derived. Results are returned in input order; if
-    /// the group is refused, each original retries alone.
+    /// the group is refused, binary-split bisection in
+    /// `run_direct_inline_plans` isolates refused items without re-running
+    /// every healthy original alone.
     pub async fn authorize_direct_inline_objects(
         &self,
         deployment: &str,
@@ -438,7 +444,8 @@ impl Database {
     /// and usage writes for every receipt, and its own state transition. A
     /// committed original with identical receipts confirms without SQL; other
     /// receipts conflict. Results are returned in input order; if the group is
-    /// refused, each original retries alone.
+    /// refused, binary-split bisection isolates refused items without
+    /// re-running every healthy original alone.
     pub async fn commit_direct_inline_objects(
         &self,
         deployment: &str,
@@ -446,12 +453,49 @@ impl Database {
         now: i64,
     ) -> Vec<Result<()>> {
         let mut results: Vec<Option<Result<()>>> = commits.iter().map(|_| None).collect();
+
+        // Batch-load publication billing parents and object accounting/usage
+        // metadata once for all pending commits before planning any item.
+        let mut publications = BTreeSet::new();
+        let mut object_ids = BTreeSet::new();
+        for commit in commits {
+            if commit.record.state == DirectInlineState::Committed {
+                continue;
+            }
+            if let Ok((publication, object)) = commit.record.publication() {
+                publications.insert(publication);
+                object_ids.insert(object);
+            }
+        }
+        let owners = match self
+            .batch_publication_accounting_owners(&publications)
+            .await
+        {
+            Ok(owners) => owners,
+            Err(error) => {
+                let message = format!("{error:#}");
+                return commits
+                    .iter()
+                    .map(|_| Err(anyhow::anyhow!("{message}")))
+                    .collect();
+            }
+        };
+        let snapshots = match self.batch_surface_object_accounting(&object_ids).await {
+            Ok(snapshots) => snapshots,
+            Err(error) => {
+                let message = format!("{error:#}");
+                return commits
+                    .iter()
+                    .map(|_| Err(anyhow::anyhow!("{message}")))
+                    .collect();
+            }
+        };
+
         let mut plans = Vec::new();
         for (index, commit) in commits.iter().enumerate() {
-            match self
-                .direct_inline_commit_plan(deployment, commit, now)
-                .await
-            {
+            match Self::direct_inline_commit_plan_with_context(
+                deployment, commit, now, &owners, &snapshots,
+            ) {
                 Ok(Some(statements)) => plans.push(InlinePlan {
                     index,
                     session: commit.record.session_record(),
@@ -543,11 +587,34 @@ impl Database {
     /// Validates one commit and builds its statements.
     ///
     /// Returns `None` for an exact replay of a committed original.
+    #[cfg(all(test, feature = "postgres", not(target_arch = "wasm32")))]
     pub(crate) async fn direct_inline_commit_plan(
         &self,
         deployment: &str,
         commit: &DirectInlineCommit<'_>,
         now: i64,
+    ) -> Result<Option<Vec<CheckedStatement>>> {
+        let mut publications = BTreeSet::new();
+        let mut object_ids = BTreeSet::new();
+        if commit.record.state != DirectInlineState::Committed
+            && let Ok((publication, object)) = commit.record.publication()
+        {
+            publications.insert(publication);
+            object_ids.insert(object);
+        }
+        let owners = self
+            .batch_publication_accounting_owners(&publications)
+            .await?;
+        let snapshots = self.batch_surface_object_accounting(&object_ids).await?;
+        Self::direct_inline_commit_plan_with_context(deployment, commit, now, &owners, &snapshots)
+    }
+
+    fn direct_inline_commit_plan_with_context(
+        deployment: &str,
+        commit: &DirectInlineCommit<'_>,
+        now: i64,
+        owners: &HashMap<String, PublicationAccountingOwner>,
+        snapshots: &HashMap<i64, SurfaceObjectAccountingSnapshot>,
     ) -> Result<Option<Vec<CheckedStatement>>> {
         let record = commit.record;
         record.validate(deployment)?;
@@ -576,9 +643,26 @@ impl Database {
             "inline commit authority unavailable"
         );
 
-        let session = record.session_record();
         let (publication, object) = record.publication()?;
-        let mut statements = self.direct_publication_accounting_prefix(&session).await?;
+        let owner = owners
+            .get(publication)
+            .context("direct publication billing parent absent")?;
+        let snapshot = snapshots
+            .get(&object)
+            .context("direct publication accounting owner absent")?;
+        ensure!(
+            snapshot.registry_id == Some(owner.registry_id)
+                && snapshot.cache_id.is_none()
+                && snapshot.lifecycle_state == "active",
+            "direct publication accounting owner absent"
+        );
+
+        let mut statements = Self::direct_publication_accounting_prefix_from_owner(
+            publication,
+            object,
+            owner.registry_id,
+            owner.org_id,
+        );
         statements.extend(commit.authority_statements.iter().cloned());
         for placement in &record.admission.placements {
             statements.push(Database::direct_placement_fence(placement)?);
@@ -598,18 +682,18 @@ impl Database {
                 provider_version: receipt.provider_version.as_deref(),
             })
             .collect::<Vec<_>>();
-        statements.extend(
-            self.direct_publication_copy_statements(
-                publication,
-                object,
-                &record.admission.intent.expected_sha256,
-                record.admission.intent.byte_size.get(),
-                &copies,
-                None,
-                now,
-            )
-            .await?,
-        );
+        statements.extend(Self::direct_publication_copy_statements_from_context(
+            publication,
+            object,
+            owner.org_id,
+            Some(snapshot.accounting_origin_version),
+            snapshot.prior_usage.as_ref(),
+            &record.admission.intent.expected_sha256,
+            record.admission.intent.byte_size.get(),
+            &copies,
+            None,
+            now,
+        )?);
         statements.push(CheckedStatement::exact(
             "UPDATE direct_inline_objects SET state = 'committed', receipts_json = ?4,
                committed_at = ?5
@@ -627,36 +711,52 @@ impl Database {
         Ok(Some(statements))
     }
 
-    /// Runs validated plans as one group, retrying each alone if it is refused.
+    /// Runs validated plans as one group, bisecting on refusal to isolate
+    /// ineligible originals in O(log N) transactions instead of retrying every
+    /// item individually.
     async fn run_direct_inline_plans(
         &self,
         plans: Vec<InlinePlan>,
         shared: bool,
         results: &mut [Option<Result<()>>],
     ) {
-        let grouped = if plans.len() > 1 {
-            let group: Vec<_> = plans
+        if plans.is_empty() {
+            return;
+        }
+        let mut pending: Vec<&[InlinePlan]> = vec![&plans];
+        while let Some(chunk) = pending.pop() {
+            if chunk.len() == 1 {
+                let plan = &chunk[0];
+                let result = if shared {
+                    self.direct_batch(&plan.session)
+                        .checked_session_batch(&plan.statements)
+                        .await
+                } else {
+                    self.direct_batch(&plan.session)
+                        .checked_batch(&plan.statements)
+                        .await
+                };
+                if let Some(slot) = results.get_mut(plan.index) {
+                    *slot = Some(result);
+                }
+                continue;
+            }
+            let group: Vec<_> = chunk
                 .iter()
                 .map(|plan| (&plan.session, plan.statements.clone()))
                 .collect();
-            self.checked_direct_group(&group, shared).await.is_ok()
-        } else {
-            false
-        };
-        for plan in plans {
-            let result = if grouped {
-                Ok(())
-            } else if shared {
-                self.direct_batch(&plan.session)
-                    .checked_session_batch(&plan.statements)
-                    .await
+            if self.checked_direct_group(&group, shared).await.is_ok() {
+                for plan in chunk {
+                    if let Some(slot) = results.get_mut(plan.index) {
+                        *slot = Some(Ok(()));
+                    }
+                }
             } else {
-                self.direct_batch(&plan.session)
-                    .checked_batch(&plan.statements)
-                    .await
-            };
-            if let Some(slot) = results.get_mut(plan.index) {
-                *slot = Some(result);
+                let mid = chunk.len() / 2;
+                let (left, right) = chunk.split_at(mid);
+                // Process the left half first to preserve input order.
+                pending.push(right);
+                pending.push(left);
             }
         }
     }

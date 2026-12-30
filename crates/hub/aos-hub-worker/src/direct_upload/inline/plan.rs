@@ -2,8 +2,9 @@
 //!
 //! Every public item settles independently. Worker refusals name the item by
 //! its client operation, which the caller already knows for every item; Native
-//! refusals pass through unchanged and may name either the client operation or
-//! the admitted session. One identity receives at most one refusal.
+//! `InlineCommit` refusals keyed by admitted session are translated back to
+//! their original `client_operation_id` so clients recognize terminal refusals
+//! immediately. One identity receives at most one refusal.
 //!
 //! When an item's placements disagree, the most severe outcome wins:
 //!
@@ -14,7 +15,7 @@
 //! An unknown write must be settled before anything else, and a definitive
 //! precondition failure cannot succeed by retrying the inline path.
 
-use anyhow::{ensure, Result};
+use anyhow::{Result, ensure};
 use aos_hub_db::direct_upload::*;
 use aos_hub_db::storage_work::StorageWorkKey;
 use std::collections::BTreeSet;
@@ -205,7 +206,13 @@ pub(crate) fn settle(
         merge_status(response, status);
     }
     for error in &reply.errors {
-        refuse(response, &error.item_id, error.code);
+        let identity = committing
+            .iter()
+            .find(|original| original.session_id == error.item_id)
+            .map_or(error.item_id.as_str(), |original| {
+                original.client_operation_id
+            });
+        refuse(response, identity, error.code);
     }
     for original in committing {
         let committed = response.sessions.iter().any(|status| {

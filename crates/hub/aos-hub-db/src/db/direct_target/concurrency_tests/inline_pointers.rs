@@ -128,7 +128,15 @@ fn occurrences(plan: &[CheckedStatement], sql: &str) -> usize {
         .count()
 }
 
-/// Asserts that a group plan evaluates the barrier and each dependency lock once.
+fn count_prefix(plan: &[CheckedStatement], prefix: &str) -> usize {
+    plan.iter()
+        .filter(|statement| statement.statement.sql.starts_with(prefix))
+        .count()
+}
+
+/// Asserts that a group plan evaluates the barrier, shared owner/authority/
+/// placement fences, and each dependency lock once, with sorted object locks
+/// and shared PostgreSQL locks on immutable dependencies.
 async fn assert_one_barrier(
     db: &Database,
     group: &[(DirectUploadSessionRecord, Vec<CheckedStatement>)],
@@ -148,6 +156,109 @@ async fn assert_one_barrier(
     assert!(!dependencies.is_empty());
     for lock in &dependencies {
         assert_eq!(occurrences(&plan, &lock.statement.sql), 1);
+    }
+
+    // Owner, parent, IAM, and placement fences are deduplicated across the group.
+    assert_eq!(
+        occurrences(
+            &plan,
+            "UPDATE orgs SET updated_at = updated_at WHERE id = ?1"
+        ),
+        1
+    );
+    assert_eq!(
+        occurrences(
+            &plan,
+            "UPDATE org_quotas SET max_bytes = max_bytes WHERE org_id = ?1"
+        ),
+        1
+    );
+    assert_eq!(
+        occurrences(
+            &plan,
+            "UPDATE registries SET updated_at = updated_at WHERE id = ?1"
+        ),
+        1
+    );
+    assert_eq!(
+        count_prefix(
+            &plan,
+            "UPDATE tokens SET last_used_at = last_used_at WHERE "
+        ),
+        1
+    );
+    assert_eq!(
+        count_prefix(&plan, "UPDATE memberships SET role = role WHERE "),
+        1
+    );
+    assert_eq!(
+        count_prefix(
+            &plan,
+            "UPDATE surface_placements SET resource_version = resource_version WHERE "
+        ),
+        1
+    );
+
+    // Per-object `surface_objects` parent locks appear in ascending ID order
+    // before the pointer barrier.
+    let barrier_pos = plan
+        .iter()
+        .position(|statement| statement.statement.sql == barrier.statement.sql)
+        .unwrap();
+    let mut locked_object_ids = Vec::new();
+    for (index, statement) in plan.iter().enumerate() {
+        if statement.statement.sql
+            == "UPDATE surface_objects SET updated_at = updated_at WHERE id = ?1 AND registry_id = ?2"
+        {
+            assert!(
+                index < barrier_pos,
+                "object parent lock must precede pointer barrier"
+            );
+            if let Some(crate::value::Value::Int(id)) = statement.statement.params.first() {
+                locked_object_ids.push(*id);
+            }
+        }
+    }
+    assert_eq!(locked_object_ids.len(), group.len());
+    assert!(
+        locked_object_ids.windows(2).all(|pair| pair[0] < pair[1]),
+        "object parent locks must be sorted: {locked_object_ids:?}"
+    );
+
+    // In exclusive pointer-commit mode, immutable dependency locks still use
+    // FOR SHARE while mutable owner/parent locks stay FOR UPDATE.
+    if !shared {
+        let orgs_lock = plan
+            .iter()
+            .find(|s| s.statement.sql == "UPDATE orgs SET updated_at = updated_at WHERE id = ?1")
+            .unwrap();
+        assert!(
+            format!("{:?}", orgs_lock.postgres_lock_sql).contains("shared_read: false"),
+            "orgs lock must stay exclusive in commit mode"
+        );
+        let pub_lock = plan
+            .iter()
+            .find(|s| {
+                s.statement.sql
+                    == "UPDATE registry_publications SET mutation_version = mutation_version WHERE publication_id = ?1 AND registry_id = ?2"
+            })
+            .unwrap();
+        assert!(
+            format!("{:?}", pub_lock.postgres_lock_sql).contains("shared_read: false"),
+            "registry_publications parent lock must stay exclusive in commit mode"
+        );
+        let imm_lock = plan
+            .iter()
+            .find(|s| {
+                s.statement.sql.starts_with(
+                    "UPDATE registry_publication_objects SET expected_size = expected_size WHERE ",
+                )
+            })
+            .unwrap();
+        assert!(
+            format!("{:?}", imm_lock.postgres_lock_sql).contains("shared_read: true"),
+            "immutable dependency locks must use FOR SHARE even in commit mode"
+        );
     }
 }
 
@@ -261,11 +372,12 @@ async fn inline_pointer_contract(postgres_url: Option<String>) {
             etag: OLD_ETAG.into()
         })
     );
-    assert!(db
-        .direct_inline_object("deployment", &stale.admission.session_id)
-        .await
-        .unwrap()
-        .is_none());
+    assert!(
+        db.direct_inline_object("deployment", &stale.admission.session_id)
+            .await
+            .unwrap()
+            .is_none()
+    );
 
     // Commit three originals in one exclusive transaction. A fourth commit
     // carries a receipt for another declaration and is refused alone.
@@ -402,25 +514,55 @@ async fn inline_pointer_contract(postgres_url: Option<String>) {
         receipts: &held_receipts,
         authority_statements: statements.clone(),
     }];
-    assert!(db
-        .commit_direct_inline_objects("deployment", &pending, 18)
-        .await[0]
-        .is_err());
+    assert!(
+        db.commit_direct_inline_objects("deployment", &pending, 18)
+            .await[0]
+            .is_err()
+    );
     let reauthorize = [DirectInlineAuthorization {
         record: &held,
         retained: true,
         authority_statements: statements.clone(),
     }];
-    assert!(db
-        .authorize_direct_inline_objects("deployment", &reauthorize, 18)
-        .await[0]
-        .is_err());
+    assert!(
+        db.authorize_direct_inline_objects("deployment", &reauthorize, 18)
+            .await[0]
+            .is_err()
+    );
 
-    // Restoring the dependency lets the held original commit.
+    // Restoring the dependency still refuses when a required placement is not
+    // ready/complete/active, proving the hoisted IMMUTABLE_BARRIER check fails
+    // closed.
     db.backend
         .execute(
             "UPDATE object_placements SET etag = 'positive-etag' WHERE surface_object_id = ?1",
             &vals![leaf],
+        )
+        .await
+        .unwrap();
+    db.backend
+        .execute(
+            "UPDATE surface_placement_observations SET state = 'degraded' WHERE placement_id = 2",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert!(
+        db.commit_direct_inline_objects("deployment", &pending, 19)
+            .await[0]
+            .is_err()
+    );
+    assert!(
+        db.authorize_direct_inline_objects("deployment", &reauthorize, 19)
+            .await[0]
+            .is_err()
+    );
+
+    // Restoring placement readiness lets the held original commit.
+    db.backend
+        .execute(
+            "UPDATE surface_placement_observations SET state = 'ready' WHERE placement_id = 2",
+            &[],
         )
         .await
         .unwrap();

@@ -12,6 +12,40 @@ use aos_hub_db::storage_work::StorageWorkKey;
 
 use super::super::control::Transport;
 
+/// Marks an HTTP 401 or 403 refusal from Native on an inline exchange.
+///
+/// Propagating `401` and `403` from `InlineAuthorize` lets clients with
+/// refreshing bearer tokens renew expired credentials immediately instead of
+/// seeing a retryable `503`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct NativeAuthRefusal(pub(super) u16);
+
+impl std::fmt::Display for NativeAuthRefusal {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "direct Native inline authorization refused with HTTP {}",
+            self.0
+        )
+    }
+}
+
+impl std::error::Error for NativeAuthRefusal {}
+
+/// Classifies the origin HTTP status of one signed Native inline exchange.
+///
+/// # Errors
+/// Returns [`NativeAuthRefusal`] for `401` and `403`, and a plain error for
+/// any other non-200 status.
+#[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
+pub(super) fn native_reply_status(status: u16) -> Result<()> {
+    match status {
+        200 => Ok(()),
+        401 | 403 => Err(anyhow::Error::new(NativeAuthRefusal(status))),
+        _ => anyhow::bail!("direct Native inline authorization refused"),
+    }
+}
+
 /// Sends one signed inline request and authenticates Native's reply.
 ///
 /// # Errors
@@ -53,7 +87,7 @@ pub(crate) use worker_transport::InlineTransport;
 
 #[cfg(target_arch = "wasm32")]
 mod worker_transport {
-    use anyhow::{ensure, Result};
+    use anyhow::Result;
     use aos_hub_db::direct_upload::*;
     use wasm_bindgen::JsValue;
     use worker::{Env, Method, Request, RequestInit};
@@ -88,10 +122,7 @@ mod worker_transport {
             let internal = Request::new_with_init(self.request.url()?.as_str(), &init)?;
 
             let response = crate::hybrid::proxy_upload_phase(internal, self.env, phase).await?;
-            ensure!(
-                response.status_code() == 200,
-                "direct Native inline authorization refused"
-            );
+            super::native_reply_status(response.status_code())?;
             let signature = response
                 .headers()
                 .get(DIRECT_LOGICAL_SIGNATURE_HEADER)?

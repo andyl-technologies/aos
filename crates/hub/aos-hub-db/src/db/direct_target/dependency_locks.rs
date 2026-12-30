@@ -3,11 +3,44 @@
 //! Parent rows precede writer topology. Dependency sets are locked with bounded
 //! statement counts, including large sealed manifests, before eligibility runs.
 
-use anyhow::{ensure, Context as _, Result};
+use std::collections::{BTreeSet, HashMap};
+use std::sync::Arc;
+
+use anyhow::{Context as _, Result, ensure};
 
 use super::super::{Database, DirectSqlOwner, DirectUploadSessionRecord};
 use crate::backend::CheckedStatement;
 use crate::direct_upload::DirectUploadTarget;
+use crate::value::Value;
+
+// Stay within SQLite/MySQL's 96-parameter bound while batching full PostgreSQL
+// groups in a single query.
+const PORTABLE_OBJECT_KIND_BATCH_SIZE: usize = 64;
+const POSTGRES_OBJECT_KIND_BATCH_SIZE: usize = 512;
+
+/// Immutable dependency locks split around the shared cached provenance plan.
+pub(super) struct PublicationDependencyLocks {
+    pub(super) prefix: Vec<CheckedStatement>,
+    pub(super) provenance: Arc<[CheckedStatement]>,
+    pub(super) suffix: Vec<CheckedStatement>,
+}
+
+/// Builds an immutable dependency lock using `FOR SHARE` on PostgreSQL.
+///
+/// Pointer commits never mutate immutable objects, so sharing immutable
+/// dependency locks prevents exclusive lock contention against concurrent
+/// pointer authorizations while still blocking every writer to immutable rows.
+fn shared_dependency_lock(
+    table: &str,
+    column: &str,
+    predicate: impl Into<String>,
+    params: Vec<Value>,
+    expected_rows: u64,
+) -> CheckedStatement {
+    let mut lock = CheckedStatement::row_lock(table, column, predicate, params, expected_rows);
+    lock.share_postgres_authority();
+    lock
+}
 
 impl Database {
     /// Locks the selected cache content and signing revision before metadata eligibility.
@@ -75,15 +108,7 @@ impl Database {
                     ..
                 },
             ) => {
-                let row = self
-                    .backend
-                    .query_opt(
-                        "SELECT registry_id FROM registry_publications WHERE publication_id = ?1",
-                        &vals![publication_id],
-                    )
-                    .await?
-                    .context("direct publication parent disappeared")?;
-                let registry: i64 = row.get(0)?;
+                let registry = self.direct_publication_registry_id(publication_id).await?;
                 super::publication::parent_locks(
                     publication_id,
                     i64::try_from(surface_object_id.get())?,
@@ -109,27 +134,52 @@ impl Database {
         })
     }
 
-    pub(crate) async fn direct_target_dependency_locks(
+    pub(super) async fn direct_publication_registry_id(&self, publication_id: &str) -> Result<i64> {
+        let row = self
+            .backend
+            .query_opt(
+                "SELECT registry_id FROM registry_publications WHERE publication_id = ?1",
+                &vals![publication_id],
+            )
+            .await?
+            .context("direct publication parent disappeared")?;
+        row.get(0)
+    }
+
+    /// Batch-loads `object_kind` for all distinct publication objects in a group.
+    pub(super) async fn direct_publication_object_kinds_batch(
         &self,
-        record: &DirectUploadSessionRecord,
-    ) -> Result<Vec<CheckedStatement>> {
-        let DirectUploadTarget::PublicationObject {
-            publication_id,
-            surface_object_id,
-            ..
-        } = &record.admission.intent.target
-        else {
-            return Ok(Vec::new());
-        };
-        let row = self.backend.query_opt(
-            "SELECT object_kind FROM registry_publication_objects WHERE publication_id = ?1 AND surface_object_id = ?2",
-            &vals![publication_id, i64::try_from(surface_object_id.get())?],
-        ).await?.context("direct publication original disappeared")?;
-        if row.get::<String>(0)? != "mutable_pointer" {
-            return Ok(Vec::new());
+        publication_id: &str,
+        object_ids: &BTreeSet<i64>,
+    ) -> Result<HashMap<i64, String>> {
+        if object_ids.is_empty() {
+            return Ok(HashMap::new());
         }
-        self.direct_publication_dependency_locks(publication_id)
-            .await
+        let ids: Vec<i64> = object_ids.iter().copied().collect();
+        let chunk_size = if self.backend.dialect() == crate::dialect::Dialect::Postgres {
+            POSTGRES_OBJECT_KIND_BATCH_SIZE
+        } else {
+            PORTABLE_OBJECT_KIND_BATCH_SIZE
+        };
+        let mut kinds = HashMap::with_capacity(ids.len());
+        for chunk in ids.chunks(chunk_size) {
+            let placeholders = (0..chunk.len())
+                .map(|index| format!("?{}", index + 2))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let mut params = Vec::with_capacity(chunk.len() + 1);
+            params.push(Value::Text(publication_id.to_owned()));
+            params.extend(chunk.iter().copied().map(Value::Int));
+            let sql = format!(
+                "SELECT surface_object_id, object_kind
+                   FROM registry_publication_objects
+                  WHERE publication_id = ?1 AND surface_object_id IN ({placeholders})"
+            );
+            for row in self.backend.query(&sql, &params).await? {
+                kinds.insert(row.get::<i64>(0)?, row.get::<String>(1)?);
+            }
+        }
+        Ok(kinds)
     }
 
     /// Locks every required immutable dependency before the pointer eligibility fence.
@@ -144,6 +194,23 @@ impl Database {
         &self,
         publication: &str,
     ) -> Result<Vec<CheckedStatement>> {
+        let parts = self
+            .direct_publication_dependency_locks_parts(publication)
+            .await?;
+        let mut locks =
+            Vec::with_capacity(parts.prefix.len() + parts.provenance.len() + parts.suffix.len());
+        locks.extend(parts.prefix);
+        locks.extend(parts.provenance.iter().cloned());
+        locks.extend(parts.suffix);
+        Ok(locks)
+    }
+
+    /// Builds immutable dependency locks while keeping the cached provenance
+    /// plan behind an `Arc` slice until it is appended once to a transaction.
+    pub(super) async fn direct_publication_dependency_locks_parts(
+        &self,
+        publication: &str,
+    ) -> Result<PublicationDependencyLocks> {
         let counts = self.backend.query_opt(
             "SELECT (SELECT COUNT(*) FROM registry_publication_objects WHERE publication_id = ?1 AND object_kind = 'immutable'),
                     (SELECT COUNT(*) FROM registry_publication_placements WHERE publication_id = ?1 AND required = 1)",
@@ -158,29 +225,29 @@ impl Database {
         let copies = objects
             .checked_mul(placements)
             .context("direct dependency count overflow")?;
-        let mut locks = vec![
-            CheckedStatement::row_lock(
+        let prefix = vec![
+            shared_dependency_lock(
                 "registry_publication_placements",
                 "observed_at",
                 "publication_id = ?1 AND required = 1",
                 vals![publication],
                 u64::try_from(placements)?,
             ),
-            CheckedStatement::row_lock(
+            shared_dependency_lock(
                 "registry_publication_objects",
                 "expected_size",
                 "publication_id = ?1 AND object_kind = 'immutable'",
                 vals![publication],
                 u64::try_from(objects)?,
             ),
-            CheckedStatement::row_lock(
+            shared_dependency_lock(
                 "registry_publication_manifest_sessions",
                 "resource_version",
                 "publication_id = ?1 AND state = 'sealed'",
                 vals![publication],
                 1,
             ),
-            CheckedStatement::row_lock(
+            shared_dependency_lock(
                 "surface_objects",
                 "updated_at",
                 "id IN (SELECT surface_object_id FROM registry_publication_objects
@@ -189,22 +256,35 @@ impl Database {
                 u64::try_from(objects)?,
             ),
         ];
-        locks.extend(
-            self.direct_publication_provenance_locks(publication)
-                .await?,
-        );
-        locks.extend([
-            CheckedStatement::row_lock(
+        let provenance = self
+            .direct_publication_provenance_locks_shared(publication)
+            .await?;
+        let direct_copies = super::provenance::provenance_direct_copy_count(&provenance)?;
+        if direct_copies > copies {
+            self.invalidate_direct_dependency_plan();
+            anyhow::bail!("direct publication dependency count mismatch");
+        }
+        let non_direct_copies = copies - direct_copies;
+
+        let mut suffix = Vec::with_capacity(3);
+        // Every direct-uploaded immutable copy is already locked by the exact
+        // tuple fences in `provenance`. Lock only non-direct copies here so
+        // immutable `object_placements` rows are never locked twice.
+        if non_direct_copies > 0 {
+            suffix.push(shared_dependency_lock(
                 "object_placements",
                 "observed_at",
                 "surface_object_id IN (SELECT surface_object_id FROM registry_publication_objects
                    WHERE publication_id = ?1 AND object_kind = 'immutable')
                  AND placement_id IN (SELECT placement_id FROM registry_publication_placements
-                   WHERE publication_id = ?1 AND required = 1)",
+                   WHERE publication_id = ?1 AND required = 1)
+                 AND direct_upload_session_id IS NULL",
                 vals![publication],
-                u64::try_from(copies)?,
-            ),
-            CheckedStatement::row_lock(
+                u64::try_from(non_direct_copies)?,
+            ));
+        }
+        suffix.extend([
+            shared_dependency_lock(
                 "registry_publication_object_evidence",
                 "observed_at",
                 "publication_id = ?1 AND surface_object_id IN
@@ -215,7 +295,7 @@ impl Database {
                 vals![publication],
                 u64::try_from(copies)?,
             ),
-            CheckedStatement::row_lock(
+            shared_dependency_lock(
                 "registry_placement_publication_watermarks",
                 "observed_at",
                 "placement_id IN (SELECT placement_id FROM registry_publication_placements
@@ -224,6 +304,10 @@ impl Database {
                 u64::try_from(placements)?,
             ),
         ]);
-        Ok(locks)
+        Ok(PublicationDependencyLocks {
+            prefix,
+            provenance,
+            suffix,
+        })
     }
 }

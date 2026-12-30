@@ -1,6 +1,6 @@
 //! Verified DirectUpload publication presence and exact source-link writes.
 
-use anyhow::{ensure, Context as _, Result};
+use anyhow::{Context as _, Result, ensure};
 
 use super::super::{Database, DirectUploadSessionRecord};
 use crate::backend::CheckedStatement;
@@ -10,8 +10,8 @@ use crate::direct_upload::DirectUploadTarget;
 use crate::direct_upload::WireInteger;
 use crate::value::Value;
 
-/// Locks publication parents by complete unique keys before checking eligibility.
-pub(super) fn parent_locks(publication: &str, object: i64, registry: i64) -> Vec<CheckedStatement> {
+/// Locks shared publication parents (`registries`, state, publication) by key.
+pub(super) fn shared_parent_locks(publication: &str, registry: i64) -> Vec<CheckedStatement> {
     vec![
         CheckedStatement::point_lock("registries", "updated_at", "id = ?1", vals![registry]),
         CheckedStatement::point_lock(
@@ -26,16 +26,39 @@ pub(super) fn parent_locks(publication: &str, object: i64, registry: i64) -> Vec
             "publication_id = ?1 AND registry_id = ?2",
             vals![publication, registry],
         ),
-        CheckedStatement::point_lock(
-            "surface_objects",
-            "updated_at",
-            "id = ?1 AND registry_id = ?2",
-            vals![object, registry],
-        ),
     ]
 }
 
+/// Locks one publication object's catalogue row by primary key.
+pub(super) fn object_parent_lock(object: i64, registry: i64) -> CheckedStatement {
+    CheckedStatement::point_lock(
+        "surface_objects",
+        "updated_at",
+        "id = ?1 AND registry_id = ?2",
+        vals![object, registry],
+    )
+}
+
+/// Locks publication parents by complete unique keys before checking eligibility.
+pub(super) fn parent_locks(publication: &str, object: i64, registry: i64) -> Vec<CheckedStatement> {
+    let mut locks = shared_parent_locks(publication, registry);
+    locks.push(object_parent_lock(object, registry));
+    locks
+}
+
 impl Database {
+    /// Builds billing and publication parent locks from pre-loaded owner rows.
+    pub(crate) fn direct_publication_accounting_prefix_from_owner(
+        publication_id: &str,
+        object_id: i64,
+        registry_id: i64,
+        org_id: Option<i64>,
+    ) -> Vec<CheckedStatement> {
+        let mut statements = Self::verified_registry_accounting_owner_locks(org_id);
+        statements.extend(parent_locks(publication_id, object_id, registry_id));
+        statements
+    }
+
     /// Builds billing and publication parent locks before the retained source session.
     ///
     /// Mirror publication uses the same order when consuming an immutable Direct
@@ -62,13 +85,12 @@ impl Database {
         ).await?.context("direct publication billing parent absent")?;
         let org = row.get::<Option<i64>>(0)?;
         let registry = row.get::<i64>(1)?;
-        let mut statements = Self::verified_registry_accounting_owner_locks(org);
-        statements.extend(parent_locks(
+        Ok(Self::direct_publication_accounting_prefix_from_owner(
             publication_id,
             i64::try_from(surface_object_id.get())?,
             registry,
-        ));
-        Ok(statements)
+            org,
+        ))
     }
 
     /// Builds publication copy writes bound to the exact independently verified final source.
@@ -124,6 +146,8 @@ impl Database {
 
     /// Builds presence, evidence and usage writes for verified final copies.
     ///
+    /// Callers prepend [`Database::direct_publication_accounting_prefix`] so
+    /// owner and publication parent locks are acquired once in canonical order.
     /// `session` names the staged original whose immutable source produced the
     /// copies. Inline pointers have no staged session and pass `None`, which
     /// also clears an earlier staged source link of the same copy.
@@ -142,36 +166,72 @@ impl Database {
         session: Option<&str>,
         now: i64,
     ) -> Result<Vec<CheckedStatement>> {
-        let byte_size = i64::try_from(byte_size)?;
-        let org = self.backend.query_opt(
-            "SELECT registry.org_id FROM surface_objects object JOIN registries registry ON registry.id = object.registry_id
-             JOIN registry_publications publication ON publication.registry_id = registry.id
-             WHERE object.id = ?1 AND publication.publication_id = ?2 AND object.lifecycle_state = 'active'",
-            &vals![object_id, publication_id],
-        ).await?.context("direct publication accounting owner absent")?.get::<Option<i64>>(0)?;
+        let row = self
+            .backend
+            .query_opt(
+                "SELECT registry.org_id, object.cache_id, object.accounting_origin_version
+                   FROM surface_objects object
+                   JOIN registries registry ON registry.id = object.registry_id
+                   JOIN registry_publications publication ON publication.registry_id = registry.id
+                  WHERE object.id = ?1 AND publication.publication_id = ?2
+                    AND object.lifecycle_state = 'active'",
+                &vals![object_id, publication_id],
+            )
+            .await?
+            .context("direct publication accounting owner absent")?;
+        let org: Option<i64> = row.get(0)?;
+        let cache_id: Option<i64> = row.get(1)?;
+        let origin: Option<i64> = row.get(2)?;
+        ensure!(
+            cache_id.is_none(),
+            "verified registry accounting object is absent"
+        );
         let prior = self.surface_object_usage(object_id).await?;
-        let mut statements = Self::verified_registry_accounting_owner_locks(org);
-        statements.push(CheckedStatement::exact(
-            "UPDATE registries SET updated_at = updated_at WHERE id =
-               (SELECT registry_id FROM registry_publications WHERE publication_id = ?1)",
-            vals![publication_id],
+        Self::direct_publication_copy_statements_from_context(
+            publication_id,
+            object_id,
+            org,
+            Some(origin),
+            prior.as_ref(),
+            sha256,
+            byte_size,
+            copies,
+            session,
+            now,
+        )
+    }
+
+    /// Builds presence, evidence, and usage writes from pre-loaded accounting context.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn direct_publication_copy_statements_from_context(
+        publication_id: &str,
+        object_id: i64,
+        org: Option<i64>,
+        origin_if_existing: Option<Option<i64>>,
+        prior: Option<&super::super::SurfaceObjectUsageRecord>,
+        sha256: &str,
+        byte_size: u64,
+        copies: &[DirectPublicationCopy<'_>],
+        session: Option<&str>,
+        now: i64,
+    ) -> Result<Vec<CheckedStatement>> {
+        let byte_size = i64::try_from(byte_size)?;
+        let mut statements = vec![CheckedStatement::row_lock(
+            "surface_objects",
+            "updated_at",
+            "id = ?1 AND registry_id = (SELECT registry_id FROM registry_publications WHERE publication_id = ?2) AND lifecycle_state = 'active'",
+            vals![object_id, publication_id],
             1,
-        ));
-        statements.push(CheckedStatement::exact(
-            "UPDATE surface_objects SET updated_at = updated_at WHERE id = ?1
-               AND registry_id = (SELECT registry_id FROM registry_publications WHERE publication_id = ?2)
-               AND lifecycle_state = 'active'",
-            vals![object_id, publication_id], 1,
-        ));
+        )];
         statements.extend(
-            self.verified_registry_object_usage_statements(
+            Self::verified_registry_object_usage_statements_from_context(
                 object_id,
                 org,
-                prior.as_ref(),
+                origin_if_existing,
+                prior,
                 byte_size,
                 now,
-            )
-            .await?,
+            )?,
         );
 
         for copy in copies {

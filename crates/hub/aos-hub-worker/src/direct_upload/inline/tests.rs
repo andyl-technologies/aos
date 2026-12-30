@@ -206,21 +206,23 @@ fn expired_or_foreign_permissions_refuse_the_item() {
     // Two permissions for one placement are ambiguous and refused.
     native.permissions.push(permission(&item));
     let mut response = plan::response("12".repeat(32), &[]);
-    assert!(plan::admit(
-        &[&item.intent],
-        &native,
-        &key(),
-        DEPLOYMENT,
-        NOW,
-        &mut response
-    )
-    .is_empty());
+    assert!(
+        plan::admit(
+            &[&item.intent],
+            &native,
+            &key(),
+            DEPLOYMENT,
+            NOW,
+            &mut response
+        )
+        .is_empty()
+    );
 }
 
 #[test]
 fn placement_outcomes_fold_to_the_most_severe_refusal() {
-    use plan::Outcome::{Applied, PreconditionFailed, Refused};
     use DirectItemErrorCode::{BlockedUnknown, StagedRequired, Unavailable};
+    use plan::Outcome::{Applied, PreconditionFailed, Refused};
 
     let item = admission('a');
     assert_eq!(plan::fold(vec![Applied(receipt(&item))]).unwrap().len(), 1);
@@ -266,29 +268,39 @@ fn guard_refusals_keep_their_unknown_classification() {
 fn commit_reply_settles_every_submitted_original() {
     let committed = admission('a');
     let native_refused = admission('b');
+    let native_conflict = admission('d');
     let silent = admission('c');
-    let committing = [&committed, &native_refused, &silent].map(|item| plan::Committing {
-        client_operation_id: &item.intent.client_operation_id,
-        session_id: &item.session_id,
-    });
+    let committing =
+        [&committed, &native_refused, &native_conflict, &silent].map(|item| plan::Committing {
+            client_operation_id: &item.intent.client_operation_id,
+            session_id: &item.session_id,
+        });
 
     let mut native = reply();
     native.sessions = vec![status(&committed, DirectSessionState::Committed)];
-    native.errors = vec![DirectItemError {
-        item_id: native_refused.session_id.clone(),
-        code: DirectItemErrorCode::Unavailable,
-    }];
+    native.errors = vec![
+        DirectItemError {
+            item_id: native_refused.session_id.clone(),
+            code: DirectItemErrorCode::Unavailable,
+        },
+        DirectItemError {
+            item_id: native_conflict.session_id.clone(),
+            code: DirectItemErrorCode::Conflict,
+        },
+    ];
     let mut response = plan::response("12".repeat(32), &[]);
     plan::settle(&committing, native, &mut response);
 
     assert_eq!(response.sessions.len(), 1);
-    assert_eq!(
-        code(&response, &native_refused.session_id),
-        Some(DirectItemErrorCode::Unavailable)
-    );
+    assert_eq!(code(&response, &native_refused.session_id), None);
     assert_eq!(
         code(&response, &native_refused.intent.client_operation_id),
-        None
+        Some(DirectItemErrorCode::Unavailable)
+    );
+    assert_eq!(code(&response, &native_conflict.session_id), None);
+    assert_eq!(
+        code(&response, &native_conflict.intent.client_operation_id),
+        Some(DirectItemErrorCode::Conflict)
     );
     assert_eq!(
         code(&response, &silent.intent.client_operation_id),
@@ -298,6 +310,29 @@ fn commit_reply_settles_every_submitted_original() {
     let encoded = plan::encode(&response).unwrap();
     let decoded: DirectUploadResponse = decode_direct_inline_control(&encoded).unwrap();
     assert_eq!(decoded, response);
+}
+
+#[test]
+fn inline_public_error_status_propagates_auth_and_pre_effect_failures() {
+    for status in [401_u16, 403] {
+        let error = control::native_reply_status(status)
+            .unwrap_err()
+            .context(super::AuthorizeUnavailable);
+        assert_eq!(super::public_error_status(&error).0, status);
+    }
+
+    for status in [409_u16, 429, 500, 503] {
+        let error = control::native_reply_status(status)
+            .unwrap_err()
+            .context(super::AuthorizeUnavailable);
+        assert_eq!(super::public_error_status(&error).0, 503);
+    }
+
+    let config_load = anyhow::anyhow!("config load timed out").context(super::AuthorizeUnavailable);
+    assert_eq!(super::public_error_status(&config_load).0, 503);
+
+    let invalid_body = anyhow::anyhow!("direct inline body hash differs");
+    assert_eq!(super::public_error_status(&invalid_body).0, 409);
 }
 
 #[test]
