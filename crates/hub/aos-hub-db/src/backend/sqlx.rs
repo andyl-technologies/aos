@@ -1020,8 +1020,6 @@ mod postgres {
     ) -> Result<()> {
         use std::borrow::Cow;
 
-        use futures_util::TryStreamExt as _;
-
         let mut remaining = stmts;
         while let Some((checked, tail)) = remaining.split_first() {
             if let Some(group) = super::postgres_locks::compile(remaining)? {
@@ -1040,10 +1038,19 @@ mod postgres {
                 continue;
             }
 
-            let (sql, params) = if let Some(lock) = &checked.postgres_lock_sql {
+            let (sql, affected) = if let Some(lock) = &checked.postgres_lock_sql {
+                // Materializing the row-lock subquery acquires every matching
+                // lock server-side and returns a single scalar count instead of
+                // streaming one `SELECT 1` row per locked tuple over TCP.
+                let sql = lock.translated_count_sql()?;
+                let count: i64 = bind(sqlx::query(sql), &checked.statement.params, sql)
+                    .fetch_one(&mut **tx)
+                    .await
+                    .with_context(|| format!("locking rows for {sql}"))?
+                    .try_get(0)?;
                 (
-                    Cow::Borrowed(lock.translated_sql()?),
-                    Cow::Borrowed(checked.statement.params.as_slice()),
+                    Cow::Borrowed(sql),
+                    u64::try_from(count).context("PostgreSQL row-lock count is negative")?,
                 )
             } else {
                 let (sql, params) = prepare(
@@ -1051,26 +1058,12 @@ mod postgres {
                     &checked.statement.sql,
                     &checked.statement.params,
                 )?;
-                (Cow::Owned(sql), Cow::Owned(params))
-            };
-            let affected = if checked.postgres_lock_sql.is_some() {
-                let mut rows = bind(sqlx::query(&sql), &params, &sql).fetch(&mut **tx);
-                let mut count = 0_u64;
-                while rows
-                    .try_next()
-                    .await
-                    .with_context(|| format!("locking rows for {sql}"))?
-                    .is_some()
-                {
-                    count += 1;
-                }
-                count
-            } else {
-                bind(sqlx::query(&sql), &params, &sql)
+                let affected = bind(sqlx::query(&sql), &params, &sql)
                     .execute(&mut **tx)
                     .await
                     .with_context(|| format!("executing {sql}"))?
-                    .rows_affected()
+                    .rows_affected();
+                (Cow::Owned(sql), affected)
             };
             if let Some(expected) = checked.expected_rows {
                 anyhow::ensure!(

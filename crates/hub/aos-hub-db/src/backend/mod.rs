@@ -150,6 +150,12 @@ struct PostgresLockSqlInner {
     translated: std::sync::OnceLock<String>,
     #[cfg(not(target_arch = "wasm32"))]
     shared_translated: std::sync::OnceLock<String>,
+    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg_attr(not(feature = "postgres"), allow(dead_code))]
+    counted: std::sync::OnceLock<String>,
+    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg_attr(not(feature = "postgres"), allow(dead_code))]
+    shared_counted: std::sync::OnceLock<String>,
 }
 
 impl PartialEq for PostgresLockSql {
@@ -183,6 +189,10 @@ impl PostgresLockSql {
                 translated: std::sync::OnceLock::new(),
                 #[cfg(not(target_arch = "wasm32"))]
                 shared_translated: std::sync::OnceLock::new(),
+                #[cfg(not(target_arch = "wasm32"))]
+                counted: std::sync::OnceLock::new(),
+                #[cfg(not(target_arch = "wasm32"))]
+                shared_counted: std::sync::OnceLock::new(),
             }),
             groupable_point: false,
             shared_read: false,
@@ -219,6 +229,31 @@ impl PostgresLockSql {
         slot.get()
             .map(String::as_str)
             .context("translated PostgreSQL row-lock query absent")
+    }
+
+    /// Returns a materialized count wrapper around [`Self::translated_sql`].
+    ///
+    /// Materializing the `FOR UPDATE` / `FOR SHARE` subquery acquires every
+    /// matching row lock on the PostgreSQL server while returning a single
+    /// scalar `COUNT(*)` over the wire instead of streaming one row per lock.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg_attr(not(feature = "postgres"), allow(dead_code))]
+    fn translated_count_sql(&self) -> Result<&str> {
+        let slot = if self.shared_read {
+            &self.inner.shared_counted
+        } else {
+            &self.inner.counted
+        };
+        if slot.get().is_none() {
+            let translated = self.translated_sql()?;
+            let counted = format!(
+                "WITH aos_locked AS MATERIALIZED ({translated}) SELECT COUNT(*) FROM aos_locked"
+            );
+            let _ = slot.set(counted);
+        }
+        slot.get()
+            .map(String::as_str)
+            .context("translated PostgreSQL row-lock count query absent")
     }
 }
 
@@ -845,6 +880,49 @@ mod tests {
                 Value::Int(7),
                 Value::Text("active".into()),
             ]
+        );
+    }
+
+    #[test]
+    fn postgres_lock_count_sql_materializes_exclusive_and_shared_locks() {
+        let mut stmt = CheckedStatement::row_lock(
+            "object_placements",
+            "observed_at",
+            "surface_object_id = ?1 AND ((CAST(?2 AS VARCHAR) IS NULL AND provider_version IS NULL) OR provider_version = ?2)",
+            vec![Value::Int(1), Value::Null],
+            1,
+        );
+        let exclusive = stmt
+            .postgres_lock_sql
+            .as_ref()
+            .expect("row lock carries postgres_lock_sql")
+            .translated_count_sql()
+            .expect("translate exclusive count SQL");
+        assert_eq!(
+            exclusive,
+            "WITH aos_locked AS MATERIALIZED (SELECT 1 FROM object_placements WHERE surface_object_id = $1 AND ((CAST($2 AS VARCHAR) IS NULL AND provider_version IS NULL) OR provider_version = $2) FOR UPDATE) SELECT COUNT(*) FROM aos_locked"
+        );
+        // Repeated calls reuse the cached OnceLock allocation.
+        assert_eq!(
+            exclusive.as_ptr(),
+            stmt.postgres_lock_sql
+                .as_ref()
+                .expect("row lock carries postgres_lock_sql")
+                .translated_count_sql()
+                .expect("cached exclusive count SQL")
+                .as_ptr()
+        );
+
+        stmt.share_postgres_authority();
+        let shared = stmt
+            .postgres_lock_sql
+            .as_ref()
+            .expect("row lock carries postgres_lock_sql")
+            .translated_count_sql()
+            .expect("translate shared count SQL");
+        assert_eq!(
+            shared,
+            "WITH aos_locked AS MATERIALIZED (SELECT 1 FROM object_placements WHERE surface_object_id = $1 AND ((CAST($2 AS VARCHAR) IS NULL AND provider_version IS NULL) OR provider_version = $2) FOR SHARE) SELECT COUNT(*) FROM aos_locked"
         );
     }
 

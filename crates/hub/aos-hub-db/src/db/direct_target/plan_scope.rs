@@ -1,11 +1,12 @@
 //! Reuses bounded derived SQL fences while retaining transactional verification.
 //!
 //! Building a pointer's provenance plan validates every immutable dependency.
-//! New Native control requests can reuse two publications' plans for thirty
-//! seconds after their creation. In-flight requests retain their selected plan,
-//! while every transaction still executes the exact source, receipt, copy and
-//! cardinality fences. No authentication decision or successful mutation is
-//! cached. A failed direct transaction discards the shared plan.
+//! New Native control requests can reuse two publications' plans for five
+//! minutes after plan construction completes. In-flight requests retain their
+//! selected plan, while every transaction still executes the exact source,
+//! receipt, copy and cardinality fences. No authentication decision or
+//! successful mutation is cached. A failed direct transaction discards the
+//! shared plan.
 
 use std::future::Future;
 
@@ -18,10 +19,20 @@ use crate::backend::CheckedStatement;
 use std::{
     cell::RefCell,
     sync::{Arc, Mutex},
+    time::Duration,
 };
 
 #[cfg(not(target_arch = "wasm32"))]
-type PlanCell = Arc<tokio::sync::OnceCell<Vec<CheckedStatement>>>;
+const PLAN_TTL: Duration = Duration::from_secs(300);
+
+#[cfg(not(target_arch = "wasm32"))]
+struct BuiltPlan {
+    completed: tokio::time::Instant,
+    statements: Vec<CheckedStatement>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+type PlanCell = Arc<tokio::sync::OnceCell<BuiltPlan>>;
 
 /// Retains two bounded derived SQL plans, never a permission or mutation result.
 #[cfg(not(target_arch = "wasm32"))]
@@ -33,8 +44,22 @@ pub(in crate::db) struct PublicationPlanCache {
 #[cfg(not(target_arch = "wasm32"))]
 struct CachedPlan {
     publication: String,
-    created: tokio::time::Instant,
+    started: tokio::time::Instant,
     statements: PlanCell,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl CachedPlan {
+    /// Completed plans expire `PLAN_TTL` after `build()` finishes so slow plan
+    /// construction never consumes the reuse window. Uninitialized cells keep
+    /// a safety bound from selection so in-flight builds coalesce without
+    /// retaining abandoned failed slots indefinitely.
+    fn is_fresh(&self) -> bool {
+        match self.statements.get() {
+            Some(built) => built.completed.elapsed() < PLAN_TTL,
+            None => self.started.elapsed() < PLAN_TTL,
+        }
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -43,7 +68,7 @@ impl PublicationPlanCache {
         let Ok(mut selected) = self.selected.lock() else {
             return Arc::new(tokio::sync::OnceCell::new());
         };
-        selected.retain(|plan| plan.created.elapsed() < std::time::Duration::from_secs(30));
+        selected.retain(CachedPlan::is_fresh);
         if let Some(index) = selected
             .iter()
             .position(|plan| plan.publication == publication)
@@ -62,7 +87,7 @@ impl PublicationPlanCache {
         let statements = Arc::new(tokio::sync::OnceCell::new());
         selected.push(CachedPlan {
             publication: publication.to_owned(),
-            created: tokio::time::Instant::now(),
+            started: tokio::time::Instant::now(),
             statements: Arc::clone(&statements),
         });
         statements
@@ -79,7 +104,7 @@ impl PublicationPlanCache {
 struct PublicationPlan {
     database: usize,
     publication: String,
-    statements: Arc<tokio::sync::OnceCell<Vec<CheckedStatement>>>,
+    statements: PlanCell,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -98,11 +123,12 @@ impl Database {
     ///
     /// The scope retains at most one publication and database identity. Other
     /// publications use ordinary uncached reads. Native requests may reuse the
-    /// database handle's two most recent plans for thirty seconds. This only avoids
-    /// reloading immutable terminal originals: every transaction still locks and
-    /// checks the exact source, receipt, copy and cardinality pins. Errors pass
-    /// through unchanged. Spawned tasks do not inherit the scope. Wasm keeps its
-    /// ordinary database path.
+    /// database handle's two most recent plans for five minutes after
+    /// construction completes. This only avoids reloading immutable terminal
+    /// originals: every transaction still locks and checks the exact source,
+    /// receipt, copy and cardinality pins. Errors pass through unchanged.
+    /// Spawned tasks do not inherit the scope. Wasm keeps its ordinary database
+    /// path.
     pub async fn with_direct_dependency_plan_scope<F: Future>(request: F) -> F::Output {
         #[cfg(not(target_arch = "wasm32"))]
         {
@@ -143,7 +169,16 @@ where
             .flatten();
 
         if let Some(cell) = cell {
-            return cell.get_or_try_init(build).await.cloned();
+            return cell
+                .get_or_try_init(|| async {
+                    let statements = build().await?;
+                    Ok(BuiltPlan {
+                        completed: tokio::time::Instant::now(),
+                        statements,
+                    })
+                })
+                .await
+                .map(|built| built.statements.clone());
         }
     }
 

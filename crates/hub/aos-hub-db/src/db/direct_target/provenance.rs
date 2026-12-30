@@ -4,7 +4,6 @@
 //! Only the verified final transaction installs it; ordinary replacement clears it.
 
 use anyhow::{ensure, Context as _, Result};
-use futures_util::StreamExt as _;
 
 use crate::direct_upload::DirectObjectIncarnation;
 use crate::direct_upload::DirectSessionState;
@@ -151,12 +150,16 @@ pub fn validate_direct_presence_provenance(
 impl Database {
     /// Locks and checks exact terminal sources of required immutable Direct copies.
     ///
-    /// At most four full canonical records are retained while source reads overlap.
-    /// Consecutive copies share their source load. Compact source tuples and
-    /// exact copy tuples are bounded to 65,536 copies and 11,000 checked statements;
-    /// exceeding either limit refuses before pointer effects. Predicates are grouped
-    /// below 96 parameters for SQLite/Worker and MySQL; PostgreSQL uses bounded
-    /// groups of at most 5,120 parameters to avoid per-copy round trips.
+    /// Immutable copies are paginated in catalogue order (`LIMIT 512` on native
+    /// PostgreSQL, `LIMIT 128` on SQLite/Worker/MySQL) and each page's distinct
+    /// canonical sources are batch-loaded through the complete canonical reader,
+    /// then dropped when the page finishes. Compact source tuples and exact copy
+    /// tuples are bounded to 65,536 copies and 11,000 checked statements;
+    /// exceeding either limit refuses before pointer effects. Predicates are
+    /// grouped below 96 parameters for SQLite/Worker and MySQL; PostgreSQL uses
+    /// bounded tuple groups of at most 20,480 parameters (2,048 copy tuples or
+    /// 4,096 source tuples, well within the 32,768 parameter bound) to minimize
+    /// per-transaction round trips.
     /// Terminal originals and receipts are immutable through production APIs:
     /// completion inserts once, exact replay is
     /// read-only, and Abort cannot alter a committed source.
@@ -183,11 +186,9 @@ impl Database {
     ) -> Result<Vec<CheckedStatement>> {
         const MAX_COPIES: i64 = 65_536;
         const MAX_STATEMENTS: usize = 11_000;
-        // Worker turns retain their 96-parameter bound. PostgreSQL admits larger
-        // fixed groups, with identical predicates and exact affected-row fences.
         let native_postgres = self.backend.dialect() == crate::dialect::Dialect::Postgres;
-        let (copy_group_size, source_group_size) =
-            if native_postgres { (512, 512) } else { (8, 24) };
+        let (copy_page_size, copy_group_size, source_group_size) =
+            provenance_batch_bounds(native_postgres);
         let count = self.backend.query_opt(
             "SELECT COUNT(*) FROM registry_publication_objects object
              JOIN registry_publication_placements required ON required.publication_id = object.publication_id AND required.required = 1
@@ -200,6 +201,19 @@ impl Database {
             "direct provenance dependency set exceeds bound"
         );
 
+        let page_sql = format!(
+            "SELECT presence.surface_object_id, presence.placement_id, presence.direct_upload_session_id,
+                    presence.observed_hash, presence.observed_size, presence.etag, presence.provider_version,
+                    presence.observed_placement_resource_version, presence.observed_write_spec_version,
+                    presence.observed_binding_resource_version, session.deployment_id
+             FROM registry_publication_objects object
+             JOIN registry_publication_placements required ON required.publication_id = object.publication_id AND required.required = 1
+             JOIN object_placements presence ON presence.surface_object_id = object.surface_object_id AND presence.placement_id = required.placement_id
+             JOIN direct_upload_sessions session ON session.session_id = presence.direct_upload_session_id
+             WHERE object.publication_id = ?1 AND object.object_kind = 'immutable'
+               AND (presence.surface_object_id > ?2 OR (presence.surface_object_id = ?2 AND presence.placement_id > ?3))
+             ORDER BY presence.surface_object_id, presence.placement_id LIMIT {copy_page_size}"
+        );
         let mut sources = std::collections::BTreeMap::<String, (String, i64, String)>::new();
         let mut copy_checks = Vec::new();
         let mut copy_predicates = Vec::new();
@@ -207,26 +221,14 @@ impl Database {
         let mut cursor = (0_i64, 0_i64);
         let mut seen = 0_i64;
         loop {
-            let rows = self.backend.query(
-                "SELECT presence.surface_object_id, presence.placement_id, presence.direct_upload_session_id,
-                        presence.observed_hash, presence.observed_size, presence.etag, presence.provider_version,
-                        presence.observed_placement_resource_version, presence.observed_write_spec_version,
-                        presence.observed_binding_resource_version, session.deployment_id
-                 FROM registry_publication_objects object
-                 JOIN registry_publication_placements required ON required.publication_id = object.publication_id AND required.required = 1
-                 JOIN object_placements presence ON presence.surface_object_id = object.surface_object_id AND presence.placement_id = required.placement_id
-                 JOIN direct_upload_sessions session ON session.session_id = presence.direct_upload_session_id
-                 WHERE object.publication_id = ?1 AND object.object_kind = 'immutable'
-                   AND (presence.surface_object_id > ?2 OR (presence.surface_object_id = ?2 AND presence.placement_id > ?3))
-                 ORDER BY presence.surface_object_id, presence.placement_id LIMIT 128",
-                &vals![publication, cursor.0, cursor.1],
-            ).await?;
+            let rows = self
+                .backend
+                .query(&page_sql, &vals![publication, cursor.0, cursor.1])
+                .await?;
             if rows.is_empty() {
                 break;
             }
-            let mut loaded = reads::copies(self, rows)?;
-            while let Some(copy) = loaded.next().await {
-                let copy = copy?;
+            for copy in reads::copies(self, rows).await? {
                 seen = seen.checked_add(1).context("direct copy count overflow")?;
                 ensure!(
                     seen <= MAX_COPIES,
@@ -325,5 +327,42 @@ impl Database {
             "direct provenance SQL plan exceeds bound"
         );
         Ok(statements)
+    }
+}
+
+/// Returns `(copy_page_size, copy_group_size, source_group_size)` for the
+/// active SQL dialect.
+///
+/// Worker/SQLite/MySQL keep their 96-parameter bound (`8 * 10 = 80` copy
+/// params; `24 * 4 = 96` source params). Native PostgreSQL uses larger tuple
+/// groups (`2,048 * 10 = 20,480 <= 32,768`; `4,096 * 4 = 16,384 <= 32,768`)
+/// with identical predicates and exact row-count fences.
+fn provenance_batch_bounds(native_postgres: bool) -> (usize, usize, usize) {
+    if native_postgres {
+        (512, 2048, 4096)
+    } else {
+        (128, 8, 24)
+    }
+}
+
+#[cfg(test)]
+mod bounds_tests {
+    use super::provenance_batch_bounds;
+
+    #[test]
+    fn dialect_provenance_bounds_respect_parameter_limits() {
+        let (pg_page, pg_copy, pg_source) = provenance_batch_bounds(true);
+        assert_eq!((pg_page, pg_copy, pg_source), (512, 2048, 4096));
+        assert!(pg_copy * 10 <= 32_768);
+        assert!(pg_source * 4 <= 32_768);
+
+        let (portable_page, portable_copy, portable_source) = provenance_batch_bounds(false);
+        assert_eq!(
+            (portable_page, portable_copy, portable_source),
+            (128, 8, 24)
+        );
+        // MySQL expands the reused nullable provider_version placeholder to 11 params per copy.
+        assert!(portable_copy * 11 <= 96);
+        assert!(portable_source * 4 <= 96);
     }
 }

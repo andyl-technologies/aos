@@ -6,7 +6,8 @@
 
 mod settlement;
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 
 use anyhow::{Context as _, Result, ensure};
 use aos_hub_db::db::BinaryCache;
@@ -21,11 +22,43 @@ use aos_hub_model::domain::Scope;
 use aos_hub_model::keymap;
 use aos_hub_service::service::RpcService;
 
+/// Per-invocation deduplication of publication-wide upload phase preparation.
+///
+/// Strictly scoped to a single HTTP request invocation via
+/// `NativeDirectUploadAuthority::invocation`. Shares only
+/// the publication-wide `(publication_id, object_kind)` phase, lease, and
+/// required-placement preparation across concurrent items of that request.
+/// Failures, permissions, manifests, and per-object accounting checks are
+/// never cached.
+#[derive(Default)]
+pub(crate) struct InvocationPublicationPreparations {
+    entries:
+        Mutex<HashMap<(String, String), Arc<tokio::sync::OnceCell<Vec<SurfacePlacementRecord>>>>>,
+}
+
+impl InvocationPublicationPreparations {
+    fn cell(
+        &self,
+        publication_id: &str,
+        object_kind: &str,
+    ) -> Arc<tokio::sync::OnceCell<Vec<SurfacePlacementRecord>>> {
+        let Ok(mut entries) = self.entries.lock() else {
+            return Arc::new(tokio::sync::OnceCell::new());
+        };
+        Arc::clone(
+            entries
+                .entry((publication_id.to_owned(), object_kind.to_owned()))
+                .or_insert_with(|| Arc::new(tokio::sync::OnceCell::new())),
+        )
+    }
+}
+
 /// Resolves live SQL owners and permissions for either direct-upload runtime.
 pub(crate) struct NativeUploadTargets {
     db: Arc<Database>,
     rpc: Arc<RpcService>,
     deployment: String,
+    publication_preparations: Option<Arc<InvocationPublicationPreparations>>,
 }
 
 impl NativeUploadTargets {
@@ -35,7 +68,17 @@ impl NativeUploadTargets {
             db,
             rpc,
             deployment,
+            publication_preparations: None,
         }
+    }
+
+    /// Attaches request-scoped deduplication for publication phase preparation.
+    pub(crate) fn with_publication_preparations(
+        mut self,
+        preparations: Arc<InvocationPublicationPreparations>,
+    ) -> Self {
+        self.publication_preparations = Some(preparations);
+        self
     }
 
     /// Resolves the currently authenticated immutable account identity.
@@ -188,9 +231,39 @@ impl NativeUploadTargets {
                     "direct publication source differs from admitted manifest"
                 );
                 let placements = if prepare {
-                    self.rpc
-                        .prepare_direct_publication_upload(&publication, &registry, &object)
+                    if let Some(preparations) = &self.publication_preparations {
+                        // Every item keeps its own accounting eligibility check;
+                        // only publication-wide phase, lease, and placement
+                        // preparation is shared within this request invocation.
+                        self.db
+                            .verified_registry_object_accounting_eligibility(
+                                object.surface_object_id,
+                            )
+                            .await
+                            .map_err(|error| {
+                                aos_hub_service::service::RpcError::FailedPrecondition(format!(
+                                    "{error:#}"
+                                ))
+                            })?;
+                        let cell =
+                            preparations.cell(&publication.publication_id, &object.object_kind);
+                        cell.get_or_try_init(|| async {
+                            self.rpc
+                                .prepare_direct_publication_phase_placements(
+                                    &publication,
+                                    &registry,
+                                    &object.object_kind,
+                                )
+                                .await
+                                .map_err(anyhow::Error::new)
+                        })
                         .await?
+                        .clone()
+                    } else {
+                        self.rpc
+                            .prepare_direct_publication_upload(&publication, &registry, &object)
+                            .await?
+                    }
                 } else {
                     let mut rows = Vec::new();
                     for progress in self
@@ -828,5 +901,72 @@ impl NativeUploadTargets {
             NativeTargetOwner::Publication => {}
         }
         Ok(statements)
+    }
+}
+
+#[cfg(test)]
+mod invocation_preparation_tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use futures_util::future::join_all;
+
+    use super::InvocationPublicationPreparations;
+
+    #[tokio::test]
+    async fn invocation_preparations_deduplicate_per_key_and_never_cache_failures() {
+        let cache = InvocationPublicationPreparations::default();
+        let calls = AtomicUsize::new(0);
+
+        // Concurrent callers for the same (publication_id, object_kind) run once.
+        let results = join_all((0..16).map(|_| {
+            let cell = cache.cell("pub-1", "mutable_pointer");
+            let calls = &calls;
+            async move {
+                cell.get_or_try_init(|| async {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    tokio::task::yield_now().await;
+                    Ok::<_, anyhow::Error>(Vec::new())
+                })
+                .await
+                .map(Vec::len)
+            }
+        }))
+        .await;
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(results.into_iter().all(|item| item.unwrap() == 0));
+
+        // A different object_kind or publication_id uses an independent cell.
+        let other = cache.cell("pub-1", "immutable");
+        other
+            .get_or_try_init(|| async {
+                calls.fetch_add(1, Ordering::SeqCst);
+                Ok::<_, anyhow::Error>(Vec::new())
+            })
+            .await
+            .unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+        // A failed preparation is never cached.
+        let failing = cache.cell("pub-2", "mutable_pointer");
+        assert!(
+            failing
+                .get_or_try_init(|| async {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    anyhow::bail!("transient failure")
+                })
+                .await
+                .is_err()
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+
+        let retry = cache.cell("pub-2", "mutable_pointer");
+        retry
+            .get_or_try_init(|| async {
+                calls.fetch_add(1, Ordering::SeqCst);
+                Ok::<_, anyhow::Error>(Vec::new())
+            })
+            .await
+            .unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 4);
     }
 }

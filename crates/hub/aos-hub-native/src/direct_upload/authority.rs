@@ -121,6 +121,7 @@ impl super::DirectUploadTransportFactory for NativeDirectUploadRuntime {
             http,
             clock_uncertainty_seconds: self.clock_uncertainty_seconds,
             discovery: Arc::new(tokio::sync::OnceCell::new()),
+            publication_preparations: None,
             lookup_slots: Arc::new(tokio::sync::Semaphore::new(
                 aos_hub_service::direct_upload::MAX_AUTHORITY_ITEM_CONCURRENCY,
             )),
@@ -159,6 +160,7 @@ struct NativeDirectUploadAuthority {
     trust: Arc<DeclarativeManagedR2Trust>,
     http: reqwest::Client,
     discovery: Arc<tokio::sync::OnceCell<transport::VerifiedDiscovery>>,
+    publication_preparations: Option<Arc<super::native_targets::InvocationPublicationPreparations>>,
     lookup_slots: Arc<tokio::sync::Semaphore>,
     clock_uncertainty_seconds: u64,
 }
@@ -168,6 +170,9 @@ impl DirectUploadAuthority for NativeDirectUploadAuthority {
     fn invocation(&self) -> Arc<dyn DirectUploadAuthority> {
         let mut scoped = self.clone();
         scoped.discovery = Arc::new(tokio::sync::OnceCell::new());
+        scoped.publication_preparations = Some(Arc::new(
+            super::native_targets::InvocationPublicationPreparations::default(),
+        ));
         scoped.lookup_slots = Arc::new(tokio::sync::Semaphore::new(
             aos_hub_service::direct_upload::MAX_AUTHORITY_ITEM_CONCURRENCY,
         ));

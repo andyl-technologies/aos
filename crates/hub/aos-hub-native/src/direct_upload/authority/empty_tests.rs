@@ -127,6 +127,7 @@ async fn external_placement_checks_current_credentials_and_rejects_drift_or_revo
         http,
         clock_uncertainty_seconds: 2,
         discovery: Arc::new(tokio::sync::OnceCell::new()),
+        publication_preparations: None,
         lookup_slots: Arc::new(tokio::sync::Semaphore::new(8)),
     });
     let cache = db.binary_cache_by_id(cache).await.unwrap().unwrap();

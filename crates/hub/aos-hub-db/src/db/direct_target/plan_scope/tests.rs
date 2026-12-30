@@ -102,13 +102,79 @@ async fn concurrent_requests_share_one_build_and_expired_plans_rebuild() {
             .unwrap();
     }
 
-    db.direct_dependency_plans
-        .selected
-        .lock()
-        .unwrap()
-        .first_mut()
-        .unwrap()
-        .created = tokio::time::Instant::now() - std::time::Duration::from_secs(30);
+    // Backdating past the former 30s window still reuses the 5-minute plan.
+    {
+        let mut selected = db.direct_dependency_plans.selected.lock().unwrap();
+        let entry = selected.first_mut().unwrap();
+        let built = entry.statements.get().unwrap().statements.clone();
+        entry.statements = Arc::new(tokio::sync::OnceCell::new());
+        entry
+            .statements
+            .set(BuiltPlan {
+                completed: tokio::time::Instant::now() - std::time::Duration::from_secs(60),
+                statements: built,
+            })
+            .ok();
+    }
+    Database::with_direct_dependency_plan_scope(plan(&db, &calls))
+        .await
+        .unwrap();
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    // Reaching the 300s completion TTL expires the cached plan and rebuilds it.
+    {
+        let mut selected = db.direct_dependency_plans.selected.lock().unwrap();
+        let entry = selected.first_mut().unwrap();
+        let built = entry.statements.get().unwrap().statements.clone();
+        entry.statements = Arc::new(tokio::sync::OnceCell::new());
+        entry
+            .statements
+            .set(BuiltPlan {
+                completed: tokio::time::Instant::now() - PLAN_TTL,
+                statements: built,
+            })
+            .ok();
+    }
+    Database::with_direct_dependency_plan_scope(plan(&db, &calls))
+        .await
+        .unwrap();
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn slow_plan_build_measures_ttl_from_completion_not_selection() {
+    let db = database().await;
+    let calls = AtomicUsize::new(0);
+
+    Database::with_direct_dependency_plan_scope(publication_plan(&db, "publication", || async {
+        calls.fetch_add(1, Ordering::SeqCst);
+        // Simulate a build that started longer than PLAN_TTL ago before finishing.
+        db.direct_dependency_plans
+            .selected
+            .lock()
+            .unwrap()
+            .first_mut()
+            .unwrap()
+            .started = tokio::time::Instant::now() - (PLAN_TTL + std::time::Duration::from_secs(5));
+        Ok(vec![CheckedStatement::exact(
+            "UPDATE plan_original SET version = version WHERE id = 1 AND version = 1",
+            Vec::new(),
+            1,
+        )])
+    }))
+    .await
+    .unwrap();
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    // Because TTL is anchored to completion time rather than selection time,
+    // the freshly completed plan is immediately reused instead of rebuilt.
+    let reused = Database::with_direct_dependency_plan_scope(plan(&db, &calls))
+        .await
+        .unwrap();
+    db.backend.checked_batch(&reused).await.unwrap();
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    db.invalidate_direct_dependency_plan();
     Database::with_direct_dependency_plan_scope(plan(&db, &calls))
         .await
         .unwrap();
