@@ -912,6 +912,19 @@ impl Database {
     /// The instance-config key the sealed draft-signing seed is stored under.
     const DRAFT_SIGNING_KEY: &'static str = "draft_signing_key";
 
+    /// Returns a lightweight handle sharing the underlying SQL backend for
+    /// detached background read tasks (such as cancellation-safe provenance
+    /// plan construction).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(in crate::db) fn detached_reader(&self) -> Self {
+        Self {
+            backend: std::sync::Arc::clone(&self.backend),
+            index_run_single_flight: IndexRunSingleFlight::default(),
+            direct_dependency_plans: direct_target::plan_scope::PublicationPlanCache::default(),
+            _temp_sqlite: self._temp_sqlite.clone(),
+        }
+    }
+
     /// Acquires the in-process single-flight gate for indexing
     /// `(registry_id, placement_id)` on this database handle.
     ///

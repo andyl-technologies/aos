@@ -229,3 +229,236 @@ fn push_inline_error_walks_error_chain_for_wrapped_refusals() {
         ]
     );
 }
+
+struct ClockAuthority {
+    now: std::sync::Mutex<Result<i64, String>>,
+}
+
+impl ClockAuthority {
+    fn at(now: i64) -> Arc<Self> {
+        Arc::new(Self {
+            now: std::sync::Mutex::new(Ok(now)),
+        })
+    }
+
+    fn set(&self, next: Result<i64, &str>) {
+        *self.now.lock().unwrap() = next.map_err(str::to_owned);
+    }
+}
+
+#[async_trait::async_trait]
+impl DirectUploadAuthority for ClockAuthority {
+    fn invocation(&self) -> Arc<dyn DirectUploadAuthority> {
+        Arc::new(Self {
+            now: std::sync::Mutex::new(self.now.lock().unwrap().clone()),
+        })
+    }
+
+    fn current_time(&self) -> Result<i64> {
+        self.now
+            .lock()
+            .unwrap()
+            .clone()
+            .map_err(|message| anyhow::anyhow!(message))
+    }
+
+    async fn capabilities(
+        &self,
+        _claims: &Claims,
+        _target: &DirectCapabilitiesTarget,
+        _now: i64,
+    ) -> Result<DirectUploadCapabilities> {
+        anyhow::bail!("unused in inline clock tests")
+    }
+
+    async fn resolve_admission(
+        &self,
+        _claims: &Claims,
+        _context: &DirectRequestContext,
+        _intent: &DirectUploadIntent,
+        _now: i64,
+    ) -> Result<ResolvedDirectAdmission> {
+        anyhow::bail!("unused in inline clock tests")
+    }
+
+    async fn authorize_session(
+        &self,
+        _claims: &Claims,
+        _context: &DirectRequestContext,
+        _record: &DirectUploadSessionRecord,
+        _action: DirectLogicalAction,
+        _metadata_phase: Option<DirectPositiveMetadataPhase>,
+        _now: i64,
+    ) -> Result<()> {
+        anyhow::bail!("unused in inline clock tests")
+    }
+
+    async fn verify_stage(
+        &self,
+        _context: &DirectRequestContext,
+        _record: &DirectUploadSessionRecord,
+        _evidence: &DirectVerifiedStageEvidence,
+        _now: i64,
+    ) -> Result<DirectDependencyPhase> {
+        anyhow::bail!("unused in inline clock tests")
+    }
+
+    async fn prepare_baselines(
+        &self,
+        _claims: &Claims,
+        _context: &DirectRequestContext,
+        _record: &DirectUploadSessionRecord,
+        _evidence: &[DirectDestinationBaselineEvidence],
+        _witnesses: &[DirectDestinationBaselineWitness],
+        _settled: &[DirectSettledPlacement],
+        _now: i64,
+    ) -> Result<DirectBaselinePreparation> {
+        anyhow::bail!("unused in inline clock tests")
+    }
+
+    async fn retain_baselines(
+        &self,
+        _context: &DirectRequestContext,
+        _items: &[(&DirectUploadSessionRecord, &DirectBaselinePreparation)],
+    ) -> Vec<Result<()>> {
+        Vec::new()
+    }
+
+    async fn verify_final(
+        &self,
+        _claims: &Claims,
+        _context: &DirectRequestContext,
+        _record: &DirectUploadSessionRecord,
+        _evidence: &DirectCompletionEvidence,
+        _guards: &[DirectFinalGuardRecord],
+        _now: i64,
+    ) -> Result<Vec<CheckedStatement>> {
+        anyhow::bail!("unused in inline clock tests")
+    }
+
+    async fn verify_abort(
+        &self,
+        _claims: &Claims,
+        _context: &DirectRequestContext,
+        _record: &DirectUploadSessionRecord,
+        _evidence: &DirectAbortEvidence,
+        _now: i64,
+    ) -> Result<Vec<CheckedStatement>> {
+        anyhow::bail!("unused in inline clock tests")
+    }
+}
+
+fn test_claims(exp: i64) -> Claims {
+    Claims {
+        sub: "token-1".into(),
+        scope: "instance".into(),
+        perms: vec!["publish".into()],
+        owner_kind: "user".into(),
+        owner_id: 1,
+        owner_incarnation: Some("inc-1".into()),
+        iat: 10,
+        exp,
+        provenance: aos_hub_model::auth::jwt::BearerProvenance::AccessToken,
+        browser_session_id_hash: None,
+        authz_version: "1".into(),
+    }
+}
+
+#[tokio::test]
+async fn before_inline_deadline_returns_typed_deadline_exceeded() {
+    let db = Arc::new(Database::open_in_memory().await.unwrap());
+    tokio::time::pause();
+    let authority = ClockAuthority::at(15);
+    let service = DirectUploadService::new(db, authority.clone());
+    let (storage, guard) = keys();
+    let claims = test_claims(100);
+    let ctx = context();
+    let actor = DirectActorSlot {
+        kind: DirectActorKind::User,
+        numeric_id: WireInteger::new(1),
+        incarnation: "inc-1".into(),
+    };
+    let request = InlineRequest {
+        claims: &claims,
+        context: &ctx,
+        actor: &actor,
+        principal: "principal-1",
+        authority: authority.as_ref(),
+        keys: DirectInlineKeys {
+            storage: &storage,
+            guard: &guard,
+        },
+        now: 15,
+    };
+
+    let error = service
+        .before_inline_deadline(&request, std::future::pending::<Vec<Result<()>>>())
+        .await
+        .unwrap_err();
+    assert_eq!(
+        error
+            .chain()
+            .find_map(|cause| cause.downcast_ref::<DirectInlineUnavailable>()),
+        Some(&DirectInlineUnavailable::DeadlineExceeded)
+    );
+}
+
+#[tokio::test]
+async fn refresh_inline_time_separates_context_deadline_from_jwt_expiry() {
+    let db = Arc::new(Database::open_in_memory().await.unwrap());
+    let authority = ClockAuthority::at(31);
+    let service = DirectUploadService::new(db, authority.clone());
+    let (storage, guard) = keys();
+    let ctx = context();
+    let actor = DirectActorSlot {
+        kind: DirectActorKind::User,
+        numeric_id: WireInteger::new(1),
+        incarnation: "inc-1".into(),
+    };
+
+    // Valid bearer token with elapsed 30s request context -> retryable 503.
+    let valid_claims = test_claims(100);
+    let request = InlineRequest {
+        claims: &valid_claims,
+        context: &ctx,
+        actor: &actor,
+        principal: "principal-1",
+        authority: authority.as_ref(),
+        keys: DirectInlineKeys {
+            storage: &storage,
+            guard: &guard,
+        },
+        now: 15,
+    };
+    let deadline_error = service.refresh_inline_time(&request).unwrap_err();
+    assert_eq!(
+        deadline_error
+            .chain()
+            .find_map(|cause| cause.downcast_ref::<DirectInlineUnavailable>()),
+        Some(&DirectInlineUnavailable::DeadlineExceeded)
+    );
+
+    // Expired bearer token -> genuine auth refusal (NOT DirectInlineUnavailable).
+    let expired_claims = test_claims(25);
+    let expired_request = InlineRequest {
+        claims: &expired_claims,
+        ..request
+    };
+    let auth_error = service.refresh_inline_time(&expired_request).unwrap_err();
+    assert!(
+        auth_error
+            .chain()
+            .all(|cause| !cause.is::<DirectInlineUnavailable>())
+    );
+    assert_eq!(code(&auth_error), Some(DirectItemErrorCode::Denied));
+
+    // Clock failure -> retryable 503 backend unavailable.
+    authority.set(Err("clock unavailable"));
+    let clock_error = service.refresh_inline_time(&request).unwrap_err();
+    assert_eq!(
+        clock_error
+            .chain()
+            .find_map(|cause| cause.downcast_ref::<DirectInlineUnavailable>()),
+        Some(&DirectInlineUnavailable::BackendUnavailable)
+    );
+}

@@ -12,9 +12,22 @@ mod documents;
 mod tests;
 
 // Worker/SQLite/MySQL stay below the 96-parameter bound (`1 + 64 = 65`);
-// native PostgreSQL loads a full 512-row provenance page in one chunk (`513 <= 32,768`).
+// native PostgreSQL loads a full 2,048-row provenance page in one chunk
+// (`1 + 2,048 = 2,049 <= 32,768`).
 const PORTABLE_SESSION_BATCH_SIZE: usize = 64;
-const POSTGRES_SESSION_BATCH_SIZE: usize = 512;
+const POSTGRES_SESSION_BATCH_SIZE: usize = 2048;
+
+/// Minimum batch chunk size that offloads JSON decoding and digest validation
+/// to Tokio's blocking pool on native builds.
+#[cfg(not(target_arch = "wasm32"))]
+const BLOCKING_ASSEMBLE_THRESHOLD: usize = 16;
+
+/// Canonical retained direct-upload session alongside its verified terminal
+/// completion-evidence digest when committed.
+pub(in crate::db) struct VerifiedDirectUploadSession {
+    pub(in crate::db) record: DirectUploadSessionRecord,
+    pub(in crate::db) completion_evidence_digest: Option<String>,
+}
 
 const SESSION_SELECT_PREFIX: &str = "SELECT session.session_id, session.deployment_id, session.principal_id, session.client_operation_id,
                session.target_kind, session.cache_id, session.cache_identifier, session.publication_id,
@@ -63,7 +76,7 @@ fn assemble_direct_upload_session(
     row: &Row,
     placements: &[Row],
     baseline_rows: &[Row],
-) -> Result<DirectUploadSessionRecord> {
+) -> Result<VerifiedDirectUploadSession> {
     let admission: DirectUploadAdmission = document(&row.get::<String>(13)?)?;
     admission.validate(deployment)?;
     ensure!(
@@ -161,8 +174,11 @@ fn assemble_direct_upload_session(
         baseline_rows,
     )?;
     let stage_evidence = documents::stage(retained.stage.as_ref(), deployment, &admission)?;
-    let completion_evidence =
-        documents::completion(retained.completion.as_ref(), deployment, &admission)?;
+    let (completion_evidence, completion_evidence_digest) =
+        match documents::completion(retained.completion.as_ref(), deployment, &admission)? {
+            Some((evidence, digest)) => (Some(evidence), Some(digest)),
+            None => (None, None),
+        };
     let final_guards = documents::final_guards(
         retained.completion.as_ref(),
         row,
@@ -214,21 +230,58 @@ fn assemble_direct_upload_session(
             "retained direct final original reservations changed"
         );
     }
-    Ok(DirectUploadSessionRecord {
-        admission,
-        owner_scope_key: row.get(11)?,
-        owner,
-        state,
-        resource_version: WireInteger::new(u64::try_from(version)?),
-        final_dependency_phase,
-        complete_intent,
-        abort_intent,
-        baselines,
-        stage_evidence,
-        completion_evidence,
-        final_guards,
-        promotion_deadline,
+    Ok(VerifiedDirectUploadSession {
+        record: DirectUploadSessionRecord {
+            admission,
+            owner_scope_key: row.get(11)?,
+            owner,
+            state,
+            resource_version: WireInteger::new(u64::try_from(version)?),
+            final_dependency_phase,
+            complete_intent,
+            abort_intent,
+            baselines,
+            stage_evidence,
+            completion_evidence,
+            final_guards,
+            promotion_deadline,
+        },
+        completion_evidence_digest,
     })
+}
+
+fn assemble_direct_upload_sessions_chunk(
+    deployment: &str,
+    session_rows: Vec<Row>,
+    placement_rows: Vec<Row>,
+    baseline_rows: Vec<Row>,
+) -> Result<Vec<(String, VerifiedDirectUploadSession)>> {
+    let mut placements_by_session: HashMap<String, Vec<Row>> =
+        HashMap::with_capacity(session_rows.len());
+    for row in placement_rows {
+        let id: String = row.get(8)?;
+        placements_by_session.entry(id).or_default().push(row);
+    }
+
+    let mut baselines_by_session: HashMap<String, Vec<Row>> =
+        HashMap::with_capacity(session_rows.len());
+    for row in baseline_rows {
+        let id: String = row.get(5)?;
+        baselines_by_session.entry(id).or_default().push(row);
+    }
+
+    let mut assembled = Vec::with_capacity(session_rows.len());
+    for row in session_rows {
+        let session_id: String = row.get(0)?;
+        let placements = placements_by_session
+            .remove(&session_id)
+            .unwrap_or_default();
+        let baselines = baselines_by_session.remove(&session_id).unwrap_or_default();
+        let verified =
+            assemble_direct_upload_session(deployment, &session_id, &row, &placements, &baselines)?;
+        assembled.push((session_id, verified));
+    }
+    Ok(assembled)
 }
 
 impl Database {
@@ -280,7 +333,7 @@ impl Database {
             )
             .await?;
         assemble_direct_upload_session(deployment, session_id, &row, &placements, &baselines)
-            .map(Some)
+            .map(|verified| Some(verified.record))
     }
 
     /// Batch-loads and cross-checks canonical retained direct-upload sessions.
@@ -299,6 +352,22 @@ impl Database {
         deployment: &str,
         session_ids: &[&str],
     ) -> Result<HashMap<String, DirectUploadSessionRecord>> {
+        let verified = self
+            .direct_upload_sessions_batch_verified(deployment, session_ids)
+            .await?;
+        Ok(verified
+            .into_iter()
+            .map(|(session_id, entry)| (session_id, entry.record))
+            .collect())
+    }
+
+    /// Batch-loads canonical retained direct-upload sessions along with their
+    /// already-verified completion-evidence digests for provenance readers.
+    pub(in crate::db) async fn direct_upload_sessions_batch_verified(
+        &self,
+        deployment: &str,
+        session_ids: &[&str],
+    ) -> Result<HashMap<String, VerifiedDirectUploadSession>> {
         ensure!(
             valid_direct_identity(deployment),
             "invalid direct session lookup"
@@ -334,64 +403,61 @@ impl Database {
                 "{SESSION_SELECT_PREFIX}
                  WHERE session.deployment_id = ?1 AND session.session_id IN ({placeholders})"
             );
-            let session_rows = self.backend.query(&session_sql, &params).await?;
+            let placement_sql = format!(
+                "SELECT {PLACEMENT_SELECT_COLUMNS}, session_id
+                 FROM direct_upload_session_placements
+                 WHERE deployment_id = ?1 AND session_id IN ({placeholders})
+                 ORDER BY session_id, placement_id"
+            );
+            let baseline_sql = format!(
+                "SELECT {BASELINE_SELECT_COLUMNS}, session_id
+                 FROM direct_upload_baselines
+                 WHERE deployment_id = ?1 AND session_id IN ({placeholders})
+                 ORDER BY session_id, placement_id"
+            );
+            let (session_rows, placement_rows, baseline_rows) = futures_util::future::try_join3(
+                self.backend.query(&session_sql, &params),
+                self.backend.query(&placement_sql, &params),
+                self.backend.query(&baseline_sql, &params),
+            )
+            .await?;
             if session_rows.is_empty() {
                 continue;
             }
 
-            let placement_rows = self
-                .backend
-                .query(
-                    &format!(
-                        "SELECT {PLACEMENT_SELECT_COLUMNS}, session_id
-                         FROM direct_upload_session_placements
-                         WHERE deployment_id = ?1 AND session_id IN ({placeholders})
-                         ORDER BY session_id, placement_id"
-                    ),
-                    &params,
-                )
-                .await?;
-            let mut placements_by_session: HashMap<String, Vec<Row>> =
-                HashMap::with_capacity(session_rows.len());
-            for row in placement_rows {
-                let id: String = row.get(8)?;
-                placements_by_session.entry(id).or_default().push(row);
-            }
-
-            let baseline_rows = self
-                .backend
-                .query(
-                    &format!(
-                        "SELECT {BASELINE_SELECT_COLUMNS}, session_id
-                         FROM direct_upload_baselines
-                         WHERE deployment_id = ?1 AND session_id IN ({placeholders})
-                         ORDER BY session_id, placement_id"
-                    ),
-                    &params,
-                )
-                .await?;
-            let mut baselines_by_session: HashMap<String, Vec<Row>> =
-                HashMap::with_capacity(session_rows.len());
-            for row in baseline_rows {
-                let id: String = row.get(5)?;
-                baselines_by_session.entry(id).or_default().push(row);
-            }
-
-            for row in session_rows {
-                let session_id: String = row.get(0)?;
-                let placements = placements_by_session
-                    .remove(&session_id)
-                    .unwrap_or_default();
-                let baselines = baselines_by_session.remove(&session_id).unwrap_or_default();
-                let record = assemble_direct_upload_session(
+            #[cfg(not(target_arch = "wasm32"))]
+            let assembled = if session_rows.len() >= BLOCKING_ASSEMBLE_THRESHOLD {
+                let deployment_owned = deployment.to_owned();
+                tokio::task::spawn_blocking(move || {
+                    assemble_direct_upload_sessions_chunk(
+                        &deployment_owned,
+                        session_rows,
+                        placement_rows,
+                        baseline_rows,
+                    )
+                })
+                .await
+                .context("direct upload session batch decode task failed")??
+            } else {
+                assemble_direct_upload_sessions_chunk(
                     deployment,
-                    &session_id,
-                    &row,
-                    &placements,
-                    &baselines,
-                )?;
+                    session_rows,
+                    placement_rows,
+                    baseline_rows,
+                )?
+            };
+
+            #[cfg(target_arch = "wasm32")]
+            let assembled = assemble_direct_upload_sessions_chunk(
+                deployment,
+                session_rows,
+                placement_rows,
+                baseline_rows,
+            )?;
+
+            for (session_id, verified) in assembled {
                 ensure!(
-                    records.insert(session_id, record).is_none(),
+                    records.insert(session_id, verified).is_none(),
                     "duplicate direct upload session row"
                 );
             }

@@ -13,7 +13,9 @@ mod native_targets;
 pub mod reap_hook;
 pub mod reconcile;
 
-use aos_hub_service::direct_upload::{DirectInlineKeys, DirectUploadService};
+use aos_hub_service::direct_upload::{
+    DirectInlineKeys, DirectInlineUnavailable, DirectUploadService,
+};
 use std::sync::Arc;
 
 use anyhow::{Result, ensure};
@@ -291,8 +293,17 @@ impl DirectUploadTransport {
             .dispatch_inline(claims, &envelope, keys, current)
             .await
             .map_err(|error| {
-                tracing::warn!(error = ?error, "direct inline phase refused");
-                StatusCode::UNAUTHORIZED
+                if error.is::<DirectInlineUnavailable>()
+                    || error
+                        .chain()
+                        .any(|cause| cause.is::<DirectInlineUnavailable>())
+                {
+                    tracing::warn!(error = ?error, "direct inline phase unavailable");
+                    StatusCode::SERVICE_UNAVAILABLE
+                } else {
+                    tracing::warn!(error = ?error, "direct inline phase refused");
+                    StatusCode::UNAUTHORIZED
+                }
             })?;
         let signed = sign_direct_inline_reply(
             &self.logical_key,
@@ -339,3 +350,6 @@ fn single_header(headers: &HeaderMap, name: &str) -> Result<String, StatusCode> 
         .map_err(|_| StatusCode::UNAUTHORIZED)?
         .to_owned())
 }
+
+#[cfg(test)]
+mod inline_status_tests;

@@ -41,6 +41,7 @@ pub use baseline::DirectBaselineRetention;
 pub use commit::DirectCommit;
 use commit::validate_final_guards;
 pub use inline::*;
+pub(in crate::db) use load::VerifiedDirectUploadSession;
 pub use reaper::{
     DEFAULT_REAP_LEASE_SECONDS, DIRECT_UPLOAD_STAGING_LEAK_KEY_PREFIX, DirectUploadStagingLeak,
     ExpiredDirectUploadSession, MAX_DIRECT_UPLOAD_REAP_PAGE,

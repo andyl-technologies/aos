@@ -2,11 +2,11 @@
 
 use std::collections::{BTreeMap, HashMap};
 
-use anyhow::{ensure, Context as _, Result};
-use sha2::Digest as _;
+use anyhow::{Context as _, Result, ensure};
 
-use super::{validate_direct_presence_provenance, DirectPresenceProvenance};
-use crate::db::{Database, DirectUploadSessionRecord};
+use super::{DirectPresenceProvenance, validate_direct_presence_provenance};
+use crate::db::Database;
+use crate::db::direct_upload::VerifiedDirectUploadSession;
 use crate::value::{Row, Value};
 
 /// Retains compact checked SQL pins after dropping the full canonical source.
@@ -46,11 +46,13 @@ pub(super) async fn copies(db: &Database, rows: Vec<Row>) -> Result<Vec<Verified
             .push(session);
     }
 
-    let mut records: HashMap<String, HashMap<String, DirectUploadSessionRecord>> =
+    let mut records: HashMap<String, HashMap<String, VerifiedDirectUploadSession>> =
         HashMap::with_capacity(sessions_by_deployment.len());
     for (deployment, sessions) in &sessions_by_deployment {
         let refs: Vec<&str> = sessions.iter().map(String::as_str).collect();
-        let loaded = db.direct_upload_sessions_batch(deployment, &refs).await?;
+        let loaded = db
+            .direct_upload_sessions_batch_verified(deployment, &refs)
+            .await?;
         records.insert(deployment.clone(), loaded);
     }
 
@@ -58,16 +60,17 @@ pub(super) async fn copies(db: &Database, rows: Vec<Row>) -> Result<Vec<Verified
     for row in &rows {
         let session: String = row.get(2)?;
         let deployment: String = row.get(10)?;
-        let record = records
+        let loaded = records
             .get(&deployment)
             .and_then(|deployment_records| deployment_records.get(&session))
             .context("direct copy source disappeared")?;
-        verified.push(verify(record, row)?);
+        verified.push(verify(loaded, row)?);
     }
     Ok(verified)
 }
 
-fn verify(record: &DirectUploadSessionRecord, row: &Row) -> Result<VerifiedCopy> {
+fn verify(loaded: &VerifiedDirectUploadSession, row: &Row) -> Result<VerifiedCopy> {
+    let record = &loaded.record;
     let object: i64 = row.get(0)?;
     let placement: i64 = row.get(1)?;
     let session: String = row.get(2)?;
@@ -95,16 +98,15 @@ fn verify(record: &DirectUploadSessionRecord, row: &Row) -> Result<VerifiedCopy>
             binding_resource_version: binding_version,
         },
     )?;
-    let evidence = record
-        .completion_evidence
+    let evidence_digest = loaded
+        .completion_evidence_digest
         .as_ref()
-        .context("direct copy receipt absent")?;
+        .context("direct copy receipt absent")?
+        .clone();
     let source_tuple = (
         record.admission.logical_fingerprint.clone(),
         i64::try_from(record.resource_version.get())?,
-        hex::encode(sha2::Sha256::digest(
-            crate::direct_upload::encode_direct_control(evidence)?,
-        )),
+        evidence_digest,
     );
     ensure!(
         record.admission.session_id == session,

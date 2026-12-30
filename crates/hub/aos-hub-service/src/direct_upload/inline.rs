@@ -40,6 +40,33 @@ pub struct DirectInlineKeys<'a> {
     pub guard: &'a StorageWorkKey,
 }
 
+/// Marks a transient or deadline failure during inline dispatch where no
+/// authentication refusal occurred and the caller may safely retry (`HTTP 503`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DirectInlineUnavailable {
+    /// The request's inline authority window expired before SQL outcomes were
+    /// returned.
+    DeadlineExceeded,
+    /// A transient backend or clock lookup failed before authentication was
+    /// refused.
+    BackendUnavailable,
+}
+
+impl std::fmt::Display for DirectInlineUnavailable {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::DeadlineExceeded => {
+                formatter.write_str("direct inline SQL outcome unavailable at authority deadline")
+            }
+            Self::BackendUnavailable => {
+                formatter.write_str("direct inline authority backend unavailable")
+            }
+        }
+    }
+}
+
+impl std::error::Error for DirectInlineUnavailable {}
+
 /// One Authorize item after its per-item reads and authority checks.
 enum InlineAuthorization {
     /// The original already committed; its status is returned unchanged.
@@ -122,7 +149,11 @@ impl DirectUploadService {
         let actor = self
             .db
             .current_authenticated_actor(claims)
-            .await?
+            .await
+            .map_err(|error| {
+                tracing::warn!(error = ?error, "direct inline actor lookup failed");
+                anyhow::Error::new(DirectInlineUnavailable::BackendUnavailable)
+            })?
             .context("direct current authentication unavailable")?;
         let principal = actor.principal_id(&context.deployment_id)?;
         let authority = self.authority.invocation();
@@ -198,7 +229,7 @@ impl DirectUploadService {
                     .authorize_direct_inline_objects(deployment, &pending, request.now);
             self.before_inline_deadline(request, transaction).await?
         };
-        let now = self.refresh_time(request.claims, request.context, request.now)?;
+        let now = self.refresh_inline_time(request)?;
 
         let mut outcomes = outcomes.into_iter();
         let mut reply = empty_reply();
@@ -416,7 +447,7 @@ impl DirectUploadService {
             self.before_inline_deadline(request, transaction).await?
         };
         // A SQL result never extends reply authority.
-        let now = self.refresh_time(request.claims, request.context, request.now)?;
+        let now = self.refresh_inline_time(request)?;
 
         let mut outcomes = outcomes.into_iter();
         let mut reply = empty_reply();
@@ -507,6 +538,35 @@ impl DirectUploadService {
         })
     }
 
+    /// Refreshes the qualified clock after entry validation, separating
+    /// expired bearer claims (`401`) from elapsed request deadlines or clock
+    /// faults (`503`).
+    fn refresh_inline_time(&self, request: &InlineRequest<'_>) -> Result<i64> {
+        let now = self.authority.current_time().map_err(|error| {
+            tracing::warn!(error = ?error, "direct inline qualified clock unavailable");
+            anyhow::Error::new(DirectInlineUnavailable::BackendUnavailable)
+        })?;
+        ensure!(
+            now >= request.now,
+            DirectInlineUnavailable::BackendUnavailable
+        );
+        ensure!(
+            request.claims.iat <= now && now < request.claims.exp,
+            DirectUploadRefusal {
+                code: DirectItemErrorCode::Denied,
+            }
+        );
+        request
+            .context
+            .validate(
+                &request.context.deployment_id,
+                &request.context.executor_public_origin,
+                u64::try_from(now)?,
+            )
+            .map_err(|_| anyhow::Error::new(DirectInlineUnavailable::DeadlineExceeded))?;
+        Ok(now)
+    }
+
     /// Awaits one inline transaction within the request's authority window.
     ///
     /// The window ends at the earlier of the signed context and credential
@@ -520,7 +580,7 @@ impl DirectUploadService {
     where
         F: std::future::Future<Output = Vec<Result<()>>>,
     {
-        let now = self.refresh_time(request.claims, request.context, request.now)?;
+        let now = self.refresh_inline_time(request)?;
         let expires_at = request
             .context
             .expires_at
@@ -529,14 +589,14 @@ impl DirectUploadService {
         let remaining = expires_at
             .checked_sub(u64::try_from(now)?)
             .filter(|seconds| *seconds > 0)
-            .context("direct inline SQL authority expired")?;
+            .ok_or_else(|| anyhow::Error::new(DirectInlineUnavailable::DeadlineExceeded))?;
         let deadline = aos_hub_model::clock::sleep(std::time::Duration::from_secs(remaining));
         futures_util::pin_mut!(transaction, deadline);
         match futures_util::future::select(transaction, deadline).await {
             futures_util::future::Either::Left((outcomes, _)) => Ok(outcomes),
-            futures_util::future::Either::Right(((), _)) => {
-                anyhow::bail!("direct inline SQL outcome unavailable at authority deadline")
-            }
+            futures_util::future::Either::Right(((), _)) => Err(anyhow::Error::new(
+                DirectInlineUnavailable::DeadlineExceeded,
+            )),
         }
     }
 }

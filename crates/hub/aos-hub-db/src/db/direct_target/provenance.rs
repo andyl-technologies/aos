@@ -169,10 +169,12 @@ pub fn validate_direct_presence_provenance(
 impl Database {
     /// Locks and checks exact terminal sources of required immutable Direct copies.
     ///
-    /// Immutable copies are paginated in catalogue order (`LIMIT 512` on native
+    /// Immutable copies are paginated in catalogue order (`LIMIT 2048` on native
     /// PostgreSQL, `LIMIT 128` on SQLite/Worker/MySQL) and each page's distinct
     /// canonical sources are batch-loaded through the complete canonical reader,
-    /// then dropped when the page finishes. Compact source tuples and exact copy
+    /// then dropped when the page finishes. Native builds pipeline up to four
+    /// keyset pages concurrently while preserving exact catalogue order; Wasm
+    /// streams one page at a time. Compact source tuples and exact copy
     /// tuples are bounded to 65,536 copies and 11,000 checked statements;
     /// exceeding either limit refuses before pointer effects. Predicates are
     /// grouped below 96 parameters for SQLite/Worker and MySQL; PostgreSQL uses
@@ -204,10 +206,25 @@ impl Database {
         &self,
         publication: &str,
     ) -> Result<Arc<[CheckedStatement]>> {
-        super::plan_scope::publication_plan(self, publication, || {
-            self.build_direct_publication_provenance_locks(publication)
-        })
-        .await
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let reader = self.detached_reader();
+            let publication_owned = publication.to_owned();
+            super::plan_scope::publication_plan(self, publication, move || async move {
+                reader
+                    .build_direct_publication_provenance_locks(&publication_owned)
+                    .await
+            })
+            .await
+        }
+
+        #[cfg(target_arch = "wasm32")]
+        {
+            super::plan_scope::publication_plan(self, publication, || {
+                self.build_direct_publication_provenance_locks(publication)
+            })
+            .await
+        }
     }
 
     async fn build_direct_publication_provenance_locks(
@@ -216,6 +233,11 @@ impl Database {
     ) -> Result<Vec<CheckedStatement>> {
         const MAX_COPIES: i64 = 65_536;
         const MAX_STATEMENTS: usize = 11_000;
+        #[cfg(not(target_arch = "wasm32"))]
+        const MAX_CONCURRENT_PAGES: usize = 4;
+        #[cfg(not(target_arch = "wasm32"))]
+        let started = tokio::time::Instant::now();
+
         let native_postgres = self.backend.dialect() == crate::dialect::Dialect::Postgres;
         let (copy_page_size, copy_group_size, source_group_size) =
             provenance_batch_bounds(native_postgres);
@@ -249,17 +271,10 @@ impl Database {
         let mut copy_checks = Vec::new();
         let mut copy_predicates = Vec::new();
         let mut copy_values = Vec::new();
-        let mut cursor = (0_i64, 0_i64);
         let mut seen = 0_i64;
-        loop {
-            let rows = self
-                .backend
-                .query(&page_sql, &vals![publication, cursor.0, cursor.1])
-                .await?;
-            if rows.is_empty() {
-                break;
-            }
-            for copy in reads::copies(self, rows).await? {
+        let mut consume_page = |verified: Vec<reads::VerifiedCopy>| -> Result<(i64, i64)> {
+            let mut last_cursor = (0_i64, 0_i64);
+            for copy in verified {
                 seen = seen.checked_add(1).context("direct copy count overflow")?;
                 ensure!(
                     seen <= MAX_COPIES,
@@ -288,9 +303,77 @@ impl Database {
                     ));
                     copy_predicates.clear();
                 }
-                cursor = copy.cursor;
+                last_cursor = copy.cursor;
+            }
+            Ok(last_cursor)
+        };
+
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            struct PageTaskQueue(
+                std::collections::VecDeque<
+                    tokio::task::JoinHandle<Result<Vec<reads::VerifiedCopy>>>,
+                >,
+            );
+
+            impl Drop for PageTaskQueue {
+                fn drop(&mut self) {
+                    for handle in self.0.drain(..) {
+                        handle.abort();
+                    }
+                }
+            }
+
+            let mut in_flight = PageTaskQueue(std::collections::VecDeque::with_capacity(
+                MAX_CONCURRENT_PAGES,
+            ));
+            let mut cursor = (0_i64, 0_i64);
+            let mut exhausted = false;
+
+            loop {
+                while !exhausted && in_flight.0.len() < MAX_CONCURRENT_PAGES {
+                    let rows = self
+                        .backend
+                        .query(&page_sql, &vals![publication, cursor.0, cursor.1])
+                        .await?;
+                    if rows.is_empty() {
+                        exhausted = true;
+                        break;
+                    }
+                    let last = rows
+                        .last()
+                        .context("direct provenance page cursor absent")?;
+                    cursor = (last.get::<i64>(0)?, last.get::<i64>(1)?);
+                    let page_reader = self.detached_reader();
+                    in_flight.0.push_back(tokio::spawn(async move {
+                        reads::copies(&page_reader, rows).await
+                    }));
+                }
+                let Some(handle) = in_flight.0.pop_front() else {
+                    break;
+                };
+                let verified = handle
+                    .await
+                    .context("direct provenance page verification task failed")??;
+                let _ = consume_page(verified)?;
             }
         }
+
+        #[cfg(target_arch = "wasm32")]
+        {
+            let mut cursor = (0_i64, 0_i64);
+            loop {
+                let rows = self
+                    .backend
+                    .query(&page_sql, &vals![publication, cursor.0, cursor.1])
+                    .await?;
+                if rows.is_empty() {
+                    break;
+                }
+                cursor = consume_page(reads::copies(self, rows).await?)?;
+            }
+        }
+
         ensure!(
             seen == count,
             "direct provenance source set changed during read"
@@ -303,6 +386,7 @@ impl Database {
         // fences. The tuple locks below already lock every committed source in
         // `direct_upload_sessions` and every direct copy in `object_placements`,
         // avoiding redundant set-level double-locking of those rows.
+        let source_count = sources.len();
         let mut statements = Vec::new();
         if !sources.is_empty() {
             let selected = "SELECT DISTINCT presence.direct_upload_session_id FROM registry_publication_objects object
@@ -360,6 +444,18 @@ impl Database {
             statements.len() <= MAX_STATEMENTS,
             "direct provenance SQL plan exceeds bound"
         );
+        #[cfg(not(target_arch = "wasm32"))]
+        let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        #[cfg(target_arch = "wasm32")]
+        let elapsed_ms = 0_u64;
+        tracing::info!(
+            publication_id = publication,
+            copy_count = seen,
+            source_count,
+            statement_count = statements.len(),
+            elapsed_ms,
+            "built direct publication provenance plan"
+        );
         Ok(statements)
     }
 }
@@ -368,12 +464,13 @@ impl Database {
 /// active SQL dialect.
 ///
 /// Worker/SQLite/MySQL keep their 96-parameter bound (`8 * 10 = 80` copy
-/// params; `24 * 4 = 96` source params). Native PostgreSQL uses larger tuple
-/// groups (`2,048 * 10 = 20,480 <= 32,768`; `4,096 * 4 = 16,384 <= 32,768`)
-/// with identical predicates and exact row-count fences.
+/// params; `24 * 4 = 96` source params). Native PostgreSQL uses larger keyset
+/// pages (`1 + 2,048 = 2,049 <= 32,768`) and tuple groups (`2,048 * 10 =
+/// 20,480 <= 32,768`; `4,096 * 4 = 16,384 <= 32,768`) with identical
+/// predicates and exact row-count fences.
 fn provenance_batch_bounds(native_postgres: bool) -> (usize, usize, usize) {
     if native_postgres {
-        (512, 2048, 4096)
+        (2048, 2048, 4096)
     } else {
         (128, 8, 24)
     }
@@ -386,7 +483,8 @@ mod bounds_tests {
     #[test]
     fn dialect_provenance_bounds_respect_parameter_limits() {
         let (pg_page, pg_copy, pg_source) = provenance_batch_bounds(true);
-        assert_eq!((pg_page, pg_copy, pg_source), (512, 2048, 4096));
+        assert_eq!((pg_page, pg_copy, pg_source), (2048, 2048, 4096));
+        assert!(1 + pg_page <= 32_768);
         assert!(pg_copy * 10 <= 32_768);
         assert!(pg_source * 4 <= 32_768);
 
