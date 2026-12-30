@@ -50,6 +50,26 @@ impl Database {
         accepted_at: i64,
         expires_at: i64,
     ) -> Result<bool> {
+        self.admit_nonce_with_max_lifetime(
+            nonce,
+            request_digest,
+            accepted_at,
+            expires_at,
+            EGRESS_NONCE_MAX_LIFETIME_SECS,
+        )
+        .await
+    }
+
+    /// Validates and atomically inserts one single-use replay nonce bounded by
+    /// `max_lifetime_secs` ahead of `accepted_at`.
+    async fn admit_nonce_with_max_lifetime(
+        &self,
+        nonce: &str,
+        request_digest: &str,
+        accepted_at: i64,
+        expires_at: i64,
+        max_lifetime_secs: i64,
+    ) -> Result<bool> {
         if !(32..=128).contains(&nonce.len())
             || nonce.chars().any(|character| character.is_control())
         {
@@ -65,11 +85,12 @@ impl Database {
         if expires_at <= accepted_at {
             bail!("hardened-egress nonce expiry must be in the future at admission");
         }
-        let max_expires_at = accepted_at.saturating_add(EGRESS_NONCE_MAX_LIFETIME_SECS);
+        if max_lifetime_secs <= 0 {
+            bail!("hardened-egress maximum nonce lifetime must be positive");
+        }
+        let max_expires_at = accepted_at.saturating_add(max_lifetime_secs);
         if expires_at > max_expires_at {
-            bail!(
-                "hardened-egress nonce expiry exceeds maximum lifetime ({EGRESS_NONCE_MAX_LIFETIME_SECS}s)"
-            );
+            bail!("hardened-egress nonce expiry exceeds maximum lifetime ({max_lifetime_secs}s)");
         }
 
         let changed = self
@@ -111,14 +132,20 @@ impl Database {
     /// exactly once across replicas and restarts.
     ///
     /// Uses a domain-separated key inside `egress_request_nonces` so captured
-    /// mutating requests cannot be replayed inside the 35-second ingress
-    /// validity window (30s lifetime + 5s clock skew), while inheriting
-    /// [`EGRESS_NONCE_SKEW_GRACE_SECS`] expiry pruning.
+    /// mutating requests cannot be replayed inside their route-specific ingress
+    /// validity window, while inheriting `EGRESS_NONCE_SKEW_GRACE_SECS` expiry
+    /// pruning. The maximum accepted nonce lifetime is bounded by
+    /// [`crate::hybrid_ingress::max_assertion_lifetime_secs`] (30s for ordinary
+    /// routes, [`crate::hybrid_ingress::LONG_RPC_LIFETIME_SECONDS`] for heavy
+    /// publication control RPCs) plus `EGRESS_NONCE_SKEW_GRACE_SECS` (60s for
+    /// ordinary routes, 150s for heavy publication control RPCs).
     ///
     /// # Errors
     ///
-    /// Returns an error when the assertion is expired, exceeds the bounded
-    /// lifetime, or when database persistence fails.
+    /// Returns an error when the assertion lacks request or deployment
+    /// identity, is already expired, is refused due to post-restore quarantine,
+    /// exceeds the route-specific maximum nonce lifetime, or when database
+    /// persistence fails.
     pub async fn admit_hybrid_ingress_request(
         &self,
         assertion: &crate::hybrid_ingress::HybridIngressAssertion,
@@ -170,12 +197,18 @@ impl Database {
         // `HybridIngressKey::verify` allows `expires_at == now`; `egress_request_nonces`
         // enforces `CHECK(expires_at > accepted_at)`, so retain at least 1s (+ skew grace).
         let effective_expires_at = assertion.expires_at.max(accepted_at.saturating_add(1));
+        let max_lifetime_secs = crate::hybrid_ingress::max_assertion_lifetime_secs(
+            &assertion.method,
+            &assertion.path_and_query,
+        )
+        .saturating_add(EGRESS_NONCE_SKEW_GRACE_SECS);
 
-        self.admit_egress_request(
+        self.admit_nonce_with_max_lifetime(
             &domain_nonce,
             &request_digest,
             accepted_at,
             effective_expires_at,
+            max_lifetime_secs,
         )
         .await
     }
@@ -397,6 +430,85 @@ mod tests {
         assert!(
             restarted
                 .admit_hybrid_ingress_request(&assertion, 1_700_000_031)
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn hybrid_ingress_heavy_publication_rpcs_allow_120s_window_and_bound_skew() {
+        let db = Database::open_in_memory().await.unwrap();
+        let accepted_at = 1_700_000_000;
+
+        let make_assertion = |method: &str, path: &str, request_id: &str, lifetime_secs: i64| {
+            crate::hybrid_ingress::HybridIngressAssertion {
+                version: 1,
+                deployment_id: "deploy-1".into(),
+                deployment_incarnation: None,
+                issued_at: accepted_at,
+                expires_at: accepted_at + lifetime_secs,
+                request_id: request_id.into(),
+                scheme: "https".into(),
+                authority: "hub.example.test".into(),
+                method: method.into(),
+                path_and_query: path.into(),
+                body_sha256: "a".repeat(64),
+                upload_phase: None,
+                client_ip: "203.0.113.10".into(),
+            }
+        };
+
+        // Heavy publication control RPCs admit 120s (and +5s clock-skew) assertions
+        // once and reject replays.
+        for path in [
+            "/aos.hub.v1.DirectUploadService/CompleteBatch",
+            "/aos.hub.v1.PublishService/CommitRegistryPublication",
+        ] {
+            for lifetime in [
+                crate::hybrid_ingress::LONG_RPC_LIFETIME_SECONDS,
+                crate::hybrid_ingress::LONG_RPC_LIFETIME_SECONDS + 5,
+            ] {
+                let assertion =
+                    make_assertion("POST", path, &format!("heavy-{path}-{lifetime}"), lifetime);
+                assert!(
+                    db.admit_hybrid_ingress_request(&assertion, accepted_at)
+                        .await
+                        .unwrap(),
+                    "{path} with +{lifetime}s must be admitted"
+                );
+                assert!(
+                    !db.admit_hybrid_ingress_request(&assertion, accepted_at + 1)
+                        .await
+                        .unwrap(),
+                    "{path} with +{lifetime}s must reject replay"
+                );
+            }
+
+            // Heavy route exceeding 120s + EGRESS_NONCE_SKEW_GRACE_SECS fails closed.
+            let over_cap = make_assertion(
+                "POST",
+                path,
+                &format!("heavy-over-cap-{path}"),
+                crate::hybrid_ingress::LONG_RPC_LIFETIME_SECONDS + EGRESS_NONCE_SKEW_GRACE_SECS + 1,
+            );
+            assert!(
+                db.admit_hybrid_ingress_request(&over_cap, accepted_at)
+                    .await
+                    .is_err(),
+                "{path} exceeding 120s + skew grace must fail closed"
+            );
+        }
+
+        // Ordinary mutating routes remain capped at 30s + EGRESS_NONCE_SKEW_GRACE_SECS
+        // and reject 120s lifetimes fail-closed.
+        let ordinary_over_cap = make_assertion(
+            "POST",
+            "/aos.hub.v1.RegistryService/CreateRegistry",
+            "ordinary-120s",
+            crate::hybrid_ingress::LONG_RPC_LIFETIME_SECONDS,
+        );
+        assert!(
+            db.admit_hybrid_ingress_request(&ordinary_over_cap, accepted_at)
                 .await
                 .is_err()
         );
