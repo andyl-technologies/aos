@@ -176,8 +176,9 @@ impl RpcService {
     ///
     /// This metadata-only operation fixes the manifest digest and object count
     /// without placing a multi-megabyte object inventory in one Worker request.
-    /// An expired session is reclaimed with a new lease; an exact active or
-    /// sealed session returns its durable continuation cursor.
+    /// An expired session is reclaimed with a new lease; an exact active
+    /// session in `preparing`, or an exact sealed session in `preparing` or
+    /// `writing_pointers`, returns its durable continuation cursor.
     ///
     /// # Errors
     ///
@@ -374,7 +375,8 @@ impl RpcService {
     ///
     /// Sealing re-derives the canonical digest from durable object declarations
     /// and atomically freezes the required placement set with the session.
-    /// Exact retries complete evidence inheritance and return the same result.
+    /// Exact retries on a sealed session in `preparing` or `writing_pointers`
+    /// complete evidence inheritance and return the same result.
     ///
     /// # Errors
     ///
@@ -408,6 +410,18 @@ impl RpcService {
                 return Err(RpcError::FailedPrecondition(
                     "publication manifest lease token is stale".into(),
                 ));
+            }
+            let publication = self
+                .db
+                .registry_publication(&req.publication_id)
+                .await
+                .map_err(RpcError::internal)?
+                .ok_or_else(|| RpcError::not_found("registry publication"))?;
+            if !matches!(publication.state.as_str(), "preparing" | "writing_pointers") {
+                return Err(RpcError::FailedPrecondition(format!(
+                    "sealed publication manifest cannot be resumed in state '{}'",
+                    publication.state
+                )));
             }
             self.db
                 .inherit_registry_publication_object_evidence(

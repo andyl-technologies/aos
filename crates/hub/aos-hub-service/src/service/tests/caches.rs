@@ -1362,6 +1362,324 @@ async fn manifest_session_begin_resumes_same_caller_fences_competing_and_masks_s
 }
 
 #[tokio::test]
+async fn begin_registry_publication_manifest_resumes_sealed_writing_pointers() {
+    let (service, db, _lease, auth) = injected_service(vec![], vec![]).await;
+    let org_id = db
+        .create_org("mreswp", "Manifest Resume Writing Pointers")
+        .await
+        .unwrap();
+    let registry_id = db
+        .create_managed_registry(org_id, "", "main", "public", &[], false)
+        .await
+        .unwrap();
+    let org = db.org_by_id(org_id).await.unwrap().unwrap();
+    let binding_id = db
+        .create_topology_binding(
+            Some(org_id),
+            "mreswp-binding",
+            &org.stable_id,
+            "registry",
+            "r2",
+            None,
+            Some("mreswp-bucket"),
+            Some("registry"),
+            Some("https"),
+            Some("dns"),
+            Some(b"storage.example.invalid"),
+            Some(443),
+            Some("auto"),
+            Some("private"),
+        )
+        .await
+        .unwrap();
+    let placement = db
+        .create_surface_placement(&NewSurfacePlacementSpec {
+            surface: SurfaceTarget::Registry(registry_id),
+            name: "primary".into(),
+            binding_id,
+            prefix: "p1".into(),
+            kind: "complete".into(),
+            desired_state: "active".into(),
+            hash_range: None,
+            desired_read_enabled: true,
+            read_order: 0,
+            requires_conditional_writes: false,
+        })
+        .await
+        .unwrap();
+    db.fixture_backend()
+        .execute(
+            "UPDATE surface_placement_observations
+             SET state = 'ready', completeness = 'complete'
+             WHERE placement_id = ?1",
+            &[aos_hub_db::value::Value::Int(placement.id)],
+        )
+        .await
+        .unwrap();
+    db.fixture_backend()
+        .execute(
+            "INSERT INTO binding_credential_revisions
+             (binding_id, purpose, generation, secret_version_ref, validation_state,
+              validated_at, credential_fingerprint, created_by, created_at)
+             VALUES (?1, 'write', 1, 'secret://write', 'valid', 1, 'w-fp', 'test', 1)",
+            &[aos_hub_db::value::Value::Int(binding_id)],
+        )
+        .await
+        .unwrap();
+    db.fixture_backend()
+        .execute(
+            "INSERT INTO binding_credential_heads
+             (binding_id, purpose, current_generation, updated_at)
+             VALUES (?1, 'write', 1, 1)",
+            &[aos_hub_db::value::Value::Int(binding_id)],
+        )
+        .await
+        .unwrap();
+    let rev = db
+        .create_binding_write_revision(&aos_hub_db::db::NewBindingWriteRevision {
+            binding_id,
+            write_credential_generation: 1,
+            writes_supported: true,
+            conditional_writes_supported: false,
+            revision_fingerprint: "rfp".into(),
+            capability_fingerprint: "cfp".into(),
+        })
+        .await
+        .unwrap();
+    db.observe_binding_write_revision(binding_id, rev.revision, "valid", None, None)
+        .await
+        .unwrap();
+    db.bind_surface_placement_write_capability(placement.id, rev.revision)
+        .await
+        .unwrap();
+
+    let objects = vec![
+        pb::RegistryPublicationObjectInput {
+            media_type: "text/plain; charset=utf-8".into(),
+            path: "HEAD".into(),
+            sha256: "a".repeat(64),
+            byte_size: 16,
+            kind: "mutable_pointer".into(),
+        },
+        pb::RegistryPublicationObjectInput {
+            media_type: "application/octet-stream".into(),
+            path: "objects/aa/0123456789abcdef0123456789abcdef012345".into(),
+            sha256: "c".repeat(64),
+            byte_size: 32,
+            kind: "immutable".into(),
+        },
+    ];
+    let manifest_digest =
+        crate::service::publication_manifest::canonical_registry_publication_manifest_digest(
+            &objects,
+        )
+        .unwrap();
+    let begin_req = pb::BeginRegistryPublicationManifestRequest {
+        registry: "mreswp/main".into(),
+        generation: "gen-wp-resume".into(),
+        refs_digest: "b".repeat(64),
+        default_commit: String::new(),
+        parent_publication_id: String::new(),
+        manifest_digest: manifest_digest.clone(),
+        object_count: 2,
+    };
+
+    let session = service
+        .begin_registry_publication_manifest(Some(&auth), begin_req.clone())
+        .await
+        .unwrap();
+    let chunk_digest =
+        crate::service::publication_manifest::registry_publication_manifest_chunk_digest(&objects)
+            .unwrap();
+    service
+        .append_registry_publication_manifest(
+            Some(&auth),
+            pb::AppendRegistryPublicationManifestRequest {
+                publication_id: session.publication_id.clone(),
+                lease_token: session.lease_token.clone(),
+                chunk_index: 0,
+                chunk_digest,
+                objects: objects.clone(),
+            },
+        )
+        .await
+        .unwrap();
+    let initial_sealed = service
+        .seal_registry_publication_manifest(
+            Some(&auth),
+            pb::SealRegistryPublicationManifestRequest {
+                publication_id: session.publication_id.clone(),
+                lease_token: session.lease_token.clone(),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(initial_sealed.objects.len(), 2);
+
+    // Transition the sealed publication into `writing_pointers` (simulating an
+    // interrupted direct-upload run after immutable objects completed).
+    assert!(
+        db.advance_registry_publication(
+            &session.publication_id,
+            "preparing",
+            "writing_pointers",
+            10,
+        )
+        .await
+        .unwrap()
+    );
+
+    // Resuming Begin -> Seal while in `writing_pointers` succeeds and returns
+    // the masked sealed session and complete publication inventory.
+    let resumed_session = service
+        .begin_registry_publication_manifest(Some(&auth), begin_req.clone())
+        .await
+        .unwrap();
+    assert_eq!(resumed_session.publication_id, session.publication_id);
+    assert_eq!(resumed_session.state, "sealed");
+    assert!(resumed_session.lease_token.is_empty());
+    assert_eq!(resumed_session.lease_expires_at, 0);
+    assert_eq!(resumed_session.object_count, 2);
+    assert_eq!(resumed_session.admitted_object_count, 2);
+
+    let resumed_pub = service
+        .seal_registry_publication_manifest(
+            Some(&auth),
+            pb::SealRegistryPublicationManifestRequest {
+                publication_id: resumed_session.publication_id.clone(),
+                lease_token: resumed_session.lease_token,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(resumed_pub.publication_id, session.publication_id);
+    assert_eq!(resumed_pub.state, "writing_pointers");
+    assert_eq!(resumed_pub.objects.len(), 2);
+
+    // Mismatched manifest_digest or object_count fails closed in `writing_pointers`.
+    let mut wrong_digest = begin_req.clone();
+    wrong_digest.manifest_digest = "f".repeat(64);
+    assert!(matches!(
+        service
+            .begin_registry_publication_manifest(Some(&auth), wrong_digest)
+            .await,
+        Err(RpcError::FailedPrecondition(_))
+    ));
+    let mut wrong_count = begin_req.clone();
+    wrong_count.object_count = 1;
+    assert!(matches!(
+        service
+            .begin_registry_publication_manifest(Some(&auth), wrong_count)
+            .await,
+        Err(RpcError::FailedPrecondition(_))
+    ));
+
+    // Terminal states (`ready`, `retired`) and direct seal in `failed` fail
+    // closed even when a sealed manifest session row still exists.
+    for (forbidden_state, completed_at, retired_at) in [
+        (
+            "ready",
+            aos_hub_db::value::Value::Int(200),
+            aos_hub_db::value::Value::Null,
+        ),
+        (
+            "retired",
+            aos_hub_db::value::Value::Int(200),
+            aos_hub_db::value::Value::Int(201),
+        ),
+        (
+            "failed",
+            aos_hub_db::value::Value::Int(200),
+            aos_hub_db::value::Value::Null,
+        ),
+    ] {
+        db.fixture_backend()
+            .execute(
+                "UPDATE registry_publications
+                    SET state = ?2, completed_at = ?3, retired_at = ?4
+                  WHERE publication_id = ?1",
+                &[
+                    aos_hub_db::value::Value::Text(session.publication_id.clone()),
+                    aos_hub_db::value::Value::Text(forbidden_state.into()),
+                    completed_at,
+                    retired_at,
+                ],
+            )
+            .await
+            .unwrap();
+        assert!(
+            matches!(
+                service
+                    .seal_registry_publication_manifest(
+                        Some(&auth),
+                        pb::SealRegistryPublicationManifestRequest {
+                            publication_id: session.publication_id.clone(),
+                            lease_token: String::new(),
+                        },
+                    )
+                    .await,
+                Err(RpcError::FailedPrecondition(_))
+            ),
+            "direct seal must fail closed in publication state '{forbidden_state}'"
+        );
+        if forbidden_state != "failed" {
+            assert!(
+                matches!(
+                    service
+                        .begin_registry_publication_manifest(Some(&auth), begin_req.clone())
+                        .await,
+                    Err(RpcError::FailedPrecondition(_))
+                ),
+                "begin must fail closed in publication state '{forbidden_state}'"
+            );
+        }
+    }
+
+    // An unsealed (`accepting`) session in `writing_pointers` must also fail
+    // closed through BeginRegistryPublicationManifest.
+    let unsealed_obj = pb::RegistryPublicationObjectInput {
+        media_type: "text/plain; charset=utf-8".into(),
+        path: "HEAD".into(),
+        sha256: "d".repeat(64),
+        byte_size: 16,
+        kind: "mutable_pointer".into(),
+    };
+    let unsealed_digest =
+        crate::service::publication_manifest::canonical_registry_publication_manifest_digest(&[
+            unsealed_obj,
+        ])
+        .unwrap();
+    let unsealed_req = pb::BeginRegistryPublicationManifestRequest {
+        registry: "mreswp/main".into(),
+        generation: "gen-wp-unsealed".into(),
+        refs_digest: "e".repeat(64),
+        default_commit: String::new(),
+        parent_publication_id: String::new(),
+        manifest_digest: unsealed_digest,
+        object_count: 1,
+    };
+    let unsealed_session = service
+        .begin_registry_publication_manifest(Some(&auth), unsealed_req.clone())
+        .await
+        .unwrap();
+    db.fixture_backend()
+        .execute(
+            "UPDATE registry_publications SET state = 'writing_pointers' WHERE publication_id = ?1",
+            &[aos_hub_db::value::Value::Text(
+                unsealed_session.publication_id,
+            )],
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        service
+            .begin_registry_publication_manifest(Some(&auth), unsealed_req)
+            .await,
+        Err(RpcError::FailedPrecondition(_))
+    ));
+}
+
+#[tokio::test]
 async fn binary_cache_abort_upload_handles_uninitialized_and_possibly_completed() {
     let payload = b"cache-mp-completed-bytes".to_vec();
     let payload_size = i64::try_from(payload.len()).unwrap();
