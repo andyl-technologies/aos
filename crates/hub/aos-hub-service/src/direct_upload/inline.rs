@@ -673,7 +673,10 @@ fn empty_reply() -> DirectInlineLogicalReply {
 }
 
 fn push_inline_error(reply: &mut DirectInlineLogicalReply, item_id: &str, error: &anyhow::Error) {
-    let code = match error.downcast_ref::<DirectUploadRefusal>() {
+    let code = match error
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<DirectUploadRefusal>())
+    {
         Some(refusal) => refusal.code,
         None => {
             let code = DirectItemErrorCode::Unavailable;

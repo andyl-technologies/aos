@@ -17,8 +17,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use aos_hub_api::direct_upload::*;
 use aos_transfer::direct_upload::{
-    AdmittedSource, DirectClientError, DirectUploadControl, DirectUploadObject, ProviderOptions,
-    ProviderTransport, SourceWaveBudget, SqliteDirectCheckpoints, upload_direct_batch,
+    AdmittedSource, DirectCheckpointStore as _, DirectClientError, DirectUploadControl,
+    DirectUploadObject, ProviderOptions, ProviderTransport, SourceWaveBudget,
+    SqliteDirectCheckpoints, upload_direct_batch,
 };
 use sha2::{Digest as _, Sha256};
 
@@ -270,7 +271,7 @@ impl DirectUploadCoordinator {
         for file in files {
             let target =
                 encode_direct_control(&file.target).map_err(|_| DirectClientError::Invalid)?;
-            let intent = DirectUploadIntent {
+            let base_intent = DirectUploadIntent {
                 version: 1,
                 client_operation_id: commitment(
                     "object-operation",
@@ -283,6 +284,10 @@ impl DirectUploadCoordinator {
                 dependency_phase: file.phase,
                 transfer_mode: DirectTransferMode::DirectRequired,
             };
+            base_intent
+                .validate()
+                .map_err(|_| DirectClientError::Invalid)?;
+            let intent = self.store.active_attempt_intent(&base_intent).await?;
             intent.validate().map_err(|_| DirectClientError::Invalid)?;
             if !identities.insert(intent.client_operation_id.clone())
                 || !target_matches(&intent.target, &self.capabilities.target)
@@ -417,6 +422,7 @@ impl DirectUploadCoordinator {
             let discovery = self.control.snapshot().await?;
             let mut objects = wave.clone();
             for object in &mut objects {
+                object.intent = self.store.active_attempt_intent(&object.intent).await?;
                 object.discovery = discovery.clone();
             }
 
@@ -628,6 +634,13 @@ async fn execute_retry(
         {
             return Err(DirectClientError::Denied);
         }
+        if response
+            .errors
+            .iter()
+            .any(|error| error.code == DirectItemErrorCode::Expired)
+        {
+            return Err(DirectClientError::Blocked);
+        }
         if !response.errors.iter().all(|error| {
             matches!(
                 error.code,
@@ -704,8 +717,6 @@ mod pending_restart_tests {
     use std::io::{Read as _, Write as _};
     use std::net::TcpListener;
     use std::os::unix::fs::PermissionsExt as _;
-
-    use aos_transfer::direct_upload::DirectCheckpointStore as _;
 
     use super::*;
 

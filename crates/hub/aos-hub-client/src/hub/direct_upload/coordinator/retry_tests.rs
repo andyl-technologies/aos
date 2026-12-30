@@ -146,6 +146,7 @@ async fn a_denied_item_ends_the_page_even_beside_blocked_items() {
 async fn mixed_non_retryable_items_stop_even_when_unavailable_is_first() {
     for (code, expected) in [
         (DirectItemErrorCode::Denied, DirectClientError::Denied),
+        (DirectItemErrorCode::Expired, DirectClientError::Blocked),
         (DirectItemErrorCode::Invalid, DirectClientError::Invalid),
         (DirectItemErrorCode::Conflict, DirectClientError::Invalid),
         (DirectItemErrorCode::Unsupported, DirectClientError::Invalid),
@@ -157,6 +158,16 @@ async fn mixed_non_retryable_items_stop_even_when_unavailable_is_first() {
         )
         .await;
     }
+}
+
+#[tokio::test]
+async fn expired_item_fails_closed_immediately_without_unavailable_retries() {
+    run(
+        vec![Ok(reply(&[DirectItemErrorCode::Expired]))],
+        Err(DirectClientError::Blocked),
+        1,
+    )
+    .await;
 }
 
 #[tokio::test]

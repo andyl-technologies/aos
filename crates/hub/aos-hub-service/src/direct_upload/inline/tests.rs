@@ -180,3 +180,52 @@ async fn permissions_carry_the_retained_condition_and_earliest_expiry() {
             .all(|signed| signed.permission.expires_at.get() == 20)
     );
 }
+
+#[test]
+fn push_inline_error_walks_error_chain_for_wrapped_refusals() {
+    let mut reply = empty_reply();
+
+    let expired = anyhow::Error::new(DirectUploadRefusal {
+        code: DirectItemErrorCode::Expired,
+    })
+    .context("direct original admission expired");
+    push_inline_error(&mut reply, "item-expired", &expired);
+
+    let blocked = anyhow::Error::new(DirectUploadRefusal {
+        code: DirectItemErrorCode::BlockedUnknown,
+    })
+    .context("direct original has unknown provider effect")
+    .context("inline authorization refused");
+    push_inline_error(&mut reply, "item-blocked", &blocked);
+
+    let denied = anyhow::Error::new(DirectUploadRefusal {
+        code: DirectItemErrorCode::Denied,
+    })
+    .context("principal revoked");
+    push_inline_error(&mut reply, "item-denied", &denied);
+
+    let unexpected = anyhow::anyhow!("transient backend fault");
+    push_inline_error(&mut reply, "item-unexpected", &unexpected);
+
+    assert_eq!(
+        reply.errors,
+        vec![
+            DirectItemError {
+                item_id: "item-expired".into(),
+                code: DirectItemErrorCode::Expired,
+            },
+            DirectItemError {
+                item_id: "item-blocked".into(),
+                code: DirectItemErrorCode::BlockedUnknown,
+            },
+            DirectItemError {
+                item_id: "item-denied".into(),
+                code: DirectItemErrorCode::Denied,
+            },
+            DirectItemError {
+                item_id: "item-unexpected".into(),
+                code: DirectItemErrorCode::Unavailable,
+            },
+        ]
+    );
+}

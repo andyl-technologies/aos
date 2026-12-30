@@ -218,6 +218,10 @@ pub enum DirectItemErrorCode {
     /// Only `PublishInlineBatch` returns this code. No provider effect remains
     /// for the item, and its staged publication observes the actual destination.
     StagedRequired,
+    /// The session's unclosed upload window or post-freeze settlement window
+    /// has expired; callers must not retry this dead session as transiently
+    /// unavailable.
+    Expired,
 }
 
 /// Independent per-item error; no other item becomes committed by this failure.

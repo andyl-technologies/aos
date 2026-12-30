@@ -28,6 +28,7 @@ struct PartJob {
 struct PreparedWave {
     ready: Vec<(PartJob, DirectPartGrant)>,
     reports: Vec<DirectPartReport>,
+    expired_work: std::collections::BTreeSet<usize>,
 }
 
 /// Schedules bounded part waves until every active placement has been uploaded
@@ -48,14 +49,17 @@ pub(super) async fn run_part_transfer_waves<
         return Ok(());
     }
     let mut current_wave = prepare_wave_grants(control, store, work, first_jobs).await?;
+    mark_expired_work(work, &mut current_wave.expired_work);
 
     loop {
         let next_jobs = collect_next_wave_jobs(store, work, maximum_parts).await?;
         if next_jobs.is_empty() {
-            let reports =
+            let (reports, mut expired_exec) =
                 execute_prepared_wave_with_retries(control, store, provider, work, current_wave)
                     .await?;
-            report_wave_parts(control, store, reports).await?;
+            let mut expired_report = report_wave_parts(control, store, work, reports).await?;
+            expired_exec.append(&mut expired_report);
+            mark_expired_work(work, &mut expired_exec);
             return Ok(());
         }
 
@@ -66,9 +70,30 @@ pub(super) async fn run_part_transfer_waves<
             execute_prepared_wave_with_retries(control, store, provider, work, current_wave),
             prepare_wave_grants(control, store, work, next_jobs),
         );
-        let reports = current_result?;
-        report_wave_parts(control, store, reports).await?;
-        current_wave = next_result?;
+        let (reports, mut expired_exec) = current_result?;
+        let mut expired_report = report_wave_parts(control, store, work, reports).await?;
+        let mut next_wave = next_result?;
+        expired_exec.append(&mut expired_report);
+        expired_exec.append(&mut next_wave.expired_work);
+        mark_expired_work(work, &mut expired_exec);
+        next_wave
+            .ready
+            .retain(|(job, _)| !work[job.work_index].expired);
+        next_wave.reports.retain(|report| {
+            work.iter()
+                .find(|owner| owner.status.session == report.session)
+                .is_none_or(|owner| !owner.expired)
+        });
+        current_wave = next_wave;
+    }
+}
+
+fn mark_expired_work(work: &mut [Work], expired: &mut std::collections::BTreeSet<usize>) {
+    for index in std::mem::take(expired) {
+        if let Some(owner) = work.get_mut(index) {
+            owner.expired = true;
+            owner.placement_index = owner.object.placements.len();
+        }
     }
 }
 
@@ -81,8 +106,12 @@ async fn prepare_wave_grants<C: DirectUploadControl, S: DirectCheckpointStore>(
 ) -> Result<PreparedWave, DirectClientError> {
     let mut reports = Vec::with_capacity(jobs.len());
     reserve_attempts(store, work, &mut jobs, false).await?;
-    let ready = fetch_and_match_grants(control, work, jobs, &mut reports).await?;
-    Ok(PreparedWave { ready, reports })
+    let (ready, expired_work) = fetch_and_match_grants(control, work, jobs, &mut reports).await?;
+    Ok(PreparedWave {
+        ready,
+        reports,
+        expired_work,
+    })
 }
 
 /// Executes one prepared wave of part jobs with up to [`MAX_PART_RETRY_ROUNDS`]
@@ -97,10 +126,11 @@ async fn execute_prepared_wave_with_retries<
     provider: &P,
     work: &[Work],
     prepared: PreparedWave,
-) -> Result<Vec<DirectPartReport>, DirectClientError> {
+) -> Result<(Vec<DirectPartReport>, std::collections::BTreeSet<usize>), DirectClientError> {
     let PreparedWave {
         mut ready,
         mut reports,
+        mut expired_work,
     } = prepared;
 
     for retry in 0..MAX_PART_RETRY_ROUNDS {
@@ -108,12 +138,15 @@ async fn execute_prepared_wave_with_retries<
             dispatch_provider_parts(store, provider, work, ready, retry, &mut reports).await?;
         reserve_attempts(store, work, &mut jobs, true).await?;
         if jobs.is_empty() {
-            return Ok(reports);
+            return Ok((reports, expired_work));
         }
         if retry + 1 >= MAX_PART_RETRY_ROUNDS {
             return Err(DirectClientError::PartUnavailable);
         }
-        ready = fetch_and_match_grants(control, work, jobs, &mut reports).await?;
+        let (next_ready, mut next_expired) =
+            fetch_and_match_grants(control, work, jobs, &mut reports).await?;
+        expired_work.append(&mut next_expired);
+        ready = next_ready;
     }
 
     Err(DirectClientError::PartUnavailable)
@@ -126,40 +159,82 @@ async fn fetch_and_match_grants<C: DirectUploadControl>(
     work: &[Work],
     jobs: Vec<PartJob>,
     reports: &mut Vec<DirectPartReport>,
-) -> Result<Vec<(PartJob, DirectPartGrant)>, DirectClientError> {
-    let requested: Vec<DirectGrantPartRequest> = jobs
+) -> Result<
+    (
+        Vec<(PartJob, DirectPartGrant)>,
+        std::collections::BTreeSet<usize>,
+    ),
+    DirectClientError,
+> {
+    let requested: Vec<(usize, DirectGrantPartRequest)> = jobs
         .iter()
         .filter(|job| job.receipt.is_none())
-        .map(|job| grant_request(job, work))
+        .map(|job| (job.work_index, grant_request(job, work)))
         .collect();
-    let expected_grants = requested.len();
+    let expected_requests = requested.len();
 
-    let mut grants = if requested.is_empty() {
-        Vec::new()
+    let (mut grants, expired_work) = if requested.is_empty() {
+        (Vec::new(), std::collections::BTreeSet::new())
     } else {
         let members: Vec<&str> = requested
             .iter()
-            .map(|request| request.operation_id.as_str())
+            .map(|(_, request)| request.operation_id.as_str())
             .collect();
-        let response = helpers::control(
+        let response = helpers::control_allowing_expired(
             control,
             &DirectUploadRequest::GrantPartsBatch(DirectBatch {
                 operation_id: helpers::operation("grant-batch", &members),
-                items: requested,
+                items: requested
+                    .iter()
+                    .map(|(_, request)| request.clone())
+                    .collect(),
             }),
         )
         .await?;
         if !response.sessions.is_empty() {
             return Err(DirectClientError::Invalid);
         }
-        response.grants
+        let mut expired_work = std::collections::BTreeSet::new();
+        for error in &response.errors {
+            let Some((work_index, _)) = requested
+                .iter()
+                .find(|(_, req)| req.operation_id == error.item_id)
+            else {
+                return Err(DirectClientError::Invalid);
+            };
+            expired_work.insert(*work_index);
+        }
+        if response.grants.len() + response.errors.len() != expected_requests {
+            return Err(DirectClientError::Invalid);
+        }
+        (response.grants, expired_work)
     };
-    if grants.len() != expected_grants {
-        return Err(DirectClientError::Invalid);
-    }
 
     let mut ready = Vec::with_capacity(jobs.len());
     for job in jobs {
+        if expired_work.contains(&job.work_index) {
+            // A multi-part GrantPartsBatch can return a valid grant for part N
+            // alongside `Expired` for part N+1 of the same session when the
+            // upload window elapses mid-batch. Validate and drain any matching
+            // grant for this requested job so only genuinely unsolicited grants
+            // fail the trailing `!grants.is_empty()` check.
+            if job.receipt.is_none() {
+                let session = &work[job.work_index].status.session;
+                if let Some(index) = grants.iter().position(|grant| {
+                    grant.session_id == session.session_id
+                        && grant.placement == job.placement
+                        && grant.part.part_number == job.source.identity().part_number
+                }) {
+                    let grant = grants.swap_remove(index);
+                    if grant.logical_fingerprint != session.logical_fingerprint
+                        || grant.part != portable_part(&job.source)
+                    {
+                        return Err(DirectClientError::Invalid);
+                    }
+                }
+            }
+            continue;
+        }
         if let Some(receipt) = &job.receipt {
             validate_receipt(&work[job.work_index], &job, receipt)?;
             reports.push(report(receipt));
@@ -182,8 +257,11 @@ async fn fetch_and_match_grants<C: DirectUploadControl>(
         }
         ready.push((job, grant));
     }
+    if !grants.is_empty() {
+        return Err(DirectClientError::Invalid);
+    }
 
-    Ok(ready)
+    Ok((ready, expired_work))
 }
 
 /// Streams granted part uploads concurrently through `provider`, records
@@ -261,8 +339,12 @@ async fn dispatch_provider_parts<S: DirectCheckpointStore, P: DirectPartTranspor
 async fn report_wave_parts<C: DirectUploadControl, S: DirectCheckpointStore>(
     control: &C,
     store: &S,
+    work: &[Work],
     mut reports: Vec<DirectPartReport>,
-) -> Result<(), DirectClientError> {
+) -> Result<std::collections::BTreeSet<usize>, DirectClientError> {
+    if reports.is_empty() {
+        return Ok(std::collections::BTreeSet::new());
+    }
     reports.sort_by_key(|report| {
         (
             report.session.session_id.clone(),
@@ -274,7 +356,7 @@ async fn report_wave_parts<C: DirectUploadControl, S: DirectCheckpointStore>(
         .iter()
         .map(|report| report.operation_id.as_str())
         .collect();
-    let response = helpers::control(
+    let response = helpers::control_allowing_expired(
         control,
         &DirectUploadRequest::ReportPartsBatch(DirectBatch {
             operation_id: helpers::operation("report-batch", &members),
@@ -286,15 +368,38 @@ async fn report_wave_parts<C: DirectUploadControl, S: DirectCheckpointStore>(
         return Err(DirectClientError::Invalid);
     }
 
+    let mut expired_ops = std::collections::BTreeSet::new();
+    let mut expired_work = std::collections::BTreeSet::new();
+    for error in &response.errors {
+        let Some(report) = reports
+            .iter()
+            .find(|item| item.operation_id == error.item_id)
+        else {
+            return Err(DirectClientError::Invalid);
+        };
+        let Some(work_index) = work
+            .iter()
+            .position(|owner| owner.status.session == report.session)
+        else {
+            return Err(DirectClientError::Invalid);
+        };
+        expired_ops.insert(error.item_id.clone());
+        expired_work.insert(work_index);
+    }
+
     let observations: Vec<_> = reports
         .into_iter()
+        .filter(|report| !expired_ops.contains(&report.operation_id))
         .map(|report| DirectObservedPart {
             session: report.session,
             placement: report.placement,
             observed: report.observed,
         })
         .collect();
-    store.record_server_parts(&observations).await
+    if !observations.is_empty() {
+        store.record_server_parts(&observations).await?;
+    }
+    Ok(expired_work)
 }
 
 /// Advances through already-observed parts until either one non-empty wave is
@@ -315,7 +420,8 @@ async fn collect_next_wave_jobs<S: DirectCheckpointStore>(
             return Ok(jobs);
         }
         if !work.iter().any(|owner| {
-            owner.status.state == DirectSessionState::Active
+            !owner.expired
+                && owner.status.state == DirectSessionState::Active
                 && owner.placement_index < owner.object.placements.len()
         }) {
             return Ok(Vec::new());
@@ -335,7 +441,8 @@ async fn collect_jobs<S: DirectCheckpointStore>(
 
     // Pass 1: fair per-file allocation across up to 8 bulk or 32 metadata files.
     for (work_index, owner) in work.iter_mut().enumerate() {
-        if owner.status.state != DirectSessionState::Active
+        if owner.expired
+            || owner.status.state != DirectSessionState::Active
             || owner.placement_index >= owner.object.placements.len()
         {
             continue;

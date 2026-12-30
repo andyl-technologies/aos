@@ -664,6 +664,23 @@ pub(super) fn current(
     Ok(())
 }
 
+/// Checks foreground and settlement-window eligibility for a session whose
+/// `CompleteBatch` was already validly frozen by Native before `expires_at`.
+pub(super) fn current_settlement(
+    qualified: &QualifiedConfig,
+    context: &DirectRequestContext,
+    admission: &DirectUploadAdmission,
+) -> Result<()> {
+    let latest = qualified.latest_now()?;
+    context.foreground.validate_at(latest)?;
+    ensure!(
+        latest < direct_upload_settlement_deadline(admission.expires_at.get())
+            && admission.intent.byte_size.get() <= qualified.runtime.maximum_object_bytes.get(),
+        "direct original admission no longer eligible"
+    );
+    Ok(())
+}
+
 /// Returns the bounded per-request foreground Worker item fanout.
 ///
 /// Horizontal Cloudflare Queue verification consumers (`verification.rs`) and

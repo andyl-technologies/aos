@@ -102,6 +102,22 @@ pub struct DirectUploadSessionRecord {
 }
 
 impl DirectUploadSessionRecord {
+    /// Returns the exclusive logical deadline governing this session.
+    ///
+    /// Unclosed sessions remain strictly bounded by `admission.expires_at`.
+    /// Sessions whose client validly froze `CompleteBatch` before
+    /// `admission.expires_at` (`complete_intent.is_some()`) receive the bounded
+    /// post-freeze settlement grace window for server-side verification,
+    /// baseline observation, promotion, and commit.
+    #[must_use]
+    pub fn effective_deadline(&self) -> u64 {
+        if self.complete_intent.is_some() {
+            direct_upload_settlement_deadline(self.admission.expires_at.get())
+        } else {
+            self.admission.expires_at.get()
+        }
+    }
+
     /// Projects authoritative logical metadata without inventing provider progress.
     ///
     /// Outstanding grant accounting belongs to the independent journal and is
@@ -497,6 +513,7 @@ impl Database {
         integer(record.resource_version)?
             .checked_add(1)
             .context("direct resource version exhausted")?;
+        let settlement_cutoff = now.saturating_sub(DIRECT_UPLOAD_SETTLEMENT_GRACE_SECS_I64);
         self.direct_batch(record)
             .checked_session_batch(&[
                 current_guard(record, now)?,
@@ -521,13 +538,20 @@ impl Database {
                    final_dependency_phase = ?4, updated_at = ?5,
                    resource_version = resource_version + 1
                  WHERE deployment_id = ?1 AND session_id = ?2
-                   AND resource_version = ?3 AND state = 'admitted' AND expires_at > ?5",
+                   AND resource_version = ?3 AND state = 'admitted'
+                   AND expires_at > ?6
+                   AND EXISTS (
+                     SELECT 1 FROM direct_upload_completion_intents ci
+                     WHERE ci.deployment_id = direct_upload_sessions.deployment_id
+                       AND ci.session_id = direct_upload_sessions.session_id
+                   )",
                     vals![
                         deployment,
                         evidence.session_id,
                         integer(record.resource_version)?,
                         phase_name(phase),
-                        now
+                        now,
+                        settlement_cutoff
                     ],
                 )
                 .expecting(1),
@@ -561,6 +585,8 @@ fn session_identity_guard(
 }
 
 // Cleanup retains all current actor and topology fences without renewing admission.
+// Sessions that already froze an immutable completion intent before `expires_at`
+// remain eligible through the bounded post-freeze settlement grace window.
 fn current_guard_with_recovery(
     record: &DirectUploadSessionRecord,
     now: i64,
@@ -572,9 +598,22 @@ fn current_guard_with_recovery(
         DirectActorKind::User => "user",
         DirectActorKind::ServiceAccount => "service_account",
     };
+    let settlement_cutoff = now.saturating_sub(DIRECT_UPLOAD_SETTLEMENT_GRACE_SECS_I64);
     Ok(Statement::new(
         "UPDATE direct_upload_sessions SET updated_at = updated_at
-         WHERE session_id = ?1 AND logical_fingerprint = ?2 AND (?7 = 1 OR expires_at > ?3)
+         WHERE session_id = ?1 AND logical_fingerprint = ?2
+           AND (
+             ?7 = 1
+             OR expires_at > ?3
+             OR (
+               expires_at > ?8
+               AND EXISTS (
+                 SELECT 1 FROM direct_upload_completion_intents ci
+                 WHERE ci.deployment_id = direct_upload_sessions.deployment_id
+                   AND ci.session_id = direct_upload_sessions.session_id
+               )
+             )
+           )
            AND EXISTS (SELECT 1 FROM authorization_scopes scope
              LEFT JOIN orgs org ON org.id = scope.org_id
              WHERE scope.scope_key = direct_upload_sessions.owner_scope_key
@@ -598,7 +637,8 @@ fn current_guard_with_recovery(
         vals![record.admission.session_id, record.admission.logical_fingerprint, now,
             kind, integer(actor.numeric_id)?, actor.incarnation,
             allow_expired_original
-                || matches!(record.state, DirectSessionState::Committed | DirectSessionState::Aborted)],
+                || matches!(record.state, DirectSessionState::Committed | DirectSessionState::Aborted),
+            settlement_cutoff],
     ).expecting(1))
 }
 
@@ -758,7 +798,6 @@ fn load_owner(row: &Row, target: &DirectUploadTarget) -> Result<DirectSqlOwner> 
     );
     Ok(owner)
 }
-
 
 /// Serializes both upload runtimes on the original OCI allocation before checking owners.
 fn native_oci_owner_exclusion(target: &DirectUploadTarget) -> Vec<CheckedStatement> {

@@ -4,8 +4,6 @@ use std::io::{Read as _, Write as _};
 use std::net::{TcpListener, TcpStream};
 use std::os::unix::fs::PermissionsExt as _;
 
-use aos_transfer::direct_upload::DirectCheckpointStore as _;
-
 use super::*;
 
 pub(super) async fn retain_completion(
@@ -1224,6 +1222,231 @@ async fn multipart_content_completion_pages_remain_serial_beside_single_part_con
         .await
         .unwrap();
     worker.join().unwrap();
+    drop(coordinator);
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[tokio::test]
+async fn stage_batch_replays_rotated_attempt_generation_after_transient_unavailable() {
+    let Fixture {
+        directory,
+        checkpoint,
+        listener,
+        hub,
+        profile,
+        capabilities,
+    } = fixture();
+    let coordinator =
+        DirectUploadCoordinator::open(&hub, capabilities, &checkpoint, ProviderOptions::default())
+            .await
+            .unwrap();
+
+    let source_path = directory.join("rotated-object.bin");
+    std::fs::write(&source_path, b"abc").unwrap();
+    let target = DirectUploadTarget::PublicationObject {
+        publication_id: "publication-1".into(),
+        surface_object_id: WireInteger::new(77),
+        path: "nar/rotated.nar".into(),
+    };
+    let target_bytes = encode_direct_control(&target).unwrap();
+    let base_op = commitment(
+        "object-operation",
+        &[coordinator.store.run_id().as_bytes(), &target_bytes],
+    );
+    let expected_gen1_op = aos_transfer::direct_upload::direct_attempt_operation_id(&base_op, 1)
+        .expect("generation 1 operation id");
+    let base_intent = DirectUploadIntent {
+        version: 1,
+        client_operation_id: base_op.clone(),
+        target,
+        expected_sha256: "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad".into(),
+        byte_size: WireInteger::new(3),
+        part_size: WireInteger::new(coordinator.part_size()),
+        dependency_phase: DirectDependencyPhase::Content,
+        transfer_mode: DirectTransferMode::DirectRequired,
+    };
+    let discovery = coordinator.control.snapshot().await.unwrap();
+    let source_file = aos_transfer::direct_upload::open_regular_source_file(&source_path).unwrap();
+    let object = DirectUploadObject {
+        intent: base_intent.clone(),
+        discovery,
+        placements: Vec::new(),
+        source: aos_transfer::direct_upload::AdmittedSource::admit(
+            source_file,
+            base_intent.byte_size.get(),
+            &base_intent.expected_sha256,
+            base_intent.part_size.get(),
+        )
+        .await
+        .unwrap(),
+    };
+
+    let placement = DirectPlacementRef {
+        placement_id: profile.placement_id,
+        placement_fingerprint: "ab".repeat(32),
+        placement_resource_version: profile.placement_resource_version,
+        write_spec_version: profile.write_spec_version,
+        binding_id: profile.binding_id,
+        binding_resource_version: profile.binding_resource_version,
+        binding_write_revision: profile.binding_write_revision,
+        profile_fingerprint: profile.profile_fingerprint.clone(),
+        private_policy_digest: profile.private_policy_digest.clone(),
+        checksum_algorithm: profile.checksum_algorithm,
+    };
+    let base_op_worker = base_op.clone();
+    let gen1_op_worker = expected_gen1_op.clone();
+    let worker = std::thread::spawn(move || {
+        let mut seen_ops = Vec::new();
+        let mut gen1_attempts = 0usize;
+        loop {
+            let deadline = std::time::Instant::now() + Duration::from_secs(15);
+            let mut stream = loop {
+                match listener.accept() {
+                    Ok((stream, _)) => break stream,
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        assert!(std::time::Instant::now() < deadline, "timed out");
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(error) => panic!("{error}"),
+                }
+            };
+            stream.set_nonblocking(false).unwrap();
+            let mut bytes = Vec::new();
+            let mut header_end = None;
+            let mut content_length = 0usize;
+            let mut chunk = [0u8; 4096];
+            while header_end.is_none() || bytes.len() < header_end.unwrap() + content_length {
+                let read = stream.read(&mut chunk).unwrap();
+                assert!(read > 0);
+                bytes.extend_from_slice(&chunk[..read]);
+                if header_end.is_none()
+                    && let Some(pos) = bytes.windows(4).position(|window| window == b"\r\n\r\n")
+                {
+                    let head = std::str::from_utf8(&bytes[..pos]).unwrap();
+                    content_length = head
+                        .lines()
+                        .find_map(|line| {
+                            let (name, value) = line.split_once(':')?;
+                            name.eq_ignore_ascii_case("content-length")
+                                .then(|| value.trim().parse().unwrap())
+                        })
+                        .unwrap();
+                    header_end = Some(pos + 4);
+                }
+            }
+            let body = &bytes[header_end.unwrap()..header_end.unwrap() + content_length];
+            let batch: DirectBeginBatch = serde_json::from_slice(body).unwrap();
+            assert_eq!(batch.items.len(), 1);
+            let intent = &batch.items[0];
+            seen_ops.push(intent.client_operation_id.clone());
+
+            if intent.client_operation_id == base_op_worker {
+                let response = DirectUploadResponse {
+                    operation_id: batch.operation_id,
+                    sessions: vec![DirectSessionStatus {
+                        session: DirectSessionRef {
+                            session_id: "session-gen0-aborted".into(),
+                            logical_fingerprint: intent.fingerprint().unwrap(),
+                        },
+                        resource_version: WireInteger::new(1),
+                        intent: intent.clone(),
+                        placements: vec![placement.clone()],
+                        state: DirectSessionState::Aborted,
+                        parts: Vec::new(),
+                        next_cursor: None,
+                        outstanding_grants: false,
+                    }],
+                    grants: Vec::new(),
+                    errors: Vec::new(),
+                };
+                let payload = encode_direct_control(&response).unwrap();
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    payload.len()
+                )
+                .unwrap();
+                stream.write_all(&payload).unwrap();
+                continue;
+            }
+
+            assert_eq!(
+                intent.client_operation_id, gen1_op_worker,
+                "stage_batch replay must re-resolve gen 1 instead of replaying gen 0"
+            );
+            gen1_attempts += 1;
+            // Fail the entire first inner retry cycle with HTTP 503 so
+            // `upload_direct_batch` returns `ControlUnavailable` and forces
+            // `stage_batch` to replay the wave from the journal.
+            if gen1_attempts <= 3 {
+                let payload = br#"{"code":"unavailable","message":"transient outage"}"#;
+                write!(
+                    stream,
+                    "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    payload.len()
+                )
+                .unwrap();
+                stream.write_all(payload).unwrap();
+                continue;
+            }
+
+            let response = DirectUploadResponse {
+                operation_id: batch.operation_id,
+                sessions: vec![DirectSessionStatus {
+                    session: DirectSessionRef {
+                        session_id: "session-gen1-committed".into(),
+                        logical_fingerprint: intent.fingerprint().unwrap(),
+                    },
+                    resource_version: WireInteger::new(2),
+                    intent: intent.clone(),
+                    placements: vec![placement.clone()],
+                    state: DirectSessionState::Committed,
+                    parts: Vec::new(),
+                    next_cursor: None,
+                    outstanding_grants: false,
+                }],
+                grants: Vec::new(),
+                errors: Vec::new(),
+            };
+            let payload = encode_direct_control(&response).unwrap();
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                payload.len()
+            )
+            .unwrap();
+            stream.write_all(&payload).unwrap();
+            break;
+        }
+        seen_ops
+    });
+
+    let statuses = coordinator.stage_batch(vec![object]).await.unwrap();
+    let seen_ops = worker.join().unwrap();
+
+    assert_eq!(statuses.len(), 1);
+    assert_eq!(statuses[0].state, DirectSessionState::Committed);
+    assert_eq!(statuses[0].intent.client_operation_id, expected_gen1_op);
+    // Gen 0 was observed only once (before rotation); every subsequent attempt
+    // including the `stage_batch` replay after `ControlUnavailable` used gen 1.
+    assert_eq!(seen_ops[0], base_op);
+    assert!(seen_ops[1..].iter().all(|op| op == &expected_gen1_op));
+    assert_eq!(seen_ops.len(), 5);
+
+    // `active_attempt_intent` is idempotent for both base (gen 0) and rotated (gen 1) intents.
+    let from_base = coordinator
+        .store
+        .active_attempt_intent(&base_intent)
+        .await
+        .unwrap();
+    assert_eq!(from_base.client_operation_id, expected_gen1_op);
+    let from_gen1 = coordinator
+        .store
+        .active_attempt_intent(&from_base)
+        .await
+        .unwrap();
+    assert_eq!(from_gen1.client_operation_id, expected_gen1_op);
+
     drop(coordinator);
     std::fs::remove_dir_all(directory).unwrap();
 }

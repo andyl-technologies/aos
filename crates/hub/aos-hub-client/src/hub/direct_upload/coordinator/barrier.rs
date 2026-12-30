@@ -467,6 +467,7 @@ impl DirectUploadCoordinator {
             let blocked = match error.code {
                 DirectItemErrorCode::BlockedUnknown => true,
                 DirectItemErrorCode::Unavailable => false,
+                DirectItemErrorCode::Expired => return Err(DirectClientError::Blocked),
                 _ => return Err(DirectClientError::Invalid),
             };
             *refused

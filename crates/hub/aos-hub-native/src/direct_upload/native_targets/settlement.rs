@@ -51,7 +51,7 @@ impl NativeUploadTargets {
         };
         let delta_objects = i64::from(cache.org_id.is_some() && prior.is_none());
         self.db
-            .activate_cache_write_ticket(
+            .activate_direct_cache_write_ticket(
                 ticket_id,
                 ticket.resource_version,
                 cache.org_id,
@@ -113,11 +113,16 @@ impl NativeUploadTargets {
                         == Some(original.intent.expected_sha256.as_str()),
                     "native cache source differs from quota reservation"
                 );
-                statements.extend(Database::complete_cache_write_ticket_statements(
-                    ticket_id,
-                    ticket.resource_version,
-                    now,
-                )?);
+                statements.extend(
+                    Database::complete_native_direct_cache_write_ticket_statements(
+                        &self.deployment,
+                        ticket_id,
+                        &original.intent.expected_sha256,
+                        i64::try_from(original.intent.byte_size.get())?,
+                        ticket.resource_version,
+                        now,
+                    )?,
+                );
             }
             (
                 NativeTargetOwner::Publication,

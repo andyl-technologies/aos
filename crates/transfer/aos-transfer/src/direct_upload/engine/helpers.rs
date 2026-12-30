@@ -47,6 +47,21 @@ pub(super) async fn control<C: DirectUploadControl>(
     control: &C,
     request: &DirectUploadRequest,
 ) -> Result<DirectUploadResponse, DirectClientError> {
+    let response = control_allowing_expired(control, request).await?;
+    if !response.errors.is_empty() {
+        return Err(DirectClientError::Blocked);
+    }
+    Ok(response)
+}
+
+/// Executes a bounded control request, retrying only transient `Unavailable`
+/// responses and returning responses whose remaining item errors are solely
+/// `DirectItemErrorCode::Expired` so per-object expiry recovery can inspect
+/// them while preserving healthy sibling items.
+pub(super) async fn control_allowing_expired<C: DirectUploadControl>(
+    control: &C,
+    request: &DirectUploadRequest,
+) -> Result<DirectUploadResponse, DirectClientError> {
     request.validate().map_err(|_| DirectClientError::Invalid)?;
     // Lost control replies replay the same exact retained operations. A retry
     // cannot renew a capability or start a new provider-control effect.
@@ -70,24 +85,56 @@ pub(super) async fn control<C: DirectUploadControl>(
         if response.operation_id != request_operation(request) {
             return Err(DirectClientError::Invalid);
         }
-        if let Some(error) = response.errors.first() {
-            // Successful HTTP can carry retryable item failures. Refuse a
-            // mixed batch containing any denied, invalid or unknown outcome.
-            if retries < 2
-                && response
-                    .errors
-                    .iter()
-                    .all(|error| error.code == DirectItemErrorCode::Unavailable)
+        if !response.errors.is_empty() {
+            // Fail closed immediately on any Denied, BlockedUnknown, or
+            // malformed/conflicting refusal anywhere in the batch.
+            if response
+                .errors
+                .iter()
+                .any(|error| error.code == DirectItemErrorCode::Denied)
             {
-                retries += 1;
-                continue;
+                return Err(DirectClientError::Denied);
             }
-            return Err(match error.code {
-                DirectItemErrorCode::Denied => DirectClientError::Denied,
-                DirectItemErrorCode::BlockedUnknown => DirectClientError::Blocked,
-                DirectItemErrorCode::Unavailable => DirectClientError::ControlUnavailable,
-                _ => DirectClientError::Invalid,
-            });
+            if response
+                .errors
+                .iter()
+                .any(|error| error.code == DirectItemErrorCode::BlockedUnknown)
+            {
+                return Err(DirectClientError::Blocked);
+            }
+            if response.errors.iter().any(|error| {
+                !matches!(
+                    error.code,
+                    DirectItemErrorCode::Unavailable | DirectItemErrorCode::Expired
+                )
+            }) {
+                return Err(DirectClientError::Invalid);
+            }
+            // Retry only when every refusal is transient Unavailable.
+            if response
+                .errors
+                .iter()
+                .all(|error| error.code == DirectItemErrorCode::Unavailable)
+            {
+                if retries < 2 {
+                    retries += 1;
+                    continue;
+                }
+                return Err(DirectClientError::ControlUnavailable);
+            }
+            // Mix of Unavailable + Expired: do not retry dead Expired items as
+            // transient Unavailable; if any Unavailable remains alongside
+            // Expired, surface ControlUnavailable so the caller can retry
+            // cleanly later.
+            if response
+                .errors
+                .iter()
+                .any(|error| error.code == DirectItemErrorCode::Unavailable)
+            {
+                return Err(DirectClientError::ControlUnavailable);
+            }
+            // All remaining errors are `Expired`.
+            return Ok(response);
         }
         return Ok(response);
     }

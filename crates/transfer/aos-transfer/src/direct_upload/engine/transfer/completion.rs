@@ -4,9 +4,19 @@ use aos_hub_api::direct_upload::*;
 use sha2::Digest as _;
 
 use super::super::{
-    DirectCheckpointStore, DirectClientError, DirectUploadControl, helpers, status,
+    DirectCheckpointStore, DirectClientError, DirectUploadControl, DirectUploadObject, helpers,
+    status,
 };
-use super::Work;
+use super::{ExpiredResolution, Work, confirm_expired_session_aborted, rotate_object_for_retry};
+
+/// Partitioned result of `CompleteBatch` dispatch.
+pub(super) struct CompletionOutcome {
+    /// Objects settled or validly frozen/verified/committed.
+    pub(super) settled: Vec<(usize, DirectSessionStatus)>,
+    /// Objects whose server session was confirmed terminally `Aborted` and
+    /// rotated to a fresh attempt generation for re-upload.
+    pub(super) to_retry: Vec<(usize, DirectUploadObject)>,
+}
 
 /// Computes placement manifests from server-acknowledged parts, durably admits
 /// completion intents, dispatches `CompleteBatch`, and validates returned
@@ -15,12 +25,16 @@ pub(super) async fn finish_batch<C: DirectUploadControl, S: DirectCheckpointStor
     control: &C,
     store: &S,
     work: Vec<Work>,
-) -> Result<Vec<DirectSessionStatus>, DirectClientError> {
+    rotations: &mut [usize],
+) -> Result<CompletionOutcome, DirectClientError> {
     let mut complete = Vec::with_capacity(work.len());
-    let mut finished = Vec::with_capacity(work.len());
-    for owner in &work {
+    let mut settled = Vec::with_capacity(work.len());
+    let mut to_retry = Vec::new();
+    let mut work_by_session = std::collections::BTreeMap::new();
+
+    for owner in work {
         if owner.status.state == DirectSessionState::Committed {
-            finished.push(owner.status.clone());
+            settled.push((owner.orig_index, owner.status));
             continue;
         }
         let mut manifests = Vec::with_capacity(owner.object.placements.len());
@@ -63,10 +77,11 @@ pub(super) async fn finish_batch<C: DirectUploadControl, S: DirectCheckpointStor
             expected_resource_version: owner.status.resource_version,
             manifests,
         };
+        work_by_session.insert(owner.status.session.session_id.clone(), owner);
         complete.push(request);
     }
     if complete.is_empty() {
-        return Ok(finished);
+        return Ok(CompletionOutcome { settled, to_retry });
     }
     let retained = store.admit_completes(&complete).await?;
     if retained.len() != complete.len()
@@ -84,7 +99,7 @@ pub(super) async fn finish_batch<C: DirectUploadControl, S: DirectCheckpointStor
         .iter()
         .map(|request| request.operation_id.as_str())
         .collect();
-    let response = helpers::control(
+    let response = helpers::control_allowing_expired(
         control,
         &DirectUploadRequest::CompleteBatch(DirectBatch {
             operation_id: helpers::operation("complete-batch", &members),
@@ -92,13 +107,30 @@ pub(super) async fn finish_batch<C: DirectUploadControl, S: DirectCheckpointStor
         }),
     )
     .await?;
-    if response.sessions.len() != complete.len() || !response.grants.is_empty() {
+    if !response.grants.is_empty() {
         return Err(DirectClientError::Invalid);
     }
+
+    let mut expired_sessions = std::collections::BTreeSet::new();
+    for error in &response.errors {
+        let Some(request) = complete.iter().find(|req| {
+            req.operation_id == error.item_id || req.session.session_id == error.item_id
+        }) else {
+            return Err(DirectClientError::Invalid);
+        };
+        expired_sessions.insert(request.session.session_id.clone());
+    }
+
+    let mut handled_sessions = std::collections::BTreeSet::new();
     for session in response.sessions {
-        let owner = work
-            .iter()
-            .find(|owner| owner.status.session == session.session)
+        if !handled_sessions.insert(session.session.session_id.clone()) {
+            return Err(DirectClientError::Invalid);
+        }
+        if expired_sessions.contains(&session.session.session_id) {
+            continue;
+        }
+        let owner = work_by_session
+            .remove(&session.session.session_id)
             .ok_or(DirectClientError::Invalid)?;
         if !complete
             .iter()
@@ -113,16 +145,54 @@ pub(super) async fn finish_batch<C: DirectUploadControl, S: DirectCheckpointStor
                 &owner.object.placements,
             )
             .map_err(|_| DirectClientError::Invalid)?;
-        if !matches!(
-            session.state,
+        match session.state {
             DirectSessionState::Freezing
-                | DirectSessionState::CompletingStaging
-                | DirectSessionState::StagedVerified
-                | DirectSessionState::Committed
-        ) {
-            return Err(DirectClientError::Blocked);
+            | DirectSessionState::CompletingStaging
+            | DirectSessionState::StagedVerified
+            | DirectSessionState::Committed => {
+                settled.push((owner.orig_index, session));
+            }
+            DirectSessionState::Aborted => {
+                let rotated = rotate_object_for_retry(
+                    store,
+                    rotations,
+                    owner.orig_index,
+                    owner.object,
+                    &owner.status.session,
+                )
+                .await?;
+                to_retry.push((owner.orig_index, rotated));
+            }
+            _ => return Err(DirectClientError::Blocked),
         }
-        finished.push(session);
     }
-    Ok(finished)
+
+    for session_id in expired_sessions {
+        let owner = work_by_session
+            .remove(&session_id)
+            .ok_or(DirectClientError::Invalid)?;
+        match confirm_expired_session_aborted(control, &owner.object, &owner.status.session).await?
+        {
+            ExpiredResolution::Committed(status) => {
+                settled.push((owner.orig_index, status));
+            }
+            ExpiredResolution::Aborted => {
+                let rotated = rotate_object_for_retry(
+                    store,
+                    rotations,
+                    owner.orig_index,
+                    owner.object,
+                    &owner.status.session,
+                )
+                .await?;
+                to_retry.push((owner.orig_index, rotated));
+            }
+        }
+    }
+
+    if !work_by_session.is_empty() {
+        return Err(DirectClientError::Invalid);
+    }
+
+    Ok(CompletionOutcome { settled, to_retry })
 }

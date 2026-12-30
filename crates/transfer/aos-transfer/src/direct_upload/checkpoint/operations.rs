@@ -4,12 +4,92 @@ use aos_hub_api::direct_upload::*;
 use async_trait::async_trait;
 use rusqlite::Transaction;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest as _, Sha256};
 
-use super::{sqlite, DirectRetainedCompletion, SqliteDirectCheckpoints};
+use super::{DirectRetainedCompletion, SqliteDirectCheckpoints, sqlite};
 use crate::direct_upload::{
     DirectCheckpointStore, DirectClientError, DirectGrantAttempt, DirectObservedPart,
     DirectPartReceipt,
 };
+
+/// Upper bound on total attempt generations per object across all invocations.
+pub const MAX_DIRECT_ATTEMPT_GENERATION: u32 = 64;
+
+/// One confirmed terminally `Aborted` server session preserved in an object's
+/// attempt lineage after expiry recovery.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DirectAbortedAttempt {
+    /// Zero-based generation ordinal of this aborted attempt.
+    pub generation: u32,
+    /// Deterministic client operation ID used for this aborted attempt.
+    pub client_operation_id: String,
+    /// Confirmed terminally `Aborted` server session reference.
+    pub session: DirectSessionRef,
+}
+
+/// Immutable source/target binding and attempt-rotation history for one object.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DirectAttemptLineage {
+    /// Generation-0 client operation ID (`hash(run_id, target)`).
+    pub base_client_operation_id: String,
+    /// Authenticated logical owner, immutable across rotations.
+    pub target: DirectUploadTarget,
+    /// Expected full-object lowercase SHA-256, immutable across rotations.
+    pub expected_sha256: String,
+    /// Declared full-object byte length, immutable across rotations.
+    pub byte_size: WireInteger,
+    /// Declared multipart part size, immutable across rotations.
+    pub part_size: WireInteger,
+    /// Declared dependency phase, immutable across rotations.
+    pub dependency_phase: DirectDependencyPhase,
+    /// Required transfer mode, immutable across rotations.
+    pub transfer_mode: DirectTransferMode,
+    /// Currently active attempt generation (`0` is original, `1..` are rotated).
+    pub active_generation: u32,
+    /// Ordered history of confirmed-aborted prior attempts.
+    pub aborted_attempts: Vec<DirectAbortedAttempt>,
+}
+
+impl DirectAttemptLineage {
+    fn matches_intent(&self, intent: &DirectUploadIntent) -> bool {
+        self.target == intent.target
+            && self.expected_sha256 == intent.expected_sha256
+            && self.byte_size == intent.byte_size
+            && self.part_size == intent.part_size
+            && self.dependency_phase == intent.dependency_phase
+            && self.transfer_mode == intent.transfer_mode
+    }
+}
+
+/// Derives the deterministic client operation ID for an object at `generation`.
+///
+/// Generation `0` returns `base_client_operation_id` unchanged so unrotated
+/// runs keep their exact original identity. Each positive generation derives a
+/// distinct domain-separated SHA-256 bound to `(base_client_operation_id, generation)`.
+///
+/// # Errors
+/// Returns [`DirectClientError::Checkpoint`] if `base_client_operation_id` is
+/// malformed or `generation` exceeds [`MAX_DIRECT_ATTEMPT_GENERATION`].
+pub fn direct_attempt_operation_id(
+    base_client_operation_id: &str,
+    generation: u32,
+) -> Result<String, DirectClientError> {
+    if !valid_direct_digest(base_client_operation_id) || generation > MAX_DIRECT_ATTEMPT_GENERATION
+    {
+        return Err(DirectClientError::Checkpoint);
+    }
+    if generation == 0 {
+        return Ok(base_client_operation_id.to_owned());
+    }
+    let mut hash = Sha256::new();
+    hash.update(b"aos.direct.client-attempt-rotation.v1\0");
+    hash.update(base_client_operation_id.as_bytes());
+    hash.update(b"\0");
+    hash.update(generation.to_be_bytes());
+    Ok(hex::encode(hash.finalize()))
+}
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -187,6 +267,26 @@ pub(super) fn complete(
 }
 
 impl SqliteDirectCheckpoints {
+    /// Returns the preserved attempt lineage for a generation-0 operation ID,
+    /// if this object has been rotated after a confirmed terminal abort.
+    ///
+    /// # Errors
+    /// Refuses malformed identities or corrupted private journal storage.
+    pub async fn attempt_lineage(
+        &self,
+        base_client_operation_id: &str,
+    ) -> Result<Option<DirectAttemptLineage>, DirectClientError> {
+        if !valid_direct_digest(base_client_operation_id) {
+            return Err(DirectClientError::Checkpoint);
+        }
+        let base_id = base_client_operation_id.to_owned();
+        let reservation = self.reserve().await?;
+        self.wave(reservation, move |transaction| {
+            sqlite::read(transaction, "intent", &format!("attempt-{base_id}"), 0, 0)
+        })
+        .await
+    }
+
     /// Finds exact original completions before a restarted file wave can replay Begin.
     ///
     /// A completed local request is only a replay handle. The later final barrier
@@ -610,6 +710,212 @@ impl DirectCheckpointStore for SqliteDirectCheckpoints {
             request
                 .map(|request| complete(transaction, &request))
                 .transpose()
+        })
+        .await
+    }
+
+    async fn active_attempt_intent(
+        &self,
+        base_intent: &DirectUploadIntent,
+    ) -> Result<DirectUploadIntent, DirectClientError> {
+        base_intent
+            .validate()
+            .map_err(|_| DirectClientError::Checkpoint)?;
+        let base_intent = base_intent.clone();
+        let reservation = self.reserve().await?;
+        self.wave(reservation, move |transaction| {
+            let base_key = format!("base-{}", base_intent.client_operation_id);
+            let base_id = match sqlite::read::<String>(transaction, "intent", &base_key, 0, 0)? {
+                Some(base) => base,
+                None => base_intent.client_operation_id.clone(),
+            };
+            let attempt_key = format!("attempt-{base_id}");
+            let Some(lineage) =
+                sqlite::read::<DirectAttemptLineage>(transaction, "intent", &attempt_key, 0, 0)?
+            else {
+                if base_id != base_intent.client_operation_id {
+                    return Err(DirectClientError::Checkpoint);
+                }
+                return Ok(base_intent);
+            };
+            if lineage.base_client_operation_id != base_id
+                || !lineage.matches_intent(&base_intent)
+                || lineage.aborted_attempts.len() != lineage.active_generation as usize
+            {
+                return Err(DirectClientError::Checkpoint);
+            }
+            let active_op_id = direct_attempt_operation_id(
+                &lineage.base_client_operation_id,
+                lineage.active_generation,
+            )?;
+            let mut active = base_intent;
+            active.client_operation_id = active_op_id;
+            active
+                .validate()
+                .map_err(|_| DirectClientError::Checkpoint)?;
+            Ok(active)
+        })
+        .await
+    }
+
+    async fn retained_session_for_intent(
+        &self,
+        client_operation_id: &str,
+    ) -> Result<Option<DirectSessionRef>, DirectClientError> {
+        if !valid_direct_digest(client_operation_id) {
+            return Err(DirectClientError::Checkpoint);
+        }
+        let client_operation_id = client_operation_id.to_owned();
+        let reservation = self.reserve().await?;
+        self.wave(reservation, move |transaction| {
+            let Some(session) = sqlite::read::<Session>(
+                transaction,
+                "session",
+                &format!("client-{client_operation_id}"),
+                0,
+                0,
+            )?
+            else {
+                return Ok(None);
+            };
+            if session.intent.client_operation_id != client_operation_id {
+                return Err(DirectClientError::Checkpoint);
+            }
+            Ok(Some(session.session))
+        })
+        .await
+    }
+
+    async fn rotate_aborted_attempt(
+        &self,
+        aborted_intent: &DirectUploadIntent,
+        aborted_session: &DirectSessionRef,
+    ) -> Result<DirectUploadIntent, DirectClientError> {
+        aborted_intent
+            .validate()
+            .map_err(|_| DirectClientError::Checkpoint)?;
+        aborted_session
+            .validate()
+            .map_err(|_| DirectClientError::Checkpoint)?;
+        let aborted_intent = aborted_intent.clone();
+        let aborted_session = aborted_session.clone();
+        let reservation = self.reserve().await?;
+        self.wave(reservation, move |transaction| {
+            let retained_intent: DirectUploadIntent = sqlite::read(
+                transaction,
+                "intent",
+                &aborted_intent.client_operation_id,
+                0,
+                0,
+            )?
+            .ok_or(DirectClientError::Checkpoint)?;
+            if retained_intent != aborted_intent {
+                return Err(DirectClientError::Checkpoint);
+            }
+            let client_key = format!("client-{}", aborted_intent.client_operation_id);
+            if let Some(existing_session) =
+                sqlite::read::<Session>(transaction, "session", &client_key, 0, 0)?
+                && (existing_session.session != aborted_session
+                    || existing_session.intent != aborted_intent)
+            {
+                return Err(DirectClientError::Checkpoint);
+            }
+
+            let base_key = format!("base-{}", aborted_intent.client_operation_id);
+            let base_id = match sqlite::read::<String>(transaction, "intent", &base_key, 0, 0)? {
+                Some(base) => base,
+                None => aborted_intent.client_operation_id.clone(),
+            };
+            let attempt_key = format!("attempt-{base_id}");
+            let mut lineage = match sqlite::read::<DirectAttemptLineage>(
+                transaction,
+                "intent",
+                &attempt_key,
+                0,
+                0,
+            )? {
+                Some(existing) => {
+                    if existing.base_client_operation_id != base_id
+                        || !existing.matches_intent(&aborted_intent)
+                        || existing.aborted_attempts.len() != existing.active_generation as usize
+                        || direct_attempt_operation_id(&base_id, existing.active_generation)?
+                            != aborted_intent.client_operation_id
+                        || existing
+                            .aborted_attempts
+                            .iter()
+                            .any(|item| item.session == aborted_session)
+                    {
+                        return Err(DirectClientError::Checkpoint);
+                    }
+                    existing
+                }
+                None => {
+                    if base_id != aborted_intent.client_operation_id {
+                        return Err(DirectClientError::Checkpoint);
+                    }
+                    DirectAttemptLineage {
+                        base_client_operation_id: base_id.clone(),
+                        target: aborted_intent.target.clone(),
+                        expected_sha256: aborted_intent.expected_sha256.clone(),
+                        byte_size: aborted_intent.byte_size,
+                        part_size: aborted_intent.part_size,
+                        dependency_phase: aborted_intent.dependency_phase,
+                        transfer_mode: aborted_intent.transfer_mode,
+                        active_generation: 0,
+                        aborted_attempts: Vec::new(),
+                    }
+                }
+            };
+
+            let next_generation = lineage
+                .active_generation
+                .checked_add(1)
+                .filter(|generation| *generation <= MAX_DIRECT_ATTEMPT_GENERATION)
+                .ok_or(DirectClientError::Checkpoint)?;
+            let next_operation_id = direct_attempt_operation_id(&base_id, next_generation)?;
+            let mut next_intent = aborted_intent.clone();
+            next_intent.client_operation_id = next_operation_id.clone();
+            next_intent
+                .validate()
+                .map_err(|_| DirectClientError::Checkpoint)?;
+
+            let aborted_record = DirectAbortedAttempt {
+                generation: lineage.active_generation,
+                client_operation_id: aborted_intent.client_operation_id.clone(),
+                session: aborted_session.clone(),
+            };
+            lineage.aborted_attempts.push(aborted_record.clone());
+            lineage.active_generation = next_generation;
+
+            // Preserve all prior intent/session/part/complete rows intact while
+            // advancing the object's active generation and marking the aborted
+            // session superseded so completion barriers skip it.
+            sqlite::write(transaction, "intent", &attempt_key, 0, 0, &lineage)?;
+            sqlite::immutable(
+                transaction,
+                "intent",
+                &format!("base-{next_operation_id}"),
+                0,
+                0,
+                &base_id,
+            )?;
+            sqlite::immutable(
+                transaction,
+                "intent",
+                &next_operation_id,
+                0,
+                0,
+                &next_intent,
+            )?;
+            sqlite::immutable(
+                transaction,
+                "session",
+                &format!("superseded-{}", aborted_session.session_id),
+                0,
+                0,
+                &aborted_record,
+            )?;
+            Ok(next_intent)
         })
         .await
     }

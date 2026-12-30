@@ -193,6 +193,7 @@ impl Database {
             .checked_add(1)
             .context("direct resource version exhausted")?;
         let promotion_deadline = now.saturating_add(DEFAULT_PROMOTION_DEADLINE_SECS);
+        let settlement_cutoff = now.saturating_sub(DIRECT_UPLOAD_SETTLEMENT_GRACE_SECS_I64);
         let mut statements = vec![
             current_guard(record, now)?,
             // Advance resource_version atomically with baseline retention and
@@ -208,7 +209,12 @@ impl Database {
                    AND resource_version = ?3
                    AND state = 'staged_verified'
                    AND promotion_state IN ('none', 'rolled_back')
-                   AND expires_at > ?4
+                   AND expires_at > ?6
+                   AND EXISTS (
+                     SELECT 1 FROM direct_upload_completion_intents ci
+                     WHERE ci.deployment_id = direct_upload_sessions.deployment_id
+                       AND ci.session_id = direct_upload_sessions.session_id
+                   )
                    AND NOT EXISTS (
                      SELECT 1 FROM direct_upload_baselines
                      WHERE deployment_id = ?1 AND session_id = ?2
@@ -218,7 +224,8 @@ impl Database {
                     record.admission.session_id,
                     integer(record.resource_version)?,
                     now,
-                    promotion_deadline
+                    promotion_deadline,
+                    settlement_cutoff
                 ],
             )
             .expecting(1),

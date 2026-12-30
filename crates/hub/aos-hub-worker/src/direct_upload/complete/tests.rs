@@ -881,3 +881,145 @@ async fn complete_batch_retry_on_already_committed_session_acknowledges_and_reje
 
     server.stop().await;
 }
+
+#[tokio::test]
+async fn aborted_freeze_reply_surfaces_terminal_aborted_without_unavailable_error_or_provider_work()
+{
+    struct AbortedFreezeRuntime {
+        fixture: Fixture,
+        prepared: std::cell::Cell<usize>,
+        failures: std::cell::RefCell<Vec<FailurePhase>>,
+    }
+
+    #[async_trait::async_trait(?Send)]
+    impl Runtime for AbortedFreezeRuntime {
+        fn maximum(&self) -> usize {
+            1
+        }
+
+        fn failed(&self, phase: FailurePhase, _context: &DirectRequestContext) {
+            self.failures.borrow_mut().push(phase);
+        }
+
+        fn fresh_context(&self, original: &DirectRequestContext) -> Result<DirectRequestContext> {
+            Ok(original.clone())
+        }
+
+        async fn logical(
+            &self,
+            context: &DirectRequestContext,
+            value: DirectUploadLogicalRequest,
+        ) -> Result<LogicalReply> {
+            assert!(matches!(
+                value,
+                DirectUploadLogicalRequest::Authorize {
+                    action: DirectLogicalAction::Complete,
+                    complete_step: Some(DirectCompleteStep::Freeze),
+                    ..
+                }
+            ));
+            let status = DirectSessionStatus {
+                session: self.fixture.complete.session.clone(),
+                resource_version: WireInteger::new(3),
+                intent: self.fixture.admission.intent.clone(),
+                placements: self
+                    .fixture
+                    .complete
+                    .manifests
+                    .iter()
+                    .map(|manifest| manifest.placement.clone())
+                    .collect(),
+                state: DirectSessionState::Aborted,
+                parts: Vec::new(),
+                next_cursor: None,
+                outstanding_grants: false,
+            };
+            let reply = DirectUploadLogicalReply {
+                admissions: vec![self.fixture.admission.clone()],
+                sessions: vec![status],
+                session_summaries: Vec::new(),
+                authorizations: Vec::new(),
+                baseline_permissions: Vec::new(),
+                errors: Vec::new(),
+            };
+            let signed = sign_direct_logical_reply(
+                &StorageWorkKey::new([21; 32]).unwrap(),
+                &DirectLogicalReplyEnvelope {
+                    context: context.clone(),
+                    reply: reply.clone(),
+                },
+            )
+            .unwrap();
+            Ok(LogicalReply {
+                reply,
+                signed,
+                context: context.clone(),
+            })
+        }
+
+        async fn prepare(
+            &self,
+            _context: &DirectRequestContext,
+            _admission: DirectUploadAdmission,
+            _complete: DirectCompleteRequest,
+        ) -> Result<Option<Ready>> {
+            self.prepared.set(self.prepared.get() + 1);
+            anyhow::bail!("prepare must not run for a terminally Aborted session")
+        }
+
+        async fn reserve(
+            &self,
+            _context: &DirectRequestContext,
+            _ready: Ready,
+        ) -> Result<Reserved> {
+            anyhow::bail!("reserve must not run for a terminally Aborted session")
+        }
+
+        async fn promote(
+            &self,
+            _reserved: Reserved,
+            _permission: &LogicalReply,
+        ) -> Result<Option<Published>> {
+            anyhow::bail!("promote must not run for a terminally Aborted session")
+        }
+
+        async fn acknowledge(
+            &self,
+            _item: &Published,
+            _committed: &LogicalReply,
+            _public_bytes: &[u8],
+        ) -> Result<()> {
+            anyhow::bail!("acknowledge must not run for a terminally Aborted session")
+        }
+    }
+
+    let item = fixture(0);
+    let (context, public_bytes) = public(std::slice::from_ref(&item));
+    let runtime = AbortedFreezeRuntime {
+        fixture: item.clone(),
+        prepared: std::cell::Cell::new(0),
+        failures: std::cell::RefCell::new(Vec::new()),
+    };
+    let mut output = response();
+
+    run(
+        &runtime,
+        &context,
+        &public_bytes,
+        vec![item.complete.clone()],
+        &mut output,
+    )
+    .await;
+
+    output.validate().unwrap();
+    assert!(
+        output.errors.is_empty(),
+        "unexpected errors: {:?}",
+        output.errors
+    );
+    assert!(runtime.failures.borrow().is_empty());
+    assert_eq!(runtime.prepared.get(), 0);
+    assert_eq!(output.sessions.len(), 1);
+    assert_eq!(output.sessions[0].session, item.complete.session);
+    assert_eq!(output.sessions[0].state, DirectSessionState::Aborted);
+}

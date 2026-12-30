@@ -330,6 +330,50 @@ pub trait DirectCheckpointStore: Send + Sync {
     ) -> Result<Option<DirectCompleteRequest>, DirectClientError> {
         Err(DirectClientError::Checkpoint)
     }
+
+    /// Resolves the active attempt intent for a generation-0 `base_intent`.
+    ///
+    /// Unrotated objects return `base_intent` unchanged. Previously rotated
+    /// objects verify every immutable source/target field against the preserved
+    /// attempt lineage and return the intent for the current generation.
+    ///
+    /// # Errors
+    /// Refuses mutated source/target declarations or corrupted lineage custody.
+    async fn active_attempt_intent(
+        &self,
+        base_intent: &DirectUploadIntent,
+    ) -> Result<DirectUploadIntent, DirectClientError> {
+        Ok(base_intent.clone())
+    }
+
+    /// Returns the previously admitted server session reference for
+    /// `client_operation_id`, if any.
+    ///
+    /// # Errors
+    /// Refuses malformed operation identities or unreadable storage.
+    async fn retained_session_for_intent(
+        &self,
+        _client_operation_id: &str,
+    ) -> Result<Option<DirectSessionRef>, DirectClientError> {
+        Ok(None)
+    }
+
+    /// Records a confirmed terminally `Aborted` server session for
+    /// `aborted_intent` and rotates ONLY this object to its next deterministic
+    /// attempt generation while preserving all prior records and lineage.
+    ///
+    /// Stores without explicit rotation support fail closed by default.
+    ///
+    /// # Errors
+    /// Refuses unconfirmed/mismatched sessions, mutated source or target
+    /// declarations, exhausted generation bounds, or persistence failures.
+    async fn rotate_aborted_attempt(
+        &self,
+        _aborted_intent: &DirectUploadIntent,
+        _aborted_session: &DirectSessionRef,
+    ) -> Result<DirectUploadIntent, DirectClientError> {
+        Err(DirectClientError::Denied)
+    }
 }
 
 /// Small authenticated Hub controls, without an application-body upload method.

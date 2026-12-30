@@ -567,7 +567,17 @@ impl NativeDirectUpload {
         );
         valid_claims(claims)?;
         let now = aos_hub_model::clock::now_unix_secs();
-        ensure!(now < state.original.expires_at, "Native upload expired");
+        let deadline = if state.complete.is_some() {
+            direct_upload_settlement_deadline_i64(state.original.expires_at)
+        } else {
+            state.original.expires_at
+        };
+        if now >= deadline {
+            return Err(anyhow::Error::new(DirectUploadRefusal {
+                code: DirectItemErrorCode::Expired,
+            })
+            .context("Native upload expired"));
+        }
         self.targets.authorize(claims, &state.original, now).await?;
         state.pending = Some(format!("{}:{operation}", self.process_id));
         state.pending_dispatched_at = Some(now);
@@ -599,7 +609,17 @@ impl NativeDirectUpload {
         );
         valid_claims(claims)?;
         let now = aos_hub_model::clock::now_unix_secs();
-        ensure!(now < state.original.expires_at, "Native upload expired");
+        let deadline = if state.complete.is_some() {
+            direct_upload_settlement_deadline_i64(state.original.expires_at)
+        } else {
+            state.original.expires_at
+        };
+        if now >= deadline {
+            return Err(anyhow::Error::new(DirectUploadRefusal {
+                code: DirectItemErrorCode::Expired,
+            })
+            .context("Native upload expired"));
+        }
         self.targets.authorize(claims, &state.original, now).await?;
         let fences = self
             .targets

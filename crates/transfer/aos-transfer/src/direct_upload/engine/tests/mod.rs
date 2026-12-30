@@ -14,6 +14,8 @@ use fixture::*;
 
 mod admission_expiry;
 mod control_retry;
+#[cfg(unix)]
+mod expiry_recovery;
 mod fixture;
 mod recovery;
 mod resume;

@@ -4,6 +4,14 @@
 //! source follows a positive provider close and each result is durably retained
 //! before acknowledgement. Queue redelivery may retry an exact immutable read;
 //! it cannot redispatch a mutation or renew the logical owner.
+//!
+//! The queue consumer intentionally stops after retaining the verified stage
+//! receipt instead of driving baseline reservation, promotion, or commit.
+//! Promotion and commit require fresh authenticated caller `Claims` and a
+//! request-bound `DirectRequestContext` checked by Native; keeping Native as
+//! the sole promotion authority with a bounded post-freeze settlement window
+//! (`DIRECT_UPLOAD_SETTLEMENT_GRACE_SECONDS`) avoids duplicating promotion
+//! state machines or minting synthetic credentials in background consumers.
 
 use std::cell::Cell;
 

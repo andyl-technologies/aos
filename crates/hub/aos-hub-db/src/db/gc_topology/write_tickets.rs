@@ -422,6 +422,41 @@ impl Database {
 
     /// Builds exact baseline activation and quota reservation statements.
     ///
+    /// Activates a cache write ticket owned by a frozen direct-upload session,
+    /// permitting activation through the bounded post-freeze settlement grace
+    /// window.
+    ///
+    /// # Errors
+    /// Returns an error if the ticket is invalid, expired past the settlement
+    /// window, or the database update fails.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn activate_direct_cache_write_ticket(
+        &self,
+        ticket_id: &str,
+        expected_version: i64,
+        quota_org_id: Option<i64>,
+        quota_delta_bytes: i64,
+        quota_delta_objects: i64,
+        prior_object: Option<&WriteObjectIdentity>,
+        intended_object_hash: Option<&str>,
+        now: i64,
+    ) -> Result<CacheWriteTicketRecord> {
+        let statements = Self::activate_direct_cache_write_ticket_statements(
+            ticket_id,
+            expected_version,
+            quota_org_id,
+            quota_delta_bytes,
+            quota_delta_objects,
+            prior_object,
+            intended_object_hash,
+            now,
+        )?;
+        self.backend.checked_batch(&statements).await?;
+        self.cache_write_ticket(ticket_id)
+            .await?
+            .context("activated direct cache write ticket disappeared")
+    }
+
     /// # Errors
     /// Returns an error for invalid baseline identity or quota deltas.
     #[allow(clippy::too_many_arguments)]
@@ -435,12 +470,69 @@ impl Database {
         intended_object_hash: Option<&str>,
         now: i64,
     ) -> Result<Vec<CheckedStatement>> {
+        Self::activate_cache_write_ticket_statements_inner(
+            ticket_id,
+            expected_version,
+            quota_org_id,
+            quota_delta_bytes,
+            quota_delta_objects,
+            prior_object,
+            intended_object_hash,
+            now,
+            false,
+        )
+    }
+
+    /// Activates a cache write ticket owned by a frozen direct-upload session,
+    /// permitting activation through the bounded post-freeze settlement grace
+    /// window when SQL confirms a retained completion intent.
+    ///
+    /// # Errors
+    /// Returns an error for invalid baseline identity or quota deltas.
+    #[allow(clippy::too_many_arguments)]
+    pub fn activate_direct_cache_write_ticket_statements(
+        ticket_id: &str,
+        expected_version: i64,
+        quota_org_id: Option<i64>,
+        quota_delta_bytes: i64,
+        quota_delta_objects: i64,
+        prior_object: Option<&WriteObjectIdentity>,
+        intended_object_hash: Option<&str>,
+        now: i64,
+    ) -> Result<Vec<CheckedStatement>> {
+        Self::activate_cache_write_ticket_statements_inner(
+            ticket_id,
+            expected_version,
+            quota_org_id,
+            quota_delta_bytes,
+            quota_delta_objects,
+            prior_object,
+            intended_object_hash,
+            now,
+            true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn activate_cache_write_ticket_statements_inner(
+        ticket_id: &str,
+        expected_version: i64,
+        quota_org_id: Option<i64>,
+        quota_delta_bytes: i64,
+        quota_delta_objects: i64,
+        prior_object: Option<&WriteObjectIdentity>,
+        intended_object_hash: Option<&str>,
+        now: i64,
+        allow_direct_settlement_grace: bool,
+    ) -> Result<Vec<CheckedStatement>> {
         validate_write_identities(prior_object, intended_object_hash)?;
         if quota_delta_objects < 0
             || (quota_org_id.is_none() && (quota_delta_bytes != 0 || quota_delta_objects != 0))
         {
             bail!("cache write activation quota is invalid");
         }
+        let settlement_cutoff =
+            now.saturating_sub(crate::direct_upload::DIRECT_UPLOAD_SETTLEMENT_GRACE_SECS_I64);
         let mut statements =
             quota_reservation_statements(quota_org_id, quota_delta_bytes, quota_delta_objects, now);
         statements.push(
@@ -454,7 +546,27 @@ impl Database {
              WHERE ticket_id = ?1 AND resource_version = ?2
                AND state = 'observing' AND active_cache_slot = 1
                AND (quota_org_id = ?3 OR (quota_org_id IS NULL AND CAST(?3 AS BIGINT) IS NULL))
-               AND expires_at > ?10
+               AND (
+                 expires_at > ?10
+                 OR (
+                   ?12 = 1
+                   AND expires_at > ?11
+                   AND (
+                     EXISTS (
+                       SELECT 1 FROM direct_upload_sessions s
+                       JOIN direct_upload_completion_intents ci
+                         ON ci.deployment_id = s.deployment_id
+                        AND ci.session_id = s.session_id
+                       WHERE s.cache_ticket_id = cache_write_tickets.ticket_id
+                     )
+                     OR EXISTS (
+                       SELECT 1 FROM native_direct_uploads n
+                       WHERE n.session_id = cache_write_tickets.ticket_id
+                         AND n.state IN ('completing', 'verified')
+                     )
+                   )
+                 )
+               )
                AND EXISTS (SELECT 1 FROM surface_placement_effective placement
                  JOIN bindings binding
                    ON binding.id = placement.binding_id
@@ -490,7 +602,9 @@ impl Database {
                     prior_object.map(|identity| identity.sha256.as_str()),
                     prior_object.and_then(|identity| identity.strong_etag.as_deref()),
                     intended_object_hash,
-                    now
+                    now,
+                    settlement_cutoff,
+                    i64::from(allow_direct_settlement_grace)
                 ],
             )
             .expecting(1),
@@ -834,6 +948,9 @@ impl Database {
                    AND NOT EXISTS (SELECT 1 FROM direct_upload_sessions session
                      WHERE session.cache_ticket_id = cache_write_tickets.ticket_id
                        AND session.state NOT IN ('committed', 'aborted'))
+                   AND NOT EXISTS (SELECT 1 FROM native_direct_uploads native
+                     WHERE native.session_id = cache_write_tickets.ticket_id
+                       AND native.state NOT IN ('committed', 'aborted'))
                    AND (expires_at > ?3 OR (expires_at = ?3 AND ticket_id > ?4))
                  ORDER BY expires_at, ticket_id LIMIT ?5",
                 &vals![cache_id, now, after_expires_at, after_ticket_id, limit],
@@ -877,6 +994,9 @@ impl Database {
                    AND NOT EXISTS (SELECT 1 FROM direct_upload_sessions session
                      WHERE session.cache_ticket_id = cache_write_tickets.ticket_id
                        AND session.state NOT IN ('committed', 'aborted'))
+                   AND NOT EXISTS (SELECT 1 FROM native_direct_uploads native
+                     WHERE native.session_id = cache_write_tickets.ticket_id
+                       AND native.state NOT IN ('committed', 'aborted'))
                    AND (expires_at > ?2 OR (expires_at = ?2 AND ticket_id > ?3))
                  ORDER BY expires_at, ticket_id LIMIT ?4",
                 &vals![now, after_expires_at, after_ticket_id, limit],
@@ -1013,6 +1133,9 @@ impl Database {
                        AND NOT EXISTS (SELECT 1 FROM direct_upload_sessions session
                          WHERE session.cache_ticket_id = cache_write_tickets.ticket_id
                            AND session.state NOT IN ('committed', 'aborted'))
+                       AND NOT EXISTS (SELECT 1 FROM native_direct_uploads native
+                         WHERE native.session_id = cache_write_tickets.ticket_id
+                           AND native.state NOT IN ('committed', 'aborted'))
                        AND (upload_kind <> 'multipart' OR NOT EXISTS (
                          SELECT 1 FROM cache_multipart_uploads upload
                          WHERE upload.ticket_id = cache_write_tickets.ticket_id
@@ -1082,6 +1205,9 @@ impl Database {
                        AND NOT EXISTS (SELECT 1 FROM direct_upload_sessions session
                          WHERE session.cache_ticket_id = cache_write_tickets.ticket_id
                            AND session.state NOT IN ('committed', 'aborted'))
+                       AND NOT EXISTS (SELECT 1 FROM native_direct_uploads native
+                         WHERE native.session_id = cache_write_tickets.ticket_id
+                           AND native.state NOT IN ('committed', 'aborted'))
                        AND (upload_kind <> 'multipart' OR NOT EXISTS (
                          SELECT 1 FROM cache_multipart_uploads upload
                          WHERE upload.ticket_id = cache_write_tickets.ticket_id
@@ -1847,6 +1973,58 @@ impl Database {
             "direct cache settlement positive originals absent"
         );
         Self::cache_write_ticket_completion_statements(ticket_id, expected_version, now, true)
+    }
+
+    /// Builds accounting settlement for an independently verified standalone
+    /// `NativeDirectUpload` final.
+    ///
+    /// Mirrors [`Self::complete_direct_cache_write_ticket_statements`] for the
+    /// standalone Native journal: once final bytes are verified and the journal
+    /// CAS in the same transaction records `state = 'committed'` with matching
+    /// verified hash and size, the original cache write ticket may settle even
+    /// past `admission.expires_at` and without re-asserting mutable
+    /// placement, binding, or credential pins.
+    ///
+    /// # Errors
+    /// Rejects invalid deployment, ticket, hash, size, CAS version, or current time.
+    pub fn complete_native_direct_cache_write_ticket_statements(
+        deployment: &str,
+        ticket_id: &str,
+        expected_sha256: &str,
+        expected_size: i64,
+        expected_version: i64,
+        now: i64,
+    ) -> Result<Vec<CheckedStatement>> {
+        validate_key_bytes(deployment, "deployment id", 128)?;
+        validate_key_bytes(ticket_id, "cache write ticket id", 64)?;
+        if expected_sha256.len() != 64
+            || !expected_sha256
+                .bytes()
+                .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+            || expected_size < 0
+        {
+            bail!("native direct cache settlement verified identity is invalid");
+        }
+        let mut statements = vec![
+            Statement::new(
+                "UPDATE native_direct_uploads
+                 SET resource_version = resource_version
+                 WHERE deployment_id = ?1
+                   AND session_id = ?2
+                   AND state = 'committed'
+                   AND verified_sha256 = ?3
+                   AND verified_size = ?4",
+                vals![deployment, ticket_id, expected_sha256, expected_size],
+            )
+            .expecting(1),
+        ];
+        statements.extend(Self::cache_write_ticket_completion_statements(
+            ticket_id,
+            expected_version,
+            now,
+            true,
+        )?);
+        Ok(statements)
     }
 
     fn cache_write_ticket_completion_statements(

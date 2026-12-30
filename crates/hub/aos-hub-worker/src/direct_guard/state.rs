@@ -536,8 +536,9 @@ pub(crate) fn publishing_step_name(owner: &Reservation) -> &'static str {
 ///
 /// Returns a distinct source-owned error when `prior` is already released,
 /// already has `final_record`, has not yet reached
-/// `earliest_now >= prior.admission.expires_at`, or still has a retained
-/// `final_key` or publishing `Effect` record in guard storage.
+/// `earliest_now >= direct_upload_settlement_deadline(prior.admission.expires_at)`,
+/// or still has a retained `final_key` or publishing `Effect` record in guard
+/// storage.
 pub(crate) fn check_expired_takeover_allowed(
     prior: &Reservation,
     earliest_now: u64,
@@ -553,7 +554,7 @@ pub(crate) fn check_expired_takeover_allowed(
         "direct expired reservation already published"
     );
     ensure!(
-        earliest_now >= prior.admission.expires_at.get(),
+        earliest_now >= direct_upload_settlement_deadline(prior.admission.expires_at.get()),
         "direct publication reservation remains held"
     );
     ensure!(
@@ -578,8 +579,9 @@ pub(crate) fn check_expired_takeover_allowed(
 /// # Errors
 ///
 /// Returns a distinct source-owned error when `prior` is already released, has
-/// not yet reached `earliest_now >= prior.admission.expires_at`, lacks a
-/// retained `final_record`, or does not prove identical immutable content
+/// not yet reached
+/// `earliest_now >= direct_upload_settlement_deadline(prior.admission.expires_at)`,
+/// lacks a retained `final_record`, or does not prove identical immutable content
 /// `(target_kind, expected_sha256, byte_size)` across admission, source, and
 /// `final_record`.
 pub(crate) fn check_expired_published_same_content_takeover_allowed(
@@ -592,7 +594,7 @@ pub(crate) fn check_expired_published_same_content_takeover_allowed(
         "direct guard session reservation already closed"
     );
     ensure!(
-        earliest_now >= prior.admission.expires_at.get(),
+        earliest_now >= direct_upload_settlement_deadline(prior.admission.expires_at.get()),
         "direct publication reservation remains held"
     );
     ensure!(
@@ -613,16 +615,17 @@ pub(crate) fn check_expired_published_same_content_takeover_allowed(
 /// from re-reserving the final key. A later session may acquire the key when:
 /// - the previous holder is released,
 /// - an unreleased, unpromoted (`final_record.is_none()`) prior holder's
-///   admission has strictly expired (`earliest_now >= owner.admission.expires_at`),
+///   post-freeze settlement deadline has strictly expired
+///   (`earliest_now >= direct_upload_settlement_deadline(owner.admission.expires_at)`),
 ///   provided the caller verifies no unknown pending effect, `final_key`, or
 ///   publishing `Effect` exists and writes a permanent `Aborted` closure for
 ///   the prior session, or
 /// - an unreleased, already-published (`final_record.is_some()`) prior holder's
-///   admission has strictly expired AND both reservations target the same
-///   immutable content kind with identical `(expected_sha256, byte_size)`
-///   across admission, retained source, and `final_record`, provided the caller
-///   writes a permanent `Orphaned` closure for the prior session while leaving
-///   its historical `final_key` receipt untouched.
+///   post-freeze settlement deadline has strictly expired AND both reservations
+///   target the same immutable content kind with identical `(expected_sha256,
+///   byte_size)` across admission, retained source, and `final_record`,
+///   provided the caller writes a permanent `Orphaned` closure for the prior
+///   session while leaving its historical `final_key` receipt untouched.
 ///
 /// # Errors
 ///
@@ -653,7 +656,7 @@ pub(crate) fn evaluate_reserve_at(
     if owner.is_released() {
         return Ok(ReserveDecision::AcquireNew);
     }
-    if earliest_now >= owner.admission.expires_at.get() {
+    if earliest_now >= direct_upload_settlement_deadline(owner.admission.expires_at.get()) {
         if owner.final_record.is_none() {
             return Ok(ReserveDecision::CloseExpiredAndAcquireNew);
         }

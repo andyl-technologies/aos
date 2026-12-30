@@ -190,13 +190,26 @@ fn original_baseline_is_not_renewed_by_a_fresh_witness() {
     assert!(witness.validate_for(&baseline, &context, 200).is_err());
     let mut shortened = baseline.clone();
     shortened.binding.admission_expires_at = WireInteger::new(219);
-    let outside_original = DirectDestinationBaselineWitness {
+    // Witness at 220 is within the post-freeze settlement grace window beyond
+    // admission_expires_at=219, while a witness past settlement_deadline fails.
+    let within_grace = DirectDestinationBaselineWitness {
         binding: shortened.binding.clone(),
         baseline_digest: shortened.fingerprint().unwrap(),
         ..witness.clone()
     };
-    assert!(outside_original.validate().is_err());
-    assert!(outside_original
+    within_grace
+        .validate_for(&shortened, &context, 202)
+        .unwrap();
+    let settlement_deadline =
+        direct_upload_settlement_deadline(shortened.binding.admission_expires_at.get());
+    let outside_settlement = DirectDestinationBaselineWitness {
+        binding: shortened.binding.clone(),
+        baseline_digest: shortened.fingerprint().unwrap(),
+        expires_at: WireInteger::new(settlement_deadline + 1),
+        ..witness.clone()
+    };
+    assert!(outside_settlement.validate().is_err());
+    assert!(outside_settlement
         .validate_for(&shortened, &context, 202)
         .is_err());
 
@@ -244,8 +257,15 @@ fn baseline_commits_original_cas_manifest_final_key_and_physical_domain() {
     let mut changed = baseline.clone();
     changed.binding.reservation_revision = WireInteger::new(0);
     assert!(changed.validate().is_err());
-    changed = baseline;
-    changed.expires_at = WireInteger::new(1001);
+    changed = baseline.clone();
+    // Baseline observed during the post-freeze settlement grace window succeeds.
+    changed.expires_at = WireInteger::new(admission.expires_at.get() + 60);
+    changed
+        .validate_for(&admission, &complete, "deployment", &"12".repeat(32))
+        .unwrap();
+    // Baseline beyond the bounded settlement deadline fails closed.
+    changed.expires_at =
+        WireInteger::new(direct_upload_settlement_deadline(admission.expires_at.get()) + 1);
     assert!(changed
         .validate_for(&admission, &complete, "deployment", &"12".repeat(32))
         .is_err());

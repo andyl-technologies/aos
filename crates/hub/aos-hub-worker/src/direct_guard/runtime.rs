@@ -499,8 +499,9 @@ async fn reserve(
     signal: worker::web_sys::AbortSignal,
 ) -> Result<Reply> {
     let placement = original::placement(&turn.admission, turn.placement_id)?;
+    let settlement_deadline = direct_upload_settlement_deadline(turn.admission.expires_at.get());
     ensure!(
-        qualified.latest_now()? < turn.admission.expires_at.get(),
+        qualified.latest_now()? < settlement_deadline,
         "direct guard original admission expired"
     );
     let source = retained_source(env, turn).await?;
@@ -559,13 +560,14 @@ async fn reserve(
             );
             match decision {
                 super::state::ReserveDecision::CloseExpiredAndAcquireNew => {
-                    // `owner.admission.expires_at` strictly bounds every provider
-                    // dispatch and promotion permission for `prior`, and we already
-                    // verified `direct-guard/pending/v1` is absent. Before closing
-                    // `prior`, also verify neither `final_key` nor its publishing
-                    // `Effect` (`final-create` / `final-close`) exists in storage
-                    // so a crash between publishing and updating `OWNER.final_record`
-                    // stays strictly fenced.
+                    // `direct_upload_settlement_deadline(owner.admission.expires_at)`
+                    // strictly bounds every provider dispatch and promotion
+                    // permission for `prior`, and we already verified
+                    // `direct-guard/pending/v1` is absent. Before closing
+                    // `prior`, also verify neither `final_key` nor its
+                    // publishing `Effect` (`final-create` / `final-close`)
+                    // exists in storage so a crash between publishing and
+                    // updating `OWNER.final_record` stays strictly fenced.
                     let prior = old.as_ref().ok_or_else(|| {
                         anyhow::anyhow!("direct expired reservation owner absent")
                     })?;
@@ -712,7 +714,7 @@ async fn reserve(
     let observed_at = u64::try_from(aos_hub_model::clock::now_unix_secs())?;
     let window = super::observation_window::ObservationWindow::new(
         &turn.context,
-        turn.admission.expires_at,
+        WireInteger::new(settlement_deadline),
         observed_at,
         qualified.latest_now()?,
     )?;
