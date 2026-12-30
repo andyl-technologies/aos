@@ -1246,6 +1246,15 @@ impl RpcService {
                                 .write(&backup_path, &prev_bytes)
                                 .await
                                 .map_err(|error| RpcError::Unavailable(format!("{error:#}")))?;
+                            self.db
+                                .record_registry_publication_pointer_backup(
+                                    publication_id,
+                                    upload.placement.id,
+                                    &backup_path,
+                                    clock::now_unix_secs(),
+                                )
+                                .await
+                                .map_err(RpcError::internal)?;
                         }
                     }
                     evidence

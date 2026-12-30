@@ -531,8 +531,12 @@ impl Database {
 
     /// Begins a mutable-pointer advance by first clearing the placement watermark.
     ///
-    /// A crash between the clear and progress transition is fail-closed: readers
-    /// never mistake the old watermark for the new publication.
+    /// Locks `registry_publication_placements` before
+    /// `registry_placement_publication_watermarks` so the row-lock order matches
+    /// `direct_publication_dependency_locks` and avoids AB-BA deadlocks under
+    /// concurrent pointer uploads. A crash between the clear and progress
+    /// transition is fail-closed: readers never mistake the old watermark for
+    /// the new publication.
     ///
     /// # Errors
     ///
@@ -545,10 +549,7 @@ impl Database {
         expected_watermark_version: i64,
         observed_at: i64,
     ) -> Result<SurfacePlacementRecord> {
-        let already_started = self
-            .backend
-            .query_opt(
-                "SELECT 1 FROM surface_placements p
+        let already_started_sql = "SELECT 1 FROM surface_placements p
                  JOIN registry_placement_publication_watermarks w ON w.placement_id = p.id
                  JOIN registry_publication_placements pp ON pp.placement_id = p.id
                  JOIN registry_publications pub ON pub.publication_id = pp.publication_id
@@ -558,7 +559,11 @@ impl Database {
                    AND pub.state = 'writing_pointers'
                    AND w.resource_version IN (?4, ?4 + 1)
                    AND w.mutable_publication_id IS NULL
-                   AND w.pending_publication_id = ?1",
+                   AND w.pending_publication_id = ?1";
+        let already_started = self
+            .backend
+            .query_opt(
+                already_started_sql,
                 &vals![
                     publication_id,
                     placement_id,
@@ -574,22 +579,24 @@ impl Database {
                 .await?
                 .context("placement disappeared");
         }
-        self.backend
+        // Acquire the `registry_publication_placements` row lock BEFORE the
+        // `registry_placement_publication_watermarks` row lock to match
+        // `direct_publication_dependency_locks` and prevent AB-BA deadlocks.
+        let batch_result = self
+            .backend
             .checked_batch(&[
                 Statement::new(
-                    "UPDATE registry_placement_publication_watermarks
-                     SET mutable_publication_id = NULL, pending_publication_id = ?1,
-                         observed_at = ?5,
-                         resource_version = resource_version + 1
-                     WHERE placement_id = ?2 AND resource_version = ?4
-                       AND pending_publication_id IS NULL
+                    "UPDATE registry_publication_placements
+                     SET state = 'writing_pointers', observed_at = ?5
+                     WHERE publication_id = ?1 AND placement_id = ?2
+                       AND state = 'preparing'
                        AND EXISTS (SELECT 1 FROM surface_placements p
                          JOIN registry_publications pub ON pub.registry_id = p.registry_id
-                         JOIN registry_publication_placements pp
-                           ON pp.publication_id = pub.publication_id AND pp.placement_id = p.id
+                         JOIN registry_placement_publication_watermarks w ON w.placement_id = p.id
                          WHERE p.id = ?2 AND p.resource_version = ?3
                            AND pub.publication_id = ?1 AND pub.state = 'writing_pointers'
-                           AND pp.state = 'preparing'
+                           AND w.resource_version = ?4
+                           AND w.pending_publication_id IS NULL
                            AND NOT EXISTS (SELECT 1 FROM surface_write_authorities auth
                              WHERE auth.registry_id = p.registry_id
                                AND (auth.reconciliation_state <> 'ready'
@@ -611,28 +618,59 @@ impl Database {
                 )
                 .expecting(1),
                 Statement::new(
-                    "UPDATE registry_publication_placements
-                     SET state = 'writing_pointers', observed_at = ?3
-                     WHERE publication_id = ?1 AND placement_id = ?2
-                       AND state = 'preparing'
-                       AND EXISTS (SELECT 1 FROM registry_publications pub
-                         WHERE pub.publication_id = ?1 AND pub.state = 'writing_pointers')
-                       AND EXISTS (SELECT 1 FROM registry_placement_publication_watermarks w
-                         WHERE w.placement_id = ?2
-                           AND w.resource_version = ?4 + 1
-                           AND w.mutable_publication_id IS NULL
-                           AND w.pending_publication_id = ?1)",
+                    "UPDATE registry_placement_publication_watermarks
+                     SET mutable_publication_id = NULL, pending_publication_id = ?1,
+                         observed_at = ?5,
+                         resource_version = resource_version + 1
+                     WHERE placement_id = ?2 AND resource_version = ?4
+                       AND pending_publication_id IS NULL
+                       AND EXISTS (SELECT 1 FROM surface_placements p
+                         JOIN registry_publications pub ON pub.registry_id = p.registry_id
+                         JOIN registry_publication_placements pp
+                           ON pp.publication_id = pub.publication_id AND pp.placement_id = p.id
+                         WHERE p.id = ?2 AND p.resource_version = ?3
+                           AND pub.publication_id = ?1 AND pub.state = 'writing_pointers'
+                           AND pp.state = 'writing_pointers'
+                           AND NOT EXISTS (SELECT 1 FROM surface_write_authorities auth
+                             WHERE auth.registry_id = p.registry_id
+                               AND (auth.reconciliation_state <> 'ready'
+                                 OR auth.observed_generation IS NULL
+                                 OR auth.observed_generation <> auth.desired_generation
+                                 OR auth.observed_placement_id <> auth.desired_placement_id))
+                           AND NOT EXISTS (SELECT 1 FROM registry_publication_state ps
+                             WHERE ps.registry_id = p.registry_id
+                               AND NOT ((ps.current_publication_id IS NULL
+                                   AND pub.parent_publication_id IS NULL)
+                                 OR ps.current_publication_id = pub.parent_publication_id)))",
                     vals![
                         publication_id,
                         placement_id,
-                        observed_at,
-                        expected_watermark_version
+                        expected_placement_version,
+                        expected_watermark_version,
+                        observed_at
                     ],
                 )
                 .expecting(1),
             ])
-            .await
-            .context("placement pointer advance is stale or cross-registry")?;
+            .await;
+        if let Err(error) = batch_result {
+            let raced_winner = self
+                .backend
+                .query_opt(
+                    already_started_sql,
+                    &vals![
+                        publication_id,
+                        placement_id,
+                        expected_placement_version,
+                        expected_watermark_version
+                    ],
+                )
+                .await?
+                .is_some();
+            if !raced_winner {
+                return Err(error).context("placement pointer advance is stale or cross-registry");
+            }
+        }
         self.surface_placement(placement_id)
             .await?
             .context("placement disappeared")
@@ -1699,7 +1737,8 @@ impl Database {
                 Statement::new(
                     "UPDATE registry_publications SET state = 'preparing',
                        completed_at = NULL, retired_at = NULL,
-                       mutation_version = mutation_version + 1
+                       mutation_version = mutation_version + 1,
+                       last_activity_at = ?2
                      WHERE publication_id = ?1 AND state = 'failed'
                        AND NOT EXISTS (
                          SELECT 1 FROM surface_write_authorities auth
@@ -1711,22 +1750,24 @@ impl Database {
                            AND (state.current_publication_id = registry_publications.parent_publication_id
                              OR (state.current_publication_id IS NULL
                                AND registry_publications.parent_publication_id IS NULL)))",
-                    vals![publication_id],
+                    vals![publication_id, now],
                 )
                 .expecting(1),
                 Statement::new(
                     "UPDATE registry_publication_placements
                      SET state = 'preparing', observed_at = ?2
-                     WHERE publication_id = ?1 AND state = 'failed'",
+                     WHERE publication_id = ?1 AND state IN ('failed', 'ready')",
                     vals![publication_id, now],
                 )
                 .unchecked(),
                 Statement::new(
                     "UPDATE registry_placement_publication_watermarks
                      SET pending_publication_id = NULL,
+                         mutable_publication_id = NULL,
                          observed_at = ?2,
                          resource_version = resource_version + 1
-                     WHERE pending_publication_id = ?1",
+                     WHERE pending_publication_id = ?1
+                        OR mutable_publication_id = ?1",
                     vals![publication_id, now],
                 )
                 .unchecked(),
@@ -1883,6 +1924,152 @@ impl Database {
                  ON CONFLICT(publication_id, surface_object_id, placement_id)
                  DO NOTHING",
                 &vals![publication_id, observed_at],
+            )
+            .await?;
+        Ok(())
+    }
+
+    /// Reports whether durable `registry_publication_object_evidence` already
+    /// covers every declared object across every required placement for
+    /// `publication_id`.
+    ///
+    /// Used by idempotent retries of `CommitRegistryPublication` on an already
+    /// `ready` publication to skip a 7-table evidence-restoration scan over tens
+    /// of thousands of rows when evidence is already complete.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for a malformed publication id or database failure.
+    pub async fn registry_publication_evidence_is_complete(
+        &self,
+        publication_id: &str,
+    ) -> Result<bool> {
+        validate_key_bytes(publication_id, "publication id", 64)?;
+        let Some(row) = self
+            .backend
+            .query_opt(
+                "SELECT
+                   (SELECT COUNT(*)
+                      FROM registry_publication_objects declared
+                      JOIN registry_publication_placements required
+                        ON required.publication_id = declared.publication_id
+                       AND required.required = 1
+                     WHERE declared.publication_id = ?1),
+                   (SELECT COUNT(*)
+                      FROM registry_publication_object_evidence ev
+                      JOIN registry_publication_placements required
+                        ON required.publication_id = ev.publication_id
+                       AND required.placement_id = ev.placement_id
+                       AND required.required = 1
+                     WHERE ev.publication_id = ?1)",
+                &vals![publication_id],
+            )
+            .await?
+        else {
+            return Ok(false);
+        };
+        let expected: i64 = row.get(0)?;
+        let observed: i64 = row.get(1)?;
+        Ok(expected > 0 && observed >= expected)
+    }
+
+    /// Records a legacy pointer-restore backup path written for
+    /// `(publication_id, placement_id)` so commit cleanup deletes only backups
+    /// that were actually written.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for malformed inputs or database failure.
+    pub async fn record_registry_publication_pointer_backup(
+        &self,
+        publication_id: &str,
+        placement_id: i64,
+        backup_path: &str,
+        created_at: i64,
+    ) -> Result<()> {
+        validate_key_bytes(publication_id, "publication id", 64)?;
+        validate_key_bytes(backup_path, "pointer restore backup path", 512)?;
+        self.backend
+            .execute(
+                "INSERT INTO registry_publication_pointer_backups
+                   (publication_id, placement_id, backup_path, created_at)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(publication_id, placement_id, backup_path) DO NOTHING",
+                &vals![publication_id, placement_id, backup_path, created_at],
+            )
+            .await?;
+        Ok(())
+    }
+
+    /// Lists all tracked `(placement_id, backup_path)` pairs written for
+    /// `publication_id`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for a malformed publication id or database failure.
+    pub async fn list_registry_publication_pointer_backups(
+        &self,
+        publication_id: &str,
+    ) -> Result<Vec<(i64, String)>> {
+        validate_key_bytes(publication_id, "publication id", 64)?;
+        let rows = self
+            .backend
+            .query(
+                "SELECT placement_id, backup_path
+                   FROM registry_publication_pointer_backups
+                  WHERE publication_id = ?1
+                  ORDER BY placement_id, backup_path",
+                &vals![publication_id],
+            )
+            .await?;
+        rows.into_iter()
+            .map(|row| Ok((row.get(0)?, row.get(1)?)))
+            .collect()
+    }
+
+    /// Removes one tracked pointer-restore backup record after deletion.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for malformed inputs or database failure.
+    pub async fn delete_registry_publication_pointer_backup(
+        &self,
+        publication_id: &str,
+        placement_id: i64,
+        backup_path: &str,
+    ) -> Result<()> {
+        validate_key_bytes(publication_id, "publication id", 64)?;
+        validate_key_bytes(backup_path, "pointer restore backup path", 512)?;
+        self.backend
+            .execute(
+                "DELETE FROM registry_publication_pointer_backups
+                  WHERE publication_id = ?1
+                    AND placement_id = ?2
+                    AND backup_path = ?3",
+                &vals![publication_id, placement_id, backup_path],
+            )
+            .await?;
+        Ok(())
+    }
+
+    /// Removes all tracked pointer-restore backup records for
+    /// `(publication_id, placement_id)` after abort-time restoration.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for a malformed publication id or database failure.
+    pub async fn delete_registry_publication_pointer_backups_for_placement(
+        &self,
+        publication_id: &str,
+        placement_id: i64,
+    ) -> Result<()> {
+        validate_key_bytes(publication_id, "publication id", 64)?;
+        self.backend
+            .execute(
+                "DELETE FROM registry_publication_pointer_backups
+                  WHERE publication_id = ?1
+                    AND placement_id = ?2",
+                &vals![publication_id, placement_id],
             )
             .await?;
         Ok(())
@@ -2146,6 +2333,15 @@ impl Database {
                 ],
             )
             .expecting(1),
+            Statement::new(
+                "UPDATE registry_publications
+                 SET last_activity_at = ?2
+                 WHERE publication_id = ?1
+                   AND state IN ('preparing', 'writing_pointers')
+                   AND (last_activity_at IS NULL OR last_activity_at < ?2)",
+                vals![publication_id, observed_at],
+            )
+            .unchecked(),
         ])
     }
 }

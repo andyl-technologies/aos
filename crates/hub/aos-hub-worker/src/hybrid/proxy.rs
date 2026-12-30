@@ -146,13 +146,22 @@ pub(crate) async fn proxy_origin(
         Err(_) => None,
     };
     let key = super::load_hybrid_ingress_key(env)?;
+    let timeout =
+        super::origin_fetch_timeout_for_route(env, request.method().as_ref(), public_url.path());
+    let max_lifetime = aos_hub_db::hybrid_ingress::max_assertion_lifetime_secs(
+        request.method().as_ref(),
+        &path_and_query,
+    );
+    let assertion_lifetime = i64::try_from(timeout.as_secs())
+        .unwrap_or(30)
+        .min(max_lifetime);
     let now = aos_hub_model::clock::now_unix_secs();
     let assertion = HybridIngressAssertion {
         version: 1,
         deployment_id,
         deployment_incarnation,
         issued_at: now,
-        expires_at: now.saturating_add(30),
+        expires_at: now.saturating_add(assertion_lifetime),
         request_id: uuid::Uuid::new_v4().to_string(),
         scheme: "https".into(),
         authority: authority.to_owned(),
@@ -201,7 +210,6 @@ pub(crate) async fn proxy_origin(
     }
     let upstream = Request::new_with_init(&target, &init)?;
     let origin_started_ms = js_sys::Date::now();
-    let timeout = super::origin_fetch_timeout(env);
     let controller = worker::web_sys::AbortController::new().map_err(|_| {
         worker::Error::RustError("hybrid origin AbortController unavailable".into())
     })?;

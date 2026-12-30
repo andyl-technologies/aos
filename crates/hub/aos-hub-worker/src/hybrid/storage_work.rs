@@ -314,6 +314,49 @@ pub(super) async fn execute_storage_work(
     let execution = if let Some(control) = control {
         crate::surface::prepared_control::execute(env, &plan, control, &request.inner().signal())
             .await
+    } else if let aos_hub_db::storage_work::StorageWorkOperation::ReapDirectUpload {
+        admission,
+        abort_operation_id,
+    } = &plan.operation
+    {
+        // Reaping operates on the Worker DO journal (and DeploymentR2 staging
+        // keys when present), returning any open external S3 multipart IDs for
+        // Native to abort. Dispatch before the `deployment_r2` branch so
+        // external-only placements never hit HTTP 501.
+        crate::direct_upload::reap_expired_session(env, admission, abort_operation_id)
+            .await
+            .map(
+                |external_open_uploads| aos_hub_db::storage_work::StorageWorkResult {
+                    versioned_sources: Vec::new(),
+                    plan_id: plan.plan_id.clone(),
+                    placement_id: plan.placement_id,
+                    placement_resource_version: plan.placement_resource_version,
+                    binding_id: plan.binding_id,
+                    binding_resource_version: plan.binding_resource_version,
+                    source_bytes: 0,
+                    outcome: aos_hub_db::storage_work::StorageWorkOutcome::DirectUploadReaped {
+                        external_open_uploads,
+                    },
+                },
+            )
+    } else if let aos_hub_db::storage_work::StorageWorkOperation::CheckDirectUploadReapFence {
+        admission,
+    } = &plan.operation
+    {
+        crate::direct_upload::inspect_reap_fence(env, admission)
+            .await
+            .map(|status| aos_hub_db::storage_work::StorageWorkResult {
+                versioned_sources: Vec::new(),
+                plan_id: plan.plan_id.clone(),
+                placement_id: plan.placement_id,
+                placement_resource_version: plan.placement_resource_version,
+                binding_id: plan.binding_id,
+                binding_resource_version: plan.binding_resource_version,
+                source_bytes: 0,
+                outcome: aos_hub_db::storage_work::StorageWorkOutcome::DirectUploadReapFence {
+                    status,
+                },
+            })
     } else if plan.binding_kind == "deployment_r2" {
         crate::surface::execute_r2_storage_work(env, &plan, context).await
     } else {

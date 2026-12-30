@@ -2206,6 +2206,15 @@ impl Database {
             .unchecked(),
             Statement::new(
                 format!(
+                    "DELETE FROM registry_publication_pointer_backups
+                     WHERE placement_id = ?1 AND EXISTS (
+                       SELECT 1 FROM surface_placements WHERE {guard})"
+                ),
+                values.clone(),
+            )
+            .unchecked(),
+            Statement::new(
+                format!(
                     "DELETE FROM registry_publication_placements
                      WHERE placement_id = ?1 AND EXISTS (
                        SELECT 1 FROM surface_placements WHERE {guard})"

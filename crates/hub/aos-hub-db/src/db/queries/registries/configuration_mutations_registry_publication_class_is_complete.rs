@@ -73,67 +73,152 @@ impl Database {
         if expected <= 0 {
             bail!("publication has no mutable pointers");
         }
-        self.backend
-            .checked_batch(&[
+        let now = unix_now();
+        // Verify completeness once inside the promoting transaction using the
+        // composite `(publication_id, object_kind, surface_object_id)` index,
+        // then apply set-based JOIN updates that only touch rows whose values
+        // actually need updating.
+        let completeness_guard = Statement::new(
+            "UPDATE registry_publications
+             SET mutation_version = mutation_version
+             WHERE publication_id = ?1
+               AND state = 'writing_pointers'
+               AND EXISTS (
+                 SELECT 1 FROM registry_publication_placements pp
+                 WHERE pp.publication_id = ?1 AND pp.required = 1)
+               AND EXISTS (
+                 SELECT 1 FROM registry_publication_objects po
+                 WHERE po.publication_id = ?1 AND po.object_kind = 'mutable_pointer')
+               AND NOT EXISTS (
+                 SELECT 1 FROM registry_publication_objects po
+                 JOIN registry_publication_placements pp
+                   ON pp.publication_id = po.publication_id AND pp.required = 1
+                 WHERE po.publication_id = ?1
+                   AND po.object_kind = 'mutable_pointer'
+                   AND NOT EXISTS (
+                     SELECT 1 FROM object_placements presence
+                     WHERE presence.surface_object_id = po.surface_object_id
+                       AND presence.placement_id = pp.placement_id
+                       AND presence.state = 'present'
+                       AND presence.observed_hash = po.expected_hash
+                       AND presence.observed_size = po.expected_size))",
+            vals![publication_id],
+        )
+        .expecting(1);
+
+        let (update_objects, update_placements) = match self.backend.dialect() {
+            crate::dialect::Dialect::Mysql => (
                 Statement::new(
                     "UPDATE surface_objects
-                 SET content_hash = (SELECT po.expected_hash
-                       FROM registry_publication_objects po
-                       WHERE po.publication_id = ?1
-                         AND po.surface_object_id = surface_objects.id),
-                     size = (SELECT po.expected_size
-                       FROM registry_publication_objects po
-                       WHERE po.publication_id = ?1
-                         AND po.surface_object_id = surface_objects.id),
-                     mutable_publication_id = ?1, updated_at = ?2,
-                     resource_version = resource_version + 1
-                 WHERE id IN (SELECT po.surface_object_id
-                       FROM registry_publication_objects po
-                       JOIN registry_publications pub
-                         ON pub.publication_id = po.publication_id
-                       WHERE po.publication_id = ?1
-                         AND po.object_kind = 'mutable_pointer'
-                         AND pub.state = 'writing_pointers'
-                         AND NOT EXISTS (
-                           SELECT 1 FROM registry_publication_placements pp
-                           WHERE pp.publication_id = pub.publication_id
-                             AND pp.required = 1 AND NOT EXISTS (
-                               SELECT 1 FROM object_placements presence
-                               WHERE presence.surface_object_id = po.surface_object_id
-                                 AND presence.placement_id = pp.placement_id
-                                 AND presence.state = 'present'
-                                 AND presence.observed_hash = po.expected_hash
-                                 AND presence.observed_size = po.expected_size)))",
-                    vals![publication_id, unix_now()],
+                     JOIN registry_publication_objects po
+                       ON po.publication_id = ?1
+                      AND po.object_kind = 'mutable_pointer'
+                      AND surface_objects.id = po.surface_object_id
+                     SET surface_objects.content_hash = po.expected_hash,
+                         surface_objects.size = po.expected_size,
+                         surface_objects.mutable_publication_id = ?1,
+                         surface_objects.updated_at = ?2,
+                         surface_objects.resource_version = surface_objects.resource_version + 1
+                     WHERE surface_objects.content_hash IS NULL
+                        OR surface_objects.content_hash <> po.expected_hash
+                        OR surface_objects.size IS NULL
+                        OR surface_objects.size <> po.expected_size
+                        OR surface_objects.mutable_publication_id IS NULL
+                        OR surface_objects.mutable_publication_id <> ?1",
+                    vals![publication_id, now],
                 )
-                .expecting(u64::try_from(expected).context("publication object count overflow")?),
+                .unchecked(),
                 Statement::new(
                     "UPDATE object_placements
-                     SET catalog_object_resource_version = (SELECT object.resource_version
-                       FROM surface_objects object
-                       WHERE object.id = object_placements.surface_object_id)
-                     WHERE surface_object_id IN (
-                       SELECT declared.surface_object_id
-                       FROM registry_publication_objects declared
-                       JOIN surface_objects object
-                         ON object.id = declared.surface_object_id
-                       WHERE declared.publication_id = ?1
-                         AND declared.object_kind = 'mutable_pointer'
-                         AND object.mutable_publication_id = ?1
-                         AND object.content_hash = declared.expected_hash
-                         AND object.size = declared.expected_size)
-                       AND state = 'present'
-                       AND observed_hash = (SELECT declared.expected_hash
-                         FROM registry_publication_objects declared
-                         WHERE declared.publication_id = ?1
-                           AND declared.surface_object_id = object_placements.surface_object_id)
-                       AND observed_size = (SELECT declared.expected_size
-                         FROM registry_publication_objects declared
-                         WHERE declared.publication_id = ?1
-                           AND declared.surface_object_id = object_placements.surface_object_id)",
+                     JOIN registry_publication_objects declared
+                       ON declared.publication_id = ?1
+                      AND declared.object_kind = 'mutable_pointer'
+                      AND object_placements.surface_object_id = declared.surface_object_id
+                     JOIN surface_objects obj
+                       ON obj.id = declared.surface_object_id
+                     SET object_placements.catalog_object_resource_version = obj.resource_version
+                     WHERE obj.mutable_publication_id = ?1
+                       AND obj.content_hash = declared.expected_hash
+                       AND obj.size = declared.expected_size
+                       AND object_placements.state = 'present'
+                       AND object_placements.observed_hash = declared.expected_hash
+                       AND object_placements.observed_size = declared.expected_size
+                       AND (object_placements.catalog_object_resource_version IS NULL
+                            OR object_placements.catalog_object_resource_version <> obj.resource_version)",
                     vals![publication_id],
                 )
                 .unchecked(),
+            ),
+            crate::dialect::Dialect::Postgres | crate::dialect::Dialect::Sqlite => (
+                Statement::new(
+                    "UPDATE surface_objects
+                     SET content_hash = po.expected_hash,
+                         size = po.expected_size,
+                         mutable_publication_id = ?1,
+                         updated_at = ?2,
+                         resource_version = surface_objects.resource_version + 1
+                     FROM registry_publication_objects po
+                     WHERE po.publication_id = ?1
+                       AND po.object_kind = 'mutable_pointer'
+                       AND surface_objects.id = po.surface_object_id
+                       AND (surface_objects.content_hash IS NULL
+                            OR surface_objects.content_hash <> po.expected_hash
+                            OR surface_objects.size IS NULL
+                            OR surface_objects.size <> po.expected_size
+                            OR surface_objects.mutable_publication_id IS NULL
+                            OR surface_objects.mutable_publication_id <> ?1)",
+                    vals![publication_id, now],
+                )
+                .unchecked(),
+                Statement::new(
+                    "UPDATE object_placements
+                     SET catalog_object_resource_version = obj.resource_version
+                     FROM registry_publication_objects declared
+                     JOIN surface_objects obj
+                       ON obj.id = declared.surface_object_id
+                     WHERE declared.publication_id = ?1
+                       AND declared.object_kind = 'mutable_pointer'
+                       AND obj.mutable_publication_id = ?1
+                       AND obj.content_hash = declared.expected_hash
+                       AND obj.size = declared.expected_size
+                       AND object_placements.surface_object_id = declared.surface_object_id
+                       AND object_placements.state = 'present'
+                       AND object_placements.observed_hash = declared.expected_hash
+                       AND object_placements.observed_size = declared.expected_size
+                       AND (object_placements.catalog_object_resource_version IS NULL
+                            OR object_placements.catalog_object_resource_version <> obj.resource_version)",
+                    vals![publication_id],
+                )
+                .unchecked(),
+            ),
+        };
+
+        let postcondition = Statement::new(
+            "UPDATE registry_publications
+             SET mutation_version = mutation_version
+             WHERE publication_id = ?1
+               AND state = 'writing_pointers'
+               AND NOT EXISTS (
+                 SELECT 1 FROM registry_publication_objects po
+                 JOIN surface_objects obj ON obj.id = po.surface_object_id
+                 WHERE po.publication_id = ?1
+                   AND po.object_kind = 'mutable_pointer'
+                   AND (obj.mutable_publication_id IS NULL
+                        OR obj.mutable_publication_id <> ?1
+                        OR obj.content_hash IS NULL
+                        OR obj.content_hash <> po.expected_hash
+                        OR obj.size IS NULL
+                        OR obj.size <> po.expected_size))",
+            vals![publication_id],
+        )
+        .expecting(1);
+
+        self.backend
+            .checked_batch(&[
+                completeness_guard,
+                update_objects,
+                update_placements,
+                postcondition,
             ])
             .await?;
         Ok(())
@@ -162,9 +247,13 @@ impl Database {
         self.backend
             .execute(
                 "UPDATE registry_publications
-                 SET mutation_version = mutation_version + 1
+                 SET mutation_version = mutation_version + 1,
+                     last_activity_at = CASE
+                       WHEN last_activity_at IS NULL OR last_activity_at < ?2 THEN ?2
+                       ELSE last_activity_at
+                     END
                  WHERE publication_id = ?1 AND state = 'preparing'",
-                &vals![input.publication_id],
+                &vals![input.publication_id, unix_now()],
             )
             .await?;
         let affected = self.backend.execute(
@@ -355,7 +444,11 @@ impl Database {
             let update_stmt = if let Some(token) = lease_token {
                 Statement::new(
                     "UPDATE registry_publications
-                     SET state = 'writing_pointers'
+                     SET state = 'writing_pointers',
+                         last_activity_at = CASE
+                           WHEN last_activity_at IS NULL OR last_activity_at < ?4 THEN ?4
+                           ELSE last_activity_at
+                         END
                      WHERE publication_id = ?1 AND registry_id = ?2
                        AND state = 'preparing'
                        AND EXISTS (
@@ -411,7 +504,11 @@ impl Database {
             } else {
                 Statement::new(
                     "UPDATE registry_publications
-                     SET state = 'writing_pointers'
+                     SET state = 'writing_pointers',
+                         last_activity_at = CASE
+                           WHEN last_activity_at IS NULL OR last_activity_at < ?3 THEN ?3
+                           ELSE last_activity_at
+                         END
                      WHERE publication_id = ?1 AND registry_id = ?2
                        AND state = 'preparing'
                        AND NOT EXISTS (
@@ -456,7 +553,7 @@ impl Database {
                          WHERE revision.publication_id = ?1
                            AND (revision.revision <> stage.current_revision
                              OR stage.state <> 'releasing'))",
-                    vals![publication_id, registry_id],
+                    vals![publication_id, registry_id, at],
                 )
                 .expecting(1)
             };
@@ -633,20 +730,22 @@ impl Database {
                 Statement::new(
                     "UPDATE registry_publication_placements
                      SET state = 'failed', observed_at = ?2
-                     WHERE publication_id = ?1 AND state <> 'ready'",
+                     WHERE publication_id = ?1",
                     vals![publication_id, at],
                 )
                 .unchecked(),
-                // Clear any pending pointer-advance reservation held by this
-                // failed publication so subsequent retries or new publications
-                // are not deadlocked. `mutable_publication_id` remains NULL
-                // (fail-closed) until a complete publication finalizes pointers.
+                // Clear both pending and finalized watermark references held by
+                // this uncommitted failing publication so no placement ever
+                // advertises a failed publication and subsequent retries or new
+                // publications are never deadlocked.
                 Statement::new(
                     "UPDATE registry_placement_publication_watermarks
                      SET pending_publication_id = NULL,
+                         mutable_publication_id = NULL,
                          observed_at = ?2,
                          resource_version = resource_version + 1
-                     WHERE pending_publication_id = ?1",
+                     WHERE pending_publication_id = ?1
+                        OR mutable_publication_id = ?1",
                     vals![publication_id, at],
                 )
                 .unchecked(),
@@ -708,35 +807,56 @@ impl Database {
                 super::retention_prune::MAX_PRUNE_BATCH_SIZE
             );
         }
+        let current_incarnation = self.deployment_incarnation().await?;
+        let inc_lease_prefix = format!("inc:{current_incarnation}:");
+        let inc_lease_expr = match self.backend.dialect() {
+            crate::dialect::Dialect::Mysql => "CONCAT(?4, pub.publication_id)",
+            crate::dialect::Dialect::Postgres | crate::dialect::Dialect::Sqlite => {
+                "(?4 || pub.publication_id)"
+            }
+        };
         let rows = self
             .backend
             .query(
-                "SELECT pub.publication_id, pub.registry_id
-                   FROM registry_publications pub
-                  WHERE pub.state IN ('preparing', 'writing_pointers')
-                    AND pub.created_at <= ?1
-                    AND NOT EXISTS (
-                      SELECT 1 FROM staged_releases stage
-                       WHERE stage.publication_id = pub.publication_id
-                         AND stage.state = 'releasing'
-                    )
-                    AND NOT EXISTS (
-                      SELECT 1 FROM publish_leases pl
-                       WHERE pl.registry_id = pub.registry_id
-                         AND pl.deadline > ?2
-                         AND (pub.state = 'writing_pointers'
-                           OR pl.holder_token_id = pub.publication_id)
-                    )
-                  ORDER BY pub.created_at, pub.publication_id
-                  LIMIT ?3",
-                &vals![cutoff, now, limit],
+                &format!(
+                    "SELECT pub.publication_id, pub.registry_id
+                       FROM registry_publications pub
+                      WHERE pub.state IN ('preparing', 'writing_pointers')
+                        AND COALESCE(pub.last_activity_at, pub.created_at) <= ?1
+                        AND NOT EXISTS (
+                          SELECT 1 FROM staged_releases stage
+                           WHERE stage.publication_id = pub.publication_id
+                             AND stage.state = 'releasing'
+                        )
+                        AND NOT EXISTS (
+                          SELECT 1 FROM publish_leases pl
+                           WHERE pl.registry_id = pub.registry_id
+                             AND pl.deadline > ?2
+                             AND (pub.state = 'writing_pointers'
+                               OR pl.holder_token_id = pub.publication_id
+                               OR pl.holder_token_id = {inc_lease_expr})
+                        )
+                        AND NOT EXISTS (
+                          SELECT 1 FROM registry_publication_manifest_sessions ms
+                           WHERE ms.publication_id = pub.publication_id
+                             AND (ms.lease_expires_at > ?2 OR ms.updated_at > ?1)
+                        )
+                        AND NOT EXISTS (
+                          SELECT 1 FROM direct_upload_sessions dus
+                           WHERE dus.publication_id = pub.publication_id
+                             AND (dus.state NOT IN ('committed', 'aborted')
+                               OR dus.updated_at > ?1)
+                        )
+                      ORDER BY COALESCE(pub.last_activity_at, pub.created_at), pub.publication_id
+                      LIMIT ?3"
+                ),
+                &vals![cutoff, now, limit, inc_lease_prefix.as_str()],
             )
             .await?;
         if rows.is_empty() {
             return Ok(0);
         }
 
-        let current_incarnation = self.deployment_incarnation().await?;
         let mut failed = 0_u64;
         for row in &rows {
             let publication_id: String = row.get(0)?;
@@ -762,7 +882,7 @@ impl Database {
                           WHERE publication_id = ?1
                             AND registry_id = ?2
                             AND state IN ('preparing', 'writing_pointers')
-                            AND created_at <= ?4
+                            AND COALESCE(last_activity_at, created_at) <= ?4
                             AND NOT EXISTS (
                               SELECT 1 FROM staged_releases stage
                                WHERE stage.publication_id = ?1
@@ -775,6 +895,17 @@ impl Database {
                                  AND (registry_publications.state = 'writing_pointers'
                                    OR pl.holder_token_id = ?1
                                    OR pl.holder_token_id = ?5)
+                            )
+                            AND NOT EXISTS (
+                              SELECT 1 FROM registry_publication_manifest_sessions ms
+                               WHERE ms.publication_id = ?1
+                                 AND (ms.lease_expires_at > ?3 OR ms.updated_at > ?4)
+                            )
+                            AND NOT EXISTS (
+                              SELECT 1 FROM direct_upload_sessions dus
+                               WHERE dus.publication_id = ?1
+                                 AND (dus.state NOT IN ('committed', 'aborted')
+                                   OR dus.updated_at > ?4)
                             )",
                         vals![
                             publication_id,
@@ -788,16 +919,18 @@ impl Database {
                     Statement::new(
                         "UPDATE registry_publication_placements
                             SET state = 'failed', observed_at = ?2
-                          WHERE publication_id = ?1 AND state <> 'ready'",
+                          WHERE publication_id = ?1",
                         vals![publication_id, now],
                     )
                     .unchecked(),
                     Statement::new(
                         "UPDATE registry_placement_publication_watermarks
                             SET pending_publication_id = NULL,
+                                mutable_publication_id = NULL,
                                 observed_at = ?2,
                                 resource_version = resource_version + 1
-                          WHERE pending_publication_id = ?1",
+                          WHERE pending_publication_id = ?1
+                             OR mutable_publication_id = ?1",
                         vals![publication_id, now],
                     )
                     .unchecked(),

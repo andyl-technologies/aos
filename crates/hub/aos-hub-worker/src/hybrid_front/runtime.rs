@@ -18,10 +18,6 @@ const BROWSE_CACHE_STORED: &str = "stored";
 const KV_SESSIONS: &str = "SESSIONS";
 const BROWSE_INSTANCE_REVISION_KEY: &str = "__aos_browse_rev:instance";
 
-fn browse_registry_revision_key(slug: &str) -> String {
-    format!("__aos_browse_rev:registry:{slug}")
-}
-
 async fn read_kv_revision(env: &Env, key: &str) -> Option<String> {
     let kv = env.kv(KV_SESSIONS).ok()?;
     kv.get(key)
@@ -90,8 +86,8 @@ pub(crate) async fn proxy(
     } else {
         None
     };
-    let invalidates_browse =
-        crate::requestshard::invalidates_browse_directory(method.as_str(), url.path());
+    let invalidates_browse = phase.is_none()
+        && crate::requestshard::invalidates_browse_directory(method.as_str(), url.path());
     let class = super::origin_class(&method, &url, &headers);
     // The platform supplies this header. Local emulators without it share one
     // conservative bucket; caller-supplied forwarding headers are never used.
@@ -126,15 +122,23 @@ pub(crate) async fn proxy(
         && let Ok(kv_binding) = env.kv(KV_SESSIONS)
     {
         let next_rev = uuid::Uuid::new_v4().simple().to_string();
-        match kv_binding.put(BROWSE_INSTANCE_REVISION_KEY, next_rev) {
-            Ok(builder) => {
-                if let Err(error) = builder.execute().await {
+        let put_future = async move {
+            match kv_binding.put(BROWSE_INSTANCE_REVISION_KEY, next_rev) {
+                Ok(builder) => {
+                    if let Err(error) = builder.execute().await {
+                        worker::console_error!("hybrid_front_browse_revision_bump_failed: {error}");
+                    }
+                }
+                Err(error) => {
                     worker::console_error!("hybrid_front_browse_revision_bump_failed: {error}");
                 }
             }
-            Err(error) => {
-                worker::console_error!("hybrid_front_browse_revision_bump_failed: {error}");
-            }
+        };
+        if let Some(context) = context {
+            // Schedule browse-revision KV updates off the response critical path.
+            context.wait_until(put_future);
+        } else {
+            put_future.await;
         }
     }
     Ok(response)
@@ -146,7 +150,7 @@ async fn read_trusted_browse_revision(
     url: &url::Url,
     headers: &HeaderMap,
 ) -> (Option<String>, Option<String>) {
-    let Some(route) = crate::requestshard::anonymous_browse_route(
+    let Some(_route) = crate::requestshard::anonymous_browse_route(
         method.as_str(),
         url.path(),
         headers.get("accept").and_then(|value| value.to_str().ok()),
@@ -156,13 +160,7 @@ async fn read_trusted_browse_revision(
         return (None, None);
     };
     let visibility = read_kv_revision(env, BROWSE_INSTANCE_REVISION_KEY).await;
-    let publication = match route {
-        crate::requestshard::AnonymousBrowseRoute::Instance => None,
-        crate::requestshard::AnonymousBrowseRoute::Registry(slug) => {
-            read_kv_revision(env, &browse_registry_revision_key(slug)).await
-        }
-    };
-    (publication, visibility)
+    (None, visibility)
 }
 
 struct WorkerFront<'a> {

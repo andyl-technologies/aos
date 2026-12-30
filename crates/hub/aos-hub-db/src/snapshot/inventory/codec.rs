@@ -87,7 +87,7 @@ impl<M: Write, P: Write> ObjectRequirementsWriter<M, P> {
     ) -> Result<Self> {
         limits.validate()?;
         hash_string(source_capture_root_sha256)?;
-        let coverage = ObjectRequirementsCoverage::current34()?;
+        let coverage = ObjectRequirementsCoverage::current35()?;
         let archive = FreshArchiveId::generate(rng)?;
         let metadata_key = FreshStreamKey::generate(rng)?;
         let private_key = FreshStreamKey::generate(rng)?;
@@ -273,7 +273,8 @@ impl<M: Read, P: Read> ObjectRequirementsReader<M, P> {
         let generation31 = ObjectRequirementsCoverage::current31()?;
         let generation32 = ObjectRequirementsCoverage::current32()?;
         let generation33 = ObjectRequirementsCoverage::current33()?;
-        let current = ObjectRequirementsCoverage::current34()?;
+        let generation34 = ObjectRequirementsCoverage::current34()?;
+        let current = ObjectRequirementsCoverage::current35()?;
         let selection = metadata.select_exact(&[
             historical.header(&id, "metadata", source_capture_root_sha256),
             generation12.header(&id, "metadata", source_capture_root_sha256),
@@ -287,6 +288,7 @@ impl<M: Read, P: Read> ObjectRequirementsReader<M, P> {
             generation31.header(&id, "metadata", source_capture_root_sha256),
             generation32.header(&id, "metadata", source_capture_root_sha256),
             generation33.header(&id, "metadata", source_capture_root_sha256),
+            generation34.header(&id, "metadata", source_capture_root_sha256),
             current.header(&id, "metadata", source_capture_root_sha256),
         ])?;
         let coverage = match selection {
@@ -302,6 +304,7 @@ impl<M: Read, P: Read> ObjectRequirementsReader<M, P> {
             9 => generation31,
             10 => generation32,
             11 => generation33,
+            12 => generation34,
             _ => current,
         };
         private.compare(&coverage.header(&id, "private", source_capture_root_sha256))?;

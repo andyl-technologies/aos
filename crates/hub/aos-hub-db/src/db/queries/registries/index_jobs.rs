@@ -319,6 +319,34 @@ impl Database {
         }
     }
 
+    /// Reports whether a `pending`, `running`, or `succeeded` durable index
+    /// job already exists for `(registry_id, publication_id)`.
+    ///
+    /// Used by idempotent `CommitRegistryPublication` retries to avoid
+    /// enqueueing duplicate index jobs or spawning redundant reindex work.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error on database failure.
+    pub async fn has_active_or_succeeded_registry_index_job(
+        &self,
+        registry_id: i64,
+        publication_id: &str,
+    ) -> Result<bool> {
+        Ok(self
+            .backend
+            .query_opt(
+                "SELECT 1 FROM registry_index_jobs
+                  WHERE registry_id = ?1
+                    AND target_publication_id = ?2
+                    AND state IN ('pending', 'running', 'succeeded')
+                  LIMIT 1",
+                &vals![registry_id, publication_id],
+            )
+            .await?
+            .is_some())
+    }
+
     /// Loads one durable registry index job by its unique `job_id`.
     ///
     /// # Errors

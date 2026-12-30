@@ -153,11 +153,15 @@ impl RpcService {
                 "staged release pointers require explicit finalization".into(),
             ));
         }
-        if !self
-            .db
-            .registry_publication_class_is_complete(&publication.publication_id, "immutable")
-            .await
-            .map_err(RpcError::internal)?
+        // Once the publication has already entered `writing_pointers`, the
+        // transactional immutable completion barrier has already been satisfied;
+        // skip the redundant full-publication immutable scan on every pointer.
+        if publication.state != "writing_pointers"
+            && !self
+                .db
+                .registry_publication_class_is_complete(&publication.publication_id, "immutable")
+                .await
+                .map_err(RpcError::internal)?
         {
             return Err(RpcError::FailedPrecondition(
                 "all immutable objects must verify before pointer upload".into(),

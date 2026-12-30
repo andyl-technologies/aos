@@ -470,11 +470,18 @@ impl RpcService {
         self.require_permission(&claims, Permission::Publish, &scope)
             .await?;
         let publication_id = req.publication_id.clone();
+        // Timestamp-only publications update TUF timestamp metadata without
+        // advancing Git commits; skip inline Git indexing when `default_commit`
+        // is unchanged from the parent publication or already freshly indexed.
+        let refresh_index = self
+            .publication_changes_default_commit(&publication_id)
+            .await?;
         // PUB-R1: Commit the publication before recording the monotonic
         // timestamp version so a failed commit never burns a version number.
-        self.commit_registry_publication(
+        self.commit_registry_publication_with_options(
             auth,
             pb::CommitRegistryPublicationRequest { publication_id },
+            refresh_index,
         )
         .await?;
         self.db
@@ -628,6 +635,50 @@ impl RpcService {
             .await
             .map_err(failed_precondition)?;
         Ok(receipt_message(signed.digest, signed.envelope_json))
+    }
+
+    /// Reports whether `publication_id` introduces a new `default_commit` that
+    /// requires refreshing the derived Git registry index.
+    async fn publication_changes_default_commit(
+        &self,
+        publication_id: &str,
+    ) -> Result<bool, RpcError> {
+        let Some(publication) = self
+            .db
+            .registry_publication(publication_id)
+            .await
+            .map_err(RpcError::internal)?
+        else {
+            return Ok(true);
+        };
+        let Some(commit) = publication
+            .default_commit
+            .as_deref()
+            .filter(|commit| !commit.is_empty())
+        else {
+            return Ok(false);
+        };
+        if let Some(parent_id) = publication.parent_publication_id.as_deref()
+            && let Some(parent) = self
+                .db
+                .registry_publication(parent_id)
+                .await
+                .map_err(RpcError::internal)?
+            && parent.default_commit.as_deref() == Some(commit)
+        {
+            return Ok(false);
+        }
+        if let Some(status) = self
+            .db
+            .index_status(publication.registry_id)
+            .await
+            .map_err(RpcError::internal)?
+            && status.state == "fresh"
+            && status.last_indexed_commit.as_deref() == Some(commit)
+        {
+            return Ok(false);
+        }
+        Ok(true)
     }
 
     async fn authorize_release(

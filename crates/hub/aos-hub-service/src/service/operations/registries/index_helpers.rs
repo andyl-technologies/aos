@@ -97,6 +97,18 @@ impl RpcService {
         registry: &aos_hub_db::db::RegistryRecord,
         publication_id: &str,
     ) {
+        if let Ok(true) = self
+            .db
+            .has_active_or_succeeded_registry_index_job(registry.id, publication_id)
+            .await
+        {
+            tracing::debug!(
+                registry = %registry.slug,
+                publication_id,
+                "skipping duplicate publication index refresh; job is already pending, running, or succeeded"
+            );
+            return;
+        }
         let now = clock::now_unix_secs();
         let target_commit_oid = self
             .db

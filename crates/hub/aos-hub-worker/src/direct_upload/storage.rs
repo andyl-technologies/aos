@@ -371,7 +371,13 @@ impl HybridDirectUpload {
                     has_terminal_receipt,
                 )?;
                 let original = existing.unwrap_or_else(|| effect.clone());
-                let (next, terminal) = original.begin_at(&effect, &nonce, Some(effective_now))?;
+                let allow_retry_pending = side == journal::EffectSide::Abort && has_abort;
+                let (next, terminal) = original.begin_for_side_at(
+                    &effect,
+                    &nonce,
+                    Some(effective_now),
+                    allow_retry_pending,
+                )?;
                 if terminal.is_none() {
                     let is_same_attempt =
                         original.pending_attempt.as_deref() == Some(nonce.as_str());

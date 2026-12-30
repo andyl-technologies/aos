@@ -1,0 +1,6 @@
+# Generation-thirty-five publication activity tracking and pointer restore backups.
+registry_publications	last_activity_at	registry_store_root	value
+registry_publication_pointer_backups	publication_id	mutation_dependency	value
+registry_publication_pointer_backups	placement_id	mutation_dependency	value
+registry_publication_pointer_backups	backup_path	mutation_dependency	value
+registry_publication_pointer_backups	created_at	mutation_dependency	value
