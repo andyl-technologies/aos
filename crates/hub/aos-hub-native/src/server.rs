@@ -2098,6 +2098,98 @@ mod hybrid_ingress_tests {
     }
 
     #[tokio::test]
+    async fn hybrid_ingress_admits_120s_heavy_publication_control_rpc_and_rejects_replay() {
+        use aos_hub_db::hybrid_ingress::{
+            HYBRID_INGRESS_HEADER, HYBRID_UPLOAD_PHASE_HEADER, HybridIngressAssertion,
+            HybridIngressKey, LONG_RPC_LIFETIME_SECONDS,
+        };
+        use tower::ServiceExt as _;
+
+        let db = Arc::new(Database::open_in_memory().await.unwrap());
+        let key = Arc::new(HybridIngressKey::new("9".repeat(64)).unwrap());
+        let app = Router::new()
+            .route(
+                "/aos.hub.v1.PublishService/CommitRegistryPublication",
+                axum::routing::post(|| async { StatusCode::NO_CONTENT }),
+            )
+            .route(
+                "/aos.hub.v1.DirectUploadService/CompleteBatch",
+                axum::routing::post(|| async { StatusCode::NO_CONTENT }),
+            )
+            .layer(axum::middleware::from_fn({
+                let key = Arc::clone(&key);
+                let db = Arc::clone(&db);
+                move |request, next| {
+                    let key = Arc::clone(&key);
+                    let db = Arc::clone(&db);
+                    async move {
+                        verify_hybrid_ingress(
+                            key,
+                            "deployment-1".into(),
+                            "https://hub.example.test".into(),
+                            Some(db),
+                            request,
+                            next,
+                        )
+                        .await
+                    }
+                }
+            }));
+
+        let now = aos_hub_model::clock::now_unix_secs();
+        let body = br#"{}"#;
+
+        for (path, upload_phase, request_id) in [
+            (
+                "/aos.hub.v1.PublishService/CommitRegistryPublication",
+                None,
+                "heavy-commit-001",
+            ),
+            (
+                "/aos.hub.v1.DirectUploadService/CompleteBatch",
+                Some("commit"),
+                "heavy-complete-001",
+            ),
+        ] {
+            let assertion = HybridIngressAssertion {
+                version: 1,
+                deployment_id: "deployment-1".into(),
+                deployment_incarnation: None,
+                issued_at: now,
+                expires_at: now + LONG_RPC_LIFETIME_SECONDS,
+                request_id: request_id.into(),
+                scheme: "https".into(),
+                authority: "hub.example.test".into(),
+                method: "POST".into(),
+                path_and_query: path.into(),
+                body_sha256: aos_hub_db::hybrid_ingress::body_sha256(body),
+                upload_phase: upload_phase.map(str::to_owned),
+                client_ip: "192.0.2.8".into(),
+            };
+            let signed = key.sign(&assertion).unwrap();
+
+            let build_request = || {
+                let mut builder = axum::http::Request::builder()
+                    .uri(path)
+                    .method("POST")
+                    .header(HYBRID_INGRESS_HEADER, &signed);
+                if let Some(phase) = upload_phase {
+                    builder = builder.header(HYBRID_UPLOAD_PHASE_HEADER, phase);
+                }
+                builder
+                    .body(axum::body::Body::from(body.as_slice()))
+                    .unwrap()
+            };
+
+            let first = app.clone().oneshot(build_request()).await.unwrap();
+            assert_eq!(first.status(), StatusCode::NO_CONTENT, "{path}");
+
+            let replay = app.clone().oneshot(build_request()).await.unwrap();
+            assert_eq!(replay.status(), StatusCode::UNAUTHORIZED, "{path}");
+        }
+    }
+
+    #[tokio::test]
     async fn try_router_fails_fast_on_invalid_deployment_id() {
         let db = Arc::new(Database::open_in_memory().await.unwrap());
         let mut state = AppState::new(db, "https://hub.example.test".into()).await;
