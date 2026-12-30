@@ -595,6 +595,7 @@ async fn handle_surface_request(
                 ),
                 author: format!("unix-uid-{}", peer.uid),
                 origin_claims: Vec::new(),
+                token: None,
             }),
             Some(default_surface_domain),
         )
@@ -610,6 +611,7 @@ async fn handle_surface_request(
                 ),
                 author: "loopback-nix-sidecar".to_owned(),
                 origin_claims: Vec::new(),
+                token: None,
             }),
             Some(default_surface_domain),
         )

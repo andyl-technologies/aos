@@ -826,18 +826,46 @@ fn record_closure_of(record: &Record) -> Option<Digest> {
         .next()
 }
 
+const fn strictest_freshness(a: FreshnessMode, b: FreshnessMode) -> FreshnessMode {
+    match (a, b) {
+        (FreshnessMode::Monotonic, other) | (other, FreshnessMode::Monotonic) => other,
+        (FreshnessMode::Strict { max_age: ma }, FreshnessMode::Strict { max_age: mb }) => {
+            FreshnessMode::Strict {
+                max_age: if ma < mb { ma } else { mb },
+            }
+        }
+    }
+}
+
 /// Checks freshness floor & Snapshot signature for a surface read in `domain`.
+#[allow(clippy::too_many_arguments)]
 fn check_surface_freshness(
     shelf: &terrane_wire::gateway::GatewayShelf,
     config: &TerranedConfig,
     catalog_id: &[u8],
     domain: &Domain,
     exposure_selector: Option<&Selector>,
+    requested_selector: Option<&Selector>,
     exposure_freshness: Option<FreshnessMode>,
     now: u64,
 ) -> bool {
-    let effective_selector = exposure_selector.unwrap_or(&config.default_selector);
-    let base_freshness = exposure_freshness.unwrap_or(effective_selector.freshness);
+    let policy_selector = exposure_selector.unwrap_or(&config.default_selector);
+    let policy_freshness = exposure_freshness.unwrap_or(policy_selector.freshness);
+    let (base_freshness, local_floor_seq) = match requested_selector {
+        Some(req_sel) => {
+            if let Some(floor) = config.min_freshness
+                && let FreshnessMode::Strict { max_age } = req_sel.freshness
+                && max_age > floor
+            {
+                return false;
+            }
+            (
+                strictest_freshness(policy_freshness, req_sel.freshness),
+                policy_selector.local_floor_seq.max(req_sel.local_floor_seq),
+            )
+        }
+        None => (policy_freshness, policy_selector.local_floor_seq),
+    };
     let effective_freshness = match (base_freshness, config.min_freshness) {
         (FreshnessMode::Strict { max_age }, Some(floor)) => FreshnessMode::Strict {
             max_age: max_age.min(floor),
@@ -846,8 +874,9 @@ fn check_surface_freshness(
         (mode, None) => mode,
     };
 
-    let requires_freshness_check =
-        exposure_freshness.is_some() || matches!(effective_freshness, FreshnessMode::Strict { .. });
+    let requires_freshness_check = exposure_freshness.is_some()
+        || matches!(effective_freshness, FreshnessMode::Strict { .. })
+        || local_floor_seq > 0;
     if requires_freshness_check {
         shelf.catalog.snapshot.as_ref().is_some_and(|snap| {
             check_freshness_with_skew(
@@ -857,7 +886,7 @@ fn check_surface_freshness(
                 catalog_id,
                 domain,
                 effective_freshness,
-                0,
+                local_floor_seq,
                 now,
                 DEFAULT_MAX_CLOCK_SKEW_SECS,
                 snap,
@@ -874,7 +903,7 @@ fn check_surface_freshness(
             catalog_id,
             domain,
             FreshnessMode::Monotonic,
-            0,
+            local_floor_seq,
             now,
             DEFAULT_MAX_CLOCK_SKEW_SECS,
             snap,
@@ -984,6 +1013,104 @@ fn collect_l0_records_filtered(
     l0_records
 }
 
+/// Selects the winning variant for a single key given an optional configured
+/// exposure selector and an optional per-request `Terrane-Selector`,
+/// intersecting them when both are present.
+fn select_with_optional_request_selector(
+    active_recalls: &RecallSet,
+    all_variants: &[Variant],
+    default_selector: &Selector,
+    exposure_selector: Option<&Selector>,
+    requested_selector: Option<&Selector>,
+) -> Option<Variant> {
+    match (exposure_selector, requested_selector) {
+        (None, None) => {
+            let sorted_tiers = sort_tiers_desc(&default_selector.tiers);
+            select_from_tiers(
+                &default_selector.required_local,
+                active_recalls,
+                all_variants,
+                &sorted_tiers,
+            )
+        }
+        (Some(exp_sel), None) => {
+            let sorted_tiers = sort_tiers_desc(&exp_sel.tiers);
+            select_from_tiers(
+                &exp_sel.required_local,
+                active_recalls,
+                all_variants,
+                &sorted_tiers,
+            )
+        }
+        (None, Some(req_sel)) => {
+            let sorted_tiers = sort_tiers_desc(&req_sel.tiers);
+            select_from_tiers(
+                &req_sel.required_local,
+                active_recalls,
+                all_variants,
+                &sorted_tiers,
+            )
+        }
+        (Some(exp_sel), Some(req_sel)) => {
+            if exp_sel.tiers.is_empty() || req_sel.tiers.is_empty() {
+                return None;
+            }
+            let mut combined_local = exp_sel.required_local.clone();
+            for label in &req_sel.required_local {
+                if !combined_local.contains(label) {
+                    combined_local.push(label.clone());
+                }
+            }
+            let req_sorted = sort_tiers_desc(&req_sel.tiers);
+            if exp_sel.tiers.len() == 1 {
+                let exp_labels = &exp_sel.tiers[0].required_labels;
+                let intersected_tiers: Vec<terrane_catalog::Tier> = req_sorted
+                    .into_iter()
+                    .map(|mut tier| {
+                        for label in exp_labels {
+                            if !tier.required_labels.contains(label) {
+                                tier.required_labels.push(label.clone());
+                            }
+                        }
+                        tier
+                    })
+                    .collect();
+                select_from_tiers(
+                    &combined_local,
+                    active_recalls,
+                    all_variants,
+                    &intersected_tiers,
+                )
+            } else {
+                let exp_sorted = sort_tiers_desc(&exp_sel.tiers);
+                // Enforce the exposure selector's own recall/tombstone barriers first.
+                select_from_tiers(
+                    &exp_sel.required_local,
+                    active_recalls,
+                    all_variants,
+                    &exp_sorted,
+                )?;
+                let admitted_by_exp: Vec<Variant> = all_variants
+                    .iter()
+                    .filter(|v| {
+                        exp_sel
+                            .tiers
+                            .iter()
+                            .any(|t| v.satisfies_tier(&exp_sel.required_local, t))
+                    })
+                    .cloned()
+                    .collect();
+                select_from_tiers(
+                    &combined_local,
+                    active_recalls,
+                    &admitted_by_exp,
+                    &req_sorted,
+                )
+            }
+        }
+    }
+}
+
 /// Evaluates `candidates` for a single `(ns, key)` under provenance tiers,
 /// tombstones, and active recalls.
 #[allow(clippy::too_many_arguments)]
@@ -995,6 +1122,7 @@ fn resolve_single_key(
     catalog_id: &[u8],
     domain: &Domain,
     exposure_selector: Option<&Selector>,
+    requested_selector: Option<&Selector>,
     now: u64,
 ) -> SurfaceKeyLookup {
     if candidates.is_empty() {
@@ -1009,7 +1137,6 @@ fn resolve_single_key(
     };
     let stub_env = Envelope::of(b"", b"", b"", &stub_proof);
     let auth_scheme = WireScheme::new(verify_ed25519_strict, &stub_env);
-    let effective_selector = exposure_selector.unwrap_or(&config.default_selector);
     let env = RouterEnv {
         catalog_id,
         domain: domain.clone(),
@@ -1021,7 +1148,6 @@ fn resolve_single_key(
         now,
         min_freshness: config.min_freshness,
     };
-    let sorted_tiers = sort_tiers_desc(&effective_selector.tiers);
     let all_variants: Vec<Variant> = merged
         .iter()
         .map(|rec| {
@@ -1042,11 +1168,12 @@ fn resolve_single_key(
         .map(|v| v.attested_at)
         .max();
 
-    let Some(winner_variant) = select_from_tiers(
-        &effective_selector.required_local,
+    let Some(winner_variant) = select_with_optional_request_selector(
         active_recalls,
         &all_variants,
-        &sorted_tiers,
+        &config.default_selector,
+        exposure_selector,
+        requested_selector,
     ) else {
         return match max_tombstone_at {
             Some(attested_at) => SurfaceKeyLookup::Tombstone { attested_at },
@@ -1076,13 +1203,14 @@ fn resolve_single_key(
 }
 
 impl TerranedService {
-    /// On-demand point lookup for `(ns, key)` in `domain`, acquiring ONLY a
-    /// shared `state.read().await` lock (zero exclusive write lock, zero
-    /// full-surface RAM hydration).
-    pub(crate) async fn lookup_surface_record_with_tombstone(
+    /// On-demand point lookup for `(ns, key)` in `domain` honoring an optional
+    /// per-request `Terrane-Selector` intersected with the exposure policy,
+    /// acquiring ONLY a shared `state.read().await` lock.
+    pub(crate) async fn lookup_surface_record_with_tombstone_and_selector(
         &self,
         domain: &Domain,
         policy: &SurfaceExposurePolicy,
+        requested_selector: Option<&Selector>,
         ns: &[u8],
         key: &[u8],
         now: u64,
@@ -1098,6 +1226,7 @@ impl TerranedService {
             &catalog_id,
             domain,
             policy.selector.as_ref(),
+            requested_selector,
             policy.freshness,
             now,
         ) {
@@ -1126,8 +1255,52 @@ impl TerranedService {
             &catalog_id,
             domain,
             policy.selector.as_ref(),
+            requested_selector,
             now,
         )
+    }
+
+    /// On-demand point lookup for `(ns, key)` in `domain`, acquiring ONLY a
+    /// shared `state.read().await` lock (zero exclusive write lock, zero
+    /// full-surface RAM hydration).
+    pub(crate) async fn lookup_surface_record_with_tombstone(
+        &self,
+        domain: &Domain,
+        policy: &SurfaceExposurePolicy,
+        ns: &[u8],
+        key: &[u8],
+        now: u64,
+    ) -> SurfaceKeyLookup {
+        self.lookup_surface_record_with_tombstone_and_selector(domain, policy, None, ns, key, now)
+            .await
+    }
+
+    /// On-demand point lookup returning only live winning `(Record, cosigners)`
+    /// for `(ns, key)` in `domain`, honoring an optional per-request
+    /// `Terrane-Selector`.
+    pub(crate) async fn lookup_surface_record_with_selector(
+        &self,
+        domain: &Domain,
+        policy: &SurfaceExposurePolicy,
+        requested_selector: Option<&Selector>,
+        ns: &[u8],
+        key: &[u8],
+        now: u64,
+    ) -> Option<(Record, Vec<Digest>)> {
+        match self
+            .lookup_surface_record_with_tombstone_and_selector(
+                domain,
+                policy,
+                requested_selector,
+                ns,
+                key,
+                now,
+            )
+            .await
+        {
+            SurfaceKeyLookup::Live(rec, cosigners) => Some((*rec, cosigners)),
+            SurfaceKeyLookup::Tombstone { .. } | SurfaceKeyLookup::Absent => None,
+        }
     }
 
     /// On-demand point lookup returning only live winning `(Record, cosigners)`
@@ -1140,13 +1313,8 @@ impl TerranedService {
         key: &[u8],
         now: u64,
     ) -> Option<(Record, Vec<Digest>)> {
-        match self
-            .lookup_surface_record_with_tombstone(domain, policy, ns, key, now)
+        self.lookup_surface_record_with_selector(domain, policy, None, ns, key, now)
             .await
-        {
-            SurfaceKeyLookup::Live(rec, cosigners) => Some((*rec, cosigners)),
-            SurfaceKeyLookup::Tombstone { .. } | SurfaceKeyLookup::Absent => None,
-        }
     }
 
     /// On-demand prefix scan for `(ns, key_prefix)` in `domain`, acquiring ONLY
@@ -1171,6 +1339,7 @@ impl TerranedService {
             &catalog_id,
             domain,
             policy.selector.as_ref(),
+            None,
             policy.freshness,
             now,
         ) {
@@ -1212,6 +1381,7 @@ impl TerranedService {
                 &catalog_id,
                 domain,
                 policy.selector.as_ref(),
+                None,
                 now,
             ) {
                 winners.push((*rec, cosigners));

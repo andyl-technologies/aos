@@ -25,8 +25,8 @@ use http_body_util::{BodyExt as _, Full, StreamBody};
 use prost::Message as _;
 use serde_json::json;
 use sha2::{Digest as _, Sha256};
-use terrane_authz::Verb;
-use terrane_catalog::{EntryKind, WalEntry};
+use terrane_authz::{SELECTOR_HEADER, Token, Verb, parse_selector_header_bytes};
+use terrane_catalog::{EntryKind, Record, Selector, WalEntry, selector_admitted_by_token};
 use terrane_core::base::{ContentRef, Digest};
 use terrane_core::ident::{blake3_hash, hex_encode};
 use terrane_format::domain::Domain;
@@ -432,6 +432,64 @@ fn parse_bytestream_write_frames(
     ))
 }
 
+/// Extracts the optional single `Terrane-Selector` header as decoded canonical
+/// CBOR bytes, failing closed on repeated or malformed base64url headers.
+fn parse_reapi_selector_header(headers: &HeaderMap) -> Result<Option<Vec<u8>>, ()> {
+    let mut values = headers.get_all(SELECTOR_HEADER).iter();
+    let Some(first) = values.next() else {
+        return Ok(None);
+    };
+    if values.next().is_some() {
+        return Err(());
+    }
+    parse_selector_header_bytes(first.as_bytes())
+        .map(Some)
+        .map_err(|_| ())
+}
+
+/// Attaches verified provenance initial headers (`Terrane-Domain`,
+/// `Terrane-Token-Id`, `Terrane-Content-Digest`, and `Terrane-Origin-*`) to a
+/// `GRPC_OK` `ActionCache/GetActionResult` response without placing
+/// `grpc-status` in initial headers.
+fn attach_reapi_provenance_headers(resp: &mut Response<Body>, domain: &Domain, rec: &Record) {
+    if let Ok(rendered_domain) = domain.render() {
+        set_header(
+            resp,
+            HeaderName::from_static("terrane-domain"),
+            &rendered_domain,
+        );
+    }
+    set_header(
+        resp,
+        HeaderName::from_static("terrane-token-id"),
+        &hex_encode(rec.val.writer_token_id.as_bytes()),
+    );
+    set_header(
+        resp,
+        HeaderName::from_static("terrane-content-digest"),
+        &hex_encode(rec.val.content_id.as_bytes()),
+    );
+    for (k, v) in &rec.val.origin_claims {
+        let Ok(raw_key) = std::str::from_utf8(k) else {
+            continue;
+        };
+        let Ok(raw_val) = std::str::from_utf8(v) else {
+            continue;
+        };
+        let stripped = raw_key.strip_prefix("origin.").unwrap_or(raw_key);
+        if stripped.is_empty() {
+            continue;
+        }
+        let header_name = format!(
+            "terrane-origin-{}",
+            stripped.to_ascii_lowercase().replace('_', "-")
+        );
+        if let Ok(name) = HeaderName::from_bytes(header_name.as_bytes()) {
+            set_header(resp, name, raw_val);
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn authorize_reapi_call(
     service: &TerranedService,
@@ -442,6 +500,7 @@ async fn authorize_reapi_call(
     headers: &HeaderMap,
     body: &[u8],
     precomputed_body_hash: Option<[u8; 32]>,
+    selector_bytes: &[u8],
     now: u64,
     nonce: [u8; 16],
     preverified_writer: Option<SurfaceWriter>,
@@ -478,6 +537,7 @@ async fn authorize_reapi_call(
                     headers,
                     body,
                     precomputed_body_hash,
+                    selector_bytes,
                     &service.inner.config.issuers,
                     &service.inner.config.surface_bearer_tokens,
                     &service.inner.replay,
@@ -505,6 +565,7 @@ async fn authorize_reapi_call(
         preverified_writer,
         preverified_domain,
         bearer_tokens: &service.inner.config.surface_bearer_tokens,
+        selector_bytes,
     };
     let mut writer_out = None;
     if let Err(err) = check_auth(
@@ -805,6 +866,7 @@ pub(super) async fn handle_reapi_capabilities_json(
         preverified_writer,
         preverified_domain,
         bearer_tokens: &service.inner.config.surface_bearer_tokens,
+        selector_bytes: &[],
     };
     let mut unused_writer = None;
     if let Err(err) = check_auth(
@@ -881,6 +943,18 @@ pub(super) async fn handle_reapi_grpc(
         _ => Verb::Read,
     };
 
+    let is_get_action_result =
+        raw_path == "/build.bazel.remote.execution.v2.ActionCache/GetActionResult";
+    let (selector_malformed, selector_bytes) = if is_get_action_result {
+        match parse_reapi_selector_header(headers) {
+            Ok(Some(bytes)) => (false, bytes),
+            Ok(None) => (false, Vec::new()),
+            Err(()) => (true, Vec::new()),
+        }
+    } else {
+        (false, Vec::new())
+    };
+
     if *method != Method::POST {
         let target_domain = default_policy.domain.clone();
         let eff_policy = {
@@ -896,6 +970,7 @@ pub(super) async fn handle_reapi_grpc(
             headers,
             body,
             precomputed_body_hash,
+            &selector_bytes,
             now,
             nonce,
             preverified_writer,
@@ -958,6 +1033,7 @@ pub(super) async fn handle_reapi_grpc(
                     headers,
                     body,
                     precomputed_body_hash,
+                    &selector_bytes,
                     now,
                     nonce,
                     preverified_writer,
@@ -982,7 +1058,7 @@ pub(super) async fn handle_reapi_grpc(
             let state = service.inner.state.read().await;
             state.surfaces.effective_reapi_policy(&target_domain)
         };
-        if let Err(resp) = authorize_reapi_call(
+        let caller_writer = match authorize_reapi_call(
             service,
             &eff_policy,
             required_verb,
@@ -991,6 +1067,7 @@ pub(super) async fn handle_reapi_grpc(
             headers,
             body,
             precomputed_body_hash,
+            &selector_bytes,
             now,
             nonce,
             preverified_writer,
@@ -998,8 +1075,10 @@ pub(super) async fn handle_reapi_grpc(
         )
         .await
         {
-            return (*resp, target_domain);
-        }
+            Ok(writer) => writer,
+            Err(resp) => return (*resp, target_domain),
+        };
+        let caller_token = caller_writer.as_ref().and_then(|w| w.token.as_ref());
 
         let resp = handle_bytestream_write_streamed(
             service,
@@ -1008,6 +1087,7 @@ pub(super) async fn handle_reapi_grpc(
             upload_limit,
             reapi_age,
             now,
+            caller_token,
         )
         .await;
         return (resp, target_domain);
@@ -1038,6 +1118,7 @@ pub(super) async fn handle_reapi_grpc(
                 headers,
                 body,
                 precomputed_body_hash,
+                &selector_bytes,
                 now,
                 nonce,
                 preverified_writer,
@@ -1055,7 +1136,7 @@ pub(super) async fn handle_reapi_grpc(
         let state = service.inner.state.read().await;
         state.surfaces.effective_reapi_policy(&target_domain)
     };
-    if let Err(resp) = authorize_reapi_call(
+    let caller_writer = match authorize_reapi_call(
         service,
         &eff_policy,
         required_verb,
@@ -1064,6 +1145,7 @@ pub(super) async fn handle_reapi_grpc(
         headers,
         body,
         precomputed_body_hash,
+        &selector_bytes,
         now,
         nonce,
         preverified_writer,
@@ -1071,8 +1153,10 @@ pub(super) async fn handle_reapi_grpc(
     )
     .await
     {
-        return (*resp, target_domain);
-    }
+        Ok(writer) => writer,
+        Err(resp) => return (*resp, target_domain),
+    };
+    let caller_token = caller_writer.as_ref().and_then(|w| w.token.as_ref());
 
     let resp = match parsed_call {
         ParsedReapiCall::GetCapabilities(req) => {
@@ -1092,10 +1176,21 @@ pub(super) async fn handle_reapi_grpc(
             handle_get_tree(service, &target_domain, &eff_policy, req, now).await
         }
         ParsedReapiCall::BatchUpdateBlobs(req) => {
-            handle_batch_update_blobs(service, &target_domain, req, max_pack, now).await
+            handle_batch_update_blobs(service, &target_domain, req, max_pack, now, caller_token)
+                .await
         }
         ParsedReapiCall::GetActionResult(req) => {
-            handle_get_action_result(service, &target_domain, &eff_policy, req, now).await
+            handle_get_action_result(
+                service,
+                &target_domain,
+                &eff_policy,
+                req,
+                selector_malformed,
+                &selector_bytes,
+                caller_token,
+                now,
+            )
+            .await
         }
         ParsedReapiCall::UpdateActionResult {
             req,
@@ -1109,6 +1204,7 @@ pub(super) async fn handle_reapi_grpc(
                 *req,
                 raw_action_result,
                 now,
+                caller_token,
             )
             .await
         }
@@ -1144,6 +1240,7 @@ pub(super) async fn handle_reapi_grpc(
                 usize::try_from(upload_limit).unwrap_or(usize::MAX),
                 reapi_age,
                 now,
+                caller_token,
             )
             .await
         }
@@ -1428,6 +1525,7 @@ async fn handle_batch_update_blobs(
     req: BatchUpdateBlobsRequest,
     max_pack: usize,
     now: u64,
+    caller_token: Option<&Token>,
 ) -> Response<Body> {
     let Some(alg) = digest_alg_from_proto(req.digest_function) else {
         return grpc_error(GRPC_INVALID_ARGUMENT, "unsupported digest_function");
@@ -1582,7 +1680,15 @@ async fn handle_batch_update_blobs(
             return persistence_failure_response(SurfaceId::Reapi, domain);
         };
         if service
-            .publish_surface_delta(domain, &bundle, &writer, wal_entries, uploaded_packs, now)
+            .publish_surface_delta_with_caller(
+                domain,
+                &bundle,
+                &writer,
+                caller_token,
+                wal_entries,
+                uploaded_packs,
+                now,
+            )
             .await
             .is_err()
         {
@@ -1592,13 +1698,38 @@ async fn handle_batch_update_blobs(
     grpc_ok(&BatchUpdateBlobsResponse { responses })
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_get_action_result(
     service: &TerranedService,
     domain: &Domain,
     policy: &SurfaceExposurePolicy,
     req: GetActionResultRequest,
+    selector_malformed: bool,
+    selector_bytes: &[u8],
+    caller_token: Option<&Token>,
     now: u64,
 ) -> Response<Body> {
+    // Fail closed on malformed `Terrane-Selector` before any digest lookup so
+    // present and absent action digests behave identically.
+    let requested_selector = if selector_malformed {
+        return grpc_error(GRPC_INVALID_ARGUMENT, "malformed Terrane-Selector header");
+    } else if !selector_bytes.is_empty() {
+        let Ok(sel) = Selector::decode(selector_bytes) else {
+            return grpc_error(GRPC_INVALID_ARGUMENT, "malformed Terrane-Selector header");
+        };
+        if sel.encode().ok().as_deref() != Some(selector_bytes) {
+            return grpc_error(GRPC_INVALID_ARGUMENT, "malformed Terrane-Selector header");
+        }
+        if let Some(tok) = caller_token
+            && !selector_admitted_by_token(tok, &sel)
+        {
+            return grpc_error(GRPC_NOT_FOUND, "action result not found");
+        }
+        Some(sel)
+    } else {
+        None
+    };
+
     let Some(alg) = digest_alg_from_proto(req.digest_function) else {
         return grpc_error(GRPC_INVALID_ARGUMENT, "unsupported digest_function");
     };
@@ -1610,7 +1741,14 @@ async fn handle_get_action_result(
     }
     let key = action_key(&action);
     let Some((rec, _)) = service
-        .lookup_surface_record(domain, policy, REAPI_AC_NAMESPACE, &key, now)
+        .lookup_surface_record_with_selector(
+            domain,
+            policy,
+            requested_selector.as_ref(),
+            REAPI_AC_NAMESPACE,
+            &key,
+            now,
+        )
         .await
     else {
         return grpc_error(GRPC_NOT_FOUND, "action result not found");
@@ -1631,11 +1769,15 @@ async fn handle_get_action_result(
     let wants_inline =
         req.inline_stdout || req.inline_stderr || !req.inline_output_files.is_empty();
     if !wants_inline {
-        return grpc_ok_raw(&raw_ar);
+        let mut resp = grpc_ok_raw(&raw_ar);
+        attach_reapi_provenance_headers(&mut resp, domain, &rec);
+        return resp;
     }
 
     let Ok(mut ar) = ActionResult::decode(raw_ar.as_slice()) else {
-        return grpc_ok_raw(&raw_ar);
+        let mut resp = grpc_ok_raw(&raw_ar);
+        attach_reapi_provenance_headers(&mut resp, domain, &rec);
+        return resp;
     };
     let mut inlined_total: u64 = 0;
 
@@ -1679,7 +1821,9 @@ async fn handle_get_action_result(
         }
     }
 
-    grpc_ok(&ar)
+    let mut resp = grpc_ok(&ar);
+    attach_reapi_provenance_headers(&mut resp, domain, &rec);
+    resp
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1691,6 +1835,7 @@ async fn handle_update_action_result(
     req: UpdateActionResultRequest,
     raw_action_result: Option<Vec<u8>>,
     now: u64,
+    caller_token: Option<&Token>,
 ) -> Response<Body> {
     let Some(alg) = digest_alg_from_proto(req.digest_function) else {
         return grpc_error(GRPC_INVALID_ARGUMENT, "unsupported digest_function");
@@ -1751,7 +1896,15 @@ async fn handle_update_action_result(
         return persistence_failure_response(SurfaceId::Reapi, domain);
     };
     if service
-        .publish_surface_delta(domain, &bundle, &writer, vec![entry], uploaded_packs, now)
+        .publish_surface_delta_with_caller(
+            domain,
+            &bundle,
+            &writer,
+            caller_token,
+            vec![entry],
+            uploaded_packs,
+            now,
+        )
         .await
         .is_err()
     {
@@ -1911,6 +2064,7 @@ async fn handle_bytestream_write(
     max_pack: usize,
     reapi_age: u64,
     now: u64,
+    caller_token: Option<&Token>,
 ) -> Response<Body> {
     let max_pack_u64 = max_pack as u64;
     if digest.size > max_pack_u64 {
@@ -2073,7 +2227,15 @@ async fn handle_bytestream_write(
         return persistence_failure_response(SurfaceId::Reapi, domain);
     };
     if service
-        .publish_surface_delta(domain, &bundle, &writer, vec![entry], uploaded_packs, now)
+        .publish_surface_delta_with_caller(
+            domain,
+            &bundle,
+            &writer,
+            caller_token,
+            vec![entry],
+            uploaded_packs,
+            now,
+        )
         .await
         .is_err()
     {
@@ -2380,6 +2542,7 @@ async fn handle_bytestream_write_streamed(
     upload_limit: u64,
     reapi_age: u64,
     now: u64,
+    caller_token: Option<&Token>,
 ) -> Response<Body> {
     let StreamedByteStreamWrite {
         resource_name,
@@ -2591,7 +2754,15 @@ async fn handle_bytestream_write_streamed(
         return persistence_failure_response(SurfaceId::Reapi, domain);
     };
     if service
-        .publish_surface_delta(domain, &bundle, &writer, vec![entry], uploaded_packs, now)
+        .publish_surface_delta_with_caller(
+            domain,
+            &bundle,
+            &writer,
+            caller_token,
+            vec![entry],
+            uploaded_packs,
+            now,
+        )
         .await
         .is_err()
     {
@@ -3078,6 +3249,7 @@ mod tests {
             },
             svc.max_pack(),
             TEST_NOW,
+            None,
         )
         .await;
         assert_eq!(grpc_status_of(resp).await.as_deref(), Some("0"));
@@ -3190,6 +3362,7 @@ mod tests {
             svc.max_pack(),
             3600,
             TEST_NOW,
+            None,
         )
         .await;
         assert_eq!(grpc_status_of(resp).await.as_deref(), Some("3"));
@@ -3289,6 +3462,7 @@ mod tests {
             },
             None,
             TEST_NOW,
+            None,
         )
         .await;
         assert_eq!(
@@ -3343,6 +3517,7 @@ mod tests {
             },
             None,
             TEST_NOW,
+            None,
         )
         .await;
         assert_eq!(grpc_status_of(ok_resp).await.as_deref(), Some("0"));
@@ -3403,6 +3578,7 @@ mod tests {
             },
             None,
             TEST_NOW,
+            None,
         )
         .await;
         assert_eq!(grpc_status_of(resp).await.as_deref(), Some("9"));
@@ -3422,6 +3598,7 @@ mod tests {
             },
             None,
             TEST_NOW,
+            None,
         )
         .await;
         assert_eq!(grpc_status_of(ok_resp).await.as_deref(), Some("0"));
@@ -3436,6 +3613,9 @@ mod tests {
                 digest_function: DIGEST_FUNCTION_SHA256,
                 ..GetActionResultRequest::default()
             },
+            false,
+            &[],
+            None,
             TEST_NOW,
         )
         .await;
@@ -3464,6 +3644,7 @@ mod tests {
             },
             svc.max_pack(),
             TEST_NOW,
+            None,
         )
         .await;
         assert_eq!(grpc_status_of(resp).await.as_deref(), Some("8"));
@@ -3520,6 +3701,7 @@ mod tests {
             },
             Some(raw_ar.clone()),
             TEST_NOW,
+            None,
         )
         .await;
         assert_eq!(grpc_status_of(update_resp).await.as_deref(), Some("0"));
@@ -3534,6 +3716,9 @@ mod tests {
                 digest_function: DIGEST_FUNCTION_SHA256,
                 ..GetActionResultRequest::default()
             },
+            false,
+            &[],
+            None,
             TEST_NOW,
         )
         .await;

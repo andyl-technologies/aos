@@ -413,6 +413,7 @@ pub(super) async fn handle_oci(
         precomputed_body_hash,
         preverified_writer,
         preverified_domain,
+        selector_bytes: &[],
     };
     let mut writer_out = None;
     if let Err(err) = check_auth(

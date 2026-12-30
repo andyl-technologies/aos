@@ -981,6 +981,7 @@ pub(super) async fn handle_nix(
         preverified_writer,
         preverified_domain,
         bearer_tokens: &service.inner.config.surface_bearer_tokens,
+        selector_bytes: &[],
     };
     let mut writer_out = None;
     if let Err(err) = check_auth(

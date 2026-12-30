@@ -79,6 +79,7 @@ fn sign_wal_segment_effect(
     domain: &Domain,
     writer: Vec<u8>,
     bundle: &TokenBundle,
+    caller_token: Option<&Token>,
     base_l1_epoch: u64,
     next_seq: u64,
     prev_wal_hash: Digest,
@@ -93,6 +94,10 @@ fn sign_wal_segment_effect(
     let signing_key = SigningKey::from_bytes(&seed);
     let signer = signing_key.verifying_key().to_bytes().to_vec();
     let root = merkle_root(&entries).map_err(|_| "failed to compute WAL merkle root")?;
+    let caller_token = caller_token
+        .filter(|ct| *ct != &bundle.token)
+        .cloned()
+        .map(Box::new);
     let mut header = SegmentHeader {
         catalog_id: catalog_id.to_vec(),
         domain: domain.clone(),
@@ -105,6 +110,7 @@ fn sign_wal_segment_effect(
         segment_merkle_root: root,
         filter_summary: Vec::new(),
         signer,
+        caller_token,
         signature: Vec::new(),
     };
     let preimage = segment_preimage(&header).map_err(|_| "failed to build WAL segment preimage")?;
@@ -223,6 +229,32 @@ impl TerranedService {
         uploaded_packs: Vec<(UploadedDeltaPack, PackIndex)>,
         now: u64,
     ) -> Result<(), &'static str> {
+        self.publish_surface_delta_with_caller(
+            domain,
+            bundle,
+            writer,
+            None,
+            entries,
+            uploaded_packs,
+            now,
+        )
+        .await
+    }
+
+    /// Publishes a surface WAL delta attributing the resulting entries to an
+    /// optional verified `Authorization: Terrane` `caller_token` while signing
+    /// the WAL segment under the static exposure `bundle`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn publish_surface_delta_with_caller(
+        &self,
+        domain: &Domain,
+        bundle: &TokenBundle,
+        writer: &[u8],
+        caller_token: Option<&Token>,
+        entries: Vec<WalEntry>,
+        uploaded_packs: Vec<(UploadedDeltaPack, PackIndex)>,
+        now: u64,
+    ) -> Result<(), &'static str> {
         if entries.is_empty() && uploaded_packs.is_empty() {
             return Ok(());
         }
@@ -269,6 +301,7 @@ impl TerranedService {
                     domain,
                     writer.to_vec(),
                     bundle,
+                    caller_token,
                     base_l1_epoch,
                     next_seq,
                     prev_wal_hash,
@@ -423,6 +456,7 @@ pub(super) fn build_access_touch_effect(
         domain,
         writer,
         bundle,
+        None,
         base_l1_epoch,
         next_seq,
         prev_wal_hash,

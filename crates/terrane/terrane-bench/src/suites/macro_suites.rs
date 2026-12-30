@@ -175,6 +175,7 @@ fn make_signed_wal_segment(
             segment_merkle_root: mroot,
             filter_summary: Vec::new(),
             signer: holder.verifying_key().to_bytes().to_vec(),
+            caller_token: None,
             signature: Vec::new(),
         },
         entries,

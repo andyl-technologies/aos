@@ -24,7 +24,7 @@ use std::collections::BTreeMap;
 
 use axum::body::Body;
 use axum::http::{HeaderMap, Method, Response, StatusCode};
-use terrane_authz::TokenBundle;
+use terrane_authz::{Token, TokenBundle};
 use terrane_catalog::{FreshnessMode, Selector};
 use terrane_core::base::Digest;
 use terrane_format::domain::Domain;
@@ -189,6 +189,9 @@ pub struct SurfaceWriter {
     pub author: String,
     /// Origin claims carried by the authorizing token's root block.
     pub origin_claims: Vec<(Vec<u8>, Vec<u8>)>,
+    /// Verified issuer-signed `Authorization: Terrane` caller token, when
+    /// authenticated with a Terrane capability token.
+    pub token: Option<Token>,
 }
 
 /// Result of dispatching one HTTP request to a mounted protocol surface.

@@ -77,6 +77,24 @@ Implemented in `crates/terrane/terrane-surfaces/src/{reapi,reapi_proto}.rs` and
   `reapi-ac` (`ns_rank = 0`) before `reapi-cas` (`ns_rank = 1`), protecting
   every `reapi-cas` blob referenced by a live trusted `reapi-ac` result (and
   failing closed to protected if a trusted AC entry is unreadable/exceeds depth).
+- **Caller provenance attribution, per-request `Terrane-Selector`, and response
+  headers**: mutating REAPI RPCs (`BatchUpdateBlobs`, `UpdateActionResult`,
+  `ByteStream/Write`) authenticated with `Authorization: Terrane` attach the
+  verified issuer-signed caller `Token` to `SegmentHeader.caller_token`
+  (optional 12th CBOR field on `unsigned_header`) while keeping the static
+  exposure `TokenBundle` on `SegmentHeader.token` for WAL writer-slot
+  authorization. `validate_segment` cryptographically verifies `caller_token`
+  against `issuers`, expiry, and domain `Verb::Commit` scope, and
+  `attribute_segment` / `terrane-compact` carry the caller's `writer_token_id`
+  and `origin_claims` into L0 and L1 multimap records so `RecallTarget::TokenId`
+  invalidates the caller's entries even after compaction.
+  `ActionCache/GetActionResult` parses an optional `Terrane-Selector` header
+  (failing closed with `INVALID_ARGUMENT` on malformed or repeated headers for
+  both present and absent digests), intersects it with any configured exposure
+  selector and freshness floor, and emits `Terrane-Domain`, `Terrane-Token-Id`,
+  `Terrane-Content-Digest`, and `Terrane-Origin-<kebab-key>` initial response
+  headers on `GRPC_OK` hits while keeping `grpc-status: 0` strictly in HTTP/2
+  trailing headers.
 
 ## OCI Distribution v1.1 (`ns = "oci"`)
 

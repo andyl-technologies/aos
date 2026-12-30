@@ -204,7 +204,7 @@ where
     {
         ps.segment
             .header
-            .token
+            .attribution_token()
             .root
             .claims
             .iter()

@@ -244,6 +244,9 @@ pub struct SurfaceAuthContext<'a> {
     pub preverified_domain: Option<Domain>,
     /// Optional opt-in bearer-token authorization rules for stock TCP/TLS clients.
     pub bearer_tokens: &'a [SurfaceBearerRule],
+    /// Raw decoded CBOR bytes from an optional `Terrane-Selector` header bound
+    /// into `Terrane-Proof` verification (empty when absent or not applicable).
+    pub selector_bytes: &'a [u8],
 }
 
 /// Outcome of a failed surface authentication or authorization check.
@@ -260,6 +263,7 @@ fn build_envelope(
     body: &[u8],
     proof: &Proof,
     precomputed_body_hash: Option<[u8; 32]>,
+    selector_bytes: &[u8],
 ) -> Envelope {
     match precomputed_body_hash {
         Some(hash) => Envelope::from_body_hash(
@@ -267,13 +271,14 @@ fn build_envelope(
             raw_target.as_bytes(),
             hash.to_vec(),
             proof,
-            &[],
+            selector_bytes,
         ),
-        None => Envelope::of(
+        None => Envelope::of_with_selector(
             method.as_str().as_bytes(),
             raw_target.as_bytes(),
             body,
             proof,
+            selector_bytes,
         ),
     }
 }
@@ -350,6 +355,7 @@ pub(super) fn check_auth(
             token_id,
             author: rule.subject.clone(),
             origin_claims: claims,
+            token: None,
         });
         return Ok(());
     }
@@ -370,7 +376,14 @@ pub(super) fn check_auth(
         return Err(AuthCheckError::ReplayRejected);
     }
 
-    let envelope = build_envelope(method, raw_target, body, &proof, auth.precomputed_body_hash);
+    let envelope = build_envelope(
+        method,
+        raw_target,
+        body,
+        &proof,
+        auth.precomputed_body_hash,
+        auth.selector_bytes,
+    );
     let scheme = Ed25519TokenScheme::new(&envelope);
 
     if auth.now >= token.root.expiry || !token.verified(&scheme, auth.issuers) {
@@ -439,7 +452,8 @@ pub(super) fn check_auth(
     *writer_out = Some(SurfaceWriter {
         token_id: Digest::new(*token_id.as_bytes()),
         author,
-        origin_claims: token.root.claims,
+        origin_claims: token.root.claims.clone(),
+        token: Some(token),
     });
     Ok(())
 }
@@ -523,6 +537,7 @@ pub(crate) fn preverify_surface_auth(
     headers: &HeaderMap,
     body: &[u8],
     precomputed_body_hash: Option<[u8; 32]>,
+    selector_bytes: &[u8],
     issuers: &[Vec<u8>],
     bearer_tokens: &[SurfaceBearerRule],
     replay: &ShardedReplayCache,
@@ -561,7 +576,14 @@ pub(crate) fn preverify_surface_auth(
     if !replay.accepts(now, proof.timestamp, &proof.nonce) {
         return false;
     }
-    let envelope = build_envelope(method, raw_target, body, &proof, precomputed_body_hash);
+    let envelope = build_envelope(
+        method,
+        raw_target,
+        body,
+        &proof,
+        precomputed_body_hash,
+        selector_bytes,
+    );
     let scheme = Ed25519TokenScheme::new(&envelope);
     if now >= token.root.expiry || !token.verified(&scheme, issuers) {
         return false;
