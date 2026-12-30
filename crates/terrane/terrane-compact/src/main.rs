@@ -262,6 +262,25 @@ fn render_report_json(
     })
 }
 
+async fn release_held_leases<B: ObjectStore>(
+    compactors: &[Compactor<B>],
+    held_leases: &mut [Option<ActiveCompactLease>],
+) {
+    for (compactor, held_lease) in compactors.iter().zip(held_leases.iter_mut()) {
+        if let Some(active) = held_lease.take() {
+            let dom_str = compactor.domain().render().unwrap_or_default();
+            if let Err(err) = compactor.release_lease(&active).await {
+                tracing::warn!(
+                    domain = %dom_str,
+                    epoch = active.lease.epoch,
+                    error = %err,
+                    "best-effort compaction lease release on shutdown failed"
+                );
+            }
+        }
+    }
+}
+
 async fn run_loop<B: ObjectStore>(
     compactors: Vec<Compactor<B>>,
     once: bool,
@@ -318,8 +337,9 @@ async fn run_loop<B: ObjectStore>(
             let tick_result = tokio::select! {
                 biased;
                 () = &mut shutdown => {
-                    tracing::info!("received shutdown signal; exiting terrane-compact");
+                    tracing::info!("received shutdown signal; releasing leases and exiting terrane-compact");
                     let _ = sd_notify("STOPPING=1");
+                    release_held_leases(&compactors, &mut held_leases).await;
                     return Ok(());
                 }
                 res = compactor.run_once_with_lease(held_lease) => res,
@@ -359,8 +379,9 @@ async fn run_loop<B: ObjectStore>(
         tokio::select! {
             biased;
             () = &mut shutdown => {
-                tracing::info!("received shutdown signal during sleep; exiting terrane-compact");
+                tracing::info!("received shutdown signal during sleep; releasing leases and exiting terrane-compact");
                 let _ = sd_notify("STOPPING=1");
+                release_held_leases(&compactors, &mut held_leases).await;
                 return Ok(());
             }
             () = tokio::time::sleep(Duration::from_secs(sleep_secs)) => {}

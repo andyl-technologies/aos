@@ -104,6 +104,14 @@ retention using `ns = "access"` touches exclusively from
 `trusted_touch_writers`, and emits a `Timestamp`-only refresh tick whenever no
 new WAL segments or recall changes arrived.
 
+On clean exit in `--once` mode (`Compactor::run_once`) and on graceful
+`SIGTERM`/`SIGINT` shutdown in daemon mode, `terrane-compact` releases its
+active `<domain>/leases/compact` lease via `Compactor::release_lease` by
+CAS-swapping `expires_at` to `store_now` under `OpenMode::CreateSwap` — never
+issuing `DELETE` and strictly preserving the monotonic `epoch`. Back-to-back
+one-shot invocations with distinct per-process holder IDs therefore take over
+immediately at `epoch + 1` without contending on `lease_term_secs`.
+
 ## Two-mark catalog garbage collection (`terrane-gc`)
 
 `terrane-gc` (`crates/terrane/terrane-gc/src/runner.rs`,
