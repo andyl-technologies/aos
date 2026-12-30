@@ -23,7 +23,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use aos_sandbox_core::init_proto::{DEFAULT_LIMIT, Reply, exit_status};
 use aos_sandbox_core::layout::{Item, STATE_ROOT, sandbox_dir};
@@ -32,7 +32,9 @@ use aos_sandbox_core::wire::MAX_FRAME;
 use bytes::Bytes;
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
-use terrane_sdk::surfaces::nix::{NarNode, NixBindingSpec};
+use terrane_sdk::surfaces::nix::{
+    DEFAULT_NIX_STORE_DIR, NarNode, NixBindingSpec, NixStorePath, encode_nix_base32,
+};
 use terrane_sdk::{
     ClientBuilder, Credentials, DirectStoreSpec, Domain, FreshnessPolicy, SigningKeyFile,
     SnapshotTrust, TrustPolicy, WriteCapability, WriterId,
@@ -925,8 +927,18 @@ pub struct TerraneWalCatalogPublisher {
     pub wal_dir: Option<PathBuf>,
     /// Optional upstream `terraned` REAPI v2 client receiving verified NAR blobs.
     pub reapi: Option<Arc<dyn ReapiUpstreamClient>>,
-    /// When `true`, skip uploading blobs to `reapi` (read-only upstream cache).
+    /// When `true`, skip uploading blobs to `reapi` or `nix_upload_url` (read-only upstream cache).
     pub read_only_upstream: bool,
+    /// Optional HTTP(S) Nix binary-cache base URL receiving canonical `.nar`
+    /// and `.narinfo` uploads (normalized without trailing `/`).
+    pub nix_upload_url: Option<String>,
+    http_client: Option<reqwest::Client>,
+}
+
+/// Source of canonical NAR bytes streamed during HTTP binary-cache upload.
+enum HttpNarBody {
+    Bytes(Bytes),
+    File(File),
 }
 
 impl TerraneWalCatalogPublisher {
@@ -938,14 +950,176 @@ impl TerraneWalCatalogPublisher {
             wal_dir,
             reapi,
             read_only_upstream: false,
+            nix_upload_url: None,
+            http_client: None,
         }
     }
 
-    /// Configures whether the upstream REAPI store is read-only.
+    /// Configures whether the upstream REAPI / HTTP Nix cache is read-only.
     #[must_use]
     pub const fn with_read_only_upstream(mut self, read_only: bool) -> Self {
         self.read_only_upstream = read_only;
         self
+    }
+
+    /// Configures an optional HTTP(S) Nix binary-cache base URL receiving
+    /// canonical `.nar` and `.narinfo` uploads on build promotion.
+    ///
+    /// Uses a streaming [`reqwest::Client`] so large promoted NARs are streamed
+    /// from disk without buffering multi-hundred-MiB payloads in RAM.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error string if `url` is not a valid `http://` or `https://`
+    /// base URL without query or fragment, or if the HTTP client fails to build.
+    pub fn with_nix_upload_url(mut self, url: Option<String>) -> Result<Self, String> {
+        match url {
+            Some(raw) => {
+                let normalized = crate::validate_nix_upload_url(&raw).map_err(|e| e.to_string())?;
+                let client = reqwest::Client::builder()
+                    .no_proxy()
+                    .connect_timeout(Duration::from_secs(10))
+                    .build()
+                    .map_err(|e| format!("build Nix HTTP upload client: {e}"))?;
+                self.nix_upload_url = Some(normalized);
+                self.http_client = Some(client);
+                Ok(self)
+            }
+            None => {
+                self.nix_upload_url = None;
+                self.http_client = None;
+                Ok(self)
+            }
+        }
+    }
+
+    async fn publish_to_http_cache(
+        &self,
+        store_path: &str,
+        nar_hash_sha256: [u8; 32],
+        nar_size: u64,
+        references: &[String],
+        nar_body: HttpNarBody,
+    ) -> Result<(), String> {
+        if self.read_only_upstream {
+            return Ok(());
+        }
+        let (Some(base_url), Some(client)) = (&self.nix_upload_url, &self.http_client) else {
+            return Ok(());
+        };
+
+        let store_hash = extract_store_path_hash(store_path)?;
+        let nar_hash_b32 = encode_nix_base32(&nar_hash_sha256);
+        let narinfo_url = format!("{base_url}/{store_hash}.narinfo");
+        let nar_url = format!("{base_url}/nar/{nar_hash_b32}.nar");
+
+        // 1. Idempotent deduplication check: `HEAD <base>/<store_hash>.narinfo`.
+        let head_resp = match client.head(&narinfo_url).send().await {
+            Ok(resp) => resp,
+            Err(err) if is_tolerated_nix_upload_error(&err) => {
+                log_tolerated_nix_upload(store_path, "HEAD", &narinfo_url, &err.to_string());
+                return Ok(());
+            }
+            Err(err) => return Err(format!("HEAD `{narinfo_url}`: {err}")),
+        };
+        if head_resp.status() == reqwest::StatusCode::OK {
+            return Ok(());
+        }
+        if head_resp.status() != reqwest::StatusCode::NOT_FOUND {
+            if is_tolerated_nix_upload_status(head_resp.status()) {
+                log_tolerated_nix_upload(
+                    store_path,
+                    "HEAD",
+                    &narinfo_url,
+                    &format!("HTTP {}", head_resp.status()),
+                );
+                return Ok(());
+            }
+            return Err(format!(
+                "HEAD `{narinfo_url}` returned unexpected status {}",
+                head_resp.status()
+            ));
+        }
+
+        // 2. Upload canonical NAR via streaming `PUT <base>/nar/<nar_hash_b32>.nar`.
+        let req_body = match nar_body {
+            HttpNarBody::Bytes(bytes) => reqwest::Body::from(bytes),
+            HttpNarBody::File(mut file) => {
+                file.seek(SeekFrom::Start(0))
+                    .map_err(|e| format!("rewind streamed NAR temp file for HTTP upload: {e}"))?;
+                let async_file = tokio::fs::File::from_std(file);
+                let stream = tokio_util::io::ReaderStream::with_capacity(async_file, 256 * 1024);
+                reqwest::Body::wrap_stream(stream)
+            }
+        };
+        let put_nar_resp = match client
+            .put(&nar_url)
+            .header(reqwest::header::CONTENT_TYPE, "application/x-nix-archive")
+            .header(reqwest::header::CONTENT_LENGTH, nar_size)
+            .body(req_body)
+            .send()
+            .await
+        {
+            Ok(resp) => resp,
+            Err(err) if is_tolerated_nix_upload_error(&err) => {
+                log_tolerated_nix_upload(store_path, "PUT", &nar_url, &err.to_string());
+                return Ok(());
+            }
+            Err(err) => return Err(format!("PUT `{nar_url}`: {err}")),
+        };
+        if !put_nar_resp.status().is_success() {
+            if is_tolerated_nix_upload_status(put_nar_resp.status()) {
+                log_tolerated_nix_upload(
+                    store_path,
+                    "PUT",
+                    &nar_url,
+                    &format!("HTTP {}", put_nar_resp.status()),
+                );
+                return Ok(());
+            }
+            return Err(format!(
+                "PUT `{nar_url}` returned unexpected status {}",
+                put_nar_resp.status()
+            ));
+        }
+
+        // 3. Upload canonical `.narinfo` via `PUT <base>/<store_hash>.narinfo`.
+        let narinfo_text =
+            format_canonical_narinfo(store_path, &nar_hash_b32, nar_size, references)?;
+        let narinfo_bytes = narinfo_text.into_bytes();
+        let narinfo_len = u64::try_from(narinfo_bytes.len()).unwrap_or(u64::MAX);
+        let put_info_resp = match client
+            .put(&narinfo_url)
+            .header(reqwest::header::CONTENT_TYPE, "text/x-nix-narinfo")
+            .header(reqwest::header::CONTENT_LENGTH, narinfo_len)
+            .body(narinfo_bytes)
+            .send()
+            .await
+        {
+            Ok(resp) => resp,
+            Err(err) if is_tolerated_nix_upload_error(&err) => {
+                log_tolerated_nix_upload(store_path, "PUT", &narinfo_url, &err.to_string());
+                return Ok(());
+            }
+            Err(err) => return Err(format!("PUT `{narinfo_url}`: {err}")),
+        };
+        if !put_info_resp.status().is_success() {
+            if is_tolerated_nix_upload_status(put_info_resp.status()) {
+                log_tolerated_nix_upload(
+                    store_path,
+                    "PUT",
+                    &narinfo_url,
+                    &format!("HTTP {}", put_info_resp.status()),
+                );
+                return Ok(());
+            }
+            return Err(format!(
+                "PUT `{narinfo_url}` returned unexpected status {}",
+                put_info_resp.status()
+            ));
+        }
+
+        Ok(())
     }
 
     async fn publish_to_wal_store(root: &Path, promoted: &PromotedOutput) -> Result<(), String> {
@@ -1027,6 +1201,85 @@ const fn is_read_only_reapi_rejection(err: &ReapiUpstreamError) -> bool {
     )
 }
 
+/// Returns `true` when `status` indicates a read-only, conflicting, or
+/// temporarily unavailable HTTP Nix binary-cache upstream (`401`, `403`,
+/// `405`, `409`, `502`, or `503`).
+const fn is_tolerated_nix_upload_status(status: reqwest::StatusCode) -> bool {
+    matches!(status.as_u16(), 401 | 403 | 405 | 409 | 502 | 503)
+}
+
+/// Returns `true` when `err` is a transient network, connection, timeout, or
+/// I/O transport error talking to the remote Nix binary cache.
+fn is_tolerated_nix_upload_error(err: &reqwest::Error) -> bool {
+    err.is_connect() || err.is_timeout() || err.is_request() || err.is_body()
+}
+
+fn log_tolerated_nix_upload(store_path: &str, method: &str, url: &str, reason: &str) {
+    tracing::warn!(
+        store_path,
+        method,
+        url,
+        reason,
+        "upstream Nix binary cache rejected or failed write (tolerating upstream unavailability)"
+    );
+    eprintln!(
+        "aos-build-broker: upstream Nix binary cache {method} `{url}` failed for `{store_path}` \
+         (tolerating read-only/unavailable upstream): {reason}"
+    );
+}
+
+fn extract_store_path_hash(store_path: &str) -> Result<&str, String> {
+    if !valid_store_path(store_path) {
+        return Err(format!("invalid Nix store path `{store_path}`"));
+    }
+    let rest = store_path
+        .strip_prefix("/nix/store/")
+        .ok_or_else(|| format!("store path `{store_path}` missing `/nix/store/` prefix"))?;
+    let (hash_part, _) = rest
+        .split_once('-')
+        .ok_or_else(|| format!("store path `{store_path}` missing `-<name>` separator"))?;
+    if hash_part.len() != 32 {
+        return Err(format!(
+            "store path `{store_path}` hash part length {} != 32",
+            hash_part.len()
+        ));
+    }
+    Ok(hash_part)
+}
+
+fn format_canonical_narinfo(
+    store_path: &str,
+    nar_hash_b32: &str,
+    nar_size: u64,
+    references: &[String],
+) -> Result<String, String> {
+    let _ = NixStorePath::parse_full(store_path, DEFAULT_NIX_STORE_DIR)
+        .map_err(|_| format!("invalid Nix store path `{store_path}`"))?;
+    let mut ref_bases: Vec<String> = Vec::with_capacity(references.len());
+    for ref_path in references {
+        let sp = NixStorePath::parse_full(ref_path, DEFAULT_NIX_STORE_DIR)
+            .map_err(|_| format!("invalid reference store path `{ref_path}`"))?;
+        ref_bases.push(sp.base_name());
+    }
+    ref_bases.sort_unstable();
+    ref_bases.dedup();
+    let refs_line = if ref_bases.is_empty() {
+        "References:\n".to_string()
+    } else {
+        format!("References: {}\n", ref_bases.join(" "))
+    };
+    Ok(format!(
+        "StorePath: {store_path}\n\
+         URL: nar/{nar_hash_b32}.nar\n\
+         Compression: none\n\
+         FileHash: sha256:{nar_hash_b32}\n\
+         FileSize: {nar_size}\n\
+         NarHash: sha256:{nar_hash_b32}\n\
+         NarSize: {nar_size}\n\
+         {refs_line}"
+    ))
+}
+
 impl TerraneCatalogPublisher for TerraneWalCatalogPublisher {
     fn publish_promoted<'a>(&'a self, promoted: &'a PromotedOutput) -> CatalogPublishFuture<'a> {
         Box::pin(async move {
@@ -1058,6 +1311,17 @@ impl TerraneCatalogPublisher for TerraneWalCatalogPublisher {
                 }
             }
 
+            if !self.read_only_upstream && self.nix_upload_url.is_some() {
+                self.publish_to_http_cache(
+                    &promoted.store_path,
+                    promoted.nar_hash_sha256,
+                    promoted.nar_size,
+                    &promoted.references,
+                    HttpNarBody::Bytes(Bytes::from(promoted.nar_bytes.clone())),
+                )
+                .await?;
+            }
+
             Ok(())
         })
     }
@@ -1070,14 +1334,15 @@ impl TerraneCatalogPublisher for TerraneWalCatalogPublisher {
         Box::pin(async move {
             let need_wal = self.wal_dir.is_some();
             let need_reapi = !self.read_only_upstream && self.reapi.is_some();
-            if !need_wal && !need_reapi {
+            let need_http = !self.read_only_upstream && self.nix_upload_url.is_some();
+            if !need_wal && !need_reapi && !need_http {
                 return Ok(());
             }
 
             let staged_owned = staged_path.to_path_buf();
             let expected_sha = streamed.nar_hash_sha256;
             let expected_size = streamed.nar_size;
-            let mut nar_file = tokio::task::spawn_blocking(move || {
+            let nar_file = tokio::task::spawn_blocking(move || {
                 stream_verified_nar_to_temp_file(&staged_owned, expected_sha, expected_size)
             })
             .await
@@ -1120,7 +1385,10 @@ impl TerraneCatalogPublisher for TerraneWalCatalogPublisher {
             }
 
             if need_reapi && let Some(reapi) = &self.reapi {
-                nar_file
+                let mut reapi_file = nar_file
+                    .try_clone()
+                    .map_err(|e| format!("dup streamed NAR temp fd for REAPI: {e}"))?;
+                reapi_file
                     .seek(SeekFrom::Start(0))
                     .map_err(|e| format!("rewind streamed NAR temp file for REAPI: {e}"))?;
                 let nar_digest = ProtoDigest {
@@ -1128,7 +1396,7 @@ impl TerraneCatalogPublisher for TerraneWalCatalogPublisher {
                     size_bytes: i64::try_from(streamed.nar_size).unwrap_or(i64::MAX),
                 };
                 if let Err(err) = reapi
-                    .put_blob_from_fd(&streamed.domain, nar_digest, nar_file)
+                    .put_blob_from_fd(&streamed.domain, nar_digest, reapi_file)
                     .await
                 {
                     if is_read_only_reapi_rejection(&err) {
@@ -1141,6 +1409,20 @@ impl TerraneCatalogPublisher for TerraneWalCatalogPublisher {
                         return Err(format!("publish NAR to Terrane REAPI CAS: {err}"));
                     }
                 }
+            }
+
+            if need_http {
+                let http_file = nar_file
+                    .try_clone()
+                    .map_err(|e| format!("dup streamed NAR temp fd for HTTP upload: {e}"))?;
+                self.publish_to_http_cache(
+                    &streamed.store_path,
+                    streamed.nar_hash_sha256,
+                    streamed.nar_size,
+                    &streamed.references,
+                    HttpNarBody::File(http_file),
+                )
+                .await?;
             }
 
             Ok(())
@@ -3954,5 +4236,221 @@ mod tests {
                 .join("33333333333333333333333333333333-teama-2")
                 .exists()
         );
+    }
+
+    #[tokio::test]
+    async fn http_nix_cache_upload_handles_promoted_streamed_dedup_readonly_and_errors() {
+        use axum::Router;
+        use axum::extract::{Path as AxumPath, State};
+        use axum::http::{Method, StatusCode};
+        use axum::routing::any;
+        use std::sync::Mutex;
+
+        #[derive(Default)]
+        struct MockCacheState {
+            requests: Vec<(String, String)>,
+            nars: BTreeMap<String, Vec<u8>>,
+            narinfos: BTreeMap<String, String>,
+            forced_status: Option<StatusCode>,
+        }
+
+        async fn handle_req(
+            State(state): State<Arc<Mutex<MockCacheState>>>,
+            method: Method,
+            AxumPath(tail): AxumPath<String>,
+            body: Bytes,
+        ) -> StatusCode {
+            let mut st = state.lock().unwrap();
+            let path = format!("/{tail}");
+            st.requests.push((method.to_string(), path.clone()));
+            if let Some(code) = st.forced_status {
+                return code;
+            }
+            match method {
+                Method::HEAD => {
+                    if st.narinfos.contains_key(&path) {
+                        StatusCode::OK
+                    } else {
+                        StatusCode::NOT_FOUND
+                    }
+                }
+                Method::PUT => {
+                    if path.starts_with("/nar/") {
+                        st.nars.insert(path, body.to_vec());
+                        StatusCode::OK
+                    } else if path.ends_with(".narinfo") {
+                        let text = String::from_utf8(body.to_vec()).unwrap();
+                        st.narinfos.insert(path, text);
+                        StatusCode::OK
+                    } else {
+                        StatusCode::NOT_FOUND
+                    }
+                }
+                _ => StatusCode::METHOD_NOT_ALLOWED,
+            }
+        }
+
+        let state = Arc::new(Mutex::new(MockCacheState::default()));
+        let app = Router::new()
+            .route("/{*tail}", any(handle_req))
+            .with_state(Arc::clone(&state));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let base_url = format!("http://{addr}");
+
+        let dir = tempfile::tempdir().unwrap();
+        let out1 = dir.path().join("out1");
+        fs::create_dir_all(&out1).unwrap();
+        let dep_ref = "/nix/store/11111111111111111111111111111111-dep-lib".to_string();
+        fs::write(out1.join("hello.txt"), format!("uses {dep_ref}\n")).unwrap();
+
+        let store_hash_1 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let store_path_1 = format!("/nix/store/{store_hash_1}-promoted-pkg");
+        let promoted = crate::promote::promote_output(PromoteRequest {
+            output_dir: &out1,
+            store_path: &store_path_1,
+            output_domain: "public",
+            target_domain: "public",
+            selector_tier: "dev",
+            allowed_refs: &BTreeSet::from([dep_ref.clone()]),
+            ref_nar_hashes: &BTreeMap::new(),
+            fod_hash: None,
+            attested_at: 1_750_000_020,
+            max_bytes: DEFAULT_MAX_PROMOTE_BYTES,
+        })
+        .unwrap();
+        let nar_hash_1 = encode_nix_base32(&promoted.nar_hash_sha256);
+
+        let publisher = TerraneWalCatalogPublisher::new(None, None)
+            .with_nix_upload_url(Some(base_url.clone()))
+            .unwrap();
+
+        // 1. `publish_promoted`: HEAD miss -> PUT /nar/<hash>.nar -> PUT /<hash>.narinfo.
+        publisher.publish_promoted(&promoted).await.unwrap();
+        {
+            let st = state.lock().unwrap();
+            assert_eq!(
+                st.requests,
+                vec![
+                    ("HEAD".to_string(), format!("/{store_hash_1}.narinfo")),
+                    ("PUT".to_string(), format!("/nar/{nar_hash_1}.nar")),
+                    ("PUT".to_string(), format!("/{store_hash_1}.narinfo")),
+                ]
+            );
+            assert_eq!(
+                st.nars.get(&format!("/nar/{nar_hash_1}.nar")),
+                Some(&promoted.nar_bytes)
+            );
+            let uploaded_info = st
+                .narinfos
+                .get(&format!("/{store_hash_1}.narinfo"))
+                .unwrap();
+            assert!(uploaded_info.contains(&format!("StorePath: {store_path_1}\n")));
+            assert!(uploaded_info.contains(&format!("URL: nar/{nar_hash_1}.nar\n")));
+            assert!(uploaded_info.contains("Compression: none\n"));
+            assert!(uploaded_info.contains(&format!("FileHash: sha256:{nar_hash_1}\n")));
+            assert!(uploaded_info.contains(&format!("FileSize: {}\n", promoted.nar_size)));
+            assert!(uploaded_info.contains(&format!("NarHash: sha256:{nar_hash_1}\n")));
+            assert!(uploaded_info.contains(&format!("NarSize: {}\n", promoted.nar_size)));
+            assert!(
+                uploaded_info.contains("References: 11111111111111111111111111111111-dep-lib\n")
+            );
+        }
+
+        // 2. Second `publish_promoted` sees HEAD 200 OK and skips both PUTs.
+        state.lock().unwrap().requests.clear();
+        publisher.publish_promoted(&promoted).await.unwrap();
+        {
+            let st = state.lock().unwrap();
+            assert_eq!(
+                st.requests,
+                vec![("HEAD".to_string(), format!("/{store_hash_1}.narinfo"))]
+            );
+        }
+
+        // 3. `publish_streamed`: streams canonical NAR from temp file via HEAD -> PUT NAR -> PUT narinfo.
+        let out2_parent = dir.path().join("anchor");
+        let out2 = out2_parent.join("out2");
+        fs::create_dir_all(&out2).unwrap();
+        fs::write(out2.join("streamed.bin"), vec![0x5Au8; 300_000]).unwrap();
+        let store_hash_2 = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let store_path_2 = format!("/nix/store/{store_hash_2}-streamed-pkg");
+        let broker_store = HostBrokerStorePublisher::new(dir.path().join("broker-store"), None);
+        let staged = broker_store
+            .stage_streamed_output_under_anchor(
+                &out2_parent,
+                &["out2"],
+                PromoteRequest {
+                    output_dir: &out2,
+                    store_path: &store_path_2,
+                    output_domain: "public",
+                    target_domain: "public",
+                    selector_tier: "dev",
+                    allowed_refs: &BTreeSet::new(),
+                    ref_nar_hashes: &BTreeMap::new(),
+                    fod_hash: None,
+                    attested_at: 1_750_000_021,
+                    max_bytes: DEFAULT_MAX_PROMOTE_BYTES,
+                },
+            )
+            .unwrap();
+        let nar_hash_2 = encode_nix_base32(&staged.streamed.nar_hash_sha256);
+
+        state.lock().unwrap().requests.clear();
+        publisher
+            .publish_streamed(&staged.streamed, staged.disk_path())
+            .await
+            .unwrap();
+        {
+            let st = state.lock().unwrap();
+            assert_eq!(
+                st.requests,
+                vec![
+                    ("HEAD".to_string(), format!("/{store_hash_2}.narinfo")),
+                    ("PUT".to_string(), format!("/nar/{nar_hash_2}.nar")),
+                    ("PUT".to_string(), format!("/{store_hash_2}.narinfo")),
+                ]
+            );
+            let uploaded_nar = st.nars.get(&format!("/nar/{nar_hash_2}.nar")).unwrap();
+            assert_eq!(uploaded_nar.len() as u64, staged.streamed.nar_size);
+            let actual_sha: [u8; 32] = Sha256::digest(uploaded_nar).into();
+            assert_eq!(actual_sha, staged.streamed.nar_hash_sha256);
+        }
+
+        // 4. `read_only_upstream = true` skips all HTTP requests.
+        state.lock().unwrap().requests.clear();
+        let ro_publisher = TerraneWalCatalogPublisher::new(None, None)
+            .with_nix_upload_url(Some(base_url.clone()))
+            .unwrap()
+            .with_read_only_upstream(true);
+        ro_publisher.publish_promoted(&promoted).await.unwrap();
+        ro_publisher
+            .publish_streamed(&staged.streamed, staged.disk_path())
+            .await
+            .unwrap();
+        assert!(state.lock().unwrap().requests.is_empty());
+
+        // 5. Tolerate 403 / 503 rejections and connection errors without failing builds.
+        for code in [StatusCode::FORBIDDEN, StatusCode::SERVICE_UNAVAILABLE] {
+            state.lock().unwrap().forced_status = Some(code);
+            publisher.publish_promoted(&promoted).await.unwrap();
+            publisher
+                .publish_streamed(&staged.streamed, staged.disk_path())
+                .await
+                .unwrap();
+        }
+        server_task.abort();
+
+        // Closed / unreachable port is tolerated without aborting the build.
+        let closed_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dead_addr = closed_listener.local_addr().unwrap();
+        drop(closed_listener);
+        let dead_publisher = TerraneWalCatalogPublisher::new(None, None)
+            .with_nix_upload_url(Some(format!("http://{dead_addr}")))
+            .unwrap();
+        dead_publisher.publish_promoted(&promoted).await.unwrap();
     }
 }

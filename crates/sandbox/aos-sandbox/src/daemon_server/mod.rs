@@ -106,46 +106,50 @@ pub struct DaemonConfig {
     pub build_broker_substituter_urls: Vec<String>,
     /// Whether per-sandbox `aos-build-broker` instances pass `--allow-on-demand-substitute`.
     pub build_broker_allow_on_demand_substitute: bool,
+    /// Optional HTTP(S) Nix binary-cache upload URL forwarded to `aos-build-broker` via `--nix-upload-url`.
+    pub build_broker_nix_upload_url: Option<String>,
+    /// Whether per-sandbox `aos-build-broker` instances pass `--read-only-upstream`.
+    pub build_broker_read_only_upstream: bool,
+    /// Trusted Nix binary-cache public keys forwarded to `aos-build-broker` via `--trusted-public-key`.
+    pub build_broker_trusted_public_keys: Vec<String>,
 }
 
 impl DaemonConfig {
     /// Builds configuration from environment overrides and canonical defaults.
     #[must_use]
     pub fn from_env() -> Self {
-        let net_proxy_port = std::env::var("AOS_NET_PROXY_PORT")
-            .ok()
+        Self::from_env_lookup(|name| std::env::var(name).ok())
+    }
+
+    /// Builds configuration using a caller-supplied environment lookup function
+    /// (enables deterministic unit testing without mutating process globals).
+    #[must_use]
+    pub(crate) fn from_env_lookup(get: impl Fn(&str) -> Option<String>) -> Self {
+        let net_proxy_port = get("AOS_NET_PROXY_PORT")
             .and_then(|v| v.parse::<u16>().ok())
             .filter(|&p| p > 0);
-        let net_proxy_admin_socket = std::env::var("AOS_NET_PROXY_ADMIN_SOCKET")
-            .ok()
+        let net_proxy_admin_socket = get("AOS_NET_PROXY_ADMIN_SOCKET")
             .filter(|v| !v.is_empty())
             .map(PathBuf::from);
-        let net_proxy_fetch_socket = std::env::var("AOS_NET_PROXY_FETCH_SOCKET")
-            .ok()
+        let net_proxy_fetch_socket = get("AOS_NET_PROXY_FETCH_SOCKET")
             .filter(|v| !v.is_empty())
             .map(PathBuf::from);
-        let net_proxy_connect_enabled = std::env::var("AOS_NET_PROXY_CONNECT_ENABLED")
-            .ok()
+        let net_proxy_connect_enabled = get("AOS_NET_PROXY_CONNECT_ENABLED")
             .map(|v| matches!(v.as_str(), "1" | "true" | "yes"))
             .unwrap_or(false);
-        let net_proxy_require_sni_match = std::env::var("AOS_NET_PROXY_REQUIRE_SNI_MATCH")
-            .ok()
+        let net_proxy_require_sni_match = get("AOS_NET_PROXY_REQUIRE_SNI_MATCH")
             .map(|v| !matches!(v.as_str(), "0" | "false" | "no"))
             .unwrap_or(true);
-        let net_proxy_allow_fod_network = std::env::var("AOS_NET_PROXY_ALLOW_FOD_NETWORK")
-            .ok()
+        let net_proxy_allow_fod_network = get("AOS_NET_PROXY_ALLOW_FOD_NETWORK")
             .map(|v| matches!(v.as_str(), "1" | "true" | "yes"))
             .unwrap_or(false);
-        let terrane_reapi_socket = std::env::var("AOS_TERRANE_REAPI_SOCKET")
-            .ok()
+        let terrane_reapi_socket = get("AOS_TERRANE_REAPI_SOCKET")
             .filter(|v| !v.is_empty())
             .map(PathBuf::from);
-        let build_broker_wal_dir = std::env::var("AOS_BUILD_BROKER_WAL_DIR")
-            .ok()
+        let build_broker_wal_dir = get("AOS_BUILD_BROKER_WAL_DIR")
             .filter(|v| !v.is_empty())
             .map(PathBuf::from);
-        let build_broker_substituter_urls = std::env::var("AOS_BUILD_BROKER_SUBSTITUTER_URLS")
-            .ok()
+        let build_broker_substituter_urls = get("AOS_BUILD_BROKER_SUBSTITUTER_URLS")
             .map(|raw| {
                 raw.split(|c: char| c == ',' || c.is_whitespace())
                     .map(str::trim)
@@ -155,28 +159,37 @@ impl DaemonConfig {
             })
             .unwrap_or_default();
         let build_broker_allow_on_demand_substitute =
-            std::env::var("AOS_BUILD_BROKER_ALLOW_ON_DEMAND_SUBSTITUTE")
-                .ok()
+            get("AOS_BUILD_BROKER_ALLOW_ON_DEMAND_SUBSTITUTE")
                 .is_some_and(|v| matches!(v.as_str(), "1" | "true" | "yes"));
+        let build_broker_nix_upload_url = get("AOS_BUILD_BROKER_NIX_UPLOAD_URL")
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty());
+        let build_broker_read_only_upstream = get("AOS_BUILD_BROKER_READ_ONLY_UPSTREAM")
+            .is_some_and(|v| matches!(v.as_str(), "1" | "true" | "yes"));
+        let build_broker_trusted_public_keys = get("AOS_BUILD_BROKER_TRUSTED_PUBLIC_KEYS")
+            .map(|raw| {
+                raw.split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
 
         Self {
             policy_path: PathBuf::from(
-                std::env::var("AOS_SANDBOX_POLICY").unwrap_or_else(|_| POLICY_PATH.to_string()),
+                get("AOS_SANDBOX_POLICY").unwrap_or_else(|| POLICY_PATH.to_string()),
             ),
-            socket_path: PathBuf::from(
-                std::env::var("AOS_SANDBOX_SOCKET").unwrap_or_else(|_| daemon_socket()),
-            ),
+            socket_path: PathBuf::from(get("AOS_SANDBOX_SOCKET").unwrap_or_else(daemon_socket)),
             audit_socket: PathBuf::from(
-                std::env::var("AOS_SANDBOX_AUDIT_SOCKET")
-                    .unwrap_or_else(|_| AUDIT_JOURNAL_SOCKET.to_string()),
+                get("AOS_SANDBOX_AUDIT_SOCKET").unwrap_or_else(|| AUDIT_JOURNAL_SOCKET.to_string()),
             ),
-            nspawn_bin: std::env::var("AOS_SANDBOX_NSPAWN")
-                .unwrap_or_else(|_| "systemd-nspawn".to_string()),
-            socket_proxyd_bin: std::env::var("AOS_SANDBOX_SOCKET_PROXYD")
-                .unwrap_or_else(|_| "systemd-socket-proxyd".to_string()),
-            helper_path: std::env::var("AOS_SANDBOX_HELPER_PATH")
-                .or_else(|_| std::env::var("PATH"))
-                .unwrap_or_else(|_| "/run/current-system/sw/bin".to_string()),
+            nspawn_bin: get("AOS_SANDBOX_NSPAWN").unwrap_or_else(|| "systemd-nspawn".to_string()),
+            socket_proxyd_bin: get("AOS_SANDBOX_SOCKET_PROXYD")
+                .unwrap_or_else(|| "systemd-socket-proxyd".to_string()),
+            helper_path: get("AOS_SANDBOX_HELPER_PATH")
+                .or_else(|| get("PATH"))
+                .unwrap_or_else(|| "/run/current-system/sw/bin".to_string()),
             net_proxy_admin_socket,
             net_proxy_fetch_socket,
             net_proxy_port,
@@ -187,6 +200,9 @@ impl DaemonConfig {
             build_broker_wal_dir,
             build_broker_substituter_urls,
             build_broker_allow_on_demand_substitute,
+            build_broker_nix_upload_url,
+            build_broker_read_only_upstream,
+            build_broker_trusted_public_keys,
         }
     }
 }

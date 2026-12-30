@@ -187,6 +187,9 @@ pub struct GatewayListen {
     /// Optional maximum future/past timestamp skew in seconds accepted by the
     /// proof replay cache (`> 0`).
     pub replay_max_skew_secs: Option<u64>,
+    /// Optional clean non-root absolute path to a `0600` Nix binary-cache
+    /// Ed25519 secret signing key file (`<key-name>:<base64-key>`).
+    pub nix_signing_key_file: Option<String>,
 }
 
 /// Optional `[compactor]` daemon configuration for `terrane-compact`
@@ -300,6 +303,10 @@ pub struct Exposure {
     pub freshness: Option<String>,
     /// Optional byte quota (`> 0`, cache surfaces only).
     pub quota_bytes: Option<u64>,
+    /// Whether the Nix binary-cache surface admits store paths whose
+    /// `References:` include external paths absent from this cache (valid only
+    /// when `surface == SurfaceKind::Nix`; default `false`).
+    pub allow_dangling: bool,
 }
 
 impl Exposure {
@@ -605,6 +612,10 @@ pub enum Problem {
     GatewayHomeTier(String),
     /// An optional `[gateway]` operational tuning limit or timeout was configured as zero.
     ZeroGatewayTuning(String),
+    /// A non-Nix exposure enabled `allowDangling = true`.
+    AllowDanglingNotNix(String),
+    /// `[gateway].nixSigningKeyFile` is not a clean non-root absolute path.
+    BadNixSigningKeyFile(String),
 }
 
 impl Problem {
@@ -690,6 +701,8 @@ impl Problem {
             Self::DuplicateCompactorKeyFile => ("duplicateCompactorKeyFile", Vec::new()),
             Self::GatewayHomeTier(loc) => ("gatewayHomeTier", vec![loc.clone()]),
             Self::ZeroGatewayTuning(field) => ("zeroGatewayTuning", vec![field.clone()]),
+            Self::AllowDanglingNotNix(ep) => ("allowDanglingNotNix", vec![ep.clone()]),
+            Self::BadNixSigningKeyFile(path) => ("badNixSigningKeyFile", vec![path.clone()]),
         }
     }
 }
@@ -944,6 +957,11 @@ pub fn exposure_problems(
             out.push(Problem::BadExposureDomain(e.endpoint.clone()));
         }
     }
+    for e in exposures {
+        if e.allow_dangling && e.surface != SurfaceKind::Nix {
+            out.push(Problem::AllowDanglingNotNix(e.endpoint.clone()));
+        }
+    }
     out
 }
 
@@ -1027,6 +1045,11 @@ pub fn gateway_problems(
         && !is_non_root_absolute(path)
     {
         out.push(Problem::BadAccessTouchTokenFile(path.clone()));
+    }
+    if let Some(path) = &gw.nix_signing_key_file
+        && !is_non_root_absolute(path)
+    {
+        out.push(Problem::BadNixSigningKeyFile(path.clone()));
     }
     let tuning_fields: [(&str, Option<u64>); 10] = [
         ("maxReplayEntries", gw.max_replay_entries),
@@ -1326,6 +1349,7 @@ mod tests {
                     selector: None,
                     freshness: None,
                     quota_bytes: None,
+                    allow_dangling: false,
                 },
                 Exposure {
                     view: "heads/nix".to_owned(),
@@ -1339,6 +1363,7 @@ mod tests {
                     selector: None,
                     freshness: None,
                     quota_bytes: Some(1_048_576),
+                    allow_dangling: false,
                 },
             ],
             staging_age: DEFAULT_STAGING_AGE,

@@ -137,6 +137,7 @@ fn make_exposure(surface: SurfaceKind, view: &str) -> Exposure {
         selector: None,
         freshness: None,
         quota_bytes: None,
+        allow_dangling: false,
     }
 }
 

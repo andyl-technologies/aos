@@ -274,7 +274,9 @@ impl Error {
                 ErrorKind::Unauthorized
             }
             SecretError::FileTooLarge => ErrorKind::TooLarge,
-            SecretError::InvalidPath | SecretError::InvalidSeedFormat => ErrorKind::InvalidInput,
+            SecretError::InvalidPath
+            | SecretError::InvalidSeedFormat
+            | SecretError::InvalidNixSigningKeyFormat => ErrorKind::InvalidInput,
             SecretError::Io(io_err) if io_err.kind() == std::io::ErrorKind::NotFound => {
                 ErrorKind::NotFound
             }

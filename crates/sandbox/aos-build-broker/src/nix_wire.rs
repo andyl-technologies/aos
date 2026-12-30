@@ -38,6 +38,9 @@ use aos_net_proxy::{
 };
 use aos_sandbox_core::net_proxy::offline_network;
 use aos_sandbox_core::spec::{Network, Spec, valid_store_path};
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+use ed25519_dalek::{Signature, VerifyingKey};
 use sha2::{Digest as _, Sha256, Sha512};
 use terrane_sdk::ObjectDigest;
 use terrane_sdk::surfaces::nix::{NarNode, decompress_nar_zstd_bounded, encode_nix_base32};
@@ -1102,24 +1105,72 @@ const SUBSTITUTER_HEADER_TIMEOUT: Duration = Duration::from_secs(10);
 /// Per-chunk body read timeout for HTTP(S) binary-cache requests.
 const SUBSTITUTER_READ_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// Parses a trusted Nix binary-cache Ed25519 public key in standard Nix
+/// `<key-name>:<base64-32-byte-pubkey>` format.
+///
+/// # Errors
+///
+/// Returns an error string if the key name is empty or contains invalid
+/// characters, the base64 payload does not decode to 32 bytes, or the bytes do
+/// not represent a valid Ed25519 verifying key.
+pub fn parse_trusted_public_key(raw: &str) -> Result<(String, [u8; 32]), String> {
+    let trimmed = raw.trim();
+    let Some((name, b64)) = trimmed.split_once(':') else {
+        return Err(format!(
+            "invalid --trusted-public-key `{raw}`: expected `<name>:<base64-ed25519-pub>`"
+        ));
+    };
+    if name.is_empty()
+        || !name
+            .bytes()
+            .all(|b| (0x21..=0x7E).contains(&b) && b != b':')
+    {
+        return Err(format!(
+            "invalid --trusted-public-key `{raw}`: key name must be non-empty printable ASCII without `:`"
+        ));
+    }
+    let decoded = BASE64_STANDARD
+        .decode(b64.as_bytes())
+        .map_err(|err| format!("invalid --trusted-public-key `{raw}` base64: {err}"))?;
+    let pk_bytes: [u8; 32] = decoded.as_slice().try_into().map_err(|_| {
+        format!(
+            "invalid --trusted-public-key `{raw}`: expected 32-byte Ed25519 public key, got {} bytes",
+            decoded.len()
+        )
+    })?;
+    VerifyingKey::from_bytes(&pk_bytes)
+        .map_err(|err| format!("invalid --trusted-public-key `{raw}` Ed25519 key: {err}"))?;
+    Ok((name.to_string(), pk_bytes))
+}
+
 /// Binary-cache substituter supporting local `file://` directories as well as
 /// remote `http://` and `https://` Nix binary caches (`<hash>.narinfo` + NAR
-/// fetch, hash verification, and `none`/`zstd` decompression).
+/// fetch, optional Ed25519 `Sig:` verification, hash verification, and
+/// `none`/`zstd` decompression).
 #[derive(Clone)]
 pub struct FileBinaryCacheSubstituter {
     /// Local binary-cache root directories parsed from `--substituter-url file://...`.
     pub cache_dirs: Vec<PathBuf>,
     /// Remote HTTP(S) binary-cache base URLs (without trailing `/`).
     pub http_caches: Vec<String>,
+    /// Trusted Nix Ed25519 public keys `(key_name, pubkey_bytes)` enforced on
+    /// `.narinfo` `Sig:` lines when non-empty.
+    pub trusted_public_keys: Vec<(String, [u8; 32])>,
     http_client: Option<Arc<dyn HttpClient>>,
     dns: Arc<dyn DnsResolver>,
 }
 
 impl std::fmt::Debug for FileBinaryCacheSubstituter {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let key_names: Vec<&str> = self
+            .trusted_public_keys
+            .iter()
+            .map(|(name, _)| name.as_str())
+            .collect();
         f.debug_struct("FileBinaryCacheSubstituter")
             .field("cache_dirs", &self.cache_dirs)
             .field("http_caches", &self.http_caches)
+            .field("trusted_public_keys", &key_names)
             .finish_non_exhaustive()
     }
 }
@@ -1154,9 +1205,20 @@ impl FileBinaryCacheSubstituter {
         Self {
             cache_dirs,
             http_caches,
+            trusted_public_keys: Vec::new(),
             http_client,
             dns: Arc::new(TokioDnsResolver),
         }
+    }
+
+    /// Configures trusted Nix Ed25519 public keys (`(key_name, pubkey_bytes)`)
+    /// required to verify `.narinfo` `Sig:` lines before accepting substituted
+    /// store paths. When empty, signature verification is skipped for
+    /// backwards compatibility.
+    #[must_use]
+    pub fn with_trusted_public_keys(mut self, keys: Vec<(String, [u8; 32])>) -> Self {
+        self.trusted_public_keys = keys;
+        self
     }
 
     /// Overrides the HTTP client and DNS resolver used for `http://`/`https://`
@@ -1246,6 +1308,8 @@ struct ParsedNarinfo {
     file_hash: Option<[u8; 32]>,
     file_size: Option<u64>,
     nar_hash: Option<[u8; 32]>,
+    nar_size_present: bool,
+    sigs: Vec<String>,
 }
 
 fn parse_narinfo_sha256(val: &str) -> Option<[u8; 32]> {
@@ -1282,6 +1346,8 @@ fn parse_narinfo_full(text: &str) -> Option<ParsedNarinfo> {
     let mut file_size = None;
     let mut nar_hash = None;
     let mut nar_size = 0u64;
+    let mut nar_size_present = false;
+    let mut sigs = Vec::new();
 
     for line in text.lines() {
         let Some((k, v)) = line.split_once(':') else {
@@ -1300,7 +1366,17 @@ fn parse_narinfo_full(text: &str) -> Option<ParsedNarinfo> {
             "FileHash" => file_hash = parse_narinfo_sha256(val),
             "FileSize" => file_size = val.parse().ok(),
             "NarHash" => nar_hash = parse_narinfo_sha256(val),
-            "NarSize" => nar_size = val.parse().unwrap_or(0),
+            "NarSize" => {
+                if let Ok(parsed_size) = val.parse::<u64>() {
+                    nar_size = parsed_size;
+                    nar_size_present = true;
+                }
+            }
+            "Sig" => {
+                if !val.is_empty() {
+                    sigs.push(val.to_string());
+                }
+            }
             "Deriver" => {
                 if !val.is_empty() && val != "unknown-deriver" {
                     deriver = if val.starts_with("/nix/store/") {
@@ -1344,7 +1420,75 @@ fn parse_narinfo_full(text: &str) -> Option<ParsedNarinfo> {
         file_hash,
         file_size,
         nar_hash,
+        nar_size_present,
+        sigs,
     })
+}
+
+/// Verifies that `parsed` carries at least one valid Ed25519 `Sig:` over the
+/// canonical Nix fingerprint matching a key in `trusted_keys`.
+///
+/// Returns `Ok(())` immediately when `trusted_keys` is empty for backwards
+/// compatibility; fails closed when `trusted_keys` is non-empty and no valid
+/// signature matches.
+fn verify_narinfo_signature(
+    parsed: &ParsedNarinfo,
+    trusted_keys: &[(String, [u8; 32])],
+) -> Result<(), String> {
+    if trusted_keys.is_empty() {
+        return Ok(());
+    }
+    let nar_hash = parsed.nar_hash.ok_or_else(|| {
+        format!(
+            ".narinfo for `{}` missing valid sha256 NarHash for signature verification",
+            parsed.info.store_path
+        )
+    })?;
+    if !parsed.nar_size_present {
+        return Err(format!(
+            ".narinfo for `{}` missing NarSize for signature verification",
+            parsed.info.store_path
+        ));
+    }
+
+    let mut sorted_refs: Vec<&str> = parsed.info.references.iter().map(String::as_str).collect();
+    sorted_refs.sort_unstable();
+    sorted_refs.dedup();
+    let nar_hash_b32 = encode_nix_base32(&nar_hash);
+    let fingerprint = format!(
+        "1;{};sha256:{nar_hash_b32};{};{}",
+        parsed.info.store_path,
+        parsed.info.nar_size,
+        sorted_refs.join(","),
+    );
+
+    for sig_val in &parsed.sigs {
+        let Some((key_name, sig_b64)) = sig_val.split_once(':') else {
+            continue;
+        };
+        let Ok(sig_raw) = BASE64_STANDARD.decode(sig_b64.as_bytes()) else {
+            continue;
+        };
+        let Ok(sig_arr) = <[u8; 64]>::try_from(sig_raw.as_slice()) else {
+            continue;
+        };
+        let sig = Signature::from_bytes(&sig_arr);
+        for (trusted_name, trusted_pk) in trusted_keys {
+            if trusted_name != key_name {
+                continue;
+            }
+            if let Ok(vk) = VerifyingKey::from_bytes(trusted_pk)
+                && vk.verify_strict(fingerprint.as_bytes(), &sig).is_ok()
+            {
+                return Ok(());
+            }
+        }
+    }
+
+    Err(format!(
+        ".narinfo for `{}` has no valid Ed25519 signature matching configured trusted public keys",
+        parsed.info.store_path
+    ))
 }
 
 fn verify_and_decode_substituted_nar(
@@ -1478,10 +1622,11 @@ impl SubstituterClient for FileBinaryCacheSubstituter {
                 for dir in &self.cache_dirs {
                     let narinfo_path = dir.join(format!("{hash_part}.narinfo"));
                     if let Ok(raw) = std::fs::read_to_string(&narinfo_path)
-                        && let Some(info) = parse_narinfo(&raw)
-                        && info.store_path == *path
+                        && let Some(parsed) = parse_narinfo_full(&raw)
+                        && parsed.info.store_path == *path
+                        && verify_narinfo_signature(&parsed, &self.trusted_public_keys).is_ok()
                     {
-                        hit = Some(info);
+                        hit = Some(parsed.info);
                         break;
                     }
                 }
@@ -1491,10 +1636,11 @@ impl SubstituterClient for FileBinaryCacheSubstituter {
                         if let Ok(Some(bytes)) =
                             self.http_get_bounded(&url, MAX_NARINFO_BYTES).await
                             && let Ok(text) = std::str::from_utf8(&bytes)
-                            && let Some(info) = parse_narinfo(text)
-                            && info.store_path == *path
+                            && let Some(parsed) = parse_narinfo_full(text)
+                            && parsed.info.store_path == *path
+                            && verify_narinfo_signature(&parsed, &self.trusted_public_keys).is_ok()
                         {
-                            hit = Some(info);
+                            hit = Some(parsed.info);
                             break;
                         }
                     }
@@ -1530,6 +1676,7 @@ impl SubstituterClient for FileBinaryCacheSubstituter {
                 if parsed.info.store_path != store_path {
                     continue;
                 }
+                verify_narinfo_signature(&parsed, &self.trusted_public_keys)?;
                 let rel_url = validate_nar_relative_url(&parsed.url)?;
                 let nar_path = dir.join(rel_url);
                 let mut f = std::fs::File::open(&nar_path).map_err(|e| {
@@ -1570,6 +1717,7 @@ impl SubstituterClient for FileBinaryCacheSubstituter {
                         parsed.info.store_path
                     ));
                 }
+                verify_narinfo_signature(&parsed, &self.trusted_public_keys)?;
                 let rel_url = validate_nar_relative_url(&parsed.url)?;
                 let nar_url = format!("{base_url}/{rel_url}");
                 let Some(raw) = self.http_get_bounded(&nar_url, max_bytes).await? else {
@@ -7167,5 +7315,153 @@ mod tests {
         let _ = tx.send(true);
         drop(client);
         server_task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn file_binary_cache_substituter_enforces_ed25519_trusted_public_keys() {
+        use ed25519_dalek::{Signer as _, SigningKey};
+
+        let cache_dir = tempfile::tempdir().unwrap();
+        let nar_dir = cache_dir.path().join("nar");
+        std::fs::create_dir_all(&nar_dir).unwrap();
+
+        let trusted_sk = SigningKey::from_bytes(&[0x41u8; 32]);
+        let trusted_pk = trusted_sk.verifying_key().to_bytes();
+        let trusted_key_str = format!("cache.test-1:{}", BASE64_STANDARD.encode(trusted_pk));
+        let parsed_trusted = parse_trusted_public_key(&trusted_key_str).unwrap();
+
+        let wrong_sk = SigningKey::from_bytes(&[0x42u8; 32]);
+
+        let tree = NarNode::File {
+            executable: false,
+            contents: b"signed payload\n".to_vec(),
+        };
+        let nar = serialize_canonical_nar(&tree).unwrap();
+        let nar_sha: [u8; 32] = Sha256::digest(&nar).into();
+        let nar_b32 = encode_nix_base32(&nar_sha);
+        std::fs::write(nar_dir.join(format!("{nar_b32}.nar")), &nar).unwrap();
+
+        let ref_a = "/nix/store/11111111111111111111111111111111-ref-a";
+        let ref_b = "/nix/store/99999999999999999999999999999999-ref-b";
+        let base_narinfo = |store_path: &str, sig_line: Option<&str>| -> String {
+            let mut text = format!(
+                "StorePath: {store_path}\n\
+                 URL: nar/{nar_b32}.nar\n\
+                 Compression: none\n\
+                 FileHash: sha256:{nar_b32}\n\
+                 FileSize: {}\n\
+                 NarHash: sha256:{nar_b32}\n\
+                 NarSize: {}\n\
+                 References: 99999999999999999999999999999999-ref-b 11111111111111111111111111111111-ref-a\n",
+                nar.len(),
+                nar.len(),
+            );
+            if let Some(sig) = sig_line {
+                text.push_str(&format!("Sig: {sig}\n"));
+            }
+            text
+        };
+
+        let make_fp = |store_path: &str| {
+            format!(
+                "1;{store_path};sha256:{nar_b32};{};{ref_a},{ref_b}",
+                nar.len()
+            )
+        };
+
+        // 1. Valid Ed25519 signature from trusted key.
+        let ok_hash = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let ok_path = format!("/nix/store/{ok_hash}-signed-ok");
+        let ok_sig = trusted_sk.sign(make_fp(&ok_path).as_bytes());
+        let ok_sig_val = format!("cache.test-1:{}", BASE64_STANDARD.encode(ok_sig.to_bytes()));
+        std::fs::write(
+            cache_dir.path().join(format!("{ok_hash}.narinfo")),
+            base_narinfo(&ok_path, Some(&ok_sig_val)),
+        )
+        .unwrap();
+
+        // 2. Missing signature.
+        let unsigned_hash = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let unsigned_path = format!("/nix/store/{unsigned_hash}-unsigned");
+        std::fs::write(
+            cache_dir.path().join(format!("{unsigned_hash}.narinfo")),
+            base_narinfo(&unsigned_path, None),
+        )
+        .unwrap();
+
+        // 3. Wrong signing key (even with matching key name).
+        let wrong_hash = "cccccccccccccccccccccccccccccccc";
+        let wrong_path = format!("/nix/store/{wrong_hash}-wrong-key");
+        let wrong_sig = wrong_sk.sign(make_fp(&wrong_path).as_bytes());
+        let wrong_sig_val = format!(
+            "cache.test-1:{}",
+            BASE64_STANDARD.encode(wrong_sig.to_bytes())
+        );
+        std::fs::write(
+            cache_dir.path().join(format!("{wrong_hash}.narinfo")),
+            base_narinfo(&wrong_path, Some(&wrong_sig_val)),
+        )
+        .unwrap();
+
+        // 4. Tampered signature (signed for different fingerprint).
+        let tampered_hash = "dddddddddddddddddddddddddddddddd";
+        let tampered_path = format!("/nix/store/{tampered_hash}-tampered");
+        let mut tampered_bytes = trusted_sk
+            .sign(make_fp(&tampered_path).as_bytes())
+            .to_bytes();
+        tampered_bytes[0] ^= 0xFF;
+        let tampered_sig_val = format!("cache.test-1:{}", BASE64_STANDARD.encode(tampered_bytes));
+        std::fs::write(
+            cache_dir.path().join(format!("{tampered_hash}.narinfo")),
+            base_narinfo(&tampered_path, Some(&tampered_sig_val)),
+        )
+        .unwrap();
+
+        let cache_url = format!("file://{}", cache_dir.path().display());
+
+        // With trusted public key configured: only validly signed entry succeeds; others fail closed.
+        let verified_sub = FileBinaryCacheSubstituter::from_urls(std::slice::from_ref(&cache_url))
+            .with_trusted_public_keys(vec![parsed_trusted]);
+
+        let fetched_ok = verified_sub
+            .fetch_nar("public", &ok_path, DEFAULT_MAX_PROMOTE_BYTES)
+            .await
+            .unwrap()
+            .expect("valid signature must succeed");
+        assert_eq!(fetched_ok.info.store_path, ok_path);
+
+        for rejected_path in [&unsigned_path, &wrong_path, &tampered_path] {
+            let err = verified_sub
+                .fetch_nar("public", rejected_path, DEFAULT_MAX_PROMOTE_BYTES)
+                .await
+                .unwrap_err();
+            assert!(
+                err.contains("signature"),
+                "expected signature rejection for `{rejected_path}`, got: {err}"
+            );
+        }
+
+        let infos = verified_sub
+            .query_substitutable_infos(
+                "public",
+                &[
+                    ok_path.clone(),
+                    unsigned_path.clone(),
+                    wrong_path.clone(),
+                    tampered_path.clone(),
+                ],
+            )
+            .await
+            .unwrap();
+        assert_eq!(infos.keys().cloned().collect::<Vec<_>>(), vec![ok_path]);
+
+        // Without trusted public keys configured: unsigned entries remain accepted for backwards compatibility.
+        let compat_sub = FileBinaryCacheSubstituter::from_urls(&[cache_url]);
+        let compat_fetched = compat_sub
+            .fetch_nar("public", &unsigned_path, DEFAULT_MAX_PROMOTE_BYTES)
+            .await
+            .unwrap()
+            .expect("empty trusted_public_keys must preserve backwards compatibility");
+        assert_eq!(compat_fetched.info.store_path, unsigned_path);
     }
 }

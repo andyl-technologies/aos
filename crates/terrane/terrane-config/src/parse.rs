@@ -57,6 +57,7 @@ const EXPOSURE_ALLOWED_KEYS: &[&str] = &[
     "selector",
     "freshness",
     "quotaBytes",
+    "allowDangling",
 ];
 const TIMING_ALLOWED_KEYS: &[&str] = &["writerTtl", "readerTtl", "listLag", "grace", "variantTtl"];
 const GATEWAY_ALLOWED_KEYS: &[&str] = &[
@@ -84,6 +85,7 @@ const GATEWAY_ALLOWED_KEYS: &[&str] = &[
     "packCacheBytes",
     "shardCacheBytes",
     "replayMaxSkewSecs",
+    "nixSigningKeyFile",
 ];
 const CATALOG_ALLOWED_KEYS: &[&str] = &[
     "catalogId",
@@ -413,6 +415,7 @@ fn parse_gateway_json(value: &Value) -> Result<GatewayListen, ConfigParseError> 
         pack_cache_bytes,
         shard_cache_bytes,
         replay_max_skew_secs,
+        nix_signing_key_file: opt_str(value, "nixSigningKeyFile")?,
     })
 }
 
@@ -474,6 +477,12 @@ fn parse_exposure_json(value: &Value) -> Result<Exposure, ConfigParseError> {
                 .ok_or_else(|| invalid("exposures[].quotaBytes", "expected unsigned integer"))?,
         ),
     };
+    let allow_dangling = match value.get("allowDangling") {
+        None | Some(Value::Null) => false,
+        Some(v) => v
+            .as_bool()
+            .ok_or_else(|| invalid("exposures[].allowDangling", "expected boolean"))?,
+    };
     Ok(Exposure {
         view: req_str(value, "view")?.to_owned(),
         surface,
@@ -486,6 +495,7 @@ fn parse_exposure_json(value: &Value) -> Result<Exposure, ConfigParseError> {
         selector: opt_str(value, "selector")?,
         freshness: opt_str(value, "freshness")?,
         quota_bytes,
+        allow_dangling,
     })
 }
 
@@ -848,6 +858,7 @@ struct RawGatewayToml {
     pack_cache_bytes: Option<u64>,
     shard_cache_bytes: Option<u64>,
     replay_max_skew_secs: Option<u64>,
+    nix_signing_key_file: Option<String>,
 }
 
 const fn default_max_pack() -> u64 {
@@ -872,6 +883,8 @@ struct RawExposureToml {
     selector: Option<String>,
     freshness: Option<String>,
     quota_bytes: Option<u64>,
+    #[serde(default)]
+    allow_dangling: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1111,6 +1124,7 @@ pub fn parse_config_toml(input: &str) -> Result<Config, ConfigParseError> {
             selector: exp.selector,
             freshness: exp.freshness,
             quota_bytes: exp.quota_bytes,
+            allow_dangling: exp.allow_dangling,
         });
     }
 
@@ -1149,6 +1163,7 @@ pub fn parse_config_toml(input: &str) -> Result<Config, ConfigParseError> {
         pack_cache_bytes: g.pack_cache_bytes,
         shard_cache_bytes: g.shard_cache_bytes,
         replay_max_skew_secs: g.replay_max_skew_secs,
+        nix_signing_key_file: g.nix_signing_key_file,
     });
 
     let catalog = match raw.catalog {
@@ -1381,5 +1396,75 @@ tsKeyFile = "/etc/terrane/shared.key"
         assert!(found.contains(&crate::schema::Problem::ZeroGatewayTuning(
             "packCacheBytes".to_owned()
         )));
+    }
+
+    #[test]
+    fn parses_allow_dangling_for_nix_and_rejects_on_non_nix_and_relative_signing_key() {
+        let valid_toml = r#"
+issuers = ["0101010101010101010101010101010101010101010101010101010101010101"]
+
+[[tiers]]
+kind = "directory"
+location = "file:///var/lib/terrane/store"
+home = true
+
+[gateway]
+address = "127.0.0.1:8443"
+nixSigningKeyFile = "/etc/terrane/nix-signing.key"
+
+[[exposures]]
+view = "heads/nix"
+surface = "nix"
+endpoint = "127.0.0.1:8443"
+reader = "following"
+writer = "onFsync"
+tokenFile = "/etc/terrane/nix.token"
+allowDangling = true
+"#;
+        let Ok(cfg) = parse_config_toml(valid_toml) else {
+            panic!("parse valid nix config");
+        };
+        assert_eq!(problems(&cfg), Vec::new());
+        assert!(cfg.exposures[0].allow_dangling);
+        assert_eq!(
+            cfg.gateway
+                .as_ref()
+                .and_then(|g| g.nix_signing_key_file.as_deref()),
+            Some("/etc/terrane/nix-signing.key")
+        );
+
+        let invalid_toml = r#"
+issuers = ["0101010101010101010101010101010101010101010101010101010101010101"]
+
+[[tiers]]
+kind = "directory"
+location = "file:///var/lib/terrane/store"
+home = true
+
+[gateway]
+address = "127.0.0.1:8443"
+nixSigningKeyFile = "relative/signing.key"
+
+[[exposures]]
+view = "heads/reapi"
+surface = "reapi"
+endpoint = "127.0.0.1:8443"
+reader = "following"
+writer = "onFsync"
+tokenFile = "/etc/terrane/reapi.token"
+allowDangling = true
+"#;
+        let Ok(bad_cfg) = parse_config_toml(invalid_toml) else {
+            panic!("parse invalid nix config");
+        };
+        let found = problems(&bad_cfg);
+        assert!(found.contains(&crate::schema::Problem::AllowDanglingNotNix(
+            "127.0.0.1:8443".to_owned()
+        )));
+        assert!(
+            found.contains(&crate::schema::Problem::BadNixSigningKeyFile(
+                "relative/signing.key".to_owned()
+            ))
+        );
     }
 }

@@ -20,6 +20,9 @@ use std::os::fd::AsFd as _;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+use ed25519_dalek::{Signer as _, SigningKey};
 use rustix::fs::{
     AtFlags, CWD, FileType, Mode, OFlags, fchmod, fstat, fsync, openat, renameat, unlinkat,
 };
@@ -67,6 +70,12 @@ pub enum SecretError {
          (optionally prefixed with `ed25519-seed:`, `seed:`, or `priv:`)"
     )]
     InvalidSeedFormat,
+
+    /// Nix binary-cache signing key did not match `<key-name>:<base64-ed25519-key>`.
+    #[error(
+        "invalid Nix signing key format: expected `<key-name>:<base64-64-byte-keypair-or-32-byte-seed>`"
+    )]
+    InvalidNixSigningKeyFormat,
 
     /// Filesystem or OS syscall I/O error.
     #[error("I/O error: {0}")]
@@ -245,6 +254,158 @@ impl Drop for SecretSeed {
 }
 
 impl ZeroizeOnDrop for SecretSeed {}
+
+/// Parsed Nix binary-cache Ed25519 signing key (`<key-name>:<base64-key>`)
+/// with redacted [`fmt::Debug`] and automatic [`Zeroize`] of secret material
+/// on drop.
+///
+/// Accepts both standard `nix key generate-secret` 64-byte `[seed || pub]`
+/// base64 keys (verifying that the embedded public key matches the derived
+/// key) and 32-byte Ed25519 seed base64 keys.
+#[derive(Clone, PartialEq, Eq)]
+pub struct NixSigningKey {
+    key_name: String,
+    seed: SecretSeed,
+    public_key: [u8; SECRET_SEED_LEN],
+}
+
+impl NixSigningKey {
+    /// Parses a Nix signing key in `<key-name>:<base64>` text format.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SecretError::InvalidNixSigningKeyFormat`] if `raw` is not
+    /// valid UTF-8, the key name contains control/whitespace/`:` bytes or is
+    /// empty, the base64 payload does not decode to 32 or 64 bytes, or a
+    /// 64-byte keypair's embedded public key disagrees with its seed.
+    pub fn parse(raw: &[u8]) -> Result<Self, SecretError> {
+        let text = std::str::from_utf8(raw).map_err(|_| SecretError::InvalidNixSigningKeyFormat)?;
+        let trimmed = text.trim();
+        let Some((key_name, b64_part)) = trimmed.split_once(':') else {
+            return Err(SecretError::InvalidNixSigningKeyFormat);
+        };
+        if key_name.is_empty()
+            || !key_name
+                .bytes()
+                .all(|b| (0x21..=0x7E).contains(&b) && b != b':')
+        {
+            return Err(SecretError::InvalidNixSigningKeyFormat);
+        }
+
+        let mut decoded = BASE64_STANDARD
+            .decode(b64_part.as_bytes())
+            .map_err(|_| SecretError::InvalidNixSigningKeyFormat)?;
+        let result = match decoded.len() {
+            SECRET_SEED_LEN => {
+                let mut seed = [0u8; SECRET_SEED_LEN];
+                seed.copy_from_slice(&decoded);
+                let public_key = SigningKey::from_bytes(&seed).verifying_key().to_bytes();
+                Ok(Self {
+                    key_name: key_name.to_owned(),
+                    seed: SecretSeed::new(seed),
+                    public_key,
+                })
+            }
+            64 => {
+                let mut seed = [0u8; SECRET_SEED_LEN];
+                seed.copy_from_slice(&decoded[..SECRET_SEED_LEN]);
+                let derived = SigningKey::from_bytes(&seed).verifying_key().to_bytes();
+                if derived.as_slice() != &decoded[SECRET_SEED_LEN..] {
+                    seed.zeroize();
+                    Err(SecretError::InvalidNixSigningKeyFormat)
+                } else {
+                    Ok(Self {
+                        key_name: key_name.to_owned(),
+                        seed: SecretSeed::new(seed),
+                        public_key: derived,
+                    })
+                }
+            }
+            _ => Err(SecretError::InvalidNixSigningKeyFormat),
+        };
+        decoded.zeroize();
+        result
+    }
+
+    /// Loads a Nix signing key from `path`, enforcing `O_NOFOLLOW | O_CLOEXEC`,
+    /// regular file type, and `(mode & 0o077) == 0`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SecretError`] if opening, permission verification, reading,
+    /// or key parsing fails.
+    pub fn load_file(path: &Path) -> Result<Self, SecretError> {
+        let secret = load_secret_file(path)?;
+        Self::parse(secret.as_slice())
+    }
+
+    /// Returns the Nix key name prefix (before `:`).
+    #[must_use]
+    pub fn key_name(&self) -> &str {
+        &self.key_name
+    }
+
+    /// Returns the underlying zeroize-on-drop 32-byte Ed25519 signing seed.
+    #[must_use]
+    pub const fn seed(&self) -> &SecretSeed {
+        &self.seed
+    }
+
+    /// Returns the 32-byte Ed25519 public verifying key bytes.
+    #[must_use]
+    pub const fn public_key(&self) -> &[u8; SECRET_SEED_LEN] {
+        &self.public_key
+    }
+
+    /// Renders the corresponding Nix public key string
+    /// (`<key-name>:<base64-32-byte-pubkey>`).
+    #[must_use]
+    pub fn public_key_string(&self) -> String {
+        format!(
+            "{}:{}",
+            self.key_name,
+            BASE64_STANDARD.encode(self.public_key)
+        )
+    }
+
+    /// Signs a canonical Nix `.narinfo` fingerprint (`1;<path>;<hash>;<size>;<refs>`)
+    /// and returns `<key-name>:<standard-base64-64-byte-sig>` bytes suitable
+    /// for `narinfo::add_signature`.
+    #[must_use]
+    pub fn sign_narinfo_fingerprint(&self, fingerprint: &[u8]) -> Vec<u8> {
+        let signing_key = SigningKey::from_bytes(self.seed.as_bytes());
+        let signature = signing_key.sign(fingerprint);
+        format!(
+            "{}:{}",
+            self.key_name,
+            BASE64_STANDARD.encode(signature.to_bytes())
+        )
+        .into_bytes()
+    }
+}
+
+impl fmt::Debug for NixSigningKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("NixSigningKey")
+            .field("key_name", &self.key_name)
+            .field("secret", &"[REDACTED]")
+            .finish()
+    }
+}
+
+impl Zeroize for NixSigningKey {
+    fn zeroize(&mut self) {
+        self.seed.zeroize();
+    }
+}
+
+impl Drop for NixSigningKey {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
+}
+
+impl ZeroizeOnDrop for NixSigningKey {}
 
 /// Loads a secret file from `path` with strict POSIX hardening:
 ///
@@ -435,5 +596,77 @@ mod tests {
         let link = tmp.path().join("link.key");
         assert!(symlink(&path, &link).is_ok());
         assert!(load_secret_file(&link).is_err());
+    }
+
+    #[test]
+    fn nix_signing_key_parses_64_and_32_byte_formats_signs_and_enforces_0600() {
+        use ed25519_dalek::{Signature, Verifier as _, VerifyingKey};
+
+        let Ok(tmp) = TempDir::new() else {
+            panic!("tempdir");
+        };
+        let seed_bytes = [0x33u8; 32];
+        let sk = SigningKey::from_bytes(&seed_bytes);
+        let pub_bytes = sk.verifying_key().to_bytes();
+
+        let mut pair_bytes = Vec::with_capacity(64);
+        pair_bytes.extend_from_slice(&seed_bytes);
+        pair_bytes.extend_from_slice(&pub_bytes);
+
+        let pair_text = format!("cache.test-1:{}\n", BASE64_STANDARD.encode(&pair_bytes));
+        let seed_text = format!("cache.test-1:{}\n", BASE64_STANDARD.encode(seed_bytes));
+
+        let key_path = tmp.path().join("nix.sec");
+        assert!(write_secret_file_atomic(&key_path, pair_text.as_bytes()).is_ok());
+
+        let Ok(loaded_pair) = NixSigningKey::load_file(&key_path) else {
+            panic!("load 64-byte nix keypair");
+        };
+        let Ok(loaded_seed) = NixSigningKey::parse(seed_text.as_bytes()) else {
+            panic!("parse 32-byte nix seed");
+        };
+        assert_eq!(loaded_pair, loaded_seed);
+        assert_eq!(loaded_pair.key_name(), "cache.test-1");
+        assert_eq!(loaded_pair.public_key(), &pub_bytes);
+        assert!(!format!("{loaded_pair:?}").contains(&BASE64_STANDARD.encode(seed_bytes)));
+
+        // Verify signature produced over a Nix fingerprint.
+        let fp = b"1;/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-test;sha256:000;10;";
+        let sig_bytes = loaded_pair.sign_narinfo_fingerprint(fp);
+        let Ok(sig_str) = std::str::from_utf8(&sig_bytes) else {
+            panic!("sig utf8");
+        };
+        let Some((name, sig_b64)) = sig_str.split_once(':') else {
+            panic!("sig colon");
+        };
+        assert_eq!(name, "cache.test-1");
+        let Ok(raw_sig) = BASE64_STANDARD.decode(sig_b64) else {
+            panic!("decode sig");
+        };
+        let Ok(sig_arr) = <[u8; 64]>::try_from(raw_sig.as_slice()) else {
+            panic!("64 byte sig");
+        };
+        let Ok(vk) = VerifyingKey::from_bytes(&pub_bytes) else {
+            panic!("vk");
+        };
+        assert!(vk.verify(fp, &Signature::from_bytes(&sig_arr)).is_ok());
+
+        // Mismatched embedded public key in 64-byte format fails closed.
+        let mut bad_pair = pair_bytes;
+        bad_pair[63] ^= 0xFF;
+        let bad_text = format!("cache.test-1:{}", BASE64_STANDARD.encode(&bad_pair));
+        assert!(matches!(
+            NixSigningKey::parse(bad_text.as_bytes()),
+            Err(SecretError::InvalidNixSigningKeyFormat)
+        ));
+
+        // Mode 0644 must be rejected fail-closed.
+        assert!(
+            std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o644)).is_ok()
+        );
+        assert!(matches!(
+            NixSigningKey::load_file(&key_path),
+            Err(SecretError::InsecurePermissions { mode: 0o644 })
+        ));
     }
 }

@@ -20,18 +20,22 @@ DEPS = [
     "@aos_crates//:blake3",
     "@aos_crates//:bytes",
     "@aos_crates//:clap",
+    "@aos_crates//:ed25519-dalek",
     "@aos_crates//:h2",
     "@aos_crates//:hex",
     "@aos_crates//:http",
     "@aos_crates//:libc",
     "@aos_crates//:prost",
+    "@aos_crates//:reqwest",
     "@aos_crates//:serde",
     "@aos_crates//:serde_json",
     "@aos_crates//:sha2",
     "@aos_crates//:thiserror",
     "@aos_crates//:tokio",
+    "@aos_crates//:tokio-util",
     "@aos_crates//:tracing",
     "@aos_crates//:tracing-subscriber",
+    "@aos_crates//:url",
 ]
 
 rust_library(
@@ -68,7 +72,10 @@ rust_binary(
 rust_test(
     name = "aos_build_broker_test",
     crate = ":aos_build_broker",
-    deps = ["@aos_crates//:tempfile"],
+    deps = [
+        "@aos_crates//:axum",
+        "@aos_crates//:tempfile",
+    ],
 )
 
 filegroup(
