@@ -58,10 +58,27 @@ pub use direct_upload::{
 
 /// Default per-request timeout for hub RPC calls.
 const HUB_TIMEOUT_SECS: u64 = 30;
+/// Deadline for heavy publication control RPCs that scan or commit full
+/// release inventories (up to tens of thousands of objects).
+const HEAVY_PUBLICATION_CONTROL_TIMEOUT_SECS: u64 = 120;
 /// Deadline for one bounded publication object or multipart part.
 const PUBLICATION_UPLOAD_TIMEOUT_SECS: u64 = 120;
 /// Deadline for checking and installing an entire staged release inventory.
 const STAGED_FINALIZATION_TIMEOUT_SECS: u64 = 600;
+
+/// Reports whether a Hub Connect method operates on a full publication
+/// inventory and requires [`HEAVY_PUBLICATION_CONTROL_TIMEOUT_SECS`].
+fn uses_heavy_publication_timeout(full_method: &str) -> bool {
+    matches!(
+        full_method,
+        "aos.hub.v1.PublishService/BeginRegistryPublicationManifest"
+            | "aos.hub.v1.PublishService/SealRegistryPublicationManifest"
+            | "aos.hub.v1.PublishService/BeginDeltaRegistryPublication"
+            | "aos.hub.v1.PublishService/CommitRegistryPublication"
+            | "aos.hub.v1.PublishService/GetRegistryPublication"
+            | "aos.hub.v1.PublishService/PublishReleaseTimestamp"
+    )
+}
 
 /// Non-success HTTP response returned by a Hub publication upload endpoint.
 ///
@@ -1125,9 +1142,14 @@ impl HubClient {
             aos_hub_api::limits::MAX_CONNECT_RPC_FRAME_BYTES as u64;
 
         let url = format!("{}{full_method}", self.base);
-        let request = self.connect_json_request(&url, req);
+        let mut request = self.connect_json_request(&url, req);
         if full_method == "aos.hub.v1.PublishService/FinalizeStagedRelease" {
             return staged_finalization::call(request, &url).await;
+        }
+        if uses_heavy_publication_timeout(full_method) {
+            request = request.timeout(std::time::Duration::from_secs(
+                HEAVY_PUBLICATION_CONTROL_TIMEOUT_SECS,
+            ));
         }
         let response = request
             .send()
@@ -1321,6 +1343,9 @@ impl HubClient {
         let mut request = self
             .http
             .post(&url)
+            .timeout(std::time::Duration::from_secs(
+                HEAVY_PUBLICATION_CONTROL_TIMEOUT_SECS,
+            ))
             .header(CONNECT_PROTOCOL_VERSION_HEADER, CONNECT_PROTOCOL_VERSION)
             .header(reqwest::header::CONTENT_TYPE, "application/json")
             .body(encoded);
@@ -2000,5 +2025,34 @@ mod tests {
             rpc_path(hub_rpc::ReportPackageAbilityDeployment),
             "aos.hub.v1.AbilityDeploymentService/ReportPackageOverlay"
         );
+    }
+
+    #[test]
+    fn heavy_publication_control_rpcs_receive_extended_timeout() {
+        for method in [
+            rpc_path(hub_rpc::BeginRegistryPublicationManifest),
+            rpc_path(hub_rpc::SealRegistryPublicationManifest),
+            rpc_path(hub_rpc::BeginDeltaRegistryPublication),
+            rpc_path(hub_rpc::CommitRegistryPublication),
+            rpc_path(hub_rpc::GetRegistryPublication),
+            rpc_path(hub_rpc::PublishReleaseTimestamp),
+        ] {
+            assert!(
+                super::uses_heavy_publication_timeout(method),
+                "expected extended timeout for {method}"
+            );
+        }
+
+        for ordinary in [
+            rpc_path(hub_rpc::WhoAmI),
+            rpc_path(hub_rpc::GetRegistry),
+            rpc_path(hub_rpc::ListRegistries),
+            rpc_path(hub_rpc::GetRegistryIndexStatus),
+        ] {
+            assert!(
+                !super::uses_heavy_publication_timeout(ordinary),
+                "unexpected extended timeout for {ordinary}"
+            );
+        }
     }
 }

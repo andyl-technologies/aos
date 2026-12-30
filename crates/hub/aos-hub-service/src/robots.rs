@@ -265,7 +265,8 @@ pub fn render_registry_llms(view: &RegistryView) -> String {
         for ch in &view.channels {
             match &ch.frontier {
                 Some(frontier) => {
-                    let _ = writeln!(out, "- {}: {}", ch.name, frontier);
+                    let normalized = crate::web::release_browse::normalize_release_semver(frontier);
+                    let _ = writeln!(out, "- {}: {}", ch.name, normalized);
                 }
                 None => {
                     let _ = writeln!(out, "- {}", ch.name);
@@ -373,7 +374,7 @@ mod tests {
             channels: vec![
                 ChannelView {
                     name: "stable".into(),
-                    frontier: Some("1.2.0".into()),
+                    frontier: Some("release-1.2.0".into()),
                 },
                 ChannelView {
                     name: "edge".into(),

@@ -41,6 +41,10 @@ const PUBLICATION_LIST_PAGE_SIZE: u32 = 200;
 /// Upper bound on pages scanned when verifying no non-failed publications exist.
 const MAX_PUBLICATION_LIST_PAGES: usize = 64;
 
+/// Maximum time to wait for asynchronous post-commit registry indexing to
+/// converge before proceeding to channel advance or returning from publication.
+const REGISTRY_INDEX_CONVERGENCE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(600);
+
 /// Scans registry publications across all states (`state = ""`, `page_size = 200`)
 /// and returns the first publication whose `state != "failed"`, or `None` when
 /// every publication is `failed` (or the registry has no publications).
@@ -153,6 +157,55 @@ impl HubSurface {
     fn environment(&self) -> &'static str {
         self.planned.role.as_str()
     }
+
+    /// Waits for asynchronous post-commit registry indexing to converge so
+    /// `releases` and `oci_release_roots` are freshly indexed before any
+    /// subsequent channel advance or consumer lookup.
+    ///
+    /// Acquires fresh Hub credentials so long uploads or finalizations never
+    /// reuse an expired pre-upload bearer token.
+    async fn wait_for_registry_index(
+        &self,
+        publication_id: Option<&str>,
+        printer: Option<&Printer>,
+    ) -> Result<()> {
+        let hub = self.authenticated().await?;
+        if let Some(printer) = printer {
+            match publication_id {
+                Some(id) => printer.info(&format!(
+                    "Waiting for {} Hub registry '{}' index convergence for publication {id}...",
+                    self.planned.role, self.registry
+                )),
+                None => printer.info(&format!(
+                    "Waiting for {} Hub registry '{}' index convergence...",
+                    self.planned.role, self.registry
+                )),
+            }
+        }
+        hub.wait_registry_index(
+            &self.registry,
+            publication_id,
+            REGISTRY_INDEX_CONVERGENCE_TIMEOUT,
+        )
+        .await
+        .with_context(|| match publication_id {
+            Some(id) => format!(
+                "waiting for {} Hub registry '{}' index convergence for publication {id}",
+                self.planned.role, self.registry
+            ),
+            None => format!(
+                "waiting for {} Hub registry '{}' index convergence",
+                self.planned.role, self.registry
+            ),
+        })?;
+        if let Some(printer) = printer {
+            printer.info(&format!(
+                "{} Hub registry '{}' index converged.",
+                self.planned.role, self.registry
+            ));
+        }
+        Ok(())
+    }
 }
 
 #[async_trait(?Send)]
@@ -233,6 +286,8 @@ impl SurfaceClient for HubSurface {
         if publication.default_commit != base_commit {
             bail!("release publication does not preserve the approved registry base");
         }
+        self.wait_for_registry_index(Some(&publication.publication_id), Some(printer))
+            .await?;
         published(&publication)
     }
 
@@ -273,10 +328,9 @@ impl SurfaceClient for HubSurface {
         _root: &Path,
         revision: &aos_registry_format::staging::StageRevision,
         base_commit: &str,
-        _printer: &Printer,
+        printer: &Printer,
     ) -> Result<PublishedSurface> {
         revision.validate()?;
-        let hub = self.authenticated().await?;
         let stage_client = aos_registry_authoring::registry::hub_stage::HubStageClient::connect(
             &self.planned.origin,
             &self.registry,
@@ -293,6 +347,9 @@ impl SurfaceClient for HubSurface {
             released.record.state == aos_registry_format::staging::StageState::Released,
             "Hub did not finalize the exact candidate"
         );
+        // Re-authenticate after potentially long stage finalization so the
+        // publication lookup and index convergence wait use a fresh token.
+        let hub = self.authenticated().await?;
         let publication = hub
             .call_topology(
                 hub_rpc::GetRegistryPublication,
@@ -305,6 +362,8 @@ impl SurfaceClient for HubSurface {
             publication.default_commit == base_commit,
             "candidate publication differs from the approved registry base"
         );
+        self.wait_for_registry_index(Some(&publication.publication_id), Some(printer))
+            .await?;
         published(&publication)
     }
 
@@ -434,6 +493,7 @@ impl SurfaceClient for HubSurface {
     }
 
     async fn advance_ring(&self, request: &ChannelAdvance<'_>) -> Result<SignedReceipt> {
+        self.wait_for_registry_index(None, None).await?;
         let hub = self.authenticated().await?;
         let signed = hub
             .call_topology(
@@ -1045,6 +1105,150 @@ mod tests {
         );
         assert!(!err.contains("already contains a publication"), "{err}");
         assert_eq!(captured.await?.len(), 2);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn advance_ring_waits_for_registry_index_convergence_before_advancing_channel()
+    -> Result<()> {
+        use aos_http::test_server::{TestHttpServer, TestResponse};
+        use aos_hub_api::{GetRegistryIndexStatusResponse, RegistryIndexJob};
+        use aos_release_format::plan::SurfaceKind;
+
+        let receipt_json = "{\"signed\":true}".to_owned();
+        let receipt_digest = Sha256Digest::of_bytes(receipt_json.as_bytes());
+        let (server, captured) = TestHttpServer::serve_sequence(vec![
+            TestResponse::json(
+                200,
+                &GetRegistryIndexStatusResponse {
+                    registry: "andyl/main".into(),
+                    index_state: "indexing".into(),
+                    latest_job: Some(RegistryIndexJob {
+                        id: "job-1".into(),
+                        target_publication_id: "pub-1".into(),
+                        state: "running".into(),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            )?,
+            TestResponse::json(
+                200,
+                &GetRegistryIndexStatusResponse {
+                    registry: "andyl/main".into(),
+                    index_state: "fresh".into(),
+                    latest_job: Some(RegistryIndexJob {
+                        id: "job-1".into(),
+                        target_publication_id: "pub-1".into(),
+                        state: "succeeded".into(),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            )?,
+            TestResponse::json(
+                200,
+                &serde_json::json!({
+                    "receipt_digest": receipt_digest.to_string(),
+                    "signed_receipt_json": receipt_json,
+                }),
+            )?,
+        ])
+        .await?;
+
+        let mut plan = crate::workflow::testing::sample_plan("release-2026.12.0-dev.20261230.1")?;
+        plan.registry = "andyl/main".into();
+        let planned = PlannedSurface {
+            role: SurfaceRole::Production,
+            kind: SurfaceKind::Hub,
+            origin: server.base_url(),
+            readback_origin: None,
+            identity: "prod-hub-v1".to_owned(),
+        };
+        plan.surfaces = vec![planned.clone()];
+        let destination = plan
+            .destinations
+            .first()
+            .context("sample plan must contain a destination")?
+            .clone();
+        let surface = HubSurface::new(
+            planned.clone(),
+            "andyl/main",
+            Some("fixture-token".to_owned()),
+            DirectUploadOptions::default(),
+        )?;
+        let publication_receipt = SignedReceipt::new(b"{\"pub\":true}".to_vec());
+        let signed = surface
+            .advance_ring(&ChannelAdvance {
+                plan: &plan,
+                destination: &destination,
+                ring: 1,
+                prior_generation: 0,
+                first_partition: 0,
+                last_partition: 255,
+                manifest_digest: Sha256Digest::of_bytes(b"manifest"),
+                publication_receipt: &publication_receipt,
+                release_tag_object: None,
+            })
+            .await?;
+        assert_eq!(signed.digest, receipt_digest);
+
+        let requests = captured.await?;
+        assert_eq!(requests.len(), 3);
+        assert!(requests[0].target.ends_with("/GetRegistryIndexStatus"));
+        assert!(requests[1].target.ends_with("/GetRegistryIndexStatus"));
+        assert!(requests[2].target.ends_with("/AdvanceReleaseChannel"));
+
+        // A failed index job must fail closed before AdvanceReleaseChannel is called.
+        let (failed_server, failed_captured) =
+            TestHttpServer::serve_sequence(vec![TestResponse::json(
+                200,
+                &GetRegistryIndexStatusResponse {
+                    registry: "andyl/main".into(),
+                    index_state: "failed".into(),
+                    index_error: "corrupt pack".into(),
+                    latest_job: Some(RegistryIndexJob {
+                        id: "job-2".into(),
+                        target_publication_id: "pub-2".into(),
+                        state: "failed".into(),
+                        error_message: "corrupt pack".into(),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            )?])
+            .await?;
+        let failed_surface = HubSurface::new(
+            PlannedSurface {
+                origin: failed_server.base_url(),
+                ..plan.surfaces[0].clone()
+            },
+            "andyl/main",
+            Some("fixture-token".to_owned()),
+            DirectUploadOptions::default(),
+        )?;
+        let err = failed_surface
+            .advance_ring(&ChannelAdvance {
+                plan: &plan,
+                destination: &destination,
+                ring: 1,
+                prior_generation: 0,
+                first_partition: 0,
+                last_partition: 255,
+                manifest_digest: Sha256Digest::of_bytes(b"manifest"),
+                publication_receipt: &publication_receipt,
+                release_tag_object: None,
+            })
+            .await
+            .expect_err("failed index job must block AdvanceReleaseChannel");
+        assert!(format!("{err:#}").contains("corrupt pack"), "{err:#}");
+        let failed_requests = failed_captured.await?;
+        assert_eq!(failed_requests.len(), 1);
+        assert!(
+            failed_requests[0]
+                .target
+                .ends_with("/GetRegistryIndexStatus")
+        );
         Ok(())
     }
 }

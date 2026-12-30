@@ -627,6 +627,20 @@ async fn hub_surface_receipt_and_channel_advance_directly_without_staging() -> R
             )?,
             TestResponse::json(
                 200,
+                &aos_hub_api::GetRegistryIndexStatusResponse {
+                    registry: registry.to_owned(),
+                    index_state: "fresh".into(),
+                    latest_job: Some(aos_hub_api::RegistryIndexJob {
+                        id: "job-direct-1".into(),
+                        target_publication_id: "pub-direct-1".into(),
+                        state: "succeeded".into(),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            )?,
+            TestResponse::json(
+                200,
                 &serde_json::json!({
                     "receipt_digest": channel_digest.to_string(),
                     "signed_receipt_json": signed_channel_json,
@@ -717,11 +731,12 @@ async fn hub_surface_receipt_and_channel_advance_directly_without_staging() -> R
             .await?;
 
         let requests = captured.await?;
-        ensure!(requests.len() == 4);
+        ensure!(requests.len() == 5);
         ensure!(requests[0].target.ends_with("/BeginReleasePublication"));
         ensure!(requests[1].target.ends_with("/CommitReleasePublication"));
-        ensure!(requests[2].target.ends_with("/AdvanceReleaseChannel"));
-        ensure!(requests[3].target.ends_with("/GetChannel"));
+        ensure!(requests[2].target.ends_with("/GetRegistryIndexStatus"));
+        ensure!(requests[3].target.ends_with("/AdvanceReleaseChannel"));
+        ensure!(requests[4].target.ends_with("/GetChannel"));
 
         let begin_body: aos_hub_api::BeginReleasePublicationRequest =
             serde_json::from_slice(&requests[0].body)?;

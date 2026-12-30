@@ -96,7 +96,7 @@ async fn package_index_html(
         match db.release_browse_packages(registry.id, release).await {
             Ok(Some(packages)) => release_browse::package_rows(&packages),
             Ok(None) => {
-                return Rendered::Html(release_browse::unavailable_page(
+                return Rendered::PrivateHtml(release_browse::unavailable_page(
                     registry,
                     status,
                     &context,
@@ -219,7 +219,7 @@ pub async fn package(
     let catalog = match svc.db.release_browse_packages(registry.id, release).await {
         Ok(Some(catalog)) => catalog,
         Ok(None) => {
-            return Rendered::Html(release_browse::unavailable_page(
+            return Rendered::PrivateHtml(release_browse::unavailable_page(
                 &registry,
                 status.as_ref(),
                 &context,
@@ -232,7 +232,7 @@ pub async fn package(
         Err(_) => return Rendered::ServiceUnavailable,
     };
     let Some(package) = catalog.iter().find(|package| package.package.name == name) else {
-        return Rendered::Html(release_browse::unavailable_page(
+        return Rendered::PrivateHtml(release_browse::unavailable_page(
             &registry,
             status.as_ref(),
             &context,
@@ -396,5 +396,41 @@ mod package_index_tests {
             package_index_html(&db, &registry, None, &query, Instant::now(), &session).await,
             Rendered::ServiceUnavailable
         ));
+    }
+
+    #[tokio::test]
+    async fn still_indexing_package_catalog_renders_private_no_store_html() {
+        let db = aos_hub_db::db::Database::open_in_memory().await.unwrap();
+        let registry_id = db.register_registry("indexing", &[], false).await.unwrap();
+        db.apply_snapshot(
+            registry_id,
+            &aos_hub_db::db::IndexSnapshot {
+                commit: "2".repeat(40),
+                releases: vec![aos_hub_db::db::ReleaseRow {
+                    semver: "2026.12.0-dev.1".into(),
+                    tag_oid: "1".repeat(40),
+                    commit_oid: "2".repeat(40),
+                    signer: Some("signer".into()),
+                    tagged_at: Some(1_700_000_000),
+                    pack_present: true,
+                }],
+                ..aos_hub_db::db::IndexSnapshot::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        let registry = db.registry_by_slug("indexing").await.unwrap().unwrap();
+        let session = SessionIndicator::default();
+        let query = BrowseQuery {
+            release: Some("2026.12.0-dev.1".into()),
+            ..BrowseQuery::default()
+        };
+        let Rendered::PrivateHtml(html) =
+            package_index_html(&db, &registry, None, &query, Instant::now(), &session).await
+        else {
+            panic!("still-indexing unavailable page must return Rendered::PrivateHtml");
+        };
+        assert!(html.contains("still indexing"));
     }
 }

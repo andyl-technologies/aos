@@ -6,7 +6,7 @@ use aos_hub_db::db::{ChannelSummary, ReleaseRow};
 use aos_registry_format::support::{Date, SupportKind, SupportPolicy, SupportState};
 use maud::{Html, html};
 
-use crate::web::release_browse::release_href;
+use crate::web::release_browse::{normalize_release_semver, release_href};
 
 /// Maturity of one release version, read from its semantic-version suffix.
 ///
@@ -137,6 +137,7 @@ pub(crate) fn release_trains(
                 channel
                     .frontier
                     .as_deref()
+                    .map(normalize_release_semver)
                     .and_then(train_of)
                     .is_some_and(|train| train == summary.train)
             })
@@ -369,5 +370,18 @@ mod tests {
             "end-of-life trains are not listed"
         );
         assert!(board.find("2026.9").unwrap() < board.find("2026.8").unwrap());
+    }
+
+    #[test]
+    fn release_trains_normalize_prefixed_channel_frontiers() {
+        let releases = vec![release("2026.12.0-dev.1")];
+        let channels = vec![channel("edge", "release-2026.12.0-dev.1")];
+        let today = Date::parse("2026-12-30").unwrap();
+
+        let trains = release_trains(&releases, &channels, None, today);
+        assert_eq!(trains.len(), 1);
+        assert_eq!(trains[0].train, (2026, 12));
+        assert_eq!(trains[0].channels, vec!["edge"]);
+        assert!(trains[0].supported());
     }
 }

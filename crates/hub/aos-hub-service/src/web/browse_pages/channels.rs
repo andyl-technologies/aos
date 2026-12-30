@@ -15,7 +15,7 @@ use super::chrome::{
 };
 use crate::web::console::manage::ui;
 use crate::web::console_render::{Pager, SessionIndicator, urlencode};
-use crate::web::release_browse::release_href;
+use crate::web::release_browse::{normalize_release_semver, release_href};
 use crate::web::release_pages::{
     ROLLOUT_PALETTE, percentage, rollout_distribution, rollout_shares,
 };
@@ -132,7 +132,7 @@ pub fn channel_page(
 
 fn release_link(slug: &str, release: Option<&str>) -> Html {
     html! {
-        @match release {
+        @match release.map(normalize_release_semver) {
             Some(release) => a href=(release_href(slug, release)) { (release) },
             None => span.dim { "None" },
         }
@@ -150,7 +150,7 @@ fn channel_facts(
             div.channel-fact {
                 span { "Target release" }
                 strong { (release_link(slug, channel.frontier.as_deref())) }
-                @if let Some(release) = channel.frontier.as_deref() {
+                @if let Some(release) = channel.frontier.as_deref().map(normalize_release_semver) {
                     a.dim href=(format!("/{slug}/-/images?release={}", urlencode(release))) { "images" }
                 }
             }
@@ -169,7 +169,7 @@ fn channel_facts(
 
 /// Says in words how far the newest release has rolled out.
 fn rollout_sentence(channel: &ChannelSummary, assigned: usize) -> String {
-    let Some(target) = channel.frontier.as_deref() else {
+    let Some(target) = channel.frontier.as_deref().map(normalize_release_semver) else {
         return "Each bucket holds about 1 in 256 of the machines that follow this channel."
             .to_string();
     };
@@ -177,7 +177,7 @@ fn rollout_sentence(channel: &ChannelSummary, assigned: usize) -> String {
         .partitions
         .iter()
         .flatten()
-        .filter(|release| release.as_str() == target)
+        .filter(|release| normalize_release_semver(release) == target)
         .count();
     if on_target == BUCKETS {
         format!("Every machine on this channel receives {target}.")
@@ -267,7 +267,11 @@ fn bucket_map(channel: &ChannelSummary, hit: Option<u8>) -> Html {
 
 /// Returns the release assigned to `bucket`, tolerating incomplete channels.
 fn assignment(channel: &ChannelSummary, bucket: usize) -> Option<&str> {
-    channel.partitions.get(bucket)?.as_deref()
+    channel
+        .partitions
+        .get(bucket)?
+        .as_deref()
+        .map(normalize_release_semver)
 }
 
 /// Parses a bucket from decimal, or else from hexadecimal with optional `0x`.
@@ -441,5 +445,38 @@ mod tests {
             *bucket = Some("1.0.0".into());
         }
         assert!(rollout_sentence(&channel, 256).contains("is rolling out: 25%"));
+    }
+
+    #[test]
+    fn channel_pages_normalize_prefixed_release_links_and_rollout_labels() {
+        let channel = ChannelSummary {
+            name: "edge".into(),
+            frontier: Some("release-2026.12.0-dev.1".into()),
+            partitions: vec![Some("release-2026.12.0-dev.1".into()); BUCKETS],
+        };
+        let index = channels_index(
+            &registry(),
+            None,
+            std::slice::from_ref(&channel),
+            1,
+            Instant::now(),
+            &anon(),
+        );
+        assert!(index.contains("href=\"/demo/-/releases/2026.12.0-dev.1\""));
+        assert!(!index.contains("release-2026.12.0-dev.1"));
+
+        let page = channel_page(
+            &registry(),
+            None,
+            &channel,
+            Some("release-2026.12.0-dev.1"),
+            Some("0"),
+            Instant::now(),
+            &anon(),
+        );
+        assert!(page.contains("href=\"/demo/-/releases/2026.12.0-dev.1\""));
+        assert!(page.contains("href=\"/demo/-/images?release=2026.12.0-dev.1\""));
+        assert!(page.contains("Every machine on this channel receives 2026.12.0-dev.1."));
+        assert!(!page.contains("release-2026.12.0-dev.1"));
     }
 }

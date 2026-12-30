@@ -225,3 +225,72 @@ async fn different_origin_and_redirect_never_exchange_elsewhere_or_extend_author
     assert!(!format!("{error:?} {error} {provider:?}").contains("canary"));
     assert_eq!(server.finish().await.len(), 1);
 }
+
+#[tokio::test]
+async fn early_denial_evicts_cached_provisioning_grant_and_retries_once() {
+    let direct_identity = || Reply {
+        status: 200,
+        body: serde_json::to_vec(&aos_hub_api::WhoAmIResponse {
+            deployment_id: "deployment".into(),
+            principal_id: "ab".repeat(32),
+            transfer_mode: "direct_required".into(),
+            ..Default::default()
+        })
+        .unwrap(),
+        headers: "",
+        delay: Duration::ZERO,
+    };
+    let server = Server::new(vec![
+        // Initial OAuth grant (600s TTL -> cached) + initial WhoAmI proof.
+        grant("stale-cached-token", 600),
+        direct_identity(),
+        // First control RPC hits 401/Denied even though local TTL has not elapsed.
+        Reply {
+            status: 401,
+            body: b"{}".to_vec(),
+            headers: "",
+            delay: Duration::ZERO,
+        },
+        // Eviction triggers a fresh OAuth grant, actor re-proof, and retry.
+        grant("fresh-renewed-token", 600),
+        direct_identity(),
+        Reply {
+            status: 200,
+            body: serde_json::to_vec(&aos_hub_api::RegistryPublicationManifestSession::default())
+                .unwrap(),
+            headers: "",
+            delay: Duration::ZERO,
+        },
+    ])
+    .await;
+
+    let provider = Arc::new(
+        DirectProvisioningAuthentication::new(&server.origin, "provisioning-secret".into())
+            .unwrap(),
+    );
+    let options = DirectUploadOptions {
+        authentication: Some(provider),
+        ..Default::default()
+    };
+    let hub = HubClient::connect_with_token(&server.origin, "seed-token").unwrap();
+    let control = super::super::publication_identity::PublicationControl::new(&hub, &options)
+        .await
+        .unwrap();
+    let _ = control
+        .call(
+            super::super::super::hub_rpc::BeginRegistryPublicationManifest,
+            &aos_hub_api::BeginRegistryPublicationManifestRequest::default(),
+            256 * 1024,
+        )
+        .await
+        .unwrap();
+
+    let requests = server.finish().await;
+    assert_eq!(requests.len(), 6);
+    assert!(requests[0].starts_with("POST /oauth2/token "));
+    assert!(requests[1].contains("authorization: Bearer stale-cached-token"));
+    assert!(requests[2].contains("authorization: Bearer stale-cached-token"));
+    assert!(requests[3].starts_with("POST /oauth2/token "));
+    assert!(requests[4].contains("authorization: Bearer fresh-renewed-token"));
+    assert!(requests[5].contains("authorization: Bearer fresh-renewed-token"));
+}

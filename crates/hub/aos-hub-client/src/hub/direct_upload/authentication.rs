@@ -18,7 +18,8 @@ const MAX_GRANT_BYTES: usize = 64 * 1024;
 ///
 /// No shared active-account store, locally decoded JWT or guessed lifetime is
 /// consulted. The secret and grant have redacted Debug and no serialization.
-/// Unexpected early rejection fails closed; this type does not switch actors.
+/// Early `401/Denied` responses evict the cached grant for a single renewal;
+/// this type never switches actors.
 pub struct DirectProvisioningAuthentication {
     origin: String,
     secret: String,
@@ -133,6 +134,21 @@ impl DirectHubAuthentication for DirectProvisioningAuthentication {
             expires,
         });
         Ok(hub)
+    }
+
+    async fn invalidate_token(&self, canonical_hub: &str, rejected_token: Option<&str>) {
+        if canonical_origin(canonical_hub).ok().as_deref() != Some(self.origin.as_str()) {
+            return;
+        }
+        let mut cached = self.cached.lock().await;
+        let should_clear = match (cached.as_ref(), rejected_token) {
+            (Some(grant), Some(rejected)) => grant.hub.token.as_deref() == Some(rejected),
+            (Some(_), None) => true,
+            (None, _) => false,
+        };
+        if should_clear {
+            *cached = None;
+        }
     }
 }
 

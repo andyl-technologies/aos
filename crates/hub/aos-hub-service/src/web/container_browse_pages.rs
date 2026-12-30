@@ -20,7 +20,9 @@ use crate::web::browse_pages::{
 };
 use crate::web::console::manage::ui;
 use crate::web::console_render::{Pager, SessionIndicator, urlencode};
-use crate::web::release_browse::{ReleaseContext, release_href, release_order};
+use crate::web::release_browse::{
+    ReleaseContext, normalize_release_semver, release_href, release_order,
+};
 use crate::web::render::human_size;
 
 /// Containers per page of the release catalog.
@@ -166,6 +168,7 @@ pub(crate) fn release_index(
 
 /// Lists the channels that currently give `release` to any machine.
 fn release_channels<'a>(context: &'a ReleaseContext, release: &str) -> Vec<&'a str> {
+    let normalized = normalize_release_semver(release);
     context
         .channels()
         .iter()
@@ -174,7 +177,7 @@ fn release_channels<'a>(context: &'a ReleaseContext, release: &str) -> Vec<&'a s
                 .frontier
                 .iter()
                 .chain(channel.partitions.iter().flatten())
-                .any(|target| target == release)
+                .any(|target| normalize_release_semver(target) == normalized)
         })
         .map(|channel| channel.name.as_str())
         .collect()
@@ -775,5 +778,54 @@ mod tests {
         let unavailable = render(&tags, None);
         assert!(unavailable.contains("No ready OCI delivery route"));
         assert!(!unavailable.contains("docker pull"));
+    }
+
+    #[test]
+    fn prefixed_channel_assignments_match_bare_semver_containers_and_badges() {
+        let registry = test_registry();
+        let context = ReleaseContext::select_among(
+            vec![aos_hub_db::db::ReleaseRow {
+                semver: "2026.12.0-dev.1".into(),
+                tag_oid: "tag".into(),
+                commit_oid: "commit".into(),
+                signer: Some("signer".into()),
+                tagged_at: Some(1),
+                pack_present: true,
+            }],
+            vec![aos_hub_db::db::ChannelSummary {
+                name: "edge".into(),
+                frontier: Some("release-2026.12.0-dev.1".into()),
+                partitions: vec![Some("release-2026.12.0-dev.1".into()); 256],
+            }],
+            None,
+            Some("all"),
+            true,
+        )
+        .unwrap();
+        let containers = vec![ReleaseContainerRow {
+            release: "2026.12.0-dev.1".into(),
+            package: "demo-app".into(),
+            repository: RepositoryName::parse("apps/demo").unwrap(),
+            digest: Sha256Digest::digest(b"apps-demo-root"),
+            architectures: vec!["amd64".into()],
+        }];
+
+        let html = release_index(
+            &registry,
+            None,
+            &context,
+            &containers,
+            Some("oci.example"),
+            &BrowseQuery {
+                release: Some("all".into()),
+                channel: Some("edge".into()),
+                ..BrowseQuery::default()
+            },
+            Instant::now(),
+            &SessionIndicator::default(),
+        );
+        assert!(html.contains("apps/demo"), "{html}");
+        assert!(html.contains("· channel edge"), "{html}");
+        assert!(!html.contains("No containers match these filters."));
     }
 }

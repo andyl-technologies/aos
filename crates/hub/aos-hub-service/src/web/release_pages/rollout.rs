@@ -6,7 +6,7 @@ use aos_hub_db::db::ChannelSummary;
 use maud::{Html, html};
 
 use crate::web::console_render::urlencode;
-use crate::web::release_browse::{release_href, release_order};
+use crate::web::release_browse::{normalize_release_semver, release_href, release_order};
 
 /// Number of distinct swatch colors available to a channel's releases.
 pub(crate) const ROLLOUT_PALETTE: usize = 6;
@@ -35,7 +35,8 @@ pub(crate) fn rollout_shares(channel: &ChannelSummary) -> Vec<(Option<&str>, usi
                 channel
                     .partitions
                     .get(bucket)
-                    .and_then(|value| value.as_deref()),
+                    .and_then(|value| value.as_deref())
+                    .map(normalize_release_semver),
             )
             .or_default() += 1;
     }
@@ -102,17 +103,19 @@ pub(crate) fn channel_participation(
     version: &str,
     channels: &[ChannelSummary],
 ) -> Html {
+    let normalized = normalize_release_semver(version);
     let assigned = |channel: &ChannelSummary| {
         channel
             .partitions
             .iter()
-            .filter(|release| release.as_deref() == Some(version))
+            .filter(|release| release.as_deref().map(normalize_release_semver) == Some(normalized))
             .count()
     };
     let participating: Vec<_> = channels
         .iter()
         .map(|channel| {
-            let is_target = channel.frontier.as_deref() == Some(version);
+            let is_target =
+                channel.frontier.as_deref().map(normalize_release_semver) == Some(normalized);
             (channel, assigned(channel), is_target)
         })
         .filter(|(_, count, is_target)| *count > 0 || *is_target)
@@ -127,5 +130,28 @@ pub(crate) fn channel_participation(
                 @if is_target { " · target" }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn channel_participation_and_rollout_shares_normalize_release_prefixes() {
+        let channels = vec![ChannelSummary {
+            name: "edge".into(),
+            frontier: Some("release-2026.12.0-dev.1".into()),
+            partitions: vec![Some("release-2026.12.0-dev.1".into()); 256],
+        }];
+
+        let shares = rollout_shares(&channels[0]);
+        assert_eq!(shares, vec![(Some("2026.12.0-dev.1"), 256)]);
+
+        let participation =
+            channel_participation("demo/main", "2026.12.0-dev.1", &channels).into_string();
+        assert!(participation.contains("/demo/main/-/channels/edge"));
+        assert!(participation.contains("100% of rollout buckets"));
+        assert!(participation.contains("target"));
     }
 }

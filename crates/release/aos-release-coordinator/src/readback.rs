@@ -5,13 +5,15 @@
 //! origins, or the filesystem for `file://` origins.
 //!
 //! By default ([`ReadBackPolicy::Sampled`]), read-back verifies 100% of
-//! mutable pointers (`HEAD`, `info/refs`, `nix-cache-info`, `tuf/*`,
-//! release manifests/records, and receipts) plus a deterministic, bounded
-//! cross-class sample of immutable payloads (verifying all objects when a
-//! surface has at most 64 immutable payloads), and probes HTTP `Range:`
-//! support on at most 4 representative large objects (`>= 64 KiB`). Operators
-//! can opt into [`ReadBackPolicy::Exhaustive`] (`--verify-all-objects`) for
-//! complete byte-for-byte read-back of every object.
+//! small control/root pointers (`HEAD`, `info/refs`, `nix-cache-info`,
+//! `objects/info/packs`, `channels/*`, `tuf/*`, release
+//! manifests/records/catalogs, and receipts) plus a deterministic, bounded
+//! cross-class sample of cache `*.narinfo` pointers and immutable payloads
+//! (verifying all objects when a surface has at most 64 sampled objects), and
+//! probes HTTP `Range:` support on at most 4 representative large objects
+//! (`>= 64 KiB`). Operators can opt into [`ReadBackPolicy::Exhaustive`]
+//! (`--verify-all-objects`) for complete byte-for-byte read-back of every
+//! object.
 //!
 //! Hub objects live below `<hub>/<registry>/`; a static origin's read-back
 //! root is the registry root itself.
@@ -22,7 +24,7 @@ use std::time::Duration;
 
 use anyhow::{Context as _, Result, bail};
 use futures_util::{StreamExt as _, TryStreamExt as _, stream};
-use reqwest::header::{CONTENT_RANGE, RANGE};
+use reqwest::header::{CONTENT_RANGE, RANGE, RETRY_AFTER};
 use sha2::{Digest as _, Sha256};
 use url::Url;
 
@@ -84,6 +86,8 @@ const READ_BACK_ATTEMPTS: u32 = 4;
 const READ_BACK_RETRY_BASE: Duration = Duration::from_millis(250);
 /// Upper bound on backoff between read-back retry attempts.
 const READ_BACK_RETRY_MAX: Duration = Duration::from_secs(2);
+/// Upper bound on an origin-supplied HTTP `429` `Retry-After` delay.
+const READ_BACK_RETRY_AFTER_MAX: Duration = Duration::from_secs(30);
 /// Slowest per-stream rate a full read-back may sustain before it fails.
 const MIN_READ_BACK_BYTES_PER_SEC: u64 = 256 * 1024;
 const PUBLIC_READ_BACK_CONCURRENCY: usize = 16;
@@ -308,15 +312,28 @@ impl ArtifactClass {
     }
 }
 
-/// Returns whether an object is a pointer or critical metadata always verified
-/// in full, even under [`ReadBackPolicy::Sampled`].
+/// Returns whether an object is a small control/root pointer or critical
+/// metadata always verified in full, even under [`ReadBackPolicy::Sampled`].
+///
+/// Cache `*.narinfo` pointers carry `mutable == true` on the wire, but large
+/// releases publish tens of thousands of them; they are sampled via
+/// [`ArtifactClass::NarInfo`] under [`ReadBackPolicy::Sampled`].
 fn always_verified(object: &SurfaceObject) -> bool {
+    if object.path.ends_with(".narinfo") {
+        return false;
+    }
     object.mutable
+        || matches!(
+            object.path.as_str(),
+            "HEAD" | "info/refs" | "nix-cache-info" | "objects/info/packs"
+        )
+        || object.path.starts_with("channels/")
         || object.path.starts_with("tuf/")
         || object.path.starts_with("publication-receipts/")
         || (object.path.starts_with("releases/")
             && (object.path.ends_with("/release-manifest.json")
-                || object.path.ends_with("/release-record.json")))
+                || object.path.ends_with("/release-record.json")
+                || object.path.ends_with("/release-catalog.json")))
 }
 
 /// Selects the deterministic subset of surface objects to read back under `policy`.
@@ -523,10 +540,10 @@ async fn read_http_object(
         match read_full(client, url, object.byte_size, &object.sha256).await {
             Ok(ends) => break ends,
             // Retry interrupted transfers and transient origin/CDN errors
-            // (429 and 5xx). A complete body with the wrong size or digest
-            // is never retried.
+            // (429 and 5xx), honoring bounded HTTP 429 Retry-After headers. A
+            // complete body with the wrong size or digest is never retried.
             Err(error) if attempt < READ_BACK_ATTEMPTS && is_retryable_read_full_error(&error) => {
-                tokio::time::sleep(read_back_backoff(attempt)).await;
+                tokio::time::sleep(read_back_retry_delay(&error, attempt)).await;
             }
             Err(error) => return Err(error),
         }
@@ -555,8 +572,18 @@ async fn read_full(
         .get(url.clone())
         .timeout(Duration::from_secs(deadline))
         .send()
-        .await?
-        .error_for_status()?;
+        .await?;
+    let status = response.status();
+    if is_transient_http_status(status) {
+        let retry_after = (status == reqwest::StatusCode::TOO_MANY_REQUESTS)
+            .then(|| parse_retry_after(response.headers()))
+            .flatten();
+        return Err(anyhow::Error::new(TransientHttpStatus {
+            status,
+            retry_after,
+        }));
+    }
+    let response = response.error_for_status()?;
     let mut stream = response.bytes_stream();
     let mut digest = Sha256::new();
     let mut size = 0_u64;
@@ -610,16 +637,34 @@ impl std::fmt::Display for ShortRead {
 
 impl std::error::Error for ShortRead {}
 
+/// A transient HTTP status (`429` or `5xx`) returned during full read-back.
+#[derive(Debug)]
+struct TransientHttpStatus {
+    status: reqwest::StatusCode,
+    retry_after: Option<Duration>,
+}
+
+impl std::fmt::Display for TransientHttpStatus {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "public read-back returned HTTP {}", self.status)
+    }
+}
+
+impl std::error::Error for TransientHttpStatus {}
+
 /// A byte-range read-back whose HTTP status was not `206 Partial Content`.
 #[derive(Debug)]
-struct UnexpectedRangeStatus(reqwest::StatusCode);
+struct UnexpectedRangeStatus {
+    status: reqwest::StatusCode,
+    retry_after: Option<Duration>,
+}
 
 impl std::fmt::Display for UnexpectedRangeStatus {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             formatter,
             "origin did not honor the exact byte-range read-back request (HTTP {})",
-            self.0
+            self.status
         )
     }
 }
@@ -631,6 +676,36 @@ fn read_back_backoff(attempt: u32) -> Duration {
     READ_BACK_RETRY_BASE
         .saturating_mul(1_u32 << shift)
         .min(READ_BACK_RETRY_MAX)
+}
+
+/// Parses an integer-seconds HTTP `Retry-After` header, bounded by
+/// [`READ_BACK_RETRY_AFTER_MAX`].
+fn parse_retry_after(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
+    let seconds = headers
+        .get(RETRY_AFTER)?
+        .to_str()
+        .ok()?
+        .trim()
+        .parse::<u64>()
+        .ok()?;
+    Some(Duration::from_secs(seconds).min(READ_BACK_RETRY_AFTER_MAX))
+}
+
+fn read_back_retry_delay(error: &anyhow::Error, attempt: u32) -> Duration {
+    let retry_after = error.chain().find_map(|cause| {
+        cause
+            .downcast_ref::<TransientHttpStatus>()
+            .and_then(|transient| transient.retry_after)
+            .or_else(|| {
+                cause
+                    .downcast_ref::<UnexpectedRangeStatus>()
+                    .and_then(|unexpected| unexpected.retry_after)
+            })
+    });
+    match retry_after {
+        Some(delay) => delay.min(READ_BACK_RETRY_AFTER_MAX),
+        None => read_back_backoff(attempt),
+    }
 }
 
 fn is_transient_http_status(status: reqwest::StatusCode) -> bool {
@@ -652,9 +727,12 @@ fn is_retryable_read_full_error(error: &anyhow::Error) -> bool {
     is_transient_transport_error(error)
         || error.chain().any(|cause| {
             cause
-                .downcast_ref::<reqwest::Error>()
-                .and_then(reqwest::Error::status)
-                .is_some_and(is_transient_http_status)
+                .downcast_ref::<TransientHttpStatus>()
+                .is_some_and(|transient| is_transient_http_status(transient.status))
+                || cause
+                    .downcast_ref::<reqwest::Error>()
+                    .and_then(reqwest::Error::status)
+                    .is_some_and(is_transient_http_status)
         })
 }
 
@@ -665,8 +743,8 @@ fn is_retryable_range_error(error: &anyhow::Error) -> bool {
             cause
                 .downcast_ref::<UnexpectedRangeStatus>()
                 .is_some_and(|unexpected| {
-                    unexpected.0 == reqwest::StatusCode::OK
-                        || is_transient_http_status(unexpected.0)
+                    unexpected.status == reqwest::StatusCode::OK
+                        || is_transient_http_status(unexpected.status)
                 })
         })
 }
@@ -688,7 +766,7 @@ async fn verify_range(
             // full GET. Content, size, and Content-Range mismatches fail closed
             // immediately.
             Err(error) if attempt < READ_BACK_ATTEMPTS && is_retryable_range_error(&error) => {
-                tokio::time::sleep(read_back_backoff(attempt)).await;
+                tokio::time::sleep(read_back_retry_delay(&error, attempt)).await;
             }
             Err(error) => return Err(error),
         }
@@ -711,8 +789,15 @@ async fn verify_range_once(
         .header(RANGE, format!("bytes={start}-{end}"))
         .send()
         .await?;
-    if response.status() != reqwest::StatusCode::PARTIAL_CONTENT {
-        return Err(anyhow::Error::new(UnexpectedRangeStatus(response.status())));
+    let status = response.status();
+    if status != reqwest::StatusCode::PARTIAL_CONTENT {
+        let retry_after = (status == reqwest::StatusCode::TOO_MANY_REQUESTS)
+            .then(|| parse_retry_after(response.headers()))
+            .flatten();
+        return Err(anyhow::Error::new(UnexpectedRangeStatus {
+            status,
+            retry_after,
+        }));
     }
     let expected_header = format!("bytes {start}-{end}/{complete_size}");
     if response
@@ -1190,5 +1275,149 @@ mod tests {
         assert_eq!(selected.len(), objects.len());
         // No objects >= 64 KiB -> zero range probes.
         assert!(select_range_probe_paths(&selected).is_empty());
+    }
+
+    #[test]
+    fn sampled_policy_samples_mutable_narinfos_while_verifying_all_control_pointers() {
+        let control_objects = vec![
+            SurfaceObject {
+                path: "HEAD".to_owned(),
+                sha256: "1".repeat(64),
+                byte_size: 24,
+                mutable: true,
+                media_type: "text/plain".to_owned(),
+            },
+            SurfaceObject {
+                path: "info/refs".to_owned(),
+                sha256: "2".repeat(64),
+                byte_size: 128,
+                mutable: true,
+                media_type: "text/plain".to_owned(),
+            },
+            SurfaceObject {
+                path: "nix-cache-info".to_owned(),
+                sha256: "3".repeat(64),
+                byte_size: 64,
+                mutable: true,
+                media_type: "text/x-nix-cache-info".to_owned(),
+            },
+            SurfaceObject {
+                path: "objects/info/packs".to_owned(),
+                sha256: "4".repeat(64),
+                byte_size: 96,
+                mutable: true,
+                media_type: "text/plain".to_owned(),
+            },
+            SurfaceObject {
+                path: "channels/edge/manifest.json".to_owned(),
+                sha256: "5".repeat(64),
+                byte_size: 256,
+                mutable: true,
+                media_type: "application/json".to_owned(),
+            },
+            SurfaceObject {
+                path: "tuf/1.snapshot.json".to_owned(),
+                sha256: "6".repeat(64),
+                byte_size: 512,
+                mutable: false,
+                media_type: "application/json".to_owned(),
+            },
+            SurfaceObject {
+                path: "tuf/timestamp.json".to_owned(),
+                sha256: "7".repeat(64),
+                byte_size: 512,
+                mutable: true,
+                media_type: "application/json".to_owned(),
+            },
+            SurfaceObject {
+                path: "publication-receipts/r1.json".to_owned(),
+                sha256: "8".repeat(64),
+                byte_size: 512,
+                mutable: false,
+                media_type: "application/json".to_owned(),
+            },
+            SurfaceObject {
+                path: "releases/edge/2026.12.0/release-manifest.json".to_owned(),
+                sha256: "9".repeat(64),
+                byte_size: 1024,
+                mutable: false,
+                media_type: "application/json".to_owned(),
+            },
+            SurfaceObject {
+                path: "releases/edge/2026.12.0/release-record.json".to_owned(),
+                sha256: "a".repeat(64),
+                byte_size: 1024,
+                mutable: false,
+                media_type: "application/json".to_owned(),
+            },
+            SurfaceObject {
+                path: "releases/edge/2026.12.0/release-catalog.json".to_owned(),
+                sha256: "b".repeat(64),
+                byte_size: 2048,
+                mutable: false,
+                media_type: "application/json".to_owned(),
+            },
+        ];
+        let control_count = control_objects.len();
+        let mut objects = control_objects.clone();
+        for i in 0..1_000_u64 {
+            objects.push(SurfaceObject {
+                path: format!("{i:032x}.narinfo"),
+                sha256: format!("{i:064x}"),
+                byte_size: 400,
+                mutable: true,
+                media_type: "text/x-nix-narinfo".to_owned(),
+            });
+        }
+
+        let sampled = select_objects_for_read_back(&objects, ReadBackPolicy::Sampled);
+        let sampled_narinfos = sampled
+            .iter()
+            .filter(|object| object.path.ends_with(".narinfo"))
+            .count();
+        assert_eq!(sampled_narinfos, 8);
+        assert_eq!(sampled.len(), control_count + 8);
+        let sampled_paths: BTreeSet<&str> = sampled.iter().map(|o| o.path.as_str()).collect();
+        for control in &control_objects {
+            assert!(
+                sampled_paths.contains(control.path.as_str()),
+                "missing control object {}",
+                control.path
+            );
+        }
+
+        let exhaustive = select_objects_for_read_back(&objects, ReadBackPolicy::Exhaustive);
+        assert_eq!(exhaustive.len(), control_count + 1_000);
+    }
+
+    #[tokio::test]
+    async fn read_full_honors_bounded_retry_after_on_429() -> Result<()> {
+        use std::sync::atomic::Ordering;
+
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert(RETRY_AFTER, "999".parse().unwrap());
+        assert_eq!(parse_retry_after(&headers), Some(READ_BACK_RETRY_AFTER_MAX));
+
+        headers.insert(RETRY_AFTER, "0".parse().unwrap());
+        assert_eq!(parse_retry_after(&headers), Some(Duration::ZERO));
+
+        let body = b"rate-limited-then-ok";
+        let (base, count, server) = spawn_scripted_server(vec![
+            http_response(
+                "429 Too Many Requests",
+                &[("Retry-After", "0")],
+                b"slow down",
+            ),
+            http_response("200 OK", &[], body),
+        ])
+        .await?;
+        let client = public_client()?;
+
+        let result =
+            read_back_objects(&client, &base, &[object("objects/aa/limited", body)], false).await;
+        server.abort();
+        result?;
+        assert_eq!(count.load(Ordering::SeqCst), 2);
+        Ok(())
     }
 }
