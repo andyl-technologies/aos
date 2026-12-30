@@ -37,5 +37,5 @@ pub use schema::{
     PENDING_LABEL, PROVENANCE_LABELS, PartitionSpec, ProvisioningAuthorization,
     ProvisioningInitialization, ProvisioningIntent, ProvisioningMarkerObservation,
     ProvisioningMarkerState, ProvisioningPlan, ProvisioningPolicy, ProvisioningTrustMode,
-    StoragePlan,
+    StoragePlan, SwapSpec,
 };

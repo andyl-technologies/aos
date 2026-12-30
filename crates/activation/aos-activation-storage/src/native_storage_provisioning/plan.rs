@@ -213,6 +213,7 @@ pub(super) fn shared_plan(plan: &DesiredPlan) -> ProvisioningPlan {
         storage: StoragePlan {
             partitions,
             arrays: plan.arrays.clone(),
+            swap: None,
         },
     }
 }

@@ -107,6 +107,8 @@ let
             substituterUrls = ["https://cache.example.invalid"];
             allowOnDemandSubstitute = true;
             readOnlyUpstream = true;
+            nixUploadUrl = "https://upload.example.invalid";
+            trustedPublicKeys = ["cache.example.invalid:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="];
             socketGroup = "builders";
             socketMode = "0660";
           };
@@ -210,12 +212,18 @@ in {
     && hostCfg.buildBroker.substituterUrls == ["https://cache.example.invalid"]
     && hostCfg.buildBroker.allowOnDemandSubstitute
     && hostCfg.buildBroker.readOnlyUpstream
+    && hostCfg.buildBroker.nixUploadUrl == "https://upload.example.invalid"
+    && hostCfg.buildBroker.trustedPublicKeys == ["cache.example.invalid:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="]
     && hostCfg.buildBroker.socketGroup == "builders"
     && hostCfg.buildBroker.socketMode == "0660"
     && builtins.elem "2147483648" brokerStartArgs
     && builtins.elem "8589934592" brokerStartArgs
     && builtins.elem "--allow-on-demand-substitute" brokerStartArgs
     && builtins.elem "--read-only-upstream" brokerStartArgs
+    && builtins.elem "--nix-upload-url" brokerStartArgs
+    && builtins.elem "https://upload.example.invalid" brokerStartArgs
+    && builtins.elem "--trusted-public-key" brokerStartArgs
+    && builtins.elem "cache.example.invalid:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=" brokerStartArgs
     && builtins.elem "builders" brokerStartArgs;
 
   netProxyValuesPreserved =

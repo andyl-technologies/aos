@@ -10,6 +10,8 @@ use serde_json::json;
 
 use super::provisioning_evaluator::{self, EvaluationParameters};
 
+pub use super::provisioning_evaluator::decode_provisioning_projection;
+
 /// Executes one bounded native evaluation invocation from process streams.
 ///
 /// # Errors

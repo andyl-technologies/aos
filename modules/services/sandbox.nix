@@ -170,6 +170,8 @@
         substituterUrls
         allowOnDemandSubstitute
         readOnlyUpstream
+        nixUploadUrl
+        trustedPublicKeys
         socketGroup
         socketMode
         ;

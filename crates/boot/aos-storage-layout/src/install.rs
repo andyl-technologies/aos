@@ -119,6 +119,7 @@ mod tests {
             storage: StoragePlan {
                 partitions: BTreeMap::new(),
                 arrays: BTreeMap::new(),
+                swap: None,
             },
         }
     }

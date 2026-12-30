@@ -49,6 +49,7 @@ fn topology_plan(
         storage: StoragePlan {
             partitions: partition_map,
             arrays: array_map,
+            swap: None,
         },
     }
 }

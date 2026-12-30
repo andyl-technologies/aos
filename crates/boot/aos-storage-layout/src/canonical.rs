@@ -267,13 +267,14 @@ mod tests {
     use std::collections::BTreeMap;
 
     use super::*;
-    use crate::schema::{PartitionSpec, StoragePlan};
+    use crate::schema::{PartitionSpec, StoragePlan, SwapSpec};
 
     fn evaluated_plan() -> ProvisioningPlan {
         ProvisioningPlan {
             schema: "aos.provisioning-plan/v1".into(),
             storage: StoragePlan {
                 arrays: BTreeMap::new(),
+                swap: None,
                 partitions: BTreeMap::from([
                     (
                         "swap".into(),
@@ -357,5 +358,153 @@ mod tests {
         .expect("valid evaluated provisioning plan");
 
         assert_eq!(canonical.partitions["var"].uuid, expected);
+    }
+
+    fn var_partition_json() -> serde_json::Value {
+        serde_json::json!({
+            "device": null,
+            "label": "var",
+            "type": "linux-generic",
+            "sizeMin": "4G",
+            "sizeMax": null,
+            "weight": 1000,
+            "format": null,
+            "encryption": null,
+            "uuid": null,
+            "grow": true,
+            "growFs": true,
+            "priority": 9000,
+        })
+    }
+
+    fn swap_partition_json() -> serde_json::Value {
+        serde_json::json!({
+            "device": null,
+            "label": "swap",
+            "type": "swap",
+            "sizeMin": "2G",
+            "sizeMax": "2G",
+            "weight": 1000,
+            "format": "swap",
+            "encryption": null,
+            "uuid": null,
+            "grow": false,
+            "growFs": true,
+            "priority": 500,
+        })
+    }
+
+    #[test]
+    fn storage_plan_accepts_swap_enabled_disabled_and_absent() -> Result<()> {
+        let marker_uuid = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
+
+        // 1. Default evaluated projection with swap enabled.
+        let enabled: ProvisioningPlan = serde_json::from_value(serde_json::json!({
+            "schema": "aos.provisioning-plan/v1",
+            "storage": {
+                "arrays": {},
+                "partitions": {
+                    "swap": swap_partition_json(),
+                    "var": var_partition_json(),
+                },
+                "swap": { "enable": true },
+            },
+        }))?;
+        assert_eq!(enabled.storage.swap, Some(SwapSpec { enable: true }));
+        for measured_boot in [false, true] {
+            validate_provisioning_plan(&enabled, measured_boot)?;
+        }
+        let enabled_canonical = canonicalize_provisioning_plan(
+            enabled,
+            CanonicalProvisioningSource::Fallback,
+            false,
+            marker_uuid,
+        )?;
+        assert!(enabled_canonical.partitions.contains_key("swap"));
+        assert!(
+            serde_json::to_value(&enabled_canonical)?
+                .get("swap")
+                .is_none()
+        );
+
+        // 2. Evaluated projection with swap disabled and no swap partition.
+        let disabled: ProvisioningPlan = serde_json::from_value(serde_json::json!({
+            "schema": "aos.provisioning-plan/v1",
+            "storage": {
+                "arrays": {},
+                "partitions": {
+                    "var": var_partition_json(),
+                },
+                "swap": { "enable": false },
+            },
+        }))?;
+        assert_eq!(disabled.storage.swap, Some(SwapSpec { enable: false }));
+        assert!(!disabled.storage.partitions.contains_key("swap"));
+        for measured_boot in [false, true] {
+            validate_provisioning_plan(&disabled, measured_boot)?;
+        }
+        let disabled_canonical = canonicalize_provisioning_plan(
+            disabled,
+            CanonicalProvisioningSource::Operator,
+            true,
+            marker_uuid,
+        )?;
+        assert!(!disabled_canonical.partitions.contains_key("swap"));
+        assert!(disabled_canonical.partitions.contains_key("var"));
+        assert!(
+            serde_json::to_value(&disabled_canonical)?
+                .get("swap")
+                .is_none()
+        );
+
+        // 3. Backwards-compatible JSON omitting the swap field.
+        let legacy: ProvisioningPlan = serde_json::from_value(serde_json::json!({
+            "schema": "aos.provisioning-plan/v1",
+            "storage": {
+                "partitions": {
+                    "var": var_partition_json(),
+                },
+            },
+        }))?;
+        assert_eq!(legacy.storage.swap, None);
+        validate_provisioning_plan(&legacy, false)?;
+        assert!(
+            serde_json::to_value(&legacy.storage)?.get("swap").is_none(),
+            "omitted swap must stay omitted when serializing StoragePlan"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn storage_plan_rejects_unknown_fields_under_storage_and_swap() {
+        let cases = [
+            serde_json::json!({
+                "partitions": { "var": var_partition_json() },
+                "unknown": true,
+            }),
+            serde_json::json!({
+                "partitions": { "var": var_partition_json() },
+                "partitons": {},
+            }),
+            serde_json::json!({
+                "partitions": { "var": var_partition_json() },
+                "swap": { "enable": true, "extra": "nope" },
+            }),
+            serde_json::json!({
+                "partitions": { "var": var_partition_json() },
+                "swap": { "enabled": true },
+            }),
+            serde_json::json!({
+                "partitions": { "var": var_partition_json() },
+                "swap": {},
+            }),
+        ];
+
+        for case in cases {
+            assert!(
+                serde_json::from_value::<StoragePlan>(case.clone()).is_err(),
+                "malformed storage payload must fail closed: {case}"
+            );
+        }
     }
 }

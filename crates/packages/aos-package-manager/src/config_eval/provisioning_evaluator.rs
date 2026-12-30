@@ -162,16 +162,7 @@ pub(crate) fn evaluate(
     };
 
     let projection = evaluator.provisioning(scratch.path(), timeout_ms, cancellation)?;
-    let plan: ProvisioningPlan = serde_json::from_value(
-        json!({"schema":"aos.provisioning-plan/v1", "storage":projection.get("storage")}),
-    )?;
-    let install_plan: InstallPlan = serde_json::from_value(
-        projection
-            .get("install")
-            .cloned()
-            .context("provisioning projection has no install subtree")?,
-    )?;
-    validate_install_plan(&install_plan, &plan)?;
+    let (plan, install_plan) = decode_provisioning_projection(&projection)?;
     let marker_uuid = marker_uuid_for_source(&parameters.marker, authorized.source)?;
     let plan = canonicalize_provisioning_plan(
         plan,
@@ -187,6 +178,32 @@ pub(crate) fn evaluate(
         "canonical_plan": canonical_plan,
         "install_plan": install_plan,
     }))
+}
+
+/// Decodes and cross-validates the evaluated `aos.provisioning` projection.
+///
+/// # Errors
+/// Returns an error when the `storage` or `install` subtree is missing,
+/// fails strict schema deserialization, or violates install-target validation.
+pub fn decode_provisioning_projection(
+    projection: &Value,
+) -> Result<(ProvisioningPlan, InstallPlan)> {
+    let storage = projection
+        .get("storage")
+        .cloned()
+        .context("provisioning projection has no storage subtree")?;
+    let plan: ProvisioningPlan = serde_json::from_value(json!({
+        "schema": "aos.provisioning-plan/v1",
+        "storage": storage,
+    }))?;
+    let install_plan: InstallPlan = serde_json::from_value(
+        projection
+            .get("install")
+            .cloned()
+            .context("provisioning projection has no install subtree")?,
+    )?;
+    validate_install_plan(&install_plan, &plan)?;
+    Ok((plan, install_plan))
 }
 
 // Payload catalogs remain authenticated data; projection retains only sources.
