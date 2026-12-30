@@ -28,6 +28,9 @@ in
     postInstall = ''
       mkdir -p "$out/libexec"
       ln -s ${nix}/bin/nix-store "$out/libexec/nix-store"
+      # Dispatch both metadata providers from one binary via a single-component
+      # sibling symlink so the initrd does not carry two copies of the runtime.
+      ln -sfn aos-metadata-acquisition-provider "$out/bin/aos-metadata-policy-provider"
       test -x "$out/bin/aos-metadata-acquisition-provider"
       test -x "$out/bin/aos-metadata-policy-provider"
     '';

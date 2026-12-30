@@ -179,19 +179,25 @@ impl EvaluationInputs {
         deployment: &Deployment,
         admission: &mut impl ArtifactAdmission,
     ) -> Result<()> {
+        let mut roots = Vec::new();
         for path in std::iter::once(&self.library)
             .chain(&self.configuration)
             .chain(&self.runtime_configuration)
             .chain(&self.supplemental_inputs)
         {
             let (root, _) = aos_deployment::nix::store_root_and_suffix(path)?;
-            let root = root.to_str().context("evaluation input is not UTF-8")?;
+            let root = root
+                .to_str()
+                .context("evaluation input is not UTF-8")?
+                .to_owned();
             ensure!(
-                deployment.inputs().iter().any(|input| input == root),
+                deployment.inputs().iter().any(|input| input == &root),
                 "evaluation input is not retained by its deployment"
             );
-            admission.admit(root)?;
+            roots.push(root);
         }
+        let root_refs: Vec<&str> = roots.iter().map(String::as_str).collect();
+        admission.admit_batch(&root_refs)?;
         Ok(())
     }
 

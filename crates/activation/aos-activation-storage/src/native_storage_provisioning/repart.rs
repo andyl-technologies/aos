@@ -90,21 +90,30 @@ pub(super) fn apply_repart(
     }
 }
 
+pub(super) fn repart_seed(context: &Context, device: &str, deadline: Deadline) -> Result<String> {
+    let seed = inspect_value(
+        &context.blkid,
+        &["-p", "-s", "PTUUID", "-o", "value", "--"],
+        Path::new(device),
+        deadline,
+    )?;
+    normalize_marker_uuid(&seed).context("validating GPT repart seed")?;
+    Ok(seed)
+}
+
 pub(super) fn run_repart(
     context: &Context,
     target: &RenderedTarget,
+    cached_seed: Option<&str>,
     dry_run: bool,
     json_output: bool,
     remaining_millis: u64,
 ) -> Result<Value> {
     let deadline = Deadline::from_timeout_ms(remaining_millis)?;
-    let seed = inspect_value(
-        &context.blkid,
-        &["-p", "-s", "PTUUID", "-o", "value", "--"],
-        Path::new(&target.device),
-        deadline,
-    )?;
-    normalize_marker_uuid(&seed).context("validating GPT repart seed")?;
+    let seed = match cached_seed {
+        Some(seed) => seed.to_owned(),
+        None => repart_seed(context, &target.device, deadline)?,
+    };
     let dry_run = if dry_run {
         "--dry-run=yes"
     } else {

@@ -24,6 +24,9 @@
 
   # Image capability: immutable root with writable state provisioned on /var.
   aos.image.enable = true;
+  # Headless server and cloud images skip the interactive UEFI menu pause;
+  # operators can still override aos.boot.loaderTimeout or hold Space at boot.
+  aos.boot.loaderTimeout = lib.mkDefault 0;
   aos.filesystems.zfs.enable = lib.mkDefault false;
   # The signed/measured boot executable authenticates the evaluator's root.
   aos.filesystems.rootFsType = lib.mkDefault "erofs";

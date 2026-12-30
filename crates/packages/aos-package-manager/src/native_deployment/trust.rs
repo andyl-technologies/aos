@@ -1,6 +1,6 @@
 //! Image admission catalogs, retained receipts, and store-root verification.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -9,7 +9,9 @@ use aos_activation::adapter::CancellationToken;
 use aos_core::Sha256Digest;
 use aos_deployment::document::{read_descriptor_in, read_immutable_document_in};
 use aos_deployment::retention::{AdmittedArtifact, ArtifactAdmission};
-use aos_deployment::store::verification::verify_store_object_in;
+use aos_deployment::store::verification::{
+    StoreObjectSpec, admitted_artifact_for, verify_store_object_in, verify_store_objects_in,
+};
 use aos_deployment_format::admission::{AdmissionCatalog, AdmittedRoot};
 use aos_deployment_format::model::{Deployment, ResolvedPackages};
 use aos_module_format::graph::GRAPH_LIMITS;
@@ -52,11 +54,15 @@ pub(crate) fn image_receipt_root(path: &Path) -> Result<String> {
 ///
 /// A root is accepted only when one of the loaded catalog documents lists it
 /// with a matching NAR identity, or when it is a catalog document's own root.
-/// Every other root is rejected.
+/// Every other root is rejected. Verified roots are memoized for the lifetime
+/// of this `TrustedRoots` instance so shared dependencies across evaluation,
+/// observer projection, and retention are verified once per invocation.
 pub(crate) struct TrustedRoots {
     executable: PathBuf,
     roots: BTreeMap<String, AdmittedRoot>,
     receipts: BTreeMap<String, ImageCatalogDocument>,
+    verified_roots: BTreeSet<String>,
+    verified_receipts: BTreeSet<String>,
 }
 
 impl TrustedRoots {
@@ -69,7 +75,36 @@ impl TrustedRoots {
             executable,
             roots: BTreeMap::new(),
             receipts: BTreeMap::new(),
+            verified_roots: BTreeSet::new(),
+            verified_receipts: BTreeSet::new(),
         })
+    }
+
+    pub(crate) fn admitted_record(&self, root: &str) -> Option<&AdmittedRoot> {
+        self.roots.get(root)
+    }
+
+    /// Transfers verified-root memoization from another `TrustedRoots` bound to
+    /// the exact same store executable and agreeing catalog records.
+    pub(crate) fn inherit_verified_from(&mut self, prior: &Self) {
+        if self.executable != prior.executable {
+            return;
+        }
+        for root in &prior.verified_roots {
+            if let (Some(ours), Some(theirs)) = (self.roots.get(root), prior.roots.get(root))
+                && ours == theirs
+            {
+                self.verified_roots.insert(root.clone());
+            }
+        }
+        for root in &prior.verified_receipts {
+            if let (Some(ours), Some(theirs)) = (self.receipts.get(root), prior.receipts.get(root))
+                && ours.path == theirs.path
+                && ours.digest == theirs.digest
+            {
+                self.verified_receipts.insert(root.clone());
+            }
+        }
     }
 
     fn add(&mut self, receipt: ImageCatalogDocument) -> Result<String> {
@@ -156,6 +191,9 @@ impl ArtifactAdmission for TrustedRoots {
     fn admit(&mut self, root: &str) -> Result<AdmittedArtifact> {
         check_root(root)?;
         if let Some(receipt) = self.receipts.get(root) {
+            if self.verified_receipts.contains(root) {
+                return Ok(AdmittedArtifact::authenticated());
+            }
             // The receipt cannot contain its own NAR identity. Its document
             // remains bound to the original image authority on every admission.
             let bytes = read_immutable_document_in(
@@ -167,19 +205,101 @@ impl ArtifactAdmission for TrustedRoots {
                 Sha256Digest::of_bytes(&bytes) == receipt.digest,
                 "retained image receipt changed"
             );
+            self.verified_receipts.insert(root.to_owned());
             return Ok(AdmittedArtifact::authenticated());
+        }
+        if self.verified_roots.contains(root) {
+            return admitted_artifact_for(root, Some(&self.executable));
         }
         let admitted = self
             .roots
             .get(root)
             .with_context(|| format!("artifact lacks authenticated image admission: {root}"))?;
-        verify_store_object_in(
+        let artifact = verify_store_object_in(
             root,
             Sha256Digest::parse(&admitted.nar_hash)?,
             admitted.nar_size,
             &admitted.references,
             Some(&self.executable),
-        )
+        )?;
+        self.verified_roots.insert(root.to_owned());
+        Ok(artifact)
+    }
+
+    fn admit_batch(&mut self, roots: &[&str]) -> Result<Vec<AdmittedArtifact>> {
+        for root in roots {
+            check_root(root)?;
+        }
+
+        // First verify any unverified receipt roots and collect unique
+        // unverified catalog roots for parallel batch verification.
+        let mut pending_roots: Vec<(&str, Sha256Digest, u64, &[String])> = Vec::new();
+        let mut seen_pending = BTreeSet::new();
+        let mut receipt_indices = BTreeSet::new();
+
+        for (index, root) in roots.iter().enumerate() {
+            if let Some(receipt) = self.receipts.get(*root) {
+                if !self.verified_receipts.contains(*root) {
+                    let bytes = read_immutable_document_in(
+                        &receipt.path,
+                        &self.executable,
+                        &CancellationToken::default(),
+                    )?;
+                    ensure!(
+                        Sha256Digest::of_bytes(&bytes) == receipt.digest,
+                        "retained image receipt changed"
+                    );
+                    self.verified_receipts.insert((*root).to_owned());
+                }
+                receipt_indices.insert(index);
+                continue;
+            }
+            if self.verified_roots.contains(*root) {
+                continue;
+            }
+            let admitted = self
+                .roots
+                .get(*root)
+                .with_context(|| format!("artifact lacks authenticated image admission: {root}"))?;
+            if seen_pending.insert(*root) {
+                pending_roots.push((
+                    *root,
+                    Sha256Digest::parse(&admitted.nar_hash)?,
+                    admitted.nar_size,
+                    admitted.references.as_slice(),
+                ));
+            }
+        }
+
+        if !pending_roots.is_empty() {
+            let specs: Vec<StoreObjectSpec<'_>> = pending_roots
+                .iter()
+                .map(
+                    |(store_path, expected_hash, expected_size, expected_references)| {
+                        StoreObjectSpec {
+                            store_path,
+                            expected_hash: *expected_hash,
+                            expected_size: *expected_size,
+                            expected_references,
+                        }
+                    },
+                )
+                .collect();
+            verify_store_objects_in(&specs, Some(&self.executable))?;
+            for (root, _, _, _) in pending_roots {
+                self.verified_roots.insert(root.to_owned());
+            }
+        }
+
+        let mut proofs = Vec::with_capacity(roots.len());
+        for (index, root) in roots.iter().enumerate() {
+            if receipt_indices.contains(&index) {
+                proofs.push(AdmittedArtifact::authenticated());
+            } else {
+                proofs.push(admitted_artifact_for(root, Some(&self.executable))?);
+            }
+        }
+        Ok(proofs)
     }
 }
 
@@ -262,4 +382,138 @@ pub(super) fn persist_receipt(directory: &Path, receipt: &ImageCatalogDocument) 
     let path = directory.join(format!("{}.json", Sha256Digest::of_bytes(&bytes).hex()));
     aos_fs::write_atomic(&path, &bytes, aos_fs::AtomicWriteOptions::new().mode(0o600))?;
     Ok(())
+}
+
+#[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "test failures are intentional panic signals"
+)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::Command;
+
+    const TRUST_CHILD_MARKER: &str = "AOS_TRUSTED_ROOTS_TEST_CHILD";
+
+    #[test]
+    fn trusted_roots_memoizes_batch_admitted_roots_and_rejects_unadmitted_or_mutated() {
+        if std::env::var_os(TRUST_CHILD_MARKER).is_none() {
+            let store = tempfile::tempdir().unwrap();
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "native_deployment::trust::tests::trusted_roots_memoizes_batch_admitted_roots_and_rejects_unadmitted_or_mutated",
+                    "--nocapture",
+                ])
+                .env(TRUST_CHILD_MARKER, store.path())
+                .env(
+                    "AOS_NIX_EVAL_STORE",
+                    format!("local?root={}", store.path().display()),
+                )
+                .env_remove("AOS_TEST_ABILITY_NIX_STORE_DIR")
+                .env_remove("AOS_TEST_ABILITY_NIX_STATE_DIR")
+                .env_remove("AOS_TEST_ABILITY_NIX_LOG_DIR")
+                .env_remove("AOS_TEST_ABILITY_NIX_REMOTE")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "trusted roots child failed:\n{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+            return;
+        }
+
+        let executable = std::env::var_os("AOS_NIX_STORE")
+            .map(PathBuf::from)
+            .or_else(|| {
+                std::env::split_paths(&std::env::var_os("PATH")?)
+                    .filter(|directory| directory.starts_with("/nix/store"))
+                    .map(|directory| directory.join("nix-store"))
+                    .find(|candidate| candidate.is_file())
+            })
+            .expect("source-built AOS Nix must be available");
+
+        let source = tempfile::tempdir().unwrap();
+        let mut admitted_records = Vec::new();
+        for index in 0..4 {
+            let file = source.path().join(format!("item-{index}"));
+            std::fs::write(&file, format!("payload-{index}\n")).unwrap();
+            let output = aos_deployment::store::verification::live_store_command(Some(&executable))
+                .unwrap()
+                .args(["--add-fixed", "sha256"])
+                .arg(&file)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let root = String::from_utf8(output.stdout).unwrap().trim().to_string();
+            let (hash, size) = aos_deployment::store::verification::dump_store_path_identity_in(
+                &root,
+                Some(&executable),
+            )
+            .unwrap();
+            admitted_records.push(AdmittedRoot {
+                store_path: root,
+                nar_hash: hash.to_string(),
+                nar_size: size,
+                references: Vec::new(),
+            });
+        }
+
+        let mut trusted = TrustedRoots::new(executable.clone()).unwrap();
+        for record in &admitted_records {
+            trusted
+                .roots
+                .insert(record.store_path.clone(), record.clone());
+        }
+
+        let batch: Vec<&str> = admitted_records
+            .iter()
+            .map(|r| r.store_path.as_str())
+            .collect();
+        let proofs = trusted.admit_batch(&batch).unwrap();
+        assert_eq!(proofs.len(), batch.len());
+        assert_eq!(trusted.verified_roots.len(), batch.len());
+
+        // Subsequent single and batch admissions hit the in-instance memoization cache.
+        for root in &batch {
+            trusted.admit(root).unwrap();
+        }
+        assert_eq!(trusted.admit_batch(&batch).unwrap().len(), batch.len());
+
+        // Unadmitted canonical store roots remain rejected fail-closed.
+        let unknown = format!("/nix/store/{}-unadmitted", "0".repeat(32));
+        let err = trusted
+            .admit(&unknown)
+            .expect_err("unadmitted root must be rejected");
+        assert!(
+            err.to_string()
+                .contains("lacks authenticated image admission")
+        );
+
+        // Mutating an object on disk is caught by a fresh TrustedRoots instance.
+        let private_root = PathBuf::from(std::env::var_os(TRUST_CHILD_MARKER).unwrap());
+        let physical = private_root.join(admitted_records[0].store_path.trim_start_matches('/'));
+        std::fs::set_permissions(&physical, std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::fs::write(&physical, b"tampered-payload\n").unwrap();
+
+        let mut fresh = TrustedRoots::new(executable).unwrap();
+        for record in &admitted_records {
+            fresh
+                .roots
+                .insert(record.store_path.clone(), record.clone());
+        }
+        let err = fresh
+            .admit_batch(&batch)
+            .expect_err("fresh TrustedRoots must detect physical tampering");
+        assert!(err.to_string().contains("NAR mismatch"), "{err:#}");
+    }
 }

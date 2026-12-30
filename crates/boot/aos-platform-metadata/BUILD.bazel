@@ -81,10 +81,8 @@ aos_package(
     package = PACKAGE,
     artifacts = {
         ":aos-metadata-acquisition-provider": "bin/aos-metadata-acquisition-provider",
-        ":aos-metadata-policy-provider": "bin/aos-metadata-policy-provider",
     },
     executables = [
         "bin/aos-metadata-acquisition-provider",
-        "bin/aos-metadata-policy-provider",
     ],
 )

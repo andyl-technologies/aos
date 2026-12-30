@@ -312,7 +312,7 @@
 
           cat > $out/esp/loader/loader.conf <<LOADER
           default aos-*.efi
-          timeout 3
+          timeout ${toString config.aos.boot.loaderTimeout}
           console-mode max
           editor no
           LOADER

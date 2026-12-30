@@ -126,6 +126,7 @@ async fn stage_esp_tree(
         fallback_filename: assembly.layout.efi_filenames.fallback.clone(),
         systemd_boot_filename: assembly.layout.efi_filenames.systemd_boot.clone(),
         normal_uki_filename: assembly.layout.efi_filenames.normal_uki.clone(),
+        loader_timeout_seconds: assembly.layout.loader_timeout_seconds,
         bootloader: efi.bootloader.clone(),
         uki_a: efi.uki_a.clone(),
         measurement_a: efi.measurement_a.measurement.clone(),
@@ -357,6 +358,7 @@ struct EspStageInputs {
     fallback_filename: String,
     systemd_boot_filename: String,
     normal_uki_filename: String,
+    loader_timeout_seconds: u32,
     bootloader: PathBuf,
     uki_a: PathBuf,
     measurement_a: PathBuf,
@@ -397,7 +399,11 @@ fn populate_esp_tree(inputs: &EspStageInputs, root: &Path) -> Result<()> {
     copy_new(&inputs.recovery_uki_b, &root.join("EFI/AOS/recovery-b.efi"))?;
     write_new(
         &root.join("loader/loader.conf"),
-        b"default aos-*.efi\ntimeout 3\nconsole-mode max\neditor no\n",
+        format!(
+            "default aos-*.efi\ntimeout {}\nconsole-mode max\neditor no\n",
+            inputs.loader_timeout_seconds
+        )
+        .as_bytes(),
     )?;
     write_new(
         &root.join("loader/entries/recovery-a.conf"),
@@ -653,6 +659,7 @@ mod tests {
                     root_b_hash: "22222222-2222-4222-8222-222222222225".to_owned(),
                 },
                 fat_volume_id: "A0512345".to_owned(),
+                loader_timeout_seconds: 0,
                 efi_filenames: EfiFilenamesV1 {
                     fallback: "BOOTX64.EFI".to_owned(),
                     systemd_boot: "systemd-bootx64.efi".to_owned(),
@@ -759,6 +766,48 @@ mod tests {
         assert!(rendered.contains("name=\"root-a-hash\""));
         assert!(rendered.contains("name=\"root-b\""));
         assert!(rendered.contains("name=\"root-b-hash\""));
+        Ok(())
+    }
+
+    #[test]
+    fn populate_esp_tree_writes_configured_loader_timeout() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let stub = dir.path().join("stub.efi");
+        fs::write(&stub, b"stub")?;
+
+        for timeout in [0_u32, 3_u32, 10_u32] {
+            let root = dir.path().join(format!("esp-{timeout}"));
+            fs::create_dir(&root)?;
+            let inputs = EspStageInputs {
+                version: "2026.08".to_owned(),
+                fallback_filename: "BOOTX64.EFI".to_owned(),
+                systemd_boot_filename: "systemd-bootx64.efi".to_owned(),
+                normal_uki_filename: "aos-2026.08.efi".to_owned(),
+                loader_timeout_seconds: timeout,
+                bootloader: stub.clone(),
+                uki_a: stub.clone(),
+                measurement_a: stub.clone(),
+                measurement_a_sig: stub.clone(),
+                recovery_uki_a: stub.clone(),
+                recovery_uki_b: stub.clone(),
+            };
+            populate_esp_tree(&inputs, &root)?;
+            let loader_conf = fs::read_to_string(root.join("loader/loader.conf"))?;
+            assert_eq!(
+                loader_conf,
+                format!("default aos-*.efi\ntimeout {timeout}\nconsole-mode max\neditor no\n")
+            );
+        }
+
+        // Omitting `loader_timeout_seconds` from older assembly JSON defaults to 3.
+        let assembly = sample_assembly(512, 2048, 2048, 16, 32, 4);
+        let mut value = serde_json::to_value(&assembly)?;
+        value["layout"]
+            .as_object_mut()
+            .context("layout object")?
+            .remove("loader_timeout_seconds");
+        let decoded: UnsignedImageAssemblyV1 = serde_json::from_value(value)?;
+        assert_eq!(decoded.layout.loader_timeout_seconds, 3);
         Ok(())
     }
 }

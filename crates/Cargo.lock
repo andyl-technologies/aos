@@ -660,9 +660,11 @@ dependencies = [
  "aos-release-format",
  "base64 0.22.1",
  "hex",
+ "rusqlite",
  "rustix",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "tempfile",
 ]
 

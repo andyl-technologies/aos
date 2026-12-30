@@ -173,6 +173,7 @@
         root_b_hash = rootBHashPartitionGuid;
       };
       fat_volume_id = fatVolumeId;
+      loader_timeout_seconds = system.config.aos.boot.loaderTimeout;
       efi_filenames = {
         fallback = bootArtifacts.fallbackExecutableName;
         systemd_boot = bootArtifacts.bootManagerExecutableName;

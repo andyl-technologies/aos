@@ -226,8 +226,15 @@ pub struct ImageLayoutV1 {
     pub partition_guids: PartitionGuidsV1,
     /// Deterministic FAT volume id as eight uppercase hexadecimal digits.
     pub fat_volume_id: String,
+    /// Seconds `systemd-boot` waits before booting the default UKI entry.
+    #[serde(default = "default_loader_timeout_seconds")]
+    pub loader_timeout_seconds: u32,
     /// Architecture-specific final EFI filenames.
     pub efi_filenames: EfiFilenamesV1,
+}
+
+const fn default_loader_timeout_seconds() -> u32 {
+    3
 }
 
 /// GPT partition type identities.

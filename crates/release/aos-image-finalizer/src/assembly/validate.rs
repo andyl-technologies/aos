@@ -231,6 +231,7 @@ impl ImageLayoutV1 {
             || self.root_filesystem_type != "erofs"
             || self.erofs_compression_level == 0
             || self.erofs_compression_level > 22
+            || self.loader_timeout_seconds > 600
         {
             bail!("image layout violates the production geometry contract");
         }

@@ -4,7 +4,11 @@
 ##! from authenticated `host.nix`. Normal runtime configuration does not belong
 ##! here: this namespace is reserved for state committed once during initial
 ##! provisioning and frozen until factory reset.
-{lib, ...}: let
+{
+  config,
+  lib,
+  ...
+}: let
   partitionType = lib.types.submodule ({name, ...}: {
     _module.strict = true;
     options = {
@@ -133,6 +137,15 @@ in {
         '';
       };
     };
+    storage.swap.enable = lib.mkOption {
+      type = lib.types.bool;
+      default = true;
+      description = ''
+        Whether initial host provisioning creates the default 2 GiB swap
+        partition. Set to false on ephemeral or stateless cloud VMs that run
+        without swap.
+      '';
+    };
     storage.arrays = lib.mkOption {
       type = lib.types.attrsOf arrayType;
       default = {};
@@ -149,7 +162,7 @@ in {
   };
 
   config.aos.provisioning.storage.partitions = {
-    swap = {
+    swap = lib.mkIf config.aos.provisioning.storage.swap.enable {
       type = lib.mkDefault "swap";
       label = lib.mkDefault "swap";
       sizeMin = lib.mkDefault "2G";

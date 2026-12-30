@@ -49,6 +49,16 @@ Authenticode signature covers all of them. sd-stub does not re-verify inner
 sections; coverage comes from the firmware's `LoadImage`/`StartImage` check
 over the whole PE.
 
+`aos.boot.loaderTimeout` controls the `timeout` written to `loader/loader.conf`
+both in local ESP builds and in externally finalized images (`0` by default on
+headless `systems/server.nix` images so cloud boots skip the interactive menu
+wait while preserving Space-key menu access). The initrd builder consumes
+`aos.kernel.selected` as a build-time input for `/lib/modules/<release>` rather
+than retaining the kernel package in `aos.boot.initrd.packageRoots`, avoiding a
+duplicate `/boot/vmlinuz-*` and `/boot/System.map-*` payload inside `initrd.img`.
+Shared multicall binaries for package runtime and metadata providers further
+keep the initrd and UKI compact.
+
 ## Source map
 
 | Path | Role |

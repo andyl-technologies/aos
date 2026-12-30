@@ -44,15 +44,16 @@ fn deployment_observer_projected(
             .any(|root| Path::new(root) == descriptor_root),
         "deployment does not retain its observer evaluation input"
     );
-    admission.admit(
-        descriptor_root
-            .to_str()
-            .context("descriptor root is not UTF-8")?,
-    )?;
-    EvaluationInputs::read(&descriptor)?.admit(deployment, admission)?;
+    let descriptor_root_str = descriptor_root
+        .to_str()
+        .context("descriptor root is not UTF-8")?;
+    let mut observer_roots: Vec<&str> = Vec::with_capacity(1 + input.packages.modules.len());
+    observer_roots.push(descriptor_root_str);
     for module in &input.packages.modules {
-        admission.admit(&module.config_root)?;
+        observer_roots.push(&module.config_root);
     }
+    admission.admit_batch(&observer_roots)?;
+    EvaluationInputs::read(&descriptor)?.admit(deployment, admission)?;
     let value = match projected {
         Some(value) => value.clone(),
         None => {
