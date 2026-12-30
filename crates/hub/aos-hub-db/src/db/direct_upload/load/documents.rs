@@ -79,8 +79,10 @@ pub(super) fn abort(
     let Some(row) = row else {
         return Ok(None);
     };
-    let intent: DirectAbortRequest = document(&row.get::<String>(3)?)?;
+    let raw = row.get::<String>(3)?;
+    let intent: DirectAbortRequest = document(&raw)?;
     intent.session.validate()?;
+    let intent_digest = hex::encode(Sha256::digest(raw.as_bytes()));
     ensure!(
         intent.session.session_id == admission.session_id
             && intent.session.logical_fingerprint == admission.logical_fingerprint
@@ -88,7 +90,7 @@ pub(super) fn abort(
             && integer(intent.expected_resource_version)? > 0
             && row.get::<String>(0)? == intent.operation_id
             && row.get::<i64>(1)? == integer(intent.expected_resource_version)?
-            && row.get::<String>(2)? == digest(&intent)?
+            && row.get::<String>(2)? == intent_digest
             && row.get::<i64>(4)? > 0,
         "retained direct abort original mismatch"
     );
@@ -119,19 +121,22 @@ pub(super) fn stage(
     let Some(row) = row else {
         return Ok(None);
     };
-    let evidence: DirectVerifiedStageEvidence = document(&row.get::<String>(3)?)?;
+    let raw = row.get::<String>(3)?;
+    let evidence: DirectVerifiedStageEvidence = document(&raw)?;
     evidence.validate_against(admission, deployment)?;
+    let evidence_digest = hex::encode(Sha256::digest(raw.as_bytes()));
     ensure!(
         row.get::<String>(0)? == evidence.operation_id
             && row.get::<String>(1)? == evidence.logical_fingerprint
-            && row.get::<String>(2)? == digest(&evidence)?
+            && row.get::<String>(2)? == evidence_digest
             && row.get::<i64>(4)? > 0,
         "retained direct stage scalar mismatch"
     );
     Ok(Some(evidence))
 }
 
-/// Checks the terminal completion receipt against the original admission.
+/// Checks the terminal completion receipt against the original admission and
+/// returns it alongside its verified canonical SHA-256 hex digest.
 ///
 /// # Errors
 /// Refuses malformed evidence, changed scalar pins or invalid terminal progress.
@@ -139,21 +144,26 @@ pub(super) fn completion(
     row: Option<&Row>,
     deployment: &str,
     admission: &DirectUploadAdmission,
-) -> Result<Option<DirectCompletionEvidence>> {
+) -> Result<Option<(DirectCompletionEvidence, String)>> {
     let Some(row) = row else {
         return Ok(None);
     };
-    let evidence: DirectCompletionEvidence = document(&row.get::<String>(3)?)?;
+    let raw = row.get::<String>(3)?;
+    let evidence: DirectCompletionEvidence = document(&raw)?;
     evidence.validate_against(admission, deployment)?;
+    // `document(&raw)` already verified `encode_direct_control(&evidence) == raw`,
+    // so hashing `raw` yields the exact canonical evidence digest without
+    // re-serializing the receipt.
+    let evidence_digest = hex::encode(Sha256::digest(raw.as_bytes()));
     ensure!(
         row.get::<String>(0)? == evidence.operation_id
             && row.get::<String>(1)? == evidence.logical_fingerprint
-            && row.get::<String>(2)? == digest(&evidence)?
+            && row.get::<String>(2)? == evidence_digest
             && row.get::<i64>(4)? > 0
             && row.get::<i64>(5)? > 1,
         "retained direct completion scalar mismatch"
     );
-    Ok(Some(evidence))
+    Ok(Some((evidence, evidence_digest)))
 }
 
 /// Checks final guard originals and terminal progress in the selected snapshot.

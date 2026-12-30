@@ -20,7 +20,7 @@ pub const MAX_AUTHORITY_ITEM_CONCURRENCY: usize = 32;
 
 mod inline;
 
-pub use inline::DirectInlineKeys;
+pub use inline::{DirectInlineKeys, DirectInlineUnavailable};
 
 /// Retained logical service whose configured authority owns current dependencies.
 pub struct DirectUploadService {

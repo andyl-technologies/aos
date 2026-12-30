@@ -56,10 +56,11 @@ async fn joined_documents_reject_changed_complete_and_stage_scalars() {
             .execute(&sql, &vals![invalid, admitted.admission.session_id])
             .await
             .unwrap();
-        assert!(db
-            .direct_upload_session("deployment", &admitted.admission.session_id)
-            .await
-            .is_err());
+        assert!(
+            db.direct_upload_session("deployment", &admitted.admission.session_id)
+                .await
+                .is_err()
+        );
 
         db.backend
             .execute(&sql, &vals![valid, admitted.admission.session_id])
@@ -207,4 +208,12 @@ async fn batch_loader_matches_single_loader_across_chunks_and_refuses_corruption
             .await
             .is_err()
     );
+}
+
+#[test]
+fn session_batch_sizes_respect_parameter_limits() {
+    assert_eq!(POSTGRES_SESSION_BATCH_SIZE, 2048);
+    assert!(1 + POSTGRES_SESSION_BATCH_SIZE <= 32_768);
+    assert_eq!(PORTABLE_SESSION_BATCH_SIZE, 64);
+    assert!(1 + PORTABLE_SESSION_BATCH_SIZE <= 96);
 }
