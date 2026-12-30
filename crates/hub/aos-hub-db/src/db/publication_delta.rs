@@ -122,7 +122,7 @@ fn is_valid_lower_sha256(value: &str) -> bool {
 /// Computes the canonical sorted full-inventory SHA-256 digest and verifies
 /// resulting manifest invariants (companion pack/idx pairs and at least one
 /// mutable pointer).
-fn canonical_inventory_digest(
+pub(crate) fn canonical_inventory_digest(
     inventory: &BTreeMap<&str, (&str, i64, &str)>,
 ) -> std::result::Result<String, DeltaPublicationDbError> {
     if inventory.is_empty() || inventory.len() > aos_hub_api::limits::MAX_PUBLICATION_OBJECTS {
@@ -172,6 +172,34 @@ fn canonical_inventory_digest(
     let encoded =
         serde_json::to_vec(&canonical).context("encoding canonical delta publication inventory")?;
     Ok(hex::encode(Sha256::digest(&encoded)))
+}
+
+/// Computes the canonical sorted full-inventory SHA-256 digest from persisted
+/// `registry_publication_objects` rows, failing closed on duplicate paths or
+/// violated manifest invariants.
+pub(crate) fn canonical_upload_objects_digest(
+    objects: &[RegistryPublicationUploadObjectRecord],
+) -> Result<String> {
+    let mut inventory = BTreeMap::new();
+    for object in objects {
+        if inventory
+            .insert(
+                object.object_key.as_str(),
+                (
+                    object.expected_hash.as_str(),
+                    object.expected_size,
+                    object.object_kind.as_str(),
+                ),
+            )
+            .is_some()
+        {
+            anyhow::bail!(
+                "persisted publication inventory contains duplicate path '{}'",
+                object.object_key
+            );
+        }
+    }
+    canonical_inventory_digest(&inventory).map_err(anyhow::Error::from)
 }
 
 fn validate_delta_input(
