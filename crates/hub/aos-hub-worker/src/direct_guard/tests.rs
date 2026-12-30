@@ -826,6 +826,7 @@ fn expired_unpromoted_owner_allows_takeover_while_active_and_published_remain_fe
 
     let owner = fixture::reservation("fixture-deployment", "fixture/final");
     let expires_at = owner.admission.expires_at.get();
+    let settlement_deadline = direct_upload_settlement_deadline(expires_at);
     let mut later_same_content = owner.admission.clone();
     later_same_content.session_id = "later-session".into();
     let mut later_different_content = later_same_content.clone();
@@ -840,9 +841,17 @@ fn expired_unpromoted_owner_allows_takeover_while_active_and_published_remain_fe
     assert_eq!(publishing_step_name(&zero_byte_owner), "final-create");
 
     // Conservative lower bound `earliest_now = now.saturating_sub(uncertainty)`
-    // keeps a near-expiry reservation fenced until `now - uncertainty >= expires_at`.
+    // keeps a reservation fenced across both the upload window and the bounded
+    // post-freeze settlement grace window until `now - uncertainty >= settlement_deadline`.
     let uncertainty = 2u64;
-    for wall_now in [expires_at - 1, expires_at, expires_at + uncertainty - 1] {
+    for wall_now in [
+        expires_at - 1,
+        expires_at,
+        expires_at + 60,
+        settlement_deadline - 1,
+        settlement_deadline,
+        settlement_deadline + uncertainty - 1,
+    ] {
         let earliest_now = wall_now.saturating_sub(uncertainty);
         let err = evaluate_reserve_at(Some(&owner), &later_same_content, false, earliest_now)
             .unwrap_err();
@@ -851,16 +860,22 @@ fn expired_unpromoted_owner_allows_takeover_while_active_and_published_remain_fe
         assert_eq!(super::diagnostics::refusal_reason(&err), "reservation_held");
     }
 
-    // Once `earliest_now >= owner.admission.expires_at` with no final publication,
+    // Once `earliest_now >= settlement_deadline` with no final publication,
     // another session may close the expired prior session as aborted and acquire the key.
-    let earliest_at_expiry = (expires_at + uncertainty).saturating_sub(uncertainty);
-    assert_eq!(earliest_at_expiry, expires_at);
+    let earliest_at_expiry = (settlement_deadline + uncertainty).saturating_sub(uncertainty);
+    assert_eq!(earliest_at_expiry, settlement_deadline);
     assert_eq!(
         evaluate_reserve_at(Some(&owner), &later_same_content, false, earliest_at_expiry).unwrap(),
         ReserveDecision::CloseExpiredAndAcquireNew
     );
     assert_eq!(
-        evaluate_reserve_at(Some(&owner), &later_same_content, false, expires_at + 60).unwrap(),
+        evaluate_reserve_at(
+            Some(&owner),
+            &later_same_content,
+            false,
+            settlement_deadline + 60,
+        )
+        .unwrap(),
         ReserveDecision::CloseExpiredAndAcquireNew
     );
     check_expired_takeover_allowed(&owner, earliest_at_expiry, false, false).unwrap();
@@ -868,17 +883,23 @@ fn expired_unpromoted_owner_allows_takeover_while_active_and_published_remain_fe
     // Crash window between publishing (`final-close`/`final-create` or `final_key`)
     // and updating `OWNER.final_record` MUST remain strictly fenced even after expiry,
     // with distinct diagnostic labels for operators.
-    let err = check_expired_takeover_allowed(&owner, expires_at + 3_600, true, false).unwrap_err();
+    let err =
+        check_expired_takeover_allowed(&owner, settlement_deadline + 3_600, true, false)
+            .unwrap_err();
     assert_eq!(
         super::diagnostics::refusal_reason(&err),
         "expired_final_key_present"
     );
-    let err = check_expired_takeover_allowed(&owner, expires_at + 3_600, false, true).unwrap_err();
+    let err =
+        check_expired_takeover_allowed(&owner, settlement_deadline + 3_600, false, true)
+            .unwrap_err();
     assert_eq!(
         super::diagnostics::refusal_reason(&err),
         "expired_publish_effect_present"
     );
-    let err = check_expired_takeover_allowed(&owner, expires_at + 3_600, true, true).unwrap_err();
+    let err =
+        check_expired_takeover_allowed(&owner, settlement_deadline + 3_600, true, true)
+            .unwrap_err();
     assert_eq!(
         super::diagnostics::refusal_reason(&err),
         "expired_final_key_present"
@@ -890,7 +911,7 @@ fn expired_unpromoted_owner_allows_takeover_while_active_and_published_remain_fe
         session_id: owner.admission.session_id.clone(),
         logical_fingerprint: owner.admission.logical_fingerprint.clone(),
         outcome: GuardClosureOutcome::Aborted,
-        closed_at: expires_at,
+        closed_at: settlement_deadline,
         final_etag: None,
         final_sha256: None,
         guard_incarnation: Some(1),
@@ -902,7 +923,7 @@ fn expired_unpromoted_owner_allows_takeover_while_active_and_published_remain_fe
         Some(&owner),
         &owner.admission,
         stored.is_closed(),
-        expires_at + 60,
+        settlement_deadline + 60,
     )
     .unwrap_err();
     assert_eq!(
@@ -922,7 +943,7 @@ fn expired_unpromoted_owner_allows_takeover_while_active_and_published_remain_fe
         Some(&published),
         &later_different_content,
         false,
-        expires_at,
+        settlement_deadline,
     )
     .unwrap_err();
     assert_eq!(
@@ -933,15 +954,20 @@ fn expired_unpromoted_owner_allows_takeover_while_active_and_published_remain_fe
         Some(&published),
         &later_different_content,
         false,
-        expires_at + 3_600,
+        settlement_deadline + 3_600,
     )
     .unwrap_err();
     assert_eq!(
         super::diagnostics::refusal_reason(&err),
         "expired_already_published"
     );
-    let err =
-        check_expired_takeover_allowed(&published, expires_at + 3_600, false, false).unwrap_err();
+    let err = check_expired_takeover_allowed(
+        &published,
+        settlement_deadline + 3_600,
+        false,
+        false,
+    )
+    .unwrap_err();
     assert_eq!(
         super::diagnostics::refusal_reason(&err),
         "expired_already_published"
@@ -1000,34 +1026,51 @@ fn expired_published_same_content_immutable_takeover_fences_mutable_and_mismatch
 
     for (prior_target, incoming_target) in immutable_cases {
         let published = make_published(prior_target, DirectDependencyPhase::Content);
-        let expires_at = published.admission.expires_at.get();
+        let settlement_deadline =
+            direct_upload_settlement_deadline(published.admission.expires_at.get());
         let mut incoming = published.admission.clone();
         incoming.session_id = "later-same-content-session".into();
         incoming.intent.target = incoming_target;
 
-        // Before expiry, even identical immutable content MUST stay strictly fenced.
-        let err =
-            evaluate_reserve_at(Some(&published), &incoming, false, expires_at - 1).unwrap_err();
+        // Before settlement deadline (including inside settlement grace), even
+        // identical immutable content MUST stay strictly fenced.
+        let err = evaluate_reserve_at(
+            Some(&published),
+            &incoming,
+            false,
+            settlement_deadline - 1,
+        )
+        .unwrap_err();
         assert_eq!(super::diagnostics::refusal_reason(&err), "reservation_held");
         let err = check_expired_published_same_content_takeover_allowed(
             &published,
             &incoming,
-            expires_at - 1,
+            settlement_deadline - 1,
         )
         .unwrap_err();
         assert_eq!(super::diagnostics::refusal_reason(&err), "reservation_held");
 
-        // At and after expiry, byte-identical immutable content allows safe takeover.
+        // At and after settlement deadline, byte-identical immutable content allows safe takeover.
         assert_eq!(
-            evaluate_reserve_at(Some(&published), &incoming, false, expires_at).unwrap(),
+            evaluate_reserve_at(Some(&published), &incoming, false, settlement_deadline).unwrap(),
             ReserveDecision::CloseExpiredPublishedSameContentAndAcquireNew
         );
         assert_eq!(
-            evaluate_reserve_at(Some(&published), &incoming, false, expires_at + 600).unwrap(),
+            evaluate_reserve_at(
+                Some(&published),
+                &incoming,
+                false,
+                settlement_deadline + 600,
+            )
+            .unwrap(),
             ReserveDecision::CloseExpiredPublishedSameContentAndAcquireNew
         );
-        check_expired_published_same_content_takeover_allowed(&published, &incoming, expires_at)
-            .unwrap();
+        check_expired_published_same_content_takeover_allowed(
+            &published,
+            &incoming,
+            settlement_deadline,
+        )
+        .unwrap();
     }
 
     // Verify permanent Orphaned closure semantics after expired same-content takeover.
@@ -1037,13 +1080,14 @@ fn expired_published_same_content_immutable_takeover_fences_mutable_and_mismatch
         },
         DirectDependencyPhase::Content,
     );
-    let expires_at = published.admission.expires_at.get();
+    let settlement_deadline =
+        direct_upload_settlement_deadline(published.admission.expires_at.get());
     let prior_record = published.final_record.clone().unwrap();
     let orphaned = GuardClosureRecord {
         session_id: published.admission.session_id.clone(),
         logical_fingerprint: published.admission.logical_fingerprint.clone(),
         outcome: GuardClosureOutcome::Orphaned,
-        closed_at: expires_at,
+        closed_at: settlement_deadline,
         final_etag: Some(prior_record.final_etag.clone()),
         final_sha256: Some(prior_record.sha256.clone()),
         guard_incarnation: Some(3),
@@ -1056,7 +1100,7 @@ fn expired_published_same_content_immutable_takeover_fences_mutable_and_mismatch
         Some(&published),
         &published.admission,
         stored_orphaned.is_closed(),
-        expires_at + 10,
+        settlement_deadline + 10,
     )
     .unwrap_err();
     assert_eq!(
@@ -1086,7 +1130,7 @@ fn expired_published_same_content_immutable_takeover_fences_mutable_and_mismatch
         },
         DirectDependencyPhase::Content,
     );
-    let base_expires = base_published.admission.expires_at.get();
+    let base_expires = direct_upload_settlement_deadline(base_published.admission.expires_at.get());
     let mut base_incoming = base_published.admission.clone();
     base_incoming.session_id = "later-session".into();
 
@@ -1196,7 +1240,7 @@ fn expired_published_same_content_immutable_takeover_fences_mutable_and_mismatch
             Some(&published),
             &incoming,
             false,
-            published.admission.expires_at.get() + 3_600,
+            direct_upload_settlement_deadline(published.admission.expires_at.get()) + 3_600,
         )
         .unwrap_err();
         assert_eq!(

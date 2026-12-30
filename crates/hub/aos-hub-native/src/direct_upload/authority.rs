@@ -216,10 +216,22 @@ impl DirectUploadAuthority for NativeDirectUploadAuthority {
                 original.admission.intent == *intent && original.admission.actor_slot == actor,
                 "direct original operation conflicts"
             );
+            if original.state == DirectSessionState::BlockedUnknown {
+                return Err(anyhow::Error::new(DirectUploadRefusal {
+                    code: DirectItemErrorCode::BlockedUnknown,
+                })
+                .context("direct original session outcome unknown"));
+            }
             if !matches!(
                 original.state,
                 DirectSessionState::Committed | DirectSessionState::Aborted
             ) {
+                if u64::try_from(now)? >= original.effective_deadline() {
+                    return Err(anyhow::Error::new(DirectUploadRefusal {
+                        code: DirectItemErrorCode::Expired,
+                    })
+                    .context("direct original admission expired"));
+                }
                 self.current_profiles(context, self.current_time()?).await?;
                 self.ensure_new_effect_accounting(intent).await?;
             }
@@ -480,14 +492,34 @@ impl DirectUploadAuthority for NativeDirectUploadAuthority {
         if action == DirectLogicalAction::Status {
             return Ok(());
         }
+        if record.state == DirectSessionState::BlockedUnknown {
+            return Err(anyhow::Error::new(DirectUploadRefusal {
+                code: DirectItemErrorCode::BlockedUnknown,
+            })
+            .context("direct original session outcome unknown"));
+        }
         if metadata_phase.is_none() && action == DirectLogicalAction::Complete {
             self.ensure_new_effect_accounting(&record.admission.intent)
                 .await?;
         }
-        ensure!(
-            u64::try_from(now)? < record.admission.expires_at.get(),
-            "direct original admission expired"
-        );
+        // Unclosed uploads and inline pointers remain strictly bounded by
+        // `admission.expires_at`. Once a client validly freezes `CompleteBatch`
+        // before `admission.expires_at`, subsequent server-side verification
+        // and promotion receive the bounded settlement grace window.
+        let effective_deadline = if action == DirectLogicalAction::Complete
+            && metadata_phase != Some(DirectPositiveMetadataPhase::InlineCommit)
+            && record.complete_intent.is_some()
+        {
+            direct_upload_settlement_deadline(record.admission.expires_at.get())
+        } else {
+            record.admission.expires_at.get()
+        };
+        if u64::try_from(now)? >= effective_deadline {
+            return Err(anyhow::Error::new(DirectUploadRefusal {
+                code: DirectItemErrorCode::Expired,
+            })
+            .context("direct original admission expired"));
+        }
         let profiles = self.current_profiles(context, now).await?;
         ensure!(
             target.placements.len() == record.admission.placements.len(),
@@ -530,17 +562,21 @@ impl DirectUploadAuthority for NativeDirectUploadAuthority {
         use futures_util::{StreamExt as _, TryStreamExt as _, stream};
         use std::collections::BTreeSet;
 
-        ensure!(
-            u64::try_from(now)? < record.admission.expires_at.get(),
-            "direct baseline original expired"
-        );
-        self.ensure_new_effect_accounting(&record.admission.intent)
-            .await?;
-        self.current_profiles(context, now).await?;
         let complete = record
             .complete_intent
             .as_ref()
             .context("direct Complete original absent")?;
+        if u64::try_from(now)?
+            >= direct_upload_settlement_deadline(record.admission.expires_at.get())
+        {
+            return Err(anyhow::Error::new(DirectUploadRefusal {
+                code: DirectItemErrorCode::Expired,
+            })
+            .context("direct baseline original expired"));
+        }
+        self.ensure_new_effect_accounting(&record.admission.intent)
+            .await?;
+        self.current_profiles(context, now).await?;
         ensure!(
             evidence.len() == witnesses.len()
                 && evidence.len() + settled.len() == record.admission.placements.len(),
@@ -947,7 +983,7 @@ impl NativeDirectUploadAuthority {
             0
         };
         let delta_objects = i64::from(cache.org_id.is_some() && prior.is_none());
-        Database::activate_cache_write_ticket_statements(
+        Database::activate_direct_cache_write_ticket_statements(
             ticket_id,
             ticket.resource_version,
             cache.org_id,

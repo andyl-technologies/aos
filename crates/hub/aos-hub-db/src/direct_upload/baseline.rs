@@ -267,7 +267,8 @@ impl DirectDestinationBaselineEvidence {
         )?;
         ensure!(
             self.observation_operation_id != self.binding.reservation_operation_id
-                && self.expires_at.get() <= self.binding.admission_expires_at.get(),
+                && self.expires_at.get()
+                    <= direct_upload_settlement_deadline(self.binding.admission_expires_at.get()),
             "direct baseline original observation or admission horizon mismatch"
         );
         if let DirectDestinationBaselineState::Present {
@@ -323,7 +324,7 @@ impl DirectDestinationBaselineEvidence {
         self.binding
             .validate_for(admission, complete, deployment, protected_profile_digest)?;
         ensure!(
-            self.expires_at.get() <= admission.expires_at.get(),
+            self.expires_at.get() <= direct_upload_settlement_deadline(admission.expires_at.get()),
             "direct baseline admission deadline mismatch"
         );
         Ok(())
@@ -352,7 +353,8 @@ impl DirectDestinationBaselineWitness {
         );
         ensure!(
             self.observation_operation_id != self.binding.reservation_operation_id
-                && self.expires_at.get() <= self.binding.admission_expires_at.get(),
+                && self.expires_at.get()
+                    <= direct_upload_settlement_deadline(self.binding.admission_expires_at.get()),
             "direct baseline witness operation or admission horizon mismatch"
         );
         observation(
@@ -420,7 +422,8 @@ impl DirectDestinationBaselinePermission {
             .iter()
             .all(|value| valid_direct_digest(value))
                 && (1..=i64::MAX as u64).contains(&self.expires_at.get())
-                && self.expires_at.get() <= self.binding.admission_expires_at.get(),
+                && self.expires_at.get()
+                    <= direct_upload_settlement_deadline(self.binding.admission_expires_at.get()),
             "invalid direct baseline permission"
         );
         Ok(())

@@ -827,7 +827,12 @@ where
             {
                 continue;
             }
-            if meta.expires_at > native_horizon {
+            let effective_deadline = if meta.has_complete && candidate.state != "aborting" {
+                aos_hub_db::direct_upload::direct_upload_settlement_deadline_i64(meta.expires_at)
+            } else {
+                meta.expires_at
+            };
+            if effective_deadline > native_horizon {
                 continue;
             }
 
@@ -1105,9 +1110,10 @@ async fn settle_blocked_unknown_native_uploads(
     Ok(())
 }
 
-/// Extracted expiry and cache-ticket owner from `native_direct_uploads.state_json`.
+/// Extracted expiry, freeze status, and cache-ticket owner from `native_direct_uploads.state_json`.
 struct NativeJournalMetadata {
     expires_at: i64,
+    has_complete: bool,
     cache_ticket_id: Option<String>,
 }
 
@@ -1115,6 +1121,7 @@ fn parse_native_journal_metadata(state_json: &str) -> Option<NativeJournalMetada
     let parsed: serde_json::Value = serde_json::from_str(state_json).ok()?;
     let original = parsed.get("original")?;
     let expires_at = original.get("expires_at")?.as_i64()?;
+    let has_complete = parsed.get("complete").is_some_and(|value| !value.is_null());
     let cache_ticket_id = original
         .get("owner")
         .and_then(|owner| owner.get("Cache"))
@@ -1123,6 +1130,7 @@ fn parse_native_journal_metadata(state_json: &str) -> Option<NativeJournalMetada
         .map(str::to_owned);
     Some(NativeJournalMetadata {
         expires_at,
+        has_complete,
         cache_ticket_id,
     })
 }
@@ -3027,5 +3035,306 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(spared.state, DirectSessionState::Creating);
+    }
+
+    #[tokio::test]
+    async fn reaper_skips_frozen_session_inside_settlement_grace_and_reaps_after_grace() {
+        let db = Arc::new(Database::open_in_memory().await.unwrap());
+        db.install_write_failure_test_tickets().await.unwrap();
+        let user = db
+            .create_user("frozen-reap-test@example.test", None)
+            .await
+            .unwrap();
+        let actor_slot = DirectActorSlot {
+            kind: DirectActorKind::User,
+            numeric_id: WireInteger::new(u64::try_from(user).unwrap()),
+            incarnation: db
+                .principal_incarnation(aos_hub_model::domain::Principal::user(user))
+                .await
+                .unwrap()
+                .unwrap(),
+        };
+        let credential = |purpose: &str| DirectCredentialRevision {
+            purpose: purpose.into(),
+            credential_id: "profile".into(),
+            generation: WireInteger::new(1),
+            secret_version_ref: "profile:1".into(),
+            credential_fingerprint: "a".repeat(64),
+        };
+        let upload_expiry: i64 = 100;
+        let settlement_deadline =
+            aos_hub_db::direct_upload::direct_upload_settlement_deadline_i64(upload_expiry);
+
+        let admit_session = |session_id: String, op_hex: String, path: String| {
+            let db = Arc::clone(&db);
+            let actor_slot = actor_slot.clone();
+            async move {
+                let ticket = db
+                    .begin_cache_write_ticket(
+                        &session_id,
+                        1,
+                        1,
+                        1,
+                        1,
+                        1,
+                        &path,
+                        1024,
+                        "single",
+                        Some(1),
+                        0,
+                        0,
+                        upload_expiry,
+                        10,
+                        None,
+                        None,
+                        None,
+                        &[],
+                    )
+                    .await
+                    .unwrap();
+                let mut admission = DirectUploadAdmission {
+                    session_id: session_id.clone(),
+                    principal_id: actor_slot.principal_id("deployment").unwrap(),
+                    actor_slot,
+                    intent: DirectUploadIntent {
+                        version: 1,
+                        client_operation_id: op_hex,
+                        target: DirectUploadTarget::CacheObject {
+                            cache_id: "cache:00000000000000000000000000000001".into(),
+                            path: path.clone(),
+                        },
+                        expected_sha256: "c".repeat(64),
+                        byte_size: WireInteger::new(1024),
+                        part_size: WireInteger::new(8 * 1024 * 1024),
+                        dependency_phase: DirectDependencyPhase::Content,
+                        transfer_mode: DirectTransferMode::DirectRequired,
+                    },
+                    logical_fingerprint: String::new(),
+                    expires_at: WireInteger::new(u64::try_from(upload_expiry).unwrap()),
+                    placements: vec![DirectPlacement {
+                        placement_id: WireInteger::new(1),
+                        placement_resource_version: WireInteger::new(1),
+                        write_spec_version: WireInteger::new(1),
+                        binding_id: WireInteger::new(1),
+                        binding_resource_version: WireInteger::new(1),
+                        binding_write_revision: WireInteger::new(1),
+                        final_key: format!("cache/{path}"),
+                        staging_prefix: ".aos-direct-upload".into(),
+                        private_stage_policy: DirectPrivateStagePolicyRef {
+                            policy_id: "private".into(),
+                            policy_digest: "d".repeat(64),
+                            namespace: "bucket".into(),
+                        },
+                        protected_profile_digest: "e".repeat(64),
+                        checksum_algorithm: DirectChecksumAlgorithm::Sha256,
+                        physical: DirectPhysicalContext::DeploymentR2 {
+                            deployment_id: "deployment".into(),
+                            bucket_namespace: "bucket".into(),
+                        },
+                        write_credential: credential("write"),
+                        read_credential: credential("read"),
+                        presign_credential: credential("presign"),
+                    }],
+                };
+                admission.logical_fingerprint = admission.fingerprint("deployment").unwrap();
+                db.admit_direct_upload(
+                    "deployment",
+                    &admission,
+                    "cache:00000000000000000000000000000001",
+                    &DirectSqlOwner::Cache {
+                        cache_id: 1,
+                        ticket_id: ticket.ticket_id,
+                    },
+                    10,
+                )
+                .await
+                .unwrap()
+            }
+        };
+
+        let unclosed = admit_session(
+            "session-unclosed".into(),
+            "1".repeat(64),
+            "nar/unclosed.nar".into(),
+        )
+        .await;
+        let frozen = admit_session(
+            "session-frozen".into(),
+            "2".repeat(64),
+            "nar/frozen.nar".into(),
+        )
+        .await;
+
+        let complete_req = aos_hub_db::direct_upload::DirectCompleteRequest {
+            session: DirectSessionRef {
+                session_id: frozen.admission.session_id.clone(),
+                logical_fingerprint: frozen.admission.logical_fingerprint.clone(),
+            },
+            operation_id: "f".repeat(64),
+            expected_resource_version: frozen.resource_version,
+            manifests: vec![aos_hub_db::direct_upload::DirectManifestCommitment {
+                placement: frozen.admission.placements[0]
+                    .public_ref("deployment")
+                    .unwrap(),
+                manifest_digest: "e".repeat(64),
+                part_count: 1,
+            }],
+        };
+        let frozen = db
+            .retain_direct_complete(
+                "deployment",
+                &frozen.admission.session_id,
+                &complete_req,
+                50,
+            )
+            .await
+            .unwrap();
+
+        // Also insert two standalone `native_direct_uploads`: one unclosed and
+        // one frozen (`complete` non-null) both with `expires_at = 100`.
+        let native_unclosed = NativeDirectUploadRecord {
+            session_id: "native-unclosed".into(),
+            deployment_id: "deployment".into(),
+            principal_id: "p".repeat(64),
+            client_operation_id: "3".repeat(64),
+            oci_upload_id: None,
+            state: "uploading".into(),
+            source_sha256: "c".repeat(64),
+            declared_size: 16,
+            verified_sha256: None,
+            verified_size: None,
+            materialization_placement_id: None,
+            materialization_binding_id: None,
+            state_json: serde_json::json!({
+                "original": { "expires_at": upload_expiry, "owner": "Publication" },
+                "complete": null,
+                "pending": null,
+                "baseline_checked": false,
+                "destinations": []
+            })
+            .to_string(),
+            resource_version: 1,
+        };
+        db.create_native_direct_upload(&native_unclosed)
+            .await
+            .unwrap();
+        let native_frozen = NativeDirectUploadRecord {
+            session_id: "native-frozen".into(),
+            deployment_id: "deployment".into(),
+            principal_id: "p".repeat(64),
+            client_operation_id: "4".repeat(64),
+            oci_upload_id: None,
+            state: "completing".into(),
+            source_sha256: "c".repeat(64),
+            declared_size: 16,
+            verified_sha256: None,
+            verified_size: None,
+            materialization_placement_id: None,
+            materialization_binding_id: None,
+            state_json: serde_json::json!({
+                "original": { "expires_at": upload_expiry, "owner": "Publication" },
+                "complete": { "operationId": "f".repeat(64) },
+                "pending": null,
+                "baseline_checked": false,
+                "destinations": []
+            })
+            .to_string(),
+            resource_version: 1,
+        };
+        db.create_native_direct_upload(&native_frozen)
+            .await
+            .unwrap();
+
+        // Sweep past `upload_expiry + safety_grace` (now=500 -> cutoff=200) but
+        // well inside the post-freeze settlement grace window (7300).
+        let config = DirectUploadReapConfig::default();
+        let first_report = reap_expired_direct_uploads(&db, 500, config, None)
+            .await
+            .unwrap();
+        assert_eq!(first_report.direct_sessions_reaped, 1);
+        assert_eq!(first_report.native_uploads_reaped, 1);
+
+        assert_eq!(
+            db.direct_upload_session("deployment", &unclosed.admission.session_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .state,
+            DirectSessionState::Aborted
+        );
+        assert_eq!(
+            db.direct_upload_session("deployment", &frozen.admission.session_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .state,
+            DirectSessionState::Creating
+        );
+        assert_eq!(
+            db.native_direct_upload("deployment", "native-unclosed")
+                .await
+                .unwrap()
+                .unwrap()
+                .state,
+            "aborted"
+        );
+        assert_eq!(
+            db.native_direct_upload("deployment", "native-frozen")
+                .await
+                .unwrap()
+                .unwrap()
+                .state,
+            "completing"
+        );
+
+        // Even a direct SQL claim race against the frozen session inside its
+        // settlement grace window MUST fail closed (`Ok(None)`).
+        let synthetic_candidate = ExpiredDirectUploadSession {
+            deployment_id: "deployment".into(),
+            session_id: frozen.admission.session_id.clone(),
+            logical_fingerprint: frozen.admission.logical_fingerprint.clone(),
+            target_kind: "cache_object".into(),
+            cache_id: Some(1),
+            cache_ticket_id: Some(frozen.admission.session_id.clone()),
+            oci_upload_id: None,
+            state: "admitted".into(),
+            expires_at: upload_expiry,
+            resource_version: i64::try_from(frozen.resource_version.get()).unwrap(),
+            existing_abort_operation_id: None,
+            reaper_owner: None,
+            reaper_lease_expires_at: None,
+        };
+        assert!(
+            db.claim_expired_direct_upload_session_for_abort(&synthetic_candidate, 200, 500)
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        // Once the settlement grace window elapses (cutoff == settlement_deadline),
+        // BOTH frozen sessions are cleanly reaped to `aborted`.
+        let after_grace_now = settlement_deadline + config.safety_grace_seconds;
+        let second_report = reap_expired_direct_uploads(&db, after_grace_now, config, None)
+            .await
+            .unwrap();
+        assert_eq!(second_report.direct_sessions_reaped, 1);
+        assert_eq!(second_report.native_uploads_reaped, 1);
+
+        assert_eq!(
+            db.direct_upload_session("deployment", &frozen.admission.session_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .state,
+            DirectSessionState::Aborted
+        );
+        assert_eq!(
+            db.native_direct_upload("deployment", "native-frozen")
+                .await
+                .unwrap()
+                .unwrap()
+                .state,
+            "aborted"
+        );
     }
 }

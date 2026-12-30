@@ -17,6 +17,10 @@
 
 mod filesystem;
 mod operations;
+pub use operations::{
+    DirectAbortedAttempt, DirectAttemptLineage, MAX_DIRECT_ATTEMPT_GENERATION,
+    direct_attempt_operation_id,
+};
 mod publication;
 pub use publication::{DirectPublicationAdmission, DirectPublicationHeader};
 mod sqlite;
@@ -192,14 +196,28 @@ impl SqliteDirectCheckpoints {
                     return Err(DirectClientError::Checkpoint);
                 }
             }
-            let mut statement = transaction.prepare("SELECT owner,body FROM direct_records WHERE kind='complete' AND owner>?1 ORDER BY owner LIMIT ?2").map_err(|_| DirectClientError::Checkpoint)?;
-            let mut rows = statement.query(rusqlite::params![after,maximum + 1]).map_err(|_| DirectClientError::Checkpoint)?;
+            let mut statement = transaction.prepare("SELECT owner,body FROM direct_records WHERE kind='complete' AND owner>?1 ORDER BY owner").map_err(|_| DirectClientError::Checkpoint)?;
+            let mut rows = statement.query(rusqlite::params![after]).map_err(|_| DirectClientError::Checkpoint)?;
             let mut items = Vec::with_capacity(maximum);
             let mut bytes = 0usize;
             let mut last = None;
             let mut more = false;
             while let Some(row) = rows.next().map_err(|_| DirectClientError::Checkpoint)? {
                 let owner: String = row.get(0).map_err(|_| DirectClientError::Checkpoint)?;
+                // Skip completions belonging to sessions that were confirmed
+                // terminally Aborted and superseded by a rotated attempt.
+                if let Some(superseded) = sqlite::read::<DirectAbortedAttempt>(
+                    transaction,
+                    "session",
+                    &format!("superseded-{owner}"),
+                    0,
+                    0,
+                )? {
+                    if superseded.session.session_id != owner {
+                        return Err(DirectClientError::Checkpoint);
+                    }
+                    continue;
+                }
                 let length = row.get_ref(1).map_err(|_| DirectClientError::Checkpoint)?.as_blob().map_err(|_| DirectClientError::Checkpoint)?.len();
                 if items.len() == maximum || bytes.checked_add(length).is_none_or(|total| total > MAX_DIRECT_CONTROL_BYTES - 256) {
                     more = true;

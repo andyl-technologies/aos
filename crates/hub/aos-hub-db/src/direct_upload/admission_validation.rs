@@ -8,6 +8,39 @@ use crate::storage_authority::lease::LeasePurpose;
 
 use super::*;
 
+/// Bounded server-side settlement grace window (2 hours) beyond a session's
+/// upload `admission.expires_at` for sessions whose client validly froze
+/// `CompleteBatch` before `admission.expires_at`.
+///
+/// `admission.expires_at` bounds how long an unclosed client upload may stay
+/// open. Once the client closes and freezes the upload on time, subsequent
+/// server-side verification, baseline observation, promotion, and commit are
+/// server work and receive this bounded grace window before expiring and
+/// becoming eligible for background reaping.
+pub const DIRECT_UPLOAD_SETTLEMENT_GRACE_SECONDS: u64 = 2 * 3600;
+
+/// Signed-integer form of [`DIRECT_UPLOAD_SETTLEMENT_GRACE_SECONDS`] for SQL
+/// timestamp comparisons.
+pub const DIRECT_UPLOAD_SETTLEMENT_GRACE_SECS_I64: i64 =
+    DIRECT_UPLOAD_SETTLEMENT_GRACE_SECONDS as i64;
+
+/// Returns the exclusive settlement deadline for a validly frozen direct-upload
+/// session (`admission_expires_at + DIRECT_UPLOAD_SETTLEMENT_GRACE_SECONDS`),
+/// clamped to `i64::MAX as u64`.
+#[must_use]
+pub fn direct_upload_settlement_deadline(admission_expires_at: u64) -> u64 {
+    admission_expires_at
+        .saturating_add(DIRECT_UPLOAD_SETTLEMENT_GRACE_SECONDS)
+        .min(i64::MAX as u64)
+}
+
+/// Returns the exclusive settlement deadline for a validly frozen direct-upload
+/// session in signed Unix seconds.
+#[must_use]
+pub fn direct_upload_settlement_deadline_i64(admission_expires_at: i64) -> i64 {
+    admission_expires_at.saturating_add(DIRECT_UPLOAD_SETTLEMENT_GRACE_SECS_I64)
+}
+
 impl DirectPlacement {
     /// Checks structural placement/purpose bindings without asserting freshness.
     ///

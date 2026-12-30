@@ -1207,3 +1207,378 @@ async fn rollback_unpromoted_direct_upload_clears_baselines_and_restores_abortab
         .unwrap();
     assert_eq!(aborting.state, DirectSessionState::Aborting);
 }
+
+#[tokio::test]
+async fn frozen_session_settles_within_grace_window_while_unclosed_and_past_grace_expire() {
+    let db = Database::open_in_memory().await.unwrap();
+    let admitted = original(&db).await;
+    let upload_expiry = i64::try_from(admitted.admission.expires_at.get()).unwrap();
+    let settlement_deadline = direct_upload_settlement_deadline_i64(upload_expiry);
+    let intent = complete(&admitted);
+
+    // Freeze validly before `admission.expires_at`.
+    let retained = db
+        .retain_direct_complete(
+            "deployment",
+            &admitted.admission.session_id,
+            &intent,
+            upload_expiry - 5,
+        )
+        .await
+        .unwrap();
+    assert!(retained.complete_intent.is_some());
+
+    // Advance clock past `admission.expires_at` (inside settlement grace window).
+    let in_grace = upload_expiry + 60;
+    assert!(in_grace < settlement_deadline);
+
+    // Replay Freeze, retain verified stage, activate cache ticket & retain
+    // baselines, and commit all succeed within the settlement grace window.
+    let replayed = db
+        .retain_direct_complete(
+            "deployment",
+            &admitted.admission.session_id,
+            &intent,
+            in_grace,
+        )
+        .await
+        .unwrap();
+    assert_eq!(replayed.complete_intent.as_ref(), Some(&intent));
+
+    let stage_proof = stage(&replayed, &intent);
+    db.retain_direct_verified_stage(
+        "deployment",
+        &replayed,
+        &stage_proof,
+        DirectDependencyPhase::Content,
+        in_grace + 1,
+    )
+    .await
+    .unwrap();
+    let staged = db
+        .direct_upload_session("deployment", &admitted.admission.session_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(staged.state, DirectSessionState::StagedVerified);
+
+    let placement = &staged.admission.placements[0];
+    let complete_intent = staged.complete_intent.as_ref().unwrap();
+    let completion = DirectCompletionEvidence {
+        session_id: staged.admission.session_id.clone(),
+        logical_fingerprint: staged.admission.logical_fingerprint.clone(),
+        operation_id: complete_intent.operation_id.clone(),
+        part_count: 1,
+        sha256: staged.admission.intent.expected_sha256.clone(),
+        byte_size: staged.admission.intent.byte_size,
+        projection: None,
+        placements: vec![DirectPlacementEvidence {
+            placement_id: placement.placement_id,
+            placement_resource_version: placement.placement_resource_version,
+            write_spec_version: placement.write_spec_version,
+            binding_id: placement.binding_id,
+            binding_resource_version: placement.binding_resource_version,
+            binding_write_revision: placement.binding_write_revision,
+            manifest: complete_intent.manifests[0].clone(),
+            promotion_operation_id: direct_destination_promotion_operation_id(
+                &complete_intent.session,
+                placement.placement_id,
+                &complete_intent.operation_id,
+            )
+            .unwrap(),
+            staging_incarnation: stage_proof.placements[0].staging_incarnation.clone(),
+            final_incarnation: DirectObjectIncarnation::ProviderVersion {
+                version: "v-final".into(),
+            },
+            final_etag: "\"final-grace\"".into(),
+        }],
+    };
+    let guard = DirectFinalGuardRecord {
+        version: 1,
+        reservation: DirectDestinationBaselineBinding {
+            deployment_id: "deployment".into(),
+            session: complete_intent.session.clone(),
+            admission_expires_at: staged.admission.expires_at,
+            complete_operation_id: complete_intent.operation_id.clone(),
+            complete_intent_digest: complete_intent.fingerprint().unwrap(),
+            placement: placement.public_ref("deployment").unwrap(),
+            protected_profile_digest: placement.protected_profile_digest.clone(),
+            final_key_digest: direct_destination_key_digest(&placement.final_key).unwrap(),
+            scope: DirectDestinationReservationScope::Managed {
+                bucket_namespace: "bucket".into(),
+            },
+            reservation_operation_id: completion.placements[0].promotion_operation_id.clone(),
+            reservation_nonce: "6".repeat(64),
+            reservation_revision: WireInteger::new(1),
+        },
+        selected: DirectSelectedCompleteCommitment {
+            version: 1,
+            session: complete_intent.session.clone(),
+            operation_id: complete_intent.operation_id.clone(),
+            expected_resource_version: complete_intent.expected_resource_version,
+            complete_intent_digest: complete_intent.fingerprint().unwrap(),
+            manifest: complete_intent.manifests[0].clone(),
+            protected_profile_digest: placement.protected_profile_digest.clone(),
+        },
+        sha256: completion.sha256.clone(),
+        byte_size: completion.byte_size,
+        source_incarnation: completion.placements[0].staging_incarnation.clone(),
+        final_incarnation: completion.placements[0].final_incarnation.clone(),
+        final_etag: completion.placements[0].final_etag.clone(),
+    };
+    let baseline = DirectDestinationBaselineEvidence {
+        binding: guard.reservation.clone(),
+        observation_operation_id: "a".repeat(64),
+        issued_at: WireInteger::new(u64::try_from(in_grace + 1).unwrap()),
+        expires_at: WireInteger::new(u64::try_from(in_grace + 20).unwrap()),
+        state: DirectDestinationBaselineState::Missing {},
+    };
+    let activate = Database::activate_direct_cache_write_ticket_statements(
+        "cache-single-pre",
+        1,
+        None,
+        0,
+        0,
+        None,
+        Some(&admitted.admission.intent.expected_sha256),
+        in_grace + 2,
+    )
+    .unwrap();
+    db.retain_direct_baselines(
+        "deployment",
+        &staged,
+        &[baseline],
+        Vec::new(),
+        activate,
+        in_grace + 2,
+    )
+    .await
+    .unwrap();
+    let baselined = db
+        .direct_upload_session("deployment", &admitted.admission.session_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let ticket = db
+        .cache_write_ticket("cache-single-pre")
+        .await
+        .unwrap()
+        .unwrap();
+    let target = Database::complete_direct_cache_write_ticket_statements(
+        &baselined,
+        &completion,
+        "deployment",
+        ticket.resource_version,
+        in_grace + 3,
+    )
+    .unwrap();
+    db.commit_direct_upload(
+        "deployment",
+        &baselined,
+        &completion,
+        &[guard],
+        target,
+        in_grace + 3,
+    )
+    .await
+    .unwrap();
+    let committed = db
+        .direct_upload_session("deployment", &admitted.admission.session_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(committed.state, DirectSessionState::Committed);
+
+    // An unclosed session past `admission.expires_at` is still refused on initial Freeze.
+    let db_unclosed = Database::open_in_memory().await.unwrap();
+    let unclosed = original(&db_unclosed).await;
+    let unclosed_intent = complete(&unclosed);
+    assert!(
+        db_unclosed
+            .retain_direct_complete(
+                "deployment",
+                &unclosed.admission.session_id,
+                &unclosed_intent,
+                upload_expiry,
+            )
+            .await
+            .is_err()
+    );
+
+    // A frozen session past `settlement_deadline` is refused on stage verification.
+    let db_past = Database::open_in_memory().await.unwrap();
+    let past = original(&db_past).await;
+    let past_intent = complete(&past);
+    let frozen_past = db_past
+        .retain_direct_complete(
+            "deployment",
+            &past.admission.session_id,
+            &past_intent,
+            upload_expiry - 5,
+        )
+        .await
+        .unwrap();
+    let past_stage = stage(&frozen_past, &past_intent);
+    assert!(
+        db_past
+            .retain_direct_verified_stage(
+                "deployment",
+                &frozen_past,
+                &past_stage,
+                DirectDependencyPhase::Content,
+                settlement_deadline,
+            )
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn native_direct_upload_cache_ticket_excluded_from_cache_scan_and_settles_in_grace() {
+    let db = Database::open_in_memory().await.unwrap();
+    db.install_write_failure_test_tickets().await.unwrap();
+
+    let session_id = "native-grace-cache-session";
+    let sha = "c".repeat(64);
+    let upload_expiry: i64 = 100;
+    let in_grace: i64 = upload_expiry + 120;
+
+    let ticket = db
+        .begin_cache_write_ticket(
+            session_id,
+            1,
+            1,
+            1,
+            1,
+            1,
+            "nar/native-grace.nar",
+            1024,
+            "single",
+            Some(1),
+            0,
+            0,
+            upload_expiry,
+            10,
+            None,
+            None,
+            None,
+            &[],
+        )
+        .await
+        .unwrap();
+    let native_record = crate::db::NativeDirectUploadRecord {
+        deployment_id: "deployment".into(),
+        session_id: session_id.into(),
+        principal_id: "principal-1".into(),
+        client_operation_id: "2".repeat(64),
+        oci_upload_id: None,
+        source_sha256: sha.clone(),
+        declared_size: 1024,
+        state: "completing".into(),
+        verified_sha256: Some(sha.clone()),
+        verified_size: Some(1024),
+        materialization_placement_id: None,
+        materialization_binding_id: None,
+        state_json: format!(
+            r#"{{"original":{{"expires_at":{upload_expiry},"owner":{{"Cache":{{"cache_id":1,"ticket_id":"{session_id}"}}}}}},"complete":{{"operation_id":"{}"}}}}"#,
+            "3".repeat(64)
+        ),
+        resource_version: 1,
+    };
+    db.create_native_direct_upload(&native_record)
+        .await
+        .unwrap();
+
+    // Past `upload_expiry`, `cache_scan` queries MUST exclude the non-terminal
+    // `native_direct_uploads` ticket and refuse recovery/uncertainty mutations.
+    assert!(
+        db.list_expired_cache_write_tickets(1, in_grace, 0, "", 16)
+            .await
+            .unwrap()
+            .iter()
+            .all(|item| item.ticket_id != session_id)
+    );
+    assert!(
+        db.list_expired_cache_write_tickets_global(in_grace, 0, "", 16)
+            .await
+            .unwrap()
+            .iter()
+            .all(|item| item.ticket_id != session_id)
+    );
+
+    let active = db
+        .activate_direct_cache_write_ticket(
+            session_id,
+            ticket.resource_version,
+            Some(1),
+            1024,
+            1,
+            None,
+            Some(&sha),
+            in_grace,
+        )
+        .await
+        .unwrap();
+    assert_eq!(active.state, "active");
+
+    assert!(
+        db.recover_expired_cache_write_ticket(session_id, active.resource_version, in_grace + 1)
+            .await
+            .is_err()
+    );
+    assert!(
+        db.mark_cache_write_ticket_uncertain(session_id, active.resource_version, in_grace + 1)
+            .await
+            .is_err()
+    );
+
+    // Mismatched verified identity fails closed and rolls back atomically.
+    let mut committed = native_record.clone();
+    committed.state = "committed".into();
+    committed.resource_version = 2;
+    let wrong_hash = Database::complete_native_direct_cache_write_ticket_statements(
+        "deployment",
+        session_id,
+        &"d".repeat(64),
+        1024,
+        active.resource_version,
+        in_grace + 5,
+    )
+    .unwrap();
+    assert!(
+        db.replace_native_direct_upload(&committed, 1, wrong_hash)
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        db.cache_write_ticket(session_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .state,
+        "active"
+    );
+
+    // Exact verified identity settles the cache ticket past `upload_expiry`
+    // atomically with the journal commit.
+    let settle = Database::complete_native_direct_cache_write_ticket_statements(
+        "deployment",
+        session_id,
+        &sha,
+        1024,
+        active.resource_version,
+        in_grace + 5,
+    )
+    .unwrap();
+    db.replace_native_direct_upload(&committed, 1, settle)
+        .await
+        .unwrap();
+    assert_eq!(
+        db.cache_write_ticket(session_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .state,
+        "completed"
+    );
+}

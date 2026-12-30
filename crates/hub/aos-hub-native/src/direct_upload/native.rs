@@ -809,6 +809,26 @@ impl NativeDirectUpload {
                 state.original.intent == intent && state.original.actor == actor,
                 conflict()
             );
+            let (_, state) = self.load_for_settlement(claims, &state.session).await?;
+            if matches!(
+                state.state,
+                DirectSessionState::Committed
+                    | DirectSessionState::Aborted
+                    | DirectSessionState::BlockedUnknown
+            ) {
+                return state.status(None);
+            }
+            let effective_deadline = if state.complete.is_some() {
+                direct_upload_settlement_deadline_i64(state.original.expires_at)
+            } else {
+                state.original.expires_at
+            };
+            if !promotion_latched(&state) && now >= effective_deadline {
+                return Err(anyhow::Error::new(DirectUploadRefusal {
+                    code: DirectItemErrorCode::Expired,
+                })
+                .context("Native upload expired"));
+            }
             let (mut record, mut state) = self.load(claims, &state.session).await?;
             if state.state == DirectSessionState::Creating && state.pending.is_none() {
                 self.ensure_staging_uploads(&mut record, &mut state, now)
@@ -956,6 +976,16 @@ impl NativeDirectUpload {
             .lock_owned()
             .await;
         let (mut record, mut state) = self.load(claims, &item.session).await?;
+        if state.state == DirectSessionState::BlockedUnknown {
+            return Err(anyhow::Error::new(DirectUploadRefusal {
+                code: DirectItemErrorCode::BlockedUnknown,
+            }));
+        }
+        if state.state == DirectSessionState::Aborted {
+            return Err(anyhow::Error::new(DirectUploadRefusal {
+                code: DirectItemErrorCode::Expired,
+            }));
+        }
         ensure!(
             state.state == DirectSessionState::Active && state.complete.is_none(),
             conflict()
@@ -972,7 +1002,12 @@ impl NativeDirectUpload {
         );
         let now = aos_hub_model::clock::now_unix_secs();
         let expires = (now + 300).min(state.original.expires_at);
-        ensure!(expires > now, "Native upload expired");
+        if expires <= now {
+            return Err(anyhow::Error::new(DirectUploadRefusal {
+                code: DirectItemErrorCode::Expired,
+            })
+            .context("Native upload expired"));
+        }
         let destination = &mut state.destinations[index];
         let grant_id = digest(&(
             &state.session,
@@ -1041,6 +1076,23 @@ impl NativeDirectUpload {
             .lock_owned()
             .await;
         let (mut record, mut state) = self.load(claims, &item.session).await?;
+        if state.state == DirectSessionState::BlockedUnknown {
+            return Err(anyhow::Error::new(DirectUploadRefusal {
+                code: DirectItemErrorCode::BlockedUnknown,
+            }));
+        }
+        if state.state == DirectSessionState::Aborted {
+            return Err(anyhow::Error::new(DirectUploadRefusal {
+                code: DirectItemErrorCode::Expired,
+            }));
+        }
+        let now = aos_hub_model::clock::now_unix_secs();
+        if now >= state.original.expires_at {
+            return Err(anyhow::Error::new(DirectUploadRefusal {
+                code: DirectItemErrorCode::Expired,
+            })
+            .context("Native upload expired"));
+        }
         ensure!(state.state == DirectSessionState::Active, conflict());
         let destination = state
             .destinations
@@ -1078,7 +1130,21 @@ impl NativeDirectUpload {
             .await
             .lock_owned()
             .await;
+        let (_, state) = self.load_for_settlement(claims, &item.session).await?;
+        if matches!(
+            state.state,
+            DirectSessionState::Aborted | DirectSessionState::BlockedUnknown
+        ) {
+            return state.status(None);
+        }
+        if state.state == DirectSessionState::Committed {
+            if let Some(original) = &state.complete {
+                ensure!(original == item, conflict());
+            }
+            return state.status(None);
+        }
         let (mut record, mut state) = self.load(claims, &item.session).await?;
+        let now = aos_hub_model::clock::now_unix_secs();
         if let Some(original) = &state.complete {
             ensure!(
                 original == item
@@ -1089,7 +1155,21 @@ impl NativeDirectUpload {
                     ),
                 conflict()
             );
+            if !promotion_latched(&state)
+                && now >= direct_upload_settlement_deadline_i64(state.original.expires_at)
+            {
+                return Err(anyhow::Error::new(DirectUploadRefusal {
+                    code: DirectItemErrorCode::Expired,
+                })
+                .context("Native upload expired"));
+            }
         } else {
+            if now >= state.original.expires_at {
+                return Err(anyhow::Error::new(DirectUploadRefusal {
+                    code: DirectItemErrorCode::Expired,
+                })
+                .context("Native upload expired"));
+            }
             ensure!(
                 state.abort.is_none()
                     && state.state == DirectSessionState::Active
@@ -1205,7 +1285,8 @@ fn refusal(reply: &mut DirectUploadResponse, id: &str, error: &anyhow::Error) {
     reply.errors.push(DirectItemError {
         item_id: id.into(),
         code: error
-            .downcast_ref::<DirectUploadRefusal>()
+            .chain()
+            .find_map(|cause| cause.downcast_ref::<DirectUploadRefusal>())
             .map_or(DirectItemErrorCode::Unavailable, |refusal| refusal.code),
     });
 }

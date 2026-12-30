@@ -33,7 +33,10 @@ mod worker_deployment;
 mod worker_qualification;
 
 pub use admission::*;
-pub use admission_validation::direct_staging_key;
+pub use admission_validation::{
+    DIRECT_UPLOAD_SETTLEMENT_GRACE_SECONDS, DIRECT_UPLOAD_SETTLEMENT_GRACE_SECS_I64,
+    direct_staging_key, direct_upload_settlement_deadline, direct_upload_settlement_deadline_i64,
+};
 pub use aos_hub_api::direct_upload::*;
 pub use aos_hub_model::direct_actor::*;
 pub use authority_lookup::*;

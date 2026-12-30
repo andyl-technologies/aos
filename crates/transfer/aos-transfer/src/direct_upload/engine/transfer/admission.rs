@@ -6,7 +6,9 @@ use super::super::{
     DirectCheckpointStore, DirectClientError, DirectUploadControl, DirectUploadObject, helpers,
     status,
 };
-use super::{Work, latest_now};
+use super::{
+    ExpiredResolution, Work, confirm_expired_session_aborted, latest_now, rotate_object_for_retry,
+};
 
 /// Validates every batch object against its intent, discovery capabilities,
 /// and placement ordering, returning the tightest control limits for the batch.
@@ -108,54 +110,84 @@ fn validate_upload_object<'a>(
     Ok(())
 }
 
+/// Partitioned result of `BeginBatch` admission and reconciliation.
+pub(super) struct AdmissionOutcome {
+    /// Active or pending work ready for part transfer waves and completion.
+    pub(super) work: Vec<Work>,
+    /// Objects already confirmed `Committed` without needing further work.
+    pub(super) settled: Vec<(usize, DirectSessionStatus)>,
+    /// Objects whose expired/aborted session was confirmed `Aborted` and
+    /// rotated to a fresh attempt generation for re-admission.
+    pub(super) to_retry: Vec<(usize, DirectUploadObject)>,
+}
+
 /// Admits intents durably, dispatches `BeginBatch`, persists admitted sessions,
-/// and reconciles active or resumed session state against the checkpoint store.
+/// rotates any confirmed terminally `Aborted` objects cleanly, and reconciles
+/// active or resumed session state against the checkpoint store.
 pub(super) async fn begin_and_reconcile_batch<C: DirectUploadControl, S: DirectCheckpointStore>(
     control: &helpers::LimitedControl<'_, C>,
     store: &S,
-    objects: Vec<DirectUploadObject>,
-) -> Result<Vec<Work>, DirectClientError> {
+    objects: Vec<(usize, DirectUploadObject)>,
+    rotations: &mut [usize],
+) -> Result<AdmissionOutcome, DirectClientError> {
     // Complete local admission precedes even the first partial Begin effect.
     store
         .admit_intents(
             &objects
                 .iter()
-                .map(|object| object.intent.clone())
+                .map(|(_, object)| object.intent.clone())
                 .collect::<Vec<_>>(),
         )
         .await?;
 
     let begin_members: Vec<&str> = objects
         .iter()
-        .map(|object| object.intent.client_operation_id.as_str())
+        .map(|(_, object)| object.intent.client_operation_id.as_str())
         .collect();
 
     // Local journal persistence can wait independently of the network. The
     // original discovery must still be fresh at the first Begin dispatch.
     let dispatch_now = latest_now()?;
-    for object in &objects {
+    for (_, object) in &objects {
         object
             .discovery
             .validate_at_for(&helpers::discovery_target(&object.discovery), dispatch_now)
             .map_err(|_| DirectClientError::Invalid)?;
     }
 
-    let response = helpers::control(
+    let response = helpers::control_allowing_expired(
         control,
         &DirectUploadRequest::BeginBatch(DirectBeginBatch {
             operation_id: helpers::operation("begin-batch", &begin_members),
-            items: objects.iter().map(|object| object.intent.clone()).collect(),
+            items: objects
+                .iter()
+                .map(|(_, object)| object.intent.clone())
+                .collect(),
         }),
     )
     .await?;
-    if response.sessions.len() != objects.len() || !response.grants.is_empty() {
+    if !response.grants.is_empty() {
+        return Err(DirectClientError::Invalid);
+    }
+
+    let expired_ids: std::collections::BTreeSet<String> = response
+        .errors
+        .iter()
+        .map(|error| error.item_id.clone())
+        .collect();
+    if response.sessions.len() + expired_ids.len() != objects.len() {
         return Err(DirectClientError::Invalid);
     }
 
     let mut sessions = response.sessions;
-    let mut work = Vec::with_capacity(objects.len());
-    let mut admitted = Vec::with_capacity(objects.len());
-    for mut object in objects {
+    let mut all_admitted = Vec::with_capacity(sessions.len());
+    let mut admitted_records = Vec::with_capacity(sessions.len());
+    let mut expired_objects = Vec::new();
+    for (orig_index, mut object) in objects {
+        if expired_ids.contains(&object.intent.client_operation_id) {
+            expired_objects.push((orig_index, object));
+            continue;
+        }
         let index = sessions
             .iter()
             .position(|status| {
@@ -176,22 +208,86 @@ pub(super) async fn begin_and_reconcile_batch<C: DirectUploadControl, S: DirectC
         session
             .validate_for(&session.session, &object.intent, &object.placements)
             .map_err(|_| DirectClientError::Invalid)?;
-        admitted.push(session.clone());
+        admitted_records.push(session.clone());
+        all_admitted.push((orig_index, object, session));
+    }
+    if !sessions.is_empty() {
+        return Err(DirectClientError::Invalid);
+    }
+
+    let resumed_flags = if admitted_records.is_empty() {
+        Vec::new()
+    } else {
+        let flags = store.admit_sessions_with_resume(&admitted_records).await?;
+        if flags.len() != all_admitted.len() {
+            return Err(DirectClientError::Checkpoint);
+        }
+        flags
+    };
+
+    let mut work = Vec::with_capacity(all_admitted.len());
+    let mut work_resumed = Vec::with_capacity(all_admitted.len());
+    let mut settled = Vec::new();
+    let mut to_retry = Vec::new();
+
+    for ((orig_index, object, session), resumed) in all_admitted.into_iter().zip(resumed_flags) {
+        if session.state == DirectSessionState::BlockedUnknown {
+            return Err(DirectClientError::Blocked);
+        }
+        if session.state == DirectSessionState::Aborted {
+            let rotated =
+                rotate_object_for_retry(store, rotations, orig_index, object, &session.session)
+                    .await?;
+            to_retry.push((orig_index, rotated));
+            continue;
+        }
         work.push(Work {
+            orig_index,
             object,
             status: session,
             placement_index: 0,
             next_part: 1,
+            expired: false,
         });
+        work_resumed.push(resumed);
     }
 
-    let resumed = store.admit_sessions_with_resume(&admitted).await?;
-    if resumed.len() != work.len() {
-        return Err(DirectClientError::Checkpoint);
+    for (orig_index, object) in expired_objects {
+        let Some(retained_session) = store
+            .retained_session_for_intent(&object.intent.client_operation_id)
+            .await?
+        else {
+            // Unreaped expired session without a locally retained session ID
+            // cannot be safely verified or aborted without guessing.
+            return Err(DirectClientError::Blocked);
+        };
+        match confirm_expired_session_aborted(control, &object, &retained_session).await? {
+            ExpiredResolution::Committed(status) => {
+                settled.push((orig_index, status));
+            }
+            ExpiredResolution::Aborted => {
+                let rotated = rotate_object_for_retry(
+                    store,
+                    rotations,
+                    orig_index,
+                    object,
+                    &retained_session,
+                )
+                .await?;
+                to_retry.push((orig_index, rotated));
+            }
+        }
     }
 
-    reconcile_admitted_work(control, store, &mut work, resumed).await?;
-    Ok(work)
+    if !work.is_empty() {
+        reconcile_admitted_work(control, store, &mut work, work_resumed).await?;
+    }
+
+    Ok(AdmissionOutcome {
+        work,
+        settled,
+        to_retry,
+    })
 }
 
 /// Validates pending completion sessions against retained manifests and

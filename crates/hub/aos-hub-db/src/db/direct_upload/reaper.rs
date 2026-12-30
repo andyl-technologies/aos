@@ -136,6 +136,10 @@ impl Database {
             cutoff > 0 && (1..=MAX_DIRECT_UPLOAD_REAP_PAGE).contains(&limit),
             "direct upload reaper page bounds are invalid"
         );
+        // Frozen sessions (`direct_upload_completion_intents` present) receive
+        // the bounded settlement grace window past `expires_at` before reaping,
+        // unless they are already in `abort_pending`.
+        let settlement_cutoff = cutoff.saturating_sub(DIRECT_UPLOAD_SETTLEMENT_GRACE_SECS_I64);
         let rows = self
             .backend
             .query(
@@ -154,11 +158,30 @@ impl Database {
                      WHERE b.deployment_id = s.deployment_id
                        AND b.session_id = s.session_id
                    )
-                   AND s.expires_at <= ?1
+                   AND (
+                     s.expires_at <= ?5
+                     OR (
+                       s.expires_at <= ?1
+                       AND (
+                         s.state = 'abort_pending'
+                         OR NOT EXISTS (
+                           SELECT 1 FROM direct_upload_completion_intents ci
+                           WHERE ci.deployment_id = s.deployment_id
+                             AND ci.session_id = s.session_id
+                         )
+                       )
+                     )
+                   )
                    AND (s.expires_at > ?2 OR (s.expires_at = ?2 AND s.session_id > ?3))
                  ORDER BY s.expires_at, s.session_id
                  LIMIT ?4",
-                &vals![cutoff, after_expires_at, after_session_id, i64::from(limit)],
+                &vals![
+                    cutoff,
+                    after_expires_at,
+                    after_session_id,
+                    i64::from(limit),
+                    settlement_cutoff
+                ],
             )
             .await?;
 
@@ -325,6 +348,7 @@ impl Database {
             .checked_add(1)
             .filter(|_| candidate.resource_version > 0)
             .context("direct upload reap resource version is invalid")?;
+        let settlement_cutoff = cutoff.saturating_sub(DIRECT_UPLOAD_SETTLEMENT_GRACE_SECS_I64);
 
         let mut statements = Vec::new();
         let (next_state, abort_operation_id) = match &candidate.existing_abort_operation_id {
@@ -423,7 +447,17 @@ impl Database {
                            AND (reaper_lease_expires_at IS NULL
                                 OR reaper_lease_expires_at <= ?4
                                 OR reaper_owner = ?6)
-                           AND expires_at <= ?5",
+                           AND (
+                             expires_at <= ?8
+                             OR (
+                               expires_at <= ?5
+                               AND NOT EXISTS (
+                                 SELECT 1 FROM direct_upload_completion_intents ci
+                                 WHERE ci.deployment_id = direct_upload_sessions.deployment_id
+                                   AND ci.session_id = direct_upload_sessions.session_id
+                               )
+                             )
+                           )",
                         vals![
                             &candidate.deployment_id,
                             &candidate.session_id,
@@ -431,7 +465,8 @@ impl Database {
                             now,
                             cutoff,
                             owner,
-                            lease_expires_at
+                            lease_expires_at,
+                            settlement_cutoff
                         ],
                     )
                     .expecting(1),
@@ -467,14 +502,28 @@ impl Database {
                            AND (reaper_lease_expires_at IS NULL
                                 OR reaper_lease_expires_at <= ?5
                                 OR reaper_owner = ?6)
-                           AND expires_at <= ?4",
+                           AND (
+                             expires_at <= ?7
+                             OR (
+                               expires_at <= ?4
+                               AND (
+                                 state = 'abort_pending'
+                                 OR NOT EXISTS (
+                                   SELECT 1 FROM direct_upload_completion_intents ci
+                                   WHERE ci.deployment_id = direct_upload_sessions.deployment_id
+                                     AND ci.session_id = direct_upload_sessions.session_id
+                                 )
+                               )
+                             )
+                           )",
                         &vals![
                             &candidate.deployment_id,
                             &candidate.session_id,
                             candidate.resource_version,
                             cutoff,
                             now,
-                            owner
+                            owner,
+                            settlement_cutoff
                         ],
                     )
                     .await?
@@ -570,6 +619,21 @@ impl Database {
                 DEFAULT_REAP_OWNER,
             ),
         };
+        let settlement_cutoff = cutoff.saturating_sub(DIRECT_UPLOAD_SETTLEMENT_GRACE_SECS_I64);
+        let due_predicate_sql = "AND (
+            expires_at <= ?7
+            OR (
+              expires_at <= ?4
+              AND (
+                state = 'abort_pending'
+                OR NOT EXISTS (
+                  SELECT 1 FROM direct_upload_completion_intents ci
+                  WHERE ci.deployment_id = direct_upload_sessions.deployment_id
+                    AND ci.session_id = direct_upload_sessions.session_id
+                )
+              )
+            )
+          )";
 
         let mut statements = Vec::new();
         // Lock and fence the exact session revision and lease owner before
@@ -589,7 +653,7 @@ impl Database {
                          WHERE b.deployment_id = direct_upload_sessions.deployment_id
                            AND b.session_id = direct_upload_sessions.session_id
                        )
-                       AND expires_at <= ?4
+                       {due_predicate_sql}
                        {owner_fence_sql}"
                 ),
                 vals![
@@ -598,7 +662,8 @@ impl Database {
                     candidate.resource_version,
                     cutoff,
                     now,
-                    fence_owner
+                    fence_owner,
+                    settlement_cutoff
                 ],
             )
             .expecting(1),
@@ -725,7 +790,7 @@ impl Database {
                          WHERE b.deployment_id = direct_upload_sessions.deployment_id
                            AND b.session_id = direct_upload_sessions.session_id
                        )
-                       AND expires_at <= ?4
+                       {due_predicate_sql}
                        {owner_fence_sql}"
                 ),
                 vals![
@@ -734,7 +799,8 @@ impl Database {
                     candidate.resource_version,
                     cutoff,
                     now,
-                    fence_owner
+                    fence_owner,
+                    settlement_cutoff
                 ],
             )
             .expecting(1),
@@ -757,7 +823,7 @@ impl Database {
                                  WHERE b.deployment_id = direct_upload_sessions.deployment_id
                                    AND b.session_id = direct_upload_sessions.session_id
                                )
-                               AND expires_at <= ?4
+                               {due_predicate_sql}
                                {owner_fence_sql}"
                         ),
                         &vals![
@@ -766,7 +832,8 @@ impl Database {
                             candidate.resource_version,
                             cutoff,
                             now,
-                            fence_owner
+                            fence_owner,
+                            settlement_cutoff
                         ],
                     )
                     .await?

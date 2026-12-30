@@ -237,6 +237,14 @@ impl DirectUploadService {
                             let now = self.refresh_time(claims, context, now)?;
                             match action {
                                 DirectLogicalAction::Complete => {
+                                    // A terminally aborted session (e.g. reaped
+                                    // after expiry) cannot advance Complete;
+                                    // surface its authoritative `Aborted` state
+                                    // directly without issuing an authorization
+                                    // or returning transient `Unavailable`.
+                                    if record.state == DirectSessionState::Aborted {
+                                        return Ok((record, None));
+                                    }
                                     let intent = session
                                         .complete_intent
                                         .as_ref()
@@ -394,6 +402,12 @@ impl DirectUploadService {
                                         }
                                     );
                                     ensure!(
+                                        record.state != DirectSessionState::Aborted,
+                                        DirectUploadRefusal {
+                                            code: DirectItemErrorCode::Expired
+                                        }
+                                    );
+                                    ensure!(
                                         record.state == DirectSessionState::Creating
                                             && record.complete_intent.is_none()
                                             && record.abort_intent.is_none(),
@@ -418,6 +432,17 @@ impl DirectUploadService {
                 for (session, result) in results {
                     match result {
                         Ok((record, permissions)) => {
+                            // A Complete request targeting a terminally Aborted
+                            // session returns its authoritative Aborted status
+                            // in `reply.sessions` without emitting an
+                            // authorization or session summary (which requires
+                            // a paired Complete authorization).
+                            let aborted_complete = *action == DirectLogicalAction::Complete
+                                && record.state == DirectSessionState::Aborted;
+                            if aborted_complete {
+                                reply.sessions.push(record.status(&context.deployment_id)?);
+                                continue;
+                            }
                             // Freeze returns retained originals. Later complete phases
                             // acknowledge exact authorizations without repeating those
                             // bounded but large admission and manifest snapshots.
@@ -940,7 +965,8 @@ fn append_record(
 
 fn push_error(reply: &mut DirectUploadLogicalReply, item_id: &str, error: &anyhow::Error) {
     let code = error
-        .downcast_ref::<DirectUploadRefusal>()
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<DirectUploadRefusal>())
         .map_or(DirectItemErrorCode::Unavailable, |refusal| refusal.code);
     reply.errors.push(DirectItemError {
         item_id: item_id.to_owned(),

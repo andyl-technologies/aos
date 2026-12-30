@@ -363,7 +363,9 @@ fn item_disposition(code: DirectItemErrorCode) -> Result<Disposition, DirectClie
             Ok(Disposition::Settled(DirectInlineOutcome::StagedRequired))
         }
         DirectItemErrorCode::Unavailable => Ok(Disposition::Retry),
-        DirectItemErrorCode::BlockedUnknown => Err(DirectClientError::Blocked),
+        DirectItemErrorCode::BlockedUnknown | DirectItemErrorCode::Expired => {
+            Err(DirectClientError::Blocked)
+        }
         DirectItemErrorCode::Denied => Err(DirectClientError::Denied),
         DirectItemErrorCode::Invalid
         | DirectItemErrorCode::Conflict

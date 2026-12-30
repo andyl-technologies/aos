@@ -16,9 +16,10 @@ mod source;
 
 #[cfg(unix)]
 pub use checkpoint::{
-    ensure_private_checkpoint_directory, DirectCompletionPage, DirectOciAllocation,
+    DirectAbortedAttempt, DirectAttemptLineage, DirectCompletionPage, DirectOciAllocation,
     DirectPublicationAdmission, DirectPublicationHeader, DirectRetainedCompletion,
-    SqliteDirectCheckpoints,
+    MAX_DIRECT_ATTEMPT_GENERATION, SqliteDirectCheckpoints, direct_attempt_operation_id,
+    ensure_private_checkpoint_directory,
 };
 
 pub use engine::{

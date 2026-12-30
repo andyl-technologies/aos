@@ -9,7 +9,7 @@ use super::{
     require_historical_publication,
 };
 use crate::direct_upload::{
-    broker::{created, current, fresh_context_at, logical_with_clock, parallelism},
+    broker::{created, current_settlement, fresh_context_at, logical_with_clock, parallelism},
     config::{QualifiedConfig, guard_latest_now},
     control::LogicalReply,
     journal::{self, EffectSide, StagingDisposition},
@@ -214,7 +214,7 @@ async fn prepare(
         let qualified =
             qualified.ok_or_else(|| anyhow::anyhow!("direct historical verification absent"))?;
         let created = created(env, &admission, placement.placement_id).await?;
-        current(qualified, context, &admission)?;
+        current_settlement(qualified, context, &admission)?;
         let closed = verification::close_checked_with_signal(
             env,
             &admission,
@@ -222,7 +222,7 @@ async fn prepare(
             placement.placement_id,
             &created,
             context.foreground.expires_at,
-            || current(qualified, context, &admission),
+            || current_settlement(qualified, context, &admission),
             Some(signal.clone()),
         )
         .await?;
@@ -233,7 +233,7 @@ async fn prepare(
             placement_id: placement.placement_id,
             closed,
         };
-        current(qualified, context, &admission)?;
+        current_settlement(qualified, context, &admission)?;
         verification::enqueue(env, &job).await?;
     }
     if verified.len() != admission.placements.len() {
@@ -299,7 +299,7 @@ async fn reserve(
             continue;
         }
 
-        current(qualified, context, &ready.admission)?;
+        current_settlement(qualified, context, &ready.admission)?;
         let (baseline, witness) = crate::direct_guard::reserve_baseline(
             env,
             &ready.admission,
