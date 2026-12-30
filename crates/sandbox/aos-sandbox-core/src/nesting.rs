@@ -347,14 +347,18 @@ pub fn host_pattern_covers(parent: &str, child: &str) -> bool {
 
 /// Returns `true` when `child` network rules are monotonically attenuated
 /// relative to `parent` (`child.dns => parent.dns`, no `publish`, every
-/// child allow rule lies within some parent allow rule, and any parent
-/// hostname allowlist is preserved or narrowed).
+/// child allow rule lies within some parent allow rule, any parent hostname
+/// allowlist is preserved or narrowed, and a `proxy_only` parent cannot spawn
+/// a direct-egress child with non-empty allow rules).
 #[must_use]
 pub fn network_attenuated(parent: &Network, child: &Network) -> bool {
     if child.dns && !parent.dns {
         return false;
     }
     if !child.publish.is_empty() {
+        return false;
+    }
+    if parent.proxy_only && !child.proxy_only && !child.allow.is_empty() {
         return false;
     }
     let allow_ok = child
@@ -576,6 +580,7 @@ mod tests {
                 }],
                 publish: Vec::new(),
                 host_allowlist: Vec::new(),
+                proxy_only: false,
             },
             attachments: Vec::new(),
             secrets: Vec::new(),
@@ -926,5 +931,51 @@ mod tests {
         let mut bad_base = sample_spec(1024 * 1024 * 1024, 1024, 0, 0, 0);
         bad_base.base = "terrane:bad-domain:heads/main".to_string();
         assert!(effective_disclosure_domain(&bad_base, None).is_err());
+    }
+
+    #[test]
+    fn proxy_only_is_monotonically_attenuated_for_nested_children() {
+        let mut parent = sample_spec(1024 * 1024 * 1024, 1024, 2, 4, 4096);
+        parent.network.proxy_only = true;
+
+        let mut direct_child = sample_spec(512 * 1024 * 1024, 1024, 1, 2, 1024);
+        direct_child.network.proxy_only = false;
+        assert!(
+            check_child_attenuated(&parent, "public", 0, 0, &direct_child, "public")
+                .contains(&NestingRefusal::NetworkEscalation)
+        );
+
+        let mut proxy_child = direct_child.clone();
+        proxy_child.network.proxy_only = true;
+        assert!(child_attenuated(
+            &parent,
+            "public",
+            0,
+            0,
+            &proxy_child,
+            "public"
+        ));
+
+        let mut offline_child = direct_child;
+        offline_child.network.allow.clear();
+        assert!(child_attenuated(
+            &parent,
+            "public",
+            0,
+            0,
+            &offline_child,
+            "public"
+        ));
+
+        // A direct-egress parent may attenuate a child to proxy_only = true.
+        parent.network.proxy_only = false;
+        assert!(child_attenuated(
+            &parent,
+            "public",
+            0,
+            0,
+            &proxy_child,
+            "public"
+        ));
     }
 }

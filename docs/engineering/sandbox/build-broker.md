@@ -221,6 +221,12 @@ host daemon (`aos-net-proxy`), removing direct network clients from
      `GET`/`HEAD`, verifies TLS `ClientHello` SNI == `CONNECT` host before
      forwarding any payload byte upstream, and kills active tunnels immediately
      on live `aos-sandbox deny` or `stop`.
+   - Setting `network.proxyOnly = true` (or `aos.sandbox.sandboxes.<name>.proxyOnly = true`)
+     omits external `Target::Internet` and `Target::Cidr` forwarding rules from
+     `e_<ID>` while retaining gateway DNS (`:53`) and `SO_MARK` proxy (`:3128`)
+     access in `h_<ID>`, preventing direct raw-IP bypasses of `hostAllowlist`,
+     `deniedHostSuffixes`, and TLS SNI enforcement (`Sandbox.Firewall.proxyOnly_denies_external`
+     and `Sandbox.Nesting.child_attenuated_proxyOnly_monotonic`).
    - `aos-net-proxy.service` runs unprivileged (`aos-net-proxy`, UID 962) with
      `PrivateDevices=yes`, `ProtectProc=invisible`, `MemoryMax` (default 512
      MiB), `LimitNOFILE` (default 4096), `AF_INET6` gated strictly on

@@ -946,6 +946,7 @@ mod tests {
             }],
             publish: Vec::new(),
             host_allowlist: Vec::new(),
+            proxy_only: false,
         };
 
         // Fail-closed when allow_fod_net is false.

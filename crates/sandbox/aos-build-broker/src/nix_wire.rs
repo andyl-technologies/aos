@@ -5601,6 +5601,7 @@ mod tests {
             }],
             publish: Vec::new(),
             host_allowlist: Vec::new(),
+            proxy_only: false,
         };
         std::fs::write(
             &net_policy_path,

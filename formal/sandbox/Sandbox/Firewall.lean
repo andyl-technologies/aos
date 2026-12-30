@@ -166,11 +166,14 @@ def rangeRule (allow : Allow) : Option Rule :=
   | .internet => some ⟨.destInternet :: transportConds allow, .accept⟩
   | .sandbox _ => none
 
-/-- A sandbox's forward chain, `e_ID`. -/
+/-- A sandbox's forward chain, `e_ID`.
+When `network.proxyOnly` is `true`, external range and internet forwarding
+rules are omitted so all external egress must pass through `aos-net-proxy`. -/
 def egress (address : Nat) (peers : Nat → Option Nat) (network : Network) : List Rule :=
+  let externalRules := if network.proxyOnly then [] else network.allow.filterMap rangeRule
   ⟨[.sourceNot address], .drop⟩ :: ⟨[.established], .accept⟩ ::
     (network.allow.filterMap (peerRule peers) ++
-      ⟨[.toAnySandbox], .drop⟩ :: network.allow.filterMap rangeRule)
+      ⟨[.toAnySandbox], .drop⟩ :: externalRules)
 
 /-- A sandbox's host chain, `h_ID`. -/
 def hostIn (address gateway : Nat) (network : Network) : List Rule :=
@@ -263,22 +266,27 @@ theorem egress_pass (fresh : packet.established = false)
         constructor
         · intro id isSandbox
           simp [isSandbox] at notSandbox
-        · obtain ⟨rule, mem, applies, _⟩ := eval_accept later
-          obtain ⟨allow, inSpec, made⟩ := List.mem_filterMap.mp mem
-          refine ⟨allow, inSpec, ?_⟩
-          unfold rangeRule at made
-          split at made
-          · next range isRange =>
-            simp only [Option.some.injEq] at made
-            subst made
-            simp only [Rule.applies, List.all_cons, Cond.holds, Bool.and_eq_true] at applies
-            exact ⟨applies.2, .inl ⟨range, isRange, applies.1⟩⟩
-          · next isInternet =>
-            simp only [Option.some.injEq] at made
-            subst made
-            simp only [Rule.applies, List.all_cons, Cond.holds, Bool.and_eq_true] at applies
-            exact ⟨applies.2, .inr ⟨isInternet, applies.1⟩⟩
-          · simp at made
+        · cases hproxy : network.proxyOnly with
+          | true =>
+            simp [hproxy, eval] at later
+          | false =>
+            simp only [hproxy, Bool.false_eq_true, ↓reduceIte] at later
+            obtain ⟨rule, mem, applies, _⟩ := eval_accept later
+            obtain ⟨allow, inSpec, made⟩ := List.mem_filterMap.mp mem
+            refine ⟨allow, inSpec, ?_⟩
+            unfold rangeRule at made
+            split at made
+            · next range isRange =>
+              simp only [Option.some.injEq] at made
+              subst made
+              simp only [Rule.applies, List.all_cons, Cond.holds, Bool.and_eq_true] at applies
+              exact ⟨applies.2, .inl ⟨range, isRange, applies.1⟩⟩
+            · next isInternet =>
+              simp only [Option.some.injEq] at made
+              subst made
+              simp only [Rule.applies, List.all_cons, Cond.holds, Bool.and_eq_true] at applies
+              exact ⟨applies.2, .inr ⟨isInternet, applies.1⟩⟩
+            · simp at made
 
 /-- What the host chain passes: a DNS query to the stub, and only with `dns`
 set. -/
@@ -346,6 +354,33 @@ theorem pass_external (fresh : packet.established = false) (outside : packet.rou
   · rw [outside] at route
     cases route
   · exact found
+
+/-- With `proxyOnly = true`, direct external forwarding is unconditionally dropped
+regardless of `network.allow`, forcing external traffic through `aos-net-proxy`. -/
+theorem proxyOnly_denies_external (fresh : packet.established = false)
+    (outside : packet.route = .external) (hProxy : network.proxyOnly = true) :
+    verdict address gateway peers network packet = .drop := by
+  cases pass : verdict address gateway peers network packet with
+  | drop => rfl
+  | accept =>
+    simp only [verdict, outside, egress, hProxy, ↓reduceIte, eval, Rule.applies, List.all_cons,
+      List.all_nil, Bool.and_true, Cond.holds, fresh] at pass
+    split at pass
+    · simp at pass
+    · simp only [Bool.false_eq_true, ite_false] at pass
+      rcases eval_append pass with ⟨rule, mem, applies, _⟩ | ⟨_, later⟩
+      · obtain ⟨allow, _, made⟩ := List.mem_filterMap.mp mem
+        unfold peerRule at made
+        split at made
+        · next id _ =>
+          cases found : peers id with
+          | none => simp [found] at made
+          | some peer =>
+            simp only [found, Option.map_some, Option.some.injEq] at made
+            subst made
+            simp [Rule.applies, Cond.holds, outside] at applies
+        · simp at made
+      · simp [eval, Rule.applies, Cond.holds, outside] at later
 
 /-- With no rules and no DNS, a sandbox starts no flow at all. -/
 theorem default_deny (fresh : packet.established = false) (noRules : network.allow = [])

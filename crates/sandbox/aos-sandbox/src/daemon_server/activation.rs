@@ -50,6 +50,7 @@ use super::nesting::{ancestor_chain_for, ensure_private_run_dir};
 
 /// Reconciles live units, runtime mounts, and network namespaces on daemon startup.
 pub(crate) async fn recover_on_startup(config: &DaemonConfig, systemd: &SystemdClient) {
+    super::build_brokers::prune_nar_hash_cache_on_startup();
     let policy = load_host_policy(Some(&config.policy_path)).ok();
     let dir_ids = list_sandbox_dir_ids();
 

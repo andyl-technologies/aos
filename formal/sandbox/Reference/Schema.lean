@@ -79,7 +79,8 @@ def parsePublish (j : Json) : Except String Spec.Publish := do
 
 def parseNetwork (j : Json) : Except String Spec.Network := do
   return ⟨fieldOr Bool j "dns" false, ← (items j "allow").mapM parseAllow,
-    ← (items j "publish").mapM parsePublish, textItems j "hostAllowlist"⟩
+    ← (items j "publish").mapM parsePublish, textItems j "hostAllowlist",
+    fieldOr Bool j "proxyOnly" false⟩
 
 def parseAttachment (j : Json) : Except String Spec.Attachment := do
   let name ← textField j "name"
@@ -118,7 +119,7 @@ def parseSpec (j : Json) : Except String Spec.Spec := do
   let limits ← j.getObjVal? "limits"
   let network ← match j.getObjVal? "network" with
     | .ok network => parseNetwork network
-    | .error _ => pure ⟨false, [], [], []⟩
+    | .error _ => pure ⟨false, [], [], [], false⟩
   let initMode ← match fieldOpt String j "initMode" with
     | none | some "systemd" => pure Spec.InitMode.systemd
     | some "ephemeral" => pure Spec.InitMode.ephemeral

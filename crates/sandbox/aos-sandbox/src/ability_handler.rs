@@ -122,6 +122,11 @@ pub struct SandboxEnsureRequest {
     /// enforced by `aos-net-proxy`.
     #[serde(default)]
     pub host_allowlist: Vec<String>,
+    /// When `true`, external egress (`internet` and `cidr` rules) is authorized
+    /// exclusively through `aos-net-proxy` and direct forwarding rules are
+    /// omitted from `e_<ID>`.
+    #[serde(default)]
+    pub proxy_only: bool,
     /// Published host port mappings (`[HOSTADDR:]HOSTPORT:SANDBOXPORT`).
     #[serde(default)]
     pub publish: Vec<String>,
@@ -836,6 +841,7 @@ fn build_spec(req: &SandboxEnsureRequest) -> Result<Spec> {
             allow,
             publish,
             host_allowlist: req.host_allowlist.clone(),
+            proxy_only: req.proxy_only,
         },
         attachments: Vec::new(),
         secrets,
@@ -1229,6 +1235,7 @@ mod tests {
             kvm: false,
             allow: vec!["internet:443/tcp".to_string()],
             host_allowlist: Vec::new(),
+            proxy_only: false,
             publish: vec!["127.0.0.1:8080:80".to_string()],
             roots: Vec::new(),
             workdir: "/work".to_string(),
