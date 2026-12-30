@@ -91,6 +91,17 @@ in {
       '';
     };
 
+    ## Seconds the UEFI boot manager waits before booting the default UKI entry.
+    loaderTimeout = lib.mkOption {
+      type = lib.types.ints.between 0 600;
+      default = 3;
+      description = ''
+        Seconds the UEFI boot manager waits at the menu before booting the
+        default entry. Set to 0 for non-interactive cloud and headless server
+        images (holding Space during boot still opens the menu).
+      '';
+    };
+
     initrd = {
       ## Whether to generate an initial runtime image.
       enable = lib.mkOption {

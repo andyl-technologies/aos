@@ -26,18 +26,29 @@ pub(super) fn checked_marker(
     deadline: Deadline,
     for_mutation: bool,
 ) -> Result<CheckedMarker> {
-    let metadata = fs::metadata(device)?;
-    ensure!(
-        metadata.file_type().is_block_device(),
-        "provisioning marker is not a block device"
-    );
     let identity = inspect_value(
         &context.lsblk,
         &["-ndo", "PKNAME,PARTUUID,PARTTYPE", "--"],
         device,
         deadline,
     )?;
-    validate_marker_identity(&identity, disk, &desired.plan.marker_uuid)?;
+    checked_marker_with_identity(desired, device, disk, &identity, for_mutation)
+}
+
+/// Validates a sentinel device against an already-queried `PKNAME PARTUUID PARTTYPE` line.
+pub(super) fn checked_marker_with_identity(
+    desired: &Desired,
+    device: &Path,
+    disk: &str,
+    identity: &str,
+    for_mutation: bool,
+) -> Result<CheckedMarker> {
+    let metadata = fs::metadata(device)?;
+    ensure!(
+        metadata.file_type().is_block_device(),
+        "provisioning marker is not a block device"
+    );
+    validate_marker_identity(identity, disk, &desired.plan.marker_uuid)?;
 
     if for_mutation {
         let number = metadata.rdev();

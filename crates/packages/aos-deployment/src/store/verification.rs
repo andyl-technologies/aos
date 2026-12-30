@@ -26,7 +26,43 @@ pub fn dump_store_path_identity(store_path: &str) -> anyhow::Result<(Sha256Diges
     dump_store_path_identity_in(store_path, None)
 }
 
+/// Expected authenticated identity of one canonical Nix store root.
+#[derive(Clone, Copy, Debug)]
+pub struct StoreObjectSpec<'a> {
+    /// Canonical `/nix/store/<hash>-<name>` store root.
+    pub store_path: &'a str,
+    /// Expected SHA-256 digest of the canonical `nix-archive-1` stream.
+    pub expected_hash: Sha256Digest,
+    /// Expected byte size of the canonical `nix-archive-1` stream.
+    pub expected_size: u64,
+    /// Sorted, deduplicated 32-character store hashes of direct references.
+    pub expected_references: &'a [String],
+}
+
+/// Constructs an [`AdmittedArtifact`] proof bound to the selected store route.
+///
+/// Intended for admission implementations returning a memoized verification
+/// result that was already checked against the same selected store.
+///
+/// # Errors
+/// Returns an error if the selected Nix store executable or environment is invalid.
+pub fn admitted_artifact_for(
+    store_path: &str,
+    executable: Option<&Path>,
+) -> anyhow::Result<AdmittedArtifact> {
+    Ok(match executable {
+        Some(executable) => {
+            AdmittedArtifact::registered(store_path, &live_store_command(Some(executable))?)
+        }
+        None => AdmittedArtifact::authenticated(),
+    })
+}
+
 /// Authenticates a live store root against its signed NAR and reference catalog.
+///
+/// Local stores are verified in-process via read-only SQLite registration/reference
+/// lookup and pure-Rust streaming NAR hashing; daemon or remote stores fall back
+/// to bounded Nix subprocesses.
 ///
 /// # Errors
 /// Returns an error for invalid store identities, failed or oversized Nix queries, NAR or
@@ -38,8 +74,55 @@ pub fn verify_store_object_in(
     expected_references: &[String],
     executable: Option<&Path>,
 ) -> anyhow::Result<AdmittedArtifact> {
+    let spec = StoreObjectSpec {
+        store_path,
+        expected_hash,
+        expected_size,
+        expected_references,
+    };
+    let mut results = verify_store_objects_in(&[spec], executable)?;
+    results
+        .pop()
+        .ok_or_else(|| anyhow::anyhow!("store verification produced no admission proof"))
+}
+
+/// Authenticates a batch of live store roots against their signed NAR and reference catalogs.
+///
+/// When backed by a local Nix store, database registration and direct references
+/// are checked on a single read-only SQLite connection and physical NAR hashing
+/// runs in parallel across available CPU cores. Any failure rejects the entire
+/// batch fail-closed.
+///
+/// # Errors
+/// Returns an error for invalid store identities, unregistered paths, failed or
+/// oversized Nix queries, NAR or reference mismatch, or timeout.
+pub fn verify_store_objects_in(
+    specs: &[StoreObjectSpec<'_>],
+    executable: Option<&Path>,
+) -> anyhow::Result<Vec<AdmittedArtifact>> {
+    if specs.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    if let Some(local) = super::local::LocalStore::resolve(executable)?
+        && let Some(conn) = local.open_db()
+    {
+        return local.verify_batch(&conn, specs, executable.is_some());
+    }
+
+    specs
+        .iter()
+        .map(|spec| verify_store_object_subprocess(spec, executable))
+        .collect()
+}
+
+fn verify_store_object_subprocess(
+    spec: &StoreObjectSpec<'_>,
+    executable: Option<&Path>,
+) -> anyhow::Result<AdmittedArtifact> {
     use anyhow::{Context as _, ensure};
 
+    let store_path = spec.store_path;
     let (root, suffix) = crate::nix::store_root_and_suffix(Path::new(store_path))
         .context("retention member does not name a canonical Nix store path")?;
     ensure!(
@@ -52,28 +135,25 @@ pub fn verify_store_object_in(
     );
     // Querying references also checks database validity. Keep that check before
     // dumping: daemon-backed Nix can serialize an unregistered filesystem path.
-    let actual_references = query_reference_hashes_in(store_path, executable)?;
+    let actual_references = query_reference_hashes_subprocess(store_path, executable)?;
     ensure!(
-        actual_references == expected_references,
+        actual_references == spec.expected_references,
         "store object {store_path} direct references differ from its authenticated catalog"
     );
 
-    let (actual_hash, actual_size) = dump_store_path_identity_in(store_path, executable)?;
+    let (actual_hash, actual_size) = dump_store_path_identity_subprocess(store_path, executable)?;
     ensure!(
-        actual_hash == expected_hash,
-        "store object {store_path} NAR mismatch: expected {expected_hash}, observed {actual_hash}"
+        actual_hash == spec.expected_hash,
+        "store object {store_path} NAR mismatch: expected {}, observed {actual_hash}",
+        spec.expected_hash
     );
     ensure!(
-        actual_size == expected_size,
-        "store object {store_path} NAR size mismatch: expected {expected_size}, observed {actual_size}"
+        actual_size == spec.expected_size,
+        "store object {store_path} NAR size mismatch: expected {}, observed {actual_size}",
+        spec.expected_size
     );
 
-    Ok(match executable {
-        Some(executable) => {
-            AdmittedArtifact::registered(store_path, &live_store_command(Some(executable))?)
-        }
-        None => AdmittedArtifact::authenticated(),
-    })
+    admitted_artifact_for(store_path, executable)
 }
 
 /// Returns checked canonical store paths from one bounded Nix query.
@@ -122,6 +202,18 @@ pub fn query_store_paths_in(
 /// Returns an error for failed store queries or malformed returned reference
 /// identities.
 pub fn query_reference_hashes_in(
+    store_path: &str,
+    executable: Option<&Path>,
+) -> anyhow::Result<Vec<String>> {
+    if let Some(local) = super::local::LocalStore::resolve(executable)?
+        && let Some(conn) = local.open_db()
+    {
+        return local.query_reference_hashes(&conn, store_path);
+    }
+    query_reference_hashes_subprocess(store_path, executable)
+}
+
+fn query_reference_hashes_subprocess(
     store_path: &str,
     executable: Option<&Path>,
 ) -> anyhow::Result<Vec<String>> {
@@ -190,12 +282,24 @@ fn run_store_query(
     String::from_utf8(output.stdout).context("nix-store query output is not UTF-8")
 }
 
-/// Hashes one object's NAR through the caller-selected Nix executable.
+/// Hashes one object's NAR through the caller-selected Nix store.
 ///
 /// # Errors
-/// Returns an error for an invalid Nix executable, failed NAR dump, oversized
-/// diagnostics, or timeout.
+/// Returns an error for an invalid Nix executable, unregistered path, failed
+/// NAR dump, oversized diagnostics, or timeout.
 pub fn dump_store_path_identity_in(
+    store_path: &str,
+    executable: Option<&Path>,
+) -> anyhow::Result<(Sha256Digest, u64)> {
+    if let Some(local) = super::local::LocalStore::resolve(executable)?
+        && let Some(conn) = local.open_db()
+    {
+        return local.dump_identity(&conn, store_path);
+    }
+    dump_store_path_identity_subprocess(store_path, executable)
+}
+
+fn dump_store_path_identity_subprocess(
     store_path: &str,
     executable: Option<&Path>,
 ) -> anyhow::Result<(Sha256Digest, u64)> {

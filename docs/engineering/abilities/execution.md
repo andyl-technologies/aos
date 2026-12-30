@@ -129,6 +129,18 @@ receipts and requires already-realized artifacts. Registry authentication and
 profile-link publication stay with the calling consumer; the generation journal
 is the authoritative committed pointer.
 
+When the selected store routes to a local filesystem store (`local?root=<ROOT>`
+or local `NIX_REMOTE=local` over `/nix/store`), `aos_deployment::store`
+verifies `ValidPaths` registration and `Refs` directly against `db.sqlite` in
+read-only mode and streams physical store objects through an in-process
+canonical `nix-archive-1` SHA-256 hasher across available CPU cores via
+`ArtifactAdmission::admit_batch`, falling back to bounded Nix subprocesses for
+daemon or remote stores. `TrustedRoots` and `VerifiedRegistryRoots` memoize
+already-verified roots per invocation so shared dependencies across evaluation,
+observer projection, and retention are verified once without weakening
+fail-closed rejection of unregistered, reference-mismatched, or physically
+mutated store objects.
+
 Old handler artifacts remain rooted until their update, teardown, or recovery no
 longer needs them, and persistent effects keep independent handler roots.
 Artifact release is journaled separately.

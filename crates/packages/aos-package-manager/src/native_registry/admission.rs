@@ -8,8 +8,8 @@ use anyhow::{Context, Result, ensure};
 use aos_core::Sha256Digest;
 use aos_deployment::retention::{AdmittedArtifact, ArtifactAdmission};
 use aos_deployment::store::verification::{
-    dump_store_path_identity_in, query_reference_hashes_in, query_store_paths_in,
-    verify_store_object_in,
+    StoreObjectSpec, admitted_artifact_for, dump_store_path_identity_in, query_reference_hashes_in,
+    query_store_paths_in, verify_store_object_in, verify_store_objects_in,
 };
 use aos_module_format::graph::GRAPH_LIMITS;
 use aos_registry_client::registry::{Registry, ReleaseTrustReceipt, store_path_hash};
@@ -52,6 +52,7 @@ pub struct VerifiedRegistryRoots {
     pub(super) identities: BTreeMap<String, RootIdentity>,
     pub(super) image: crate::native_deployment::TrustedRoots,
     pub(super) available: BTreeMap<String, available::AvailableCatalog>,
+    pub(super) verified: BTreeSet<String>,
 }
 
 impl VerifiedRegistryRoots {
@@ -66,8 +67,23 @@ impl VerifiedRegistryRoots {
         root: &str,
     ) -> Result<crate::attestation::native::InputIdentity> {
         self.admit(root)?;
-        let (nar_hash, nar_size) = dump_store_path_identity_in(root, Some(&self.executable))?;
-        let references = query_reference_hashes_in(root, Some(&self.executable))?;
+        let (nar_hash, nar_size, references) = if let Some(evidence) = self.identities.get(root) {
+            (
+                evidence.nar_hash,
+                evidence.nar_size,
+                evidence.references.clone(),
+            )
+        } else if let Some(admitted) = self.image.admitted_record(root) {
+            (
+                Sha256Digest::parse(&admitted.nar_hash)?,
+                admitted.nar_size,
+                admitted.references.clone(),
+            )
+        } else {
+            let (nar_hash, nar_size) = dump_store_path_identity_in(root, Some(&self.executable))?;
+            let references = query_reference_hashes_in(root, Some(&self.executable))?;
+            (nar_hash, nar_size, references)
+        };
         let image = self
             .image
             .receipt_for(root)?
@@ -105,6 +121,7 @@ impl VerifiedRegistryRoots {
             executable,
             identities: BTreeMap::new(),
             available: BTreeMap::new(),
+            verified: BTreeSet::new(),
         };
         result.image.load_retained(
             &receipts
@@ -166,8 +183,16 @@ impl VerifiedRegistryRoots {
                 evidence.release = previous.release.clone();
             }
         }
+        self.verified.remove(&root);
         self.identities.insert(root, evidence);
         Ok(())
+    }
+
+    pub(crate) fn inherit_image_verified_from(
+        &mut self,
+        prior: &crate::native_deployment::TrustedRoots,
+    ) {
+        self.image.inherit_verified_from(prior);
     }
 
     /// Captures an input authorized by the installed package runtime itself.
@@ -305,12 +330,86 @@ impl ArtifactAdmission for VerifiedRegistryRoots {
         if let Some(authority) = &evidence.source_authority {
             authority.verify_integrity()?;
         }
-        verify_store_object_in(
+        if self.verified.contains(root) {
+            return admitted_artifact_for(root, Some(&self.executable));
+        }
+        let artifact = verify_store_object_in(
             root,
             evidence.nar_hash,
             evidence.nar_size,
             &evidence.references,
             Some(&self.executable),
-        )
+        )?;
+        self.verified.insert(root.to_owned());
+        Ok(artifact)
+    }
+
+    fn admit_batch(&mut self, roots: &[&str]) -> Result<Vec<AdmittedArtifact>> {
+        let mut image_indices = Vec::new();
+        let mut image_roots = Vec::new();
+        let mut pending_registry: Vec<(&str, Sha256Digest, u64, &[String])> = Vec::new();
+        let mut seen_pending = BTreeSet::new();
+
+        for (index, root) in roots.iter().enumerate() {
+            if let Some(evidence) = self.identities.get(*root) {
+                if let Some(authority) = &evidence.source_authority {
+                    authority.verify_integrity()?;
+                }
+                if !self.verified.contains(*root) && seen_pending.insert(*root) {
+                    pending_registry.push((
+                        *root,
+                        evidence.nar_hash,
+                        evidence.nar_size,
+                        evidence.references.as_slice(),
+                    ));
+                }
+            } else {
+                image_indices.push(index);
+                image_roots.push(*root);
+            }
+        }
+
+        if !pending_registry.is_empty() {
+            let specs: Vec<StoreObjectSpec<'_>> = pending_registry
+                .iter()
+                .map(
+                    |(store_path, expected_hash, expected_size, expected_references)| {
+                        StoreObjectSpec {
+                            store_path,
+                            expected_hash: *expected_hash,
+                            expected_size: *expected_size,
+                            expected_references,
+                        }
+                    },
+                )
+                .collect();
+            verify_store_objects_in(&specs, Some(&self.executable))?;
+            for (root, _, _, _) in pending_registry {
+                self.verified.insert(root.to_owned());
+            }
+        }
+
+        let image_proofs = if image_roots.is_empty() {
+            Vec::new()
+        } else {
+            self.image.admit_batch(&image_roots)?
+        };
+
+        let mut proofs: Vec<Option<AdmittedArtifact>> = (0..roots.len()).map(|_| None).collect();
+        for (index, proof) in image_indices.into_iter().zip(image_proofs) {
+            proofs[index] = Some(proof);
+        }
+        for (index, root) in roots.iter().enumerate() {
+            if proofs[index].is_none() {
+                proofs[index] = Some(admitted_artifact_for(root, Some(&self.executable))?);
+            }
+        }
+
+        proofs
+            .into_iter()
+            .map(|proof| {
+                proof.ok_or_else(|| anyhow::anyhow!("admission batch missing proof entry"))
+            })
+            .collect()
     }
 }

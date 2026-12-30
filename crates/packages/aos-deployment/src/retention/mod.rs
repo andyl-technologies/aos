@@ -89,6 +89,19 @@ pub trait ArtifactAdmission {
     /// # Errors
     /// Returns an error when the output is not covered by the resolver's evidence.
     fn admit(&mut self, root: &str) -> Result<AdmittedArtifact>;
+
+    /// Admits a batch of canonical output identities before they can be rooted or executed.
+    ///
+    /// The default implementation checks each root sequentially through [`Self::admit`].
+    /// Implementations backed by a local store may verify distinct roots in parallel while
+    /// preserving fail-closed semantics.
+    ///
+    /// # Errors
+    /// Returns an error when any output is not covered by the resolver's evidence or fails
+    /// verification.
+    fn admit_batch(&mut self, roots: &[&str]) -> Result<Vec<AdmittedArtifact>> {
+        roots.iter().map(|root| self.admit(root)).collect()
+    }
 }
 
 /// Verifies existing effect roots without creating roots or executing handlers.
@@ -167,11 +180,16 @@ impl<A: ArtifactAdmission> NixStore<A> {
     }
 
     fn admit_roots(&mut self, roots: &BTreeSet<&str>) -> Result<()> {
+        let ordered: Vec<&str> = roots.iter().copied().collect();
+        let admitted = self.admission.admit_batch(&ordered)?;
+        ensure!(
+            admitted.len() == ordered.len(),
+            "admission batch returned mismatched proof count"
+        );
         let mut unchecked = BTreeSet::new();
-        for root in roots {
-            let admitted = self.admission.admit(root)?;
-            if !admitted.registered_in(root, &self.executable)? {
-                unchecked.insert(*root);
+        for (root, proof) in ordered.into_iter().zip(admitted) {
+            if !proof.registered_in(root, &self.executable)? {
+                unchecked.insert(root);
             }
         }
         self.check_validity(&unchecked)

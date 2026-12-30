@@ -965,6 +965,7 @@ mod tests {
                     root_b_hash: "71234567-89ab-4def-8123-456789abcdef".to_owned(),
                 },
                 fat_volume_id: "1234ABCD".to_owned(),
+                loader_timeout_seconds: 3,
                 efi_filenames: EfiFilenamesV1 {
                     fallback: "BOOTX64.EFI".to_owned(),
                     systemd_boot: "systemd-bootx64.efi".to_owned(),

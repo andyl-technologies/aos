@@ -35,7 +35,8 @@ use crate::process::run_native;
 use marker::{checked_marker, publish_marker, wait_for_label};
 use plan::{render, render_pending, rendered_targets, shared_plan, validate_desired};
 use repart::{
-    all_unchanged, apply_repart, inspect_value, relocate_backup_gpt, root_disk, run_repart, settle,
+    all_unchanged, apply_repart, inspect_value, relocate_backup_gpt, repart_seed, root_disk,
+    run_repart, settle,
 };
 
 const SCRATCH_ROOT: &str = "/run/aos/storage-provisioning";
@@ -224,21 +225,27 @@ fn converge(desired: &Desired, context: &Context, target: &str, deadline: Deadli
     let root_disk = root_disk(&context.lsblk, &desired.request.root_device, deadline)?;
     let targets = rendered_targets(&rendered, &root_disk)?;
 
+    let mut seeds = BTreeMap::new();
     for target in &targets {
         relocate_backup_gpt(context, &target.device, deadline)?;
+        let seed = repart_seed(context, &target.device, deadline)?;
+        seeds.insert(target.device.clone(), seed);
     }
     for target in &targets {
+        let seed = seeds.get(&target.device).map(String::as_str);
         run_repart(
             context,
             target,
+            seed,
             true,
             false,
             deadline.remaining_ms()?.min(15_000),
         )?;
     }
     for target in &targets {
+        let seed = seeds.get(&target.device).map(String::as_str);
         apply_repart(deadline, |dry_run, json_output, budget| {
-            run_repart(context, target, dry_run, json_output, budget)
+            run_repart(context, target, seed, dry_run, json_output, budget)
         })?;
     }
 
@@ -262,7 +269,10 @@ fn converge(desired: &Desired, context: &Context, target: &str, deadline: Deadli
     );
 
     ensure!(
-        matches!(inspect_state(desired, context, target, deadline)?, DiskState::Completed(source) if source == desired.plan.source),
+        matches!(
+            inspect_state_cached(desired, context, target, deadline, Some(&root_disk), &seeds)?,
+            DiskState::Completed(source) if source == desired.plan.source
+        ),
         "committed provisioning layout did not verify"
     );
     Ok(())
@@ -279,7 +289,9 @@ fn prepare_topology(desired: &Desired, context: &Context, deadline: Deadline) ->
     let stash = Path::new("/run/aos-metadata");
     fs::create_dir_all(stash)?;
     render_topology(stash, &topology)?;
+    let mut mutated_devices = false;
     for array in &topology.arrays {
+        mutated_devices = true;
         let device = format!("/dev/md/{}", array.name);
         ensure!(
             !Path::new(&device).exists(),
@@ -344,8 +356,11 @@ fn prepare_topology(desired: &Desired, context: &Context, deadline: Deadline) ->
             deadline.remaining_ms()?,
             "formatting declared MD volume",
         )?;
+        mutated_devices = true;
     }
-    settle(&context.udevadm, deadline.remaining_ms()?)?;
+    if mutated_devices {
+        settle(&context.udevadm, deadline.remaining_ms()?)?;
+    }
     Ok(())
 }
 
@@ -362,6 +377,17 @@ fn inspect_state(
     context: &Context,
     target: &str,
     deadline: Deadline,
+) -> Result<DiskState> {
+    inspect_state_cached(desired, context, target, deadline, None, &BTreeMap::new())
+}
+
+fn inspect_state_cached(
+    desired: &Desired,
+    context: &Context,
+    target: &str,
+    deadline: Deadline,
+    known_root_disk: Option<&str>,
+    known_seeds: &BTreeMap<String, String>,
 ) -> Result<DiskState> {
     if label_path(PENDING_LABEL).exists() {
         return Ok(DiskState::Pending);
@@ -380,25 +406,34 @@ fn inspect_state(
     };
     let marker = fs::canonicalize(label_path(source.label()))
         .context("resolving committed provisioning marker")?;
-    let marker_uuid = inspect_value(
+    let identity = inspect_value(
         &context.lsblk,
-        &["-ndo", "PARTUUID", "--"],
+        &["-ndo", "PKNAME,PARTUUID,PARTTYPE", "--"],
         &marker,
         deadline,
     )?;
-    if source != desired.plan.source || marker_uuid.to_ascii_lowercase() != desired.plan.marker_uuid
-    {
+    let fields: Vec<&str> = identity.split_ascii_whitespace().collect();
+    ensure!(
+        fields.len() == 3,
+        "provisioning marker identity is incomplete"
+    );
+    if source != desired.plan.source || !fields[1].eq_ignore_ascii_case(&desired.plan.marker_uuid) {
         return Ok(DiskState::Drifted(source));
     }
 
     let rendered = render(desired, target, Path::new(SCRATCH_ROOT), source.label())?;
-    let root_disk = root_disk(&context.lsblk, &desired.request.root_device, deadline)?;
-    checked_marker(desired, context, &marker, &root_disk, deadline, false)?;
+    let root_disk = match known_root_disk {
+        Some(disk) => disk.to_owned(),
+        None => root_disk(&context.lsblk, &desired.request.root_device, deadline)?,
+    };
+    marker::checked_marker_with_identity(desired, &marker, &root_disk, &identity, false)?;
     let targets = rendered_targets(&rendered, &root_disk)?;
     for target in &targets {
+        let seed = known_seeds.get(&target.device).map(String::as_str);
         match run_repart(
             context,
             target,
+            seed,
             true,
             true,
             deadline.remaining_ms()?.min(15_000),

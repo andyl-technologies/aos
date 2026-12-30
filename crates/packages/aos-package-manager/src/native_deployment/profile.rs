@@ -55,7 +55,7 @@ pub(super) fn apply_profile(
     let ProfileApplyRequest {
         path,
         deployment,
-        image_admission: _image_admission,
+        image_admission,
         image_evaluation,
         cancellation,
         mut sources,
@@ -73,13 +73,14 @@ pub(super) fn apply_profile(
     let _profile_guard = inspection.lock_mutation()?;
     let profile = Profile::open_at(path.to_owned(), ProfileScope::System)?;
     let (mut consumer, recovering_reconciliation) =
-        open_and_recover_consumer(command, &profile, cancellation)?;
+        open_and_recover_consumer(command, &profile, &image_admission, cancellation)?;
 
     let mut baseline = load_baseline_state(
         command,
         &profile,
         &consumer,
         deployment,
+        &image_admission,
         image_evaluation,
         cancellation,
     )?;
@@ -161,12 +162,14 @@ pub(super) fn apply_profile(
 fn open_and_recover_consumer<'a>(
     command: &NativeDeploymentCommand,
     profile: &'a Profile,
+    image_admission: &TrustedRoots,
     cancellation: &CancellationToken,
 ) -> Result<(ProfileDeployment<'a, NixStore<VerifiedRegistryRoots>>, bool)> {
-    let admission = VerifiedRegistryRoots::new(
+    let mut admission = VerifiedRegistryRoots::new(
         command.nix_store.clone(),
         &command.state_directory.join("registry-admissions"),
     )?;
+    admission.inherit_image_verified_from(image_admission);
     let store = NixStore::open(
         command.nix_store.clone(),
         command.state_directory.join("roots"),
@@ -184,6 +187,7 @@ fn load_baseline_state(
     profile: &Profile,
     consumer: &ProfileDeployment<'_, NixStore<VerifiedRegistryRoots>>,
     image_deployment: &Deployment,
+    image_admission: &TrustedRoots,
     image_evaluation: &EvaluationInputs,
     cancellation: &CancellationToken,
 ) -> Result<BaselineProfileState> {
@@ -215,10 +219,11 @@ fn load_baseline_state(
         }
     };
 
-    let admission = VerifiedRegistryRoots::new(
+    let mut admission = VerifiedRegistryRoots::new(
         command.nix_store.clone(),
         &command.state_directory.join("registry-admissions"),
     )?;
+    admission.inherit_image_verified_from(image_admission);
     let (source_descriptor, descriptor) = read_retained_evaluation_in(
         &source_descriptor,
         &deployment,
@@ -441,11 +446,6 @@ fn verify_profile_admissions(
             .any(|root| root == descriptor_root),
         "evaluation descriptor is not retained"
     );
-    baseline.admission.admit(descriptor_root)?;
-    baseline
-        .evaluation
-        .admit(&baseline.deployment, &mut baseline.admission)?;
-
     let selected: BTreeSet<_> = baseline
         .deployment
         .artifacts()
@@ -462,6 +462,8 @@ fn verify_profile_admissions(
         "image installed metadata differs from native payloads"
     );
 
+    let mut roots_to_admit: BTreeSet<&str> = BTreeSet::new();
+    roots_to_admit.insert(descriptor_root);
     for meta in &baseline.installed {
         let package = meta
             .apm
@@ -475,7 +477,33 @@ fn verify_profile_admissions(
             baseline.deployment.inputs().contains(&artifact.store_path),
             "image envelope is not retained"
         );
-        baseline.admission.admit(&artifact.store_path)?;
+        roots_to_admit.insert(artifact.store_path.as_str());
+        for documentation in [&package.module_documentation].into_iter().flatten() {
+            ensure!(
+                baseline
+                    .deployment
+                    .inputs()
+                    .contains(&documentation.store_path),
+                "image documentation is not retained"
+            );
+            roots_to_admit.insert(documentation.store_path.as_str());
+        }
+    }
+    let ordered_roots: Vec<&str> = roots_to_admit.into_iter().collect();
+    baseline.admission.admit_batch(&ordered_roots)?;
+    baseline
+        .evaluation
+        .admit(&baseline.deployment, &mut baseline.admission)?;
+
+    for meta in &baseline.installed {
+        let package = meta
+            .apm
+            .as_ref()
+            .context("image package lacks native metadata")?;
+        let artifact = package
+            .deployment
+            .as_ref()
+            .context("image package lacks its native envelope")?;
         let envelope = aos_deployment::artifact::read_envelope_in(
             artifact,
             &package.name,
@@ -492,16 +520,6 @@ fn verify_profile_admissions(
                 .any(|path| path == &meta.store_path),
             "image envelope differs from installed payload"
         );
-        for documentation in [&package.module_documentation].into_iter().flatten() {
-            ensure!(
-                baseline
-                    .deployment
-                    .inputs()
-                    .contains(&documentation.store_path),
-                "image documentation is not retained"
-            );
-            baseline.admission.admit(&documentation.store_path)?;
-        }
     }
     Ok(())
 }

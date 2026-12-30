@@ -151,6 +151,40 @@ pub fn boot_configuration_main() {
     }
 }
 
+/// Runs the retained provisioning-input configuration evaluator helper.
+pub async fn provisioning_configuration_evaluator_main() {
+    if let Err(error) =
+        aos_package_manager::config_eval::provisioning_evaluator_provider::run_from_process().await
+    {
+        eprintln!("aos-provisioning-configuration-evaluator: {error:#}");
+        process::exit(1);
+    }
+}
+
+/// Runs the package-owned A/B image rollout boot finalizer.
+pub fn image_rollout_boot_main() {
+    if let Err(error) = aos_image_rollout::sysroot::run_image_rollout_boot_commit() {
+        eprintln!("aos-image-rollout-boot: {error:#}");
+        process::exit(1);
+    }
+}
+
+/// Runs the package-owned command-handler entry point for A/B image rollout effects.
+pub fn image_rollout_provider_main() {
+    if let Err(error) = aos_image_rollout::sysroot::run_image_rollout_provider() {
+        eprintln!("aos-image-rollout-provider: {error:#}");
+        process::exit(1);
+    }
+}
+
+/// Runs the package-owned qualification-observer entry point for A/B image rollout effects.
+pub fn image_rollout_observer_main() {
+    if let Err(error) = aos_image_rollout::sysroot::run_image_rollout_observer() {
+        eprintln!("aos-image-rollout-observer: {error:#}");
+        process::exit(1);
+    }
+}
+
 // Clap handles --help before it constructs a typed command. Inspect the same
 // command metadata first so help cannot cross the public/runtime boundary.
 fn selected_package_surface(args: &[OsString]) -> Option<bool> {

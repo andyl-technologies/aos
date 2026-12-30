@@ -486,8 +486,8 @@
 
         # Native dispatch clears its environment. Pin the evaluator's store
         # and pure-evaluation tools in its own retained executable wrapper.
-        # The boot entry keeps its own argv[0] and retained tool wrapper,
-        # while sharing the package executable already required by this output.
+        # Each runtime entry point keeps its own argv[0] and retained tool
+        # wrapper while sharing the single stripped package executable.
         rm "$out/bin/aos-boot-configuration"
         ln -s \
           "$apm/bin/.aos-package-runtime-unwrapped" \
@@ -498,25 +498,58 @@
           ${lib.escapeShellArg (runtimeBinPath apmRuntimeTools)} \
           0 \
           .aos-boot-configuration-unwrapped
-        install_cli aos-provisioning-configuration-evaluator "$packageRuntime" \
-          ${lib.escapeShellArg (runtimeBinPath apmRuntimeTools)} 0
+
+        rm "$out/bin/aos-provisioning-configuration-evaluator"
+        ln -s \
+          "$apm/bin/.aos-package-runtime-unwrapped" \
+          "$packageRuntime/bin/.aos-provisioning-configuration-evaluator-unwrapped"
+        write_cli_wrapper \
+          aos-provisioning-configuration-evaluator \
+          "$packageRuntime" \
+          ${lib.escapeShellArg (runtimeBinPath apmRuntimeTools)} \
+          0 \
+          .aos-provisioning-configuration-evaluator-unwrapped
 
         # Boot commit and quoting use the same admitted-store and TPM tools
         # as the package runtime, including when the manager clears its environment.
-        install_cli \
+        mkdir -p "$packageRuntime/libexec"
+        rm "$out/bin/aos-image-rollout-boot"
+        ln -s \
+          "$apm/bin/.aos-package-runtime-unwrapped" \
+          "$packageRuntime/libexec/.aos-image-rollout-boot-unwrapped"
+        write_cli_wrapper \
           aos-image-rollout-boot \
           "$packageRuntime" \
           ${lib.escapeShellArg (runtimeBinPath apmRuntimeTools)} \
           1 \
+          .aos-image-rollout-boot-unwrapped \
           libexec
+
         install_cli \
           aos-package-attestation-provider \
           "$packageRuntime" \
           ${lib.escapeShellArg (runtimeBinPath apmRuntimeTools)} \
           1 \
           libexec
-        mv "$out/bin/aos-image-rollout-observer" "$packageRuntime/libexec/"
-        mv "$out/bin/aos-image-rollout-provider" "$packageRuntime/bin/"
+
+        rm "$out/bin/aos-image-rollout-observer" "$out/bin/aos-image-rollout-provider"
+        ln -s \
+          "$apm/bin/.aos-package-runtime-unwrapped" \
+          "$packageRuntime/libexec/.aos-image-rollout-observer-unwrapped"
+        printf '#!%s/bin/bash\nexec %s "$@"\n' \
+          "${bash}" \
+          "$packageRuntime/libexec/.aos-image-rollout-observer-unwrapped" \
+          > "$packageRuntime/libexec/aos-image-rollout-observer"
+        chmod +x "$packageRuntime/libexec/aos-image-rollout-observer"
+
+        ln -s \
+          "$apm/bin/.aos-package-runtime-unwrapped" \
+          "$packageRuntime/bin/.aos-image-rollout-provider-unwrapped"
+        printf '#!%s/bin/bash\nexec %s "$@"\n' \
+          "${bash}" \
+          "$packageRuntime/bin/.aos-image-rollout-provider-unwrapped" \
+          > "$packageRuntime/bin/aos-image-rollout-provider"
+        chmod +x "$packageRuntime/bin/aos-image-rollout-provider"
 
         grep -Fqx 'export AOS_NIX_STORE="${nix}/bin/nix-store"' "$packageRuntime/bin/aos-package-runtime"
         grep -Fqx 'export AOS_NIX_INSTANTIATE="${nix}/bin/nix-instantiate"' "$packageRuntime/bin/aos-package-runtime"

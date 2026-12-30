@@ -1,6 +1,6 @@
 //! Unit tests for native registry admission evidence and envelope resolution.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use aos_core::Sha256Digest;
@@ -48,6 +48,7 @@ fn empty_admission() -> VerifiedRegistryRoots {
         executable,
         identities: BTreeMap::new(),
         available: BTreeMap::new(),
+        verified: BTreeSet::new(),
     }
 }
 
@@ -171,6 +172,7 @@ fn repeated_observation_preserves_original_source_authority() {
         executable,
         identities: BTreeMap::new(),
         available: BTreeMap::new(),
+        verified: BTreeSet::new(),
     };
     let root = format!("/nix/store/{}-source", "a".repeat(32));
     let authority = crate::native_deployment::SourceAuthorization {
