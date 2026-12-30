@@ -18,6 +18,7 @@
   releaseTargets,
   qualificationCheck,
   deferredPlatforms ? [],
+  releaseIdentity ? null,
 }: let
   discard = value:
     builtins.unsafeDiscardStringContext (builtins.toString value);
@@ -134,6 +135,11 @@
   primaryGraphs = mkEvidenceGraphs "";
   repeatGraphs = mkEvidenceGraphs "repeat";
 
+  effectiveReleaseIdentity =
+    if releaseIdentity != null
+    then releaseIdentity
+    else first.coordination.releaseIdentity;
+
   mkEvidence = {
     pname,
     graphs,
@@ -148,7 +154,7 @@
       deploymentArtifact = deploymentArtifact;
       inherit (graphs) referenceGraph sourceGraph;
       definitionAttribute = first.coordination.definitionAttribute;
-      releaseIdentity = first.coordination.releaseIdentity;
+      releaseIdentity = effectiveReleaseIdentity;
       packageName = first.coordination.packageName;
       packageVersion = first.coordination.packageVersion;
       imageName = name;

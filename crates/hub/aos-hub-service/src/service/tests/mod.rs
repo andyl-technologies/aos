@@ -1340,3 +1340,537 @@ async fn ctl2_ctl3_ctl5_ctl13_secondary_plan_families_replay_atomic_commit_and_a
         .unwrap();
     assert_eq!(np_replayed, np_applied);
 }
+
+fn signed_raw_image_for_release(
+    release: &str,
+    commit_hex: char,
+    tag_hex: char,
+    image_seed: char,
+    info_seed: char,
+) -> (
+    ReleaseRow,
+    ReleaseImageSnapshot,
+    Vec<VerifiedRegistryImageObject>,
+) {
+    use aos_registry_format::manifest::{
+        ImageArtifactContractDocumentReference, ImageArtifactContractReference, ImageCompression,
+        ImageDelivery, ImageTarget, immutable_image_contract_object_key,
+        immutable_image_object_key,
+    };
+
+    let image_sha256 = image_seed.to_string().repeat(64);
+    let info_sha256 = info_seed.to_string().repeat(64);
+    let filename = format!("aos-{release}-x86_64-linux.raw.zst");
+    let object_key = immutable_image_object_key(&image_sha256, &filename);
+    let info_key =
+        immutable_image_contract_object_key(&image_sha256, &info_sha256, "image-info.json");
+    let delivery = ImageDelivery {
+        schema_version: 1,
+        release: release.to_owned(),
+        platform: "x86_64-linux".into(),
+        architecture: "x86_64".into(),
+        logical_image_id: "c".repeat(64),
+        logical_disk_sha256: image_sha256.clone(),
+        filename,
+        object_key: object_key.clone(),
+        media_type: "application/vnd.aos.disk-image.raw+zstd".into(),
+        compression: ImageCompression::Zstd,
+        byte_size: 16,
+        sha256: image_sha256.clone(),
+        compatible_targets: vec![ImageTarget::BareMetal],
+        artifact_contract: ImageArtifactContractReference {
+            schema: "aos.test.boot-artifacts/v1".into(),
+            document: ImageArtifactContractDocumentReference {
+                filename: "image-info.json".into(),
+                object_key: info_key.clone(),
+                store_path: String::new(),
+                nar_hash: String::new(),
+                nar_size: 0,
+                media_type: "application/vnd.aos.image-info+json".into(),
+                byte_size: 8,
+                sha256: info_sha256.clone(),
+            },
+            artifacts: None,
+        },
+    };
+    let source_commit = commit_hex.to_string().repeat(64);
+    let verified_tag_oid = tag_hex.to_string().repeat(64);
+    let row = ReleaseRow {
+        semver: release.to_owned(),
+        tag_oid: verified_tag_oid.clone(),
+        commit_oid: source_commit.clone(),
+        signer: Some("test".into()),
+        tagged_at: Some(1),
+        pack_present: true,
+    };
+    let snapshot = ReleaseImageSnapshot {
+        release_tag: release.to_owned(),
+        source_commit,
+        verified_tag_oid,
+        catalog_digest: "2".repeat(64),
+        images: vec![IndexedSystemImage {
+            package: "aos-system".into(),
+            release: release.to_owned(),
+            platform: "x86_64-linux".into(),
+            format: "raw".into(),
+            store_path: String::new(),
+            nar_hash: String::new(),
+            nar_size: 0,
+            delivery,
+        }],
+    };
+    let identities = vec![
+        VerifiedRegistryImageObject {
+            object_key,
+            sha256: image_sha256,
+            byte_size: 16,
+            strong_etag: "test-version".into(),
+        },
+        VerifiedRegistryImageObject {
+            object_key: info_key,
+            sha256: info_sha256,
+            byte_size: 8,
+            strong_etag: "test-version".into(),
+        },
+    ];
+    (row, snapshot, identities)
+}
+
+#[tokio::test]
+async fn channel_image_queries_fall_back_across_package_only_releases_without_leaking_newer() {
+    let db = Arc::new(Database::open_in_memory().await.unwrap());
+    let org_id = db
+        .create_org("pkg-only-ch", "Pkg Only Channels")
+        .await
+        .unwrap();
+    let registry_id = db
+        .create_managed_registry(org_id, "", "experimental", "public", &[], false)
+        .await
+        .unwrap();
+    let org = db.org_by_id(org_id).await.unwrap().unwrap();
+    let binding_id = db
+        .create_topology_binding(
+            Some(org_id),
+            "binding-pkg-only",
+            &org.stable_id,
+            "images",
+            "r2",
+            None,
+            Some("pkg-only-bucket"),
+            Some("images"),
+            Some("https"),
+            Some("dns"),
+            Some(b"storage.example.invalid"),
+            Some(443),
+            Some("auto"),
+            Some("private"),
+        )
+        .await
+        .unwrap();
+    let placement = db
+        .create_surface_placement(&NewSurfacePlacementSpec {
+            surface: SurfaceTarget::Registry(registry_id),
+            name: "primary".into(),
+            binding_id,
+            prefix: "experimental".into(),
+            kind: "complete".into(),
+            desired_state: "active".into(),
+            hash_range: None,
+            desired_read_enabled: true,
+            read_order: 0,
+            requires_conditional_writes: false,
+        })
+        .await
+        .unwrap();
+    let placement = db
+        .observe_surface_placement(placement.id, "ready", "complete", 1)
+        .await
+        .unwrap();
+
+    // Release timeline in the same registry:
+    //   2026.9.0-dev.20260927.1 -> older image-bearing release
+    //   2026.9.0-dev.20260928.1 -> latest image-bearing release <= edge frontier
+    //   2026.9.0-dev.20260929.1 -> package-only release (no images; edge channel frontier)
+    //   2026.9.0-dev.20260930.1 -> newer image-bearing release > edge frontier (must NEVER leak)
+    let r_old = "2026.9.0-dev.20260927.1";
+    let r_prev_img = "2026.9.0-dev.20260928.1";
+    let r_pkg_only = "2026.9.0-dev.20260929.1";
+    let r_future_img = "2026.9.0-dev.20260930.1";
+
+    let (row_old, img_old, ids_old) = signed_raw_image_for_release(r_old, '1', 'a', '1', '2');
+    let (row_prev, img_prev, ids_prev) =
+        signed_raw_image_for_release(r_prev_img, '2', 'b', '3', '4');
+    let row_pkg_only = ReleaseRow {
+        semver: r_pkg_only.into(),
+        tag_oid: "c".repeat(64),
+        commit_oid: "3".repeat(64),
+        signer: Some("test".into()),
+        tagged_at: Some(1),
+        pack_present: true,
+    };
+    let (row_future, img_future, ids_future) =
+        signed_raw_image_for_release(r_future_img, '4', 'd', '5', '6');
+
+    let mut all_identities = Vec::new();
+    all_identities.extend(ids_old);
+    all_identities.extend(ids_prev);
+    all_identities.extend(ids_future);
+
+    let snapshot = IndexSnapshot {
+        commit: "4".repeat(64),
+        name: "AOS experimental".into(),
+        packages: vec![one_signed_raw_image_package()],
+        releases: vec![row_old, row_prev, row_pkg_only, row_future],
+        release_images: vec![img_old, img_prev.clone(), img_future],
+        channels: vec![
+            // Channel pointing directly at an image-bearing release.
+            ChannelSummary {
+                name: "direct".into(),
+                frontier: Some(r_old.into()),
+                partitions: vec![Some(r_old.into()); 256],
+            },
+            // Channel pointing at a newer package-only release.
+            ChannelSummary {
+                name: "edge".into(),
+                frontier: Some(r_pkg_only.into()),
+                partitions: vec![Some(r_pkg_only.into()); 256],
+            },
+            // Channel pointing at a package-only release older than ALL image releases.
+            ChannelSummary {
+                name: "empty".into(),
+                frontier: Some("2026.9.0-dev.20260920.1".into()),
+                partitions: vec![Some("2026.9.0-dev.20260920.1".into()); 256],
+            },
+        ],
+        ..Default::default()
+    };
+    db.apply_snapshot_with_image_presence(registry_id, &snapshot, placement.id, &all_identities, 1)
+        .await
+        .unwrap();
+
+    let jwt = JwtKeys::from_secret(b"pkg-only-channel-fallback-test-key");
+    let svc = RpcService::new(
+        Arc::clone(&db),
+        jwt,
+        "https://hub.example".into(),
+        Arc::new(CoordinatorRateLimiter::new(Arc::new(
+            InMemoryCoordinator::new(),
+        ))),
+        Arc::new(CountingRejectingSurfaceProvider {
+            calls: Arc::new(AtomicUsize::new(0)),
+        }),
+        Arc::new(InjectedWriteProvider {
+            behaviors: Mutex::new(VecDeque::new()),
+        }),
+        Arc::new(InMemoryLease::new()),
+        Arc::new(InjectedReindexer { calls: None }),
+        Arc::new(DatabaseTopologyProbeScheduler::new(Arc::clone(&db))),
+        None,
+    );
+    let slug = "pkg-only-ch/experimental".to_owned();
+
+    // (a) Channel pointing at an image-bearing release returns that exact release's images.
+    let direct_list = svc
+        .list_images(
+            None,
+            pb::ListImagesRequest {
+                slug: slug.clone(),
+                channel: "direct".into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(direct_list.images.len(), 1);
+    assert_eq!(direct_list.images[0].release, r_old);
+    assert_eq!(direct_list.images[0].channel, "direct");
+
+    let direct_resolved = svc
+        .resolve_image(
+            None,
+            pb::ResolveImageRequest {
+                slug: slug.clone(),
+                channel: "direct".into(),
+                architecture: "x86_64".into(),
+                format: "raw".into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap()
+        .image
+        .unwrap();
+    assert_eq!(direct_resolved.release, r_old);
+    assert_eq!(direct_resolved.channel, "direct");
+
+    // (b) & (d) Channel pointing at a newer package-only release falls back to
+    // the highest image-bearing release <= frontier (`r_prev_img`), never
+    // leaking `r_future_img`, while preserving immutable release/digest/URL.
+    let expected_image = &img_prev.images[0];
+    let fallback_list = svc
+        .list_images(
+            None,
+            pb::ListImagesRequest {
+                slug: slug.clone(),
+                channel: "edge".into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(fallback_list.images.len(), 1);
+    assert_eq!(fallback_list.images[0].release, r_prev_img);
+    assert_eq!(fallback_list.images[0].channel, "edge");
+    assert_eq!(
+        fallback_list.images[0].sha256,
+        expected_image.delivery.sha256
+    );
+    assert!(
+        fallback_list.images[0]
+            .download_url
+            .ends_with(&expected_image.delivery.object_key)
+    );
+    assert_eq!(
+        fallback_list.images[0].image_info.as_ref().unwrap().sha256,
+        expected_image.delivery.artifact_contract.document.sha256
+    );
+
+    let fallback_resolved = svc
+        .resolve_image(
+            None,
+            pb::ResolveImageRequest {
+                slug: slug.clone(),
+                channel: "edge".into(),
+                architecture: "x86_64".into(),
+                format: "raw".into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap()
+        .image
+        .unwrap();
+    assert_eq!(fallback_resolved.release, r_prev_img);
+    assert_eq!(fallback_resolved.channel, "edge");
+    assert_eq!(fallback_resolved.sha256, expected_image.delivery.sha256);
+    assert!(
+        fallback_resolved
+            .download_url
+            .ends_with(&expected_image.delivery.object_key)
+    );
+    assert_eq!(
+        fallback_resolved.image_info.as_ref().unwrap().sha256,
+        expected_image.delivery.artifact_contract.document.sha256
+    );
+
+    // (c) Explicit `--release <pkg-only>` remains exact with NO fallback.
+    let explicit_list = svc
+        .list_images(
+            None,
+            pb::ListImagesRequest {
+                slug: slug.clone(),
+                release: r_pkg_only.into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(explicit_list.images.is_empty());
+
+    let explicit_resolve = svc
+        .resolve_image(
+            None,
+            pb::ResolveImageRequest {
+                slug: slug.clone(),
+                release: r_pkg_only.into(),
+                architecture: "x86_64".into(),
+                format: "raw".into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(explicit_resolve, RpcError::NotFound(_)));
+
+    // (d) Channel whose frontier is older than every image-bearing release
+    // never leaks newer releases.
+    let empty_list = svc
+        .list_images(
+            None,
+            pb::ListImagesRequest {
+                slug: slug.clone(),
+                channel: "empty".into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(empty_list.images.is_empty());
+
+    let empty_resolve = svc
+        .resolve_image(
+            None,
+            pb::ResolveImageRequest {
+                slug: slug.clone(),
+                channel: "empty".into(),
+                architecture: "x86_64".into(),
+                format: "raw".into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(empty_resolve, RpcError::NotFound(_)));
+
+    // (e) Split rollout consistency + stable (non-prerelease) frontier guard:
+    //   - `split` channel has partitions split between `2026.9.0-dev.20260927.1`
+    //     (image-bearing) and `2026.9.0-dev.20260929.1` (package-only, frontier).
+    //     Even though unassigned `2026.9.0-dev.20260928.1` has images, both
+    //     `list_images` and `resolve_image` must select the assigned
+    //     `2026.9.0-dev.20260927.1` release rather than jumping to unassigned `r_prev_img`.
+    //   - `stable` channel points at non-prerelease package-only `2026.10.0`.
+    //     Even though `2026.10.0-rc.1` (prerelease) has images and satisfies
+    //     `2026.9.0 < 2026.10.0-rc.1 < 2026.10.0`, both `list_images` and
+    //     `resolve_image` must skip prerelease candidates and fall back to
+    //     stable `2026.9.0`.
+    let r_stable_prev = "2026.9.0";
+    let r_prerelease_between = "2026.10.0-rc.1";
+    let r_stable_pkg_only = "2026.10.0";
+
+    let (row_stable_prev, img_stable_prev, ids_stable_prev) =
+        signed_raw_image_for_release(r_stable_prev, '5', 'e', '7', '8');
+    let (row_rc, img_rc, ids_rc) =
+        signed_raw_image_for_release(r_prerelease_between, '6', 'f', '9', 'a');
+    let row_stable_pkg_only = ReleaseRow {
+        semver: r_stable_pkg_only.into(),
+        tag_oid: "0".repeat(64),
+        commit_oid: "7".repeat(64),
+        signer: Some("test".into()),
+        tagged_at: Some(1),
+        pack_present: true,
+    };
+    let mut split_partitions = vec![Some(r_old.into()); 128];
+    split_partitions.extend(vec![Some(r_pkg_only.into()); 128]);
+
+    let (row_old2, img_old2, ids_old2) = signed_raw_image_for_release(r_old, '1', 'a', '1', '2');
+    let (row_prev2, img_prev2, ids_prev2) =
+        signed_raw_image_for_release(r_prev_img, '2', 'b', '3', '4');
+    let row_pkg_only2 = ReleaseRow {
+        semver: r_pkg_only.into(),
+        tag_oid: "c".repeat(64),
+        commit_oid: "3".repeat(64),
+        signer: Some("test".into()),
+        tagged_at: Some(1),
+        pack_present: true,
+    };
+
+    let mut second_identities = Vec::new();
+    second_identities.extend(ids_old2);
+    second_identities.extend(ids_prev2);
+    second_identities.extend(ids_stable_prev);
+    second_identities.extend(ids_rc);
+
+    let second_snapshot = IndexSnapshot {
+        commit: "7".repeat(64),
+        name: "AOS experimental".into(),
+        packages: vec![one_signed_raw_image_package()],
+        releases: vec![
+            row_old2,
+            row_prev2,
+            row_pkg_only2,
+            row_stable_prev,
+            row_rc,
+            row_stable_pkg_only,
+        ],
+        release_images: vec![img_old2, img_prev2, img_stable_prev, img_rc],
+        channels: vec![
+            ChannelSummary {
+                name: "split".into(),
+                frontier: Some(r_pkg_only.into()),
+                partitions: split_partitions,
+            },
+            ChannelSummary {
+                name: "stable".into(),
+                frontier: Some(r_stable_pkg_only.into()),
+                partitions: vec![Some(r_stable_pkg_only.into()); 256],
+            },
+        ],
+        ..Default::default()
+    };
+    db.apply_snapshot_with_image_presence(
+        registry_id,
+        &second_snapshot,
+        placement.id,
+        &second_identities,
+        2,
+    )
+    .await
+    .unwrap();
+
+    // Split rollout: both `list_images` and `resolve_image` agree on assigned `r_old`.
+    let split_list = svc
+        .list_images(
+            None,
+            pb::ListImagesRequest {
+                slug: slug.clone(),
+                channel: "split".into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(split_list.images.len(), 1);
+    assert_eq!(split_list.images[0].release, r_old);
+
+    let split_resolved = svc
+        .resolve_image(
+            None,
+            pb::ResolveImageRequest {
+                slug: slug.clone(),
+                channel: "split".into(),
+                architecture: "x86_64".into(),
+                format: "raw".into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap()
+        .image
+        .unwrap();
+    assert_eq!(split_resolved.release, r_old);
+    assert_eq!(split_resolved.channel, "split");
+
+    // Stable frontier: skips prerelease `2026.10.0-rc.1` and falls back to `2026.9.0`.
+    let stable_list = svc
+        .list_images(
+            None,
+            pb::ListImagesRequest {
+                slug: slug.clone(),
+                channel: "stable".into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(stable_list.images.len(), 1);
+    assert_eq!(stable_list.images[0].release, r_stable_prev);
+    assert_eq!(stable_list.images[0].channel, "stable");
+
+    let stable_resolved = svc
+        .resolve_image(
+            None,
+            pb::ResolveImageRequest {
+                slug,
+                channel: "stable".into(),
+                architecture: "x86_64".into(),
+                format: "raw".into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap()
+        .image
+        .unwrap();
+    assert_eq!(stable_resolved.release, r_stable_prev);
+    assert_eq!(stable_resolved.channel, "stable");
+}

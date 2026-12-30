@@ -225,13 +225,15 @@ impl QualificationContract {
         if packages != rules {
             bail!("qualification classification differs from the complete package inventory");
         }
-        if plan.images.is_empty() {
+        let complete = self.requires_complete_matrix(plan)?;
+        if plan.images.is_empty() && complete {
             bail!("server qualification requires the Linux image matrix");
         }
         self.validate_plan_images(plan)?;
         self.validate_deferred_packages(plan)?;
-        self.validate_package_execution_images(plan)?;
-        let complete = self.requires_complete_matrix(plan)?;
+        if !plan.images.is_empty() || complete {
+            self.validate_package_execution_images(plan)?;
+        }
         if complete && !self.deferred_platforms.is_empty() {
             bail!(
                 "qualification profile requires a complete matrix, but the contract defers a platform"

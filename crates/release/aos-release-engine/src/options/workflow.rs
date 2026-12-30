@@ -85,8 +85,12 @@ pub struct ReleaseNewArgs {
     pub release_id: Option<String>,
 
     /// Reviewed Linux image decisions (JSON array of image plans; omit to auto-derive from Nix)
-    #[cfg_attr(feature = "clap", arg(long))]
+    #[cfg_attr(feature = "clap", arg(long, conflicts_with = "packages_only"))]
     pub images: Option<PathBuf>,
+
+    /// Cut a fast package-only release with no OS images or OCI containers
+    #[cfg_attr(feature = "clap", arg(long, conflicts_with = "images"))]
+    pub packages_only: bool,
 
     /// Maintainer branch prefix for overridden hotfix branches [env: AOS_BRANCH_PREFIX]
     #[cfg_attr(feature = "clap", arg(long))]
@@ -624,8 +628,12 @@ pub struct ReleaseRunArgs {
     pub release_id: Option<String>,
 
     /// Reviewed Linux image decisions JSON when starting a new release
-    #[cfg_attr(feature = "clap", arg(long))]
+    #[cfg_attr(feature = "clap", arg(long, conflicts_with = "packages_only"))]
     pub images: Option<PathBuf>,
+
+    /// Cut a fast package-only release with no OS images or OCI containers
+    #[cfg_attr(feature = "clap", arg(long, conflicts_with = "images"))]
+    pub packages_only: bool,
 
     /// Maintainer branch prefix for overridden hotfix branches [env: AOS_BRANCH_PREFIX]
     #[cfg_attr(feature = "clap", arg(long))]

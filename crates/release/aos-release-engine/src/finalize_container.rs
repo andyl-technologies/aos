@@ -58,6 +58,285 @@ pub(crate) struct FinalizeContainerArgs {
     pub output: PathBuf,
 }
 
+/// Inputs required to sign and finalize an unsigned OCI `publicationInputs`
+/// directory into `inputs/container/` when `plan.containers` is empty.
+#[derive(Clone, Debug)]
+pub(crate) struct FinalizeContainerInputsArgs {
+    /// Path to canonical `plan.json`.
+    pub plan: PathBuf,
+    /// Built unsigned Nix `publicationInputs` directory.
+    pub inputs: PathBuf,
+    /// Container signing key specification (`KEY_ID=PATH_TO_TRUST_LINE`).
+    pub container_key: String,
+    /// Pinned external verification identity for `SignerRole::Container`.
+    pub verification_identity: String,
+    /// Optional explicit external signer executable path.
+    pub signer_executable: Option<PathBuf>,
+    /// Optional external signer configuration path.
+    pub signer_config: Option<PathBuf>,
+    /// Bound on one signer exchange invocation.
+    pub signer_timeout_seconds: u64,
+    /// Non-existent output directory where the finalized container bundle is installed atomically.
+    pub output: PathBuf,
+}
+
+/// Signs an unsigned OCI `publicationInputs` bundle over `sign-exchange-v1`
+/// using [`SignerRole::Container`] and atomically installs the finalized bundle
+/// at `args.output` (typically `inputs/container/`).
+///
+/// Validates the unsigned `signature-input.json` against the frozen release
+/// plan before invoking the external signer, then verifies the signed
+/// [`aos_oci_types::ContainerRelease`] with [`container_binding::validate`]
+/// before atomic `RENAME_NOREPLACE` installation.
+///
+/// # Errors
+///
+/// Returns an error if the plan is invalid, `inputs/signature-input.json`
+/// contradicts the release plan's version, package matrix, image variants, or
+/// released Linux platforms, the signer key does not match
+/// `SignerRole::Container`, signing fails, or `args.output` already exists.
+pub(crate) async fn run_for_inputs(
+    args: &FinalizeContainerInputsArgs,
+    printer: &Printer,
+) -> Result<FinalizedContainerPublication> {
+    run_for_inputs_with_signer(args, printer, |request, pae, trust_line| {
+        let executable = args.signer_executable.clone();
+        let config = args.signer_config.clone();
+        let timeout = Duration::from_secs(args.signer_timeout_seconds);
+        let verification_identity = args.verification_identity.clone();
+        async move {
+            let external =
+                ExternalSigner::resolve(executable.as_deref(), config.as_deref(), timeout)?;
+            let (_, armored) = external
+                .sign_sshsig(
+                    &request,
+                    &pae,
+                    &trust_line,
+                    CONTAINER_DSSE_SIGNATURE_NAMESPACE,
+                    &verification_identity,
+                )
+                .await?;
+            Ok(armored)
+        }
+    })
+    .await
+}
+
+async fn run_for_inputs_with_signer<F, Fut>(
+    args: &FinalizeContainerInputsArgs,
+    printer: &Printer,
+    sign_dsse: F,
+) -> Result<FinalizedContainerPublication>
+where
+    F: FnOnce(SigningRequest, Vec<u8>, String) -> Fut,
+    Fut: Future<Output = Result<String>>,
+{
+    let plan_bytes = capture::control_file(&args.plan, "release plan")?;
+    canonical::require_canonical(&plan_bytes, "release plan")?;
+    let plan: ReleasePlan = canonical::from_slice(&plan_bytes, "release plan")?;
+    plan.validate()?;
+    let plan_digest = Sha256Digest::of_bytes(&plan_bytes);
+
+    let release_version = ReleaseVersion::parse(&plan.version)?;
+    let release_tag = release_version.oci_tag();
+    let (key_id, trust_line) = read_container_key_spec(&args.container_key)?;
+    let requirement = container_signer_requirement(&plan, &key_id)?;
+
+    let input = validate_unsigned_inputs_against_plan(&args.inputs, &plan)?;
+    if std::fs::symlink_metadata(&args.output).is_ok() {
+        bail!(
+            "container finalized output already exists: {}",
+            args.output.display()
+        );
+    }
+    let pae = container_signature_pae(&args.inputs).with_context(|| {
+        format!(
+            "computing container DSSE PAE for {} from {}",
+            input.identity.image,
+            args.inputs.display()
+        )
+    })?;
+
+    let mut seen_nonces = BTreeSet::new();
+    let nonce = aos_crypto::nonce::try_unique_random_hex::<32>(&mut seen_nonces)
+        .context("allocating unique container signing nonce")?;
+    let repository = input.identity.image.clone();
+    let request = SigningRequest {
+        schema_version: SIGNING_REQUEST_DOMAIN.to_owned(),
+        request_id: format!("container-{}", &nonce[..24]),
+        nonce,
+        registry: plan.registry.clone(),
+        release_id: plan.release_id.clone(),
+        plan_digest,
+        manifest_digest: None,
+        role: SignerRole::Container,
+        key_id,
+        provider_revision: requirement.provider_revision.clone(),
+        algorithm: SignatureAlgorithm::SshsigEd25519,
+        operation: SigningOperation::SignPayload,
+        context: SigningContext::Container {
+            repository: repository.clone(),
+            image: input.identity.image.clone(),
+            release_tag: release_tag.to_string(),
+        },
+        payload_digest: Sha256Digest::of_bytes(&pae),
+        approval_policy_digest: plan.restricted_operator_policy_digest,
+    };
+    request.validate()?;
+
+    let armored_signature = sign_dsse(request, pae, trust_line.clone())
+        .await
+        .with_context(|| {
+            format!(
+                "signing OCI container DSSE attestation for {}/{} via sign-exchange-v1",
+                repository, input.identity.image
+            )
+        })?;
+
+    let finalized = stage_and_install_signed_container(
+        &args.inputs,
+        &trust_line,
+        &armored_signature,
+        &args.output,
+        &plan,
+        None,
+    )?;
+
+    printer.success(&format!(
+        "Signed and finalized OCI container {}/{} ({}) into {}",
+        repository,
+        input.identity.image,
+        finalized.declaration.oci.index.digest,
+        args.output.display()
+    ));
+    Ok(finalized)
+}
+
+/// Validates an unsigned `publicationInputs` tree against the frozen release
+/// plan before invoking any external container signer.
+fn validate_unsigned_inputs_against_plan(
+    inputs_path: &Path,
+    plan: &ReleasePlan,
+) -> Result<ContainerSignatureInput> {
+    let input_path = inputs_path.join("signature-input.json");
+    let input_bytes = capture::control_file(&input_path, "container signature input")?;
+    let input = ContainerSignatureInput::from_canonical_json(&input_bytes)
+        .map_err(anyhow::Error::msg)
+        .context("validating unsigned container signature-input.json before signing")?;
+
+    container_binding::require_released_platforms(
+        input
+            .oci
+            .platform_manifests
+            .iter()
+            .map(|descriptor| descriptor.platform.as_ref()),
+        &plan.qualification,
+    )?;
+    if input.identity.release != plan.version {
+        bail!(
+            "unsigned container signature-input release '{}' differs from planned version '{}'",
+            input.identity.release,
+            plan.version
+        );
+    }
+    let planned_package = plan
+        .packages
+        .iter()
+        .find(|package| package.name == input.identity.package)
+        .and_then(|package| package.publication.as_ref())
+        .with_context(|| {
+            format!(
+                "container package '{}' is not publishable in the release plan",
+                input.identity.package
+            )
+        })?;
+    if input.identity.package_version != planned_package.version {
+        bail!(
+            "unsigned container signature-input packageVersion '{}' differs from planned version '{}'",
+            input.identity.package_version,
+            planned_package.version
+        );
+    }
+    container_binding::validate_image_attribute(&input.nix.definition.attribute, &plan.images)?;
+    Ok(input)
+}
+
+/// Stages a signed container bundle into a sibling temporary directory, checks
+/// [`container_binding::validate`] and optional [`ContainerPlan`] pins, and
+/// atomically installs it at `output` via `RENAME_NOREPLACE`.
+fn stage_and_install_signed_container(
+    inputs_path: &Path,
+    trust_line: &str,
+    armored_signature: &str,
+    output: &Path,
+    plan: &ReleasePlan,
+    planned: Option<&ContainerPlan>,
+) -> Result<FinalizedContainerPublication> {
+    let parent = output
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let output_name = output
+        .file_name()
+        .context("container output path must have a file name")?;
+    if std::fs::symlink_metadata(output).is_ok() {
+        bail!(
+            "container finalized output already exists: {}",
+            output.display()
+        );
+    }
+    std::fs::create_dir_all(parent)
+        .with_context(|| format!("creating container output parent {}", parent.display()))?;
+    let parent_canonical = std::fs::canonicalize(parent)
+        .with_context(|| format!("resolving container output parent {}", parent.display()))?;
+
+    let staging = tempfile::Builder::new()
+        .prefix(".tmp-container-")
+        .tempdir_in(&parent_canonical)
+        .context("creating container finalization staging directory")?;
+    let staged_bundle = staging.path().join("bundle");
+    let staged = finalize_container_publication_with_armored_signature(
+        inputs_path,
+        trust_line,
+        armored_signature,
+        &staged_bundle,
+    )?;
+
+    container_binding::validate(&staged.declaration, plan)?;
+    if let Some(container) = planned {
+        verify_planned_attestation_pins(container, &staged)?;
+    }
+
+    let parent_handle = File::open(&parent_canonical)
+        .with_context(|| format!("opening {}", parent_canonical.display()))?;
+    let staging_handle = File::open(staging.path())
+        .with_context(|| format!("opening {}", staging.path().display()))?;
+    rustix::fs::renameat_with(
+        &staging_handle,
+        "bundle",
+        &parent_handle,
+        output_name,
+        rustix::fs::RenameFlags::NOREPLACE,
+    )
+    .with_context(|| {
+        format!(
+            "atomically installing finalized container bundle at {}",
+            output.display()
+        )
+    })?;
+    rustix::fs::fsync(&parent_handle).context("syncing container output parent")?;
+
+    let installed = parent_canonical.join(output_name);
+    Ok(FinalizedContainerPublication {
+        layout: installed.join("layout"),
+        archive: installed.join("image.oci.tar"),
+        release: installed.join("container-release.json"),
+        signature_input: installed.join("signature-input.json"),
+        bundle: installed,
+        declaration: staged.declaration,
+    })
+}
+
 /// Signs one planned container's DSSE attestation over `sign-exchange-v1` and
 /// atomically installs its finalized OCI bundle at `args.output`.
 ///
@@ -132,6 +411,12 @@ where
     // ContainerPlan field and attestation pin BEFORE computing PAE or calling
     // the external signer, so mismatched inputs never trigger a signature.
     validate_unsigned_signature_input(inputs_path, container, &plan)?;
+    if std::fs::symlink_metadata(&args.output).is_ok() {
+        bail!(
+            "container finalized output already exists: {}",
+            args.output.display()
+        );
+    }
 
     let pae = container_signature_pae(inputs_path).with_context(|| {
         format!(
@@ -179,69 +464,14 @@ where
 
     // Stage finalization inside a sibling temporary directory and validate the
     // resulting ContainerRelease before atomically installing at args.output.
-    let parent = args
-        .output
-        .parent()
-        .filter(|path| !path.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    let output_name = args
-        .output
-        .file_name()
-        .context("container output path must have a file name")?;
-    if std::fs::symlink_metadata(&args.output).is_ok() {
-        bail!(
-            "container finalized output already exists: {}",
-            args.output.display()
-        );
-    }
-    std::fs::create_dir_all(parent)
-        .with_context(|| format!("creating container output parent {}", parent.display()))?;
-    let parent_canonical = std::fs::canonicalize(parent)
-        .with_context(|| format!("resolving container output parent {}", parent.display()))?;
-
-    let staging = tempfile::Builder::new()
-        .prefix(".tmp-container-")
-        .tempdir_in(&parent_canonical)
-        .context("creating container finalization staging directory")?;
-    let staged_bundle = staging.path().join("bundle");
-    let staged = finalize_container_publication_with_armored_signature(
+    let finalized = stage_and_install_signed_container(
         inputs_path,
         &trust_line,
         &armored_signature,
-        &staged_bundle,
+        &args.output,
+        &plan,
+        Some(container),
     )?;
-
-    container_binding::validate(&staged.declaration, &plan)?;
-    verify_planned_attestation_pins(container, &staged)?;
-
-    let parent_handle = File::open(&parent_canonical)
-        .with_context(|| format!("opening {}", parent_canonical.display()))?;
-    let staging_handle = File::open(staging.path())
-        .with_context(|| format!("opening {}", staging.path().display()))?;
-    rustix::fs::renameat_with(
-        &staging_handle,
-        "bundle",
-        &parent_handle,
-        output_name,
-        rustix::fs::RenameFlags::NOREPLACE,
-    )
-    .with_context(|| {
-        format!(
-            "atomically installing finalized container bundle at {}",
-            args.output.display()
-        )
-    })?;
-    rustix::fs::fsync(&parent_handle).context("syncing container output parent")?;
-
-    let installed = parent_canonical.join(output_name);
-    let finalized = FinalizedContainerPublication {
-        layout: installed.join("layout"),
-        archive: installed.join("image.oci.tar"),
-        release: installed.join("container-release.json"),
-        signature_input: installed.join("signature-input.json"),
-        bundle: installed,
-        declaration: staged.declaration,
-    };
 
     printer.success(&format!(
         "Signed and finalized OCI container {}/{} ({}) via sign-exchange-v1",
@@ -1144,5 +1374,100 @@ mod tests {
             );
             assert!(!output_dir.join("container-release.json").exists());
         }
+    }
+
+    #[tokio::test]
+    async fn run_for_inputs_automates_signing_into_inputs_container_and_fails_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let inputs_dir = dir.path().join("publication-inputs");
+        std::fs::create_dir_all(&inputs_dir).unwrap();
+        let version = "2026.12.0-dev.20261229.1";
+        let fixture = write_unsigned_publication_inputs(&inputs_dir, version);
+        let (key_path, signing_key) = write_test_ssh_keypair(dir.path(), [29_u8; 32]);
+
+        let mut plan = build_plan_fixture(version, &fixture);
+        // Simulate a plan without `plan.containers` (automated into `inputs/container/`).
+        plan.containers.clear();
+        let plan_path = dir.path().join("plan.json");
+        std::fs::write(&plan_path, canonical::to_vec(&plan).unwrap()).unwrap();
+
+        let output_dir = dir.path().join("inputs/container");
+        let printer = Printer::new(0, true, false);
+        let args = FinalizeContainerInputsArgs {
+            plan: plan_path.clone(),
+            inputs: fixture.inputs_dir.clone(),
+            container_key: format!("container-v1={}", key_path.display()),
+            verification_identity: "container-authority".to_owned(),
+            signer_executable: None,
+            signer_config: None,
+            signer_timeout_seconds: 60,
+            output: output_dir.clone(),
+        };
+
+        let finalized = run_for_inputs_with_signer(&args, &printer, |request, pae, _| async move {
+            assert_eq!(request.role, SignerRole::Container);
+            let sig = signing_key
+                .sign(
+                    CONTAINER_DSSE_SIGNATURE_NAMESPACE,
+                    ssh_key::HashAlg::Sha512,
+                    &pae,
+                )
+                .unwrap();
+            Ok(sig.to_pem(ssh_key::LineEnding::LF).unwrap())
+        })
+        .await
+        .unwrap();
+
+        assert!(output_dir.join("container-release.json").is_file());
+        assert!(output_dir.join("signature-input.json").is_file());
+        assert!(output_dir.join("layout").is_dir());
+        container_binding::validate(&finalized.declaration, &plan).unwrap();
+
+        // Never overwrites an already-present `inputs/container/` bundle, and
+        // fails closed BEFORE invoking the external signer.
+        let overwrite_signer_called = Arc::new(AtomicBool::new(false));
+        let overwrite_flag = Arc::clone(&overwrite_signer_called);
+        let overwrite_err = run_for_inputs_with_signer(&args, &printer, |_, _, _| async move {
+            overwrite_flag.store(true, Ordering::SeqCst);
+            bail!("signer must not be invoked when output already exists")
+        })
+        .await
+        .expect_err("existing inputs/container/ must never be overwritten");
+        assert!(
+            !overwrite_signer_called.load(Ordering::SeqCst),
+            "signer callback must not run when output already exists"
+        );
+        assert!(
+            overwrite_err.to_string().contains("already exists"),
+            "{overwrite_err:#}"
+        );
+
+        // Mismatched system variant fails closed BEFORE invoking the signer.
+        let mut wrong_variant_plan = plan.clone();
+        wrong_variant_plan.images[0].system_variant = "other".to_owned();
+        let bad_plan_path = dir.path().join("bad-plan.json");
+        std::fs::write(
+            &bad_plan_path,
+            canonical::to_vec(&wrong_variant_plan).unwrap(),
+        )
+        .unwrap();
+        let signer_called = Arc::new(AtomicBool::new(false));
+        let called_flag = Arc::clone(&signer_called);
+        let bad_args = FinalizeContainerInputsArgs {
+            plan: bad_plan_path,
+            output: dir.path().join("inputs/bad-container"),
+            ..args
+        };
+        let err = run_for_inputs_with_signer(&bad_args, &printer, |_, _, _| async move {
+            called_flag.store(true, Ordering::SeqCst);
+            bail!("signer must not run")
+        })
+        .await
+        .expect_err("mismatched variant must fail closed before signing");
+        assert!(!signer_called.load(Ordering::SeqCst));
+        assert!(
+            err.to_string().contains("absent from the release plan"),
+            "{err:#}"
+        );
     }
 }

@@ -219,6 +219,65 @@ impl Driver<'_> {
         Ok(())
     }
 
+    /// Builds multi-platform OCI container `publicationInputs` from the frozen
+    /// release source checkout and signs them via `SignerRole::Container` into
+    /// `inputs/container/`.
+    ///
+    /// Preserves any already-present external bundle at `inputs/container/`
+    /// untouched.
+    pub(super) async fn prepare_container(&self) -> Result<()> {
+        let config = &self.session.config;
+        let work = &self.session.work;
+        let output = work.container();
+        if output.is_dir() {
+            return Ok(());
+        }
+        if std::fs::symlink_metadata(&output).is_ok() {
+            bail!(
+                "existing container input path is not a directory: {}",
+                output.display()
+            );
+        }
+
+        let plan = &self.session.plan;
+        let nix = self.nix()?;
+        crate::plan::require_planned_source(nix.root(), &plan.source)?;
+        let variant = select_container_system_variant(plan)?;
+        let expr = container_publication_inputs_nix_expr(
+            nix.root(),
+            variant,
+            &plan.version,
+            &plan.qualification.deferred_platforms,
+        )?;
+        self.printer.info(&format!(
+            "Building multi-platform OCI container publicationInputs for variant '{variant}' \
+             (release {})...",
+            plan.version
+        ));
+        let publication_inputs = nix.build_expr(&expr).with_context(|| {
+            format!(
+                "building multi-platform OCI container publicationInputs for variant '{variant}'"
+            )
+        })?;
+
+        let container_key = keys::single(config, SignerRole::Container)?;
+        finalize_container::run_for_inputs(
+            &finalize_container::FinalizeContainerInputsArgs {
+                plan: work.plan(),
+                inputs: publication_inputs,
+                container_key: keys::spec(&container_key),
+                verification_identity: container_key.verification_identity,
+                signer_executable: config.signer.executable.clone(),
+                signer_config: config.signer.config.clone(),
+                signer_timeout_seconds: config.signer.timeout_seconds,
+                output,
+            },
+            self.printer,
+        )
+        .await?;
+        Ok(())
+    }
+
     pub(super) async fn prepare_registry(&self) -> Result<()> {
         let config = &self.session.config;
         let work = &self.session.work;
@@ -600,6 +659,119 @@ fn find_predecessor_release_catalog(predecessor_bundle: Option<&Path>) -> Option
     None
 }
 
+/// Selects the unique planned Linux system variant whose container definition
+/// (`systems.<variant>.build.containers.aos`) should be built and signed.
+///
+/// Fails closed if `plan.images` carries no artifact-producing Linux variant,
+/// names multiple variants without `"server"`, or contains a non-identifier
+/// variant name.
+fn select_container_system_variant(plan: &aos_release_format::plan::ReleasePlan) -> Result<&str> {
+    let artifact_variants: Vec<&str> = plan
+        .images
+        .iter()
+        .filter(|image| {
+            image
+                .platforms
+                .iter()
+                .any(|cell| matches!(cell.decision, MatrixCell::Artifact { .. }))
+        })
+        .map(|image| image.system_variant.as_str())
+        .collect();
+    let variant = match artifact_variants.as_slice() {
+        [only] => *only,
+        many if many.contains(&"server") => "server",
+        [] => bail!("cannot build OCI container without a planned Linux system image variant"),
+        many => bail!(
+            "cannot auto-select OCI container system variant among {}; declare plan.containers \
+             or supply inputs/container/",
+            many.join(", ")
+        ),
+    };
+    if variant.is_empty()
+        || !variant
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+    {
+        bail!("planned system variant '{variant}' is not a valid Nix attribute identifier");
+    }
+    Ok(variant)
+}
+
+/// Escapes `value` as a quoted Nix string literal without `${...}` interpolation.
+fn nix_string_literal(value: &str) -> String {
+    let mut out = String::with_capacity(value.len() + 2);
+    out.push('"');
+    let mut chars = value.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '$' if chars.peek() == Some(&'{') => out.push_str("\\$"),
+            other => out.push(other),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// Renders the Nix expression that builds multi-platform unsigned OCI
+/// `publicationInputs` for `variant` bound to `release_version` and
+/// `deferred_platforms`.
+fn container_publication_inputs_nix_expr(
+    repo_root: &Path,
+    variant: &str,
+    release_version: &str,
+    deferred_platforms: &[Platform],
+) -> Result<String> {
+    let canonical_root = std::fs::canonicalize(repo_root)
+        .with_context(|| format!("resolving repository root {}", repo_root.display()))?;
+    let root_str = canonical_root
+        .to_str()
+        .context("repository root path is not UTF-8")?;
+    aos_release_format::version::ReleaseVersion::parse(release_version)
+        .with_context(|| format!("validating container release version '{release_version}'"))?;
+
+    let root_lit = nix_string_literal(root_str);
+    let variant_lit = nix_string_literal(variant);
+    let version_lit = nix_string_literal(release_version);
+    let deferred_list = deferred_platforms
+        .iter()
+        .map(|platform| nix_string_literal(platform.as_str()))
+        .collect::<Vec<_>>()
+        .join(" ");
+
+    Ok(format!(
+        r#"let
+  root = builtins.toPath {root_lit};
+  coordinator = import root {{ system = "x86_64-linux"; }};
+  deferredPlatforms = [ {deferred_list} ];
+  released = system: !(builtins.elem system deferredPlatforms);
+  platformBuilds =
+    coordinator.lib.optional (released "x86_64-linux")
+      coordinator.systems.{variant_lit}.build.containers.aos
+    ++ coordinator.lib.optional (released "aarch64-linux")
+      (import root {{
+        system = "x86_64-linux";
+        crossSystem = "aarch64-linux";
+        sharedBuildPackages = coordinator.buildPackages;
+      }}).systems.{variant_lit}.build.containers.aos;
+  releaseTargets = [
+    {{ system = "aarch64-linux"; architecture = "arm64"; }}
+    {{ system = "x86_64-linux"; architecture = "amd64"; }}
+  ];
+  qualificationCheck = args: import (root + "/tests/containers/production-multi-platform.nix") args;
+in
+  (coordinator.pkgs.mkOciMultiPlatformContainer {{
+    inherit platformBuilds releaseTargets qualificationCheck deferredPlatforms;
+    name = "aos";
+    releaseIdentity = {version_lit};
+  }}).publicationInputs"#
+    ))
+}
+
 /// Runs independent image finalization targets concurrently under a bounded
 /// semaphore, waiting for every started target and failing closed if any fails.
 async fn run_concurrent_image_targets<'a, F, Fut>(
@@ -883,6 +1055,39 @@ mod tests {
             !ran_steps.contains(&Step::FinalizeRegistry),
             "subsequent registry step must not start after image failure: {ran_steps:?}"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn container_variant_selection_and_nix_expr_bind_variant_version_and_deferrals() -> Result<()> {
+        let mut plan = crate::workflow::testing::sample_plan("release-2026.12.0-dev.20261229.1")?;
+        assert_eq!(select_container_system_variant(&plan)?, "server");
+
+        plan.images[0].system_variant = "aos-experimental".to_owned();
+        assert_eq!(select_container_system_variant(&plan)?, "aos-experimental");
+
+        // Ambiguous multi-variant plan without `server` fails closed.
+        let mut second = plan.images[0].clone();
+        second.system_variant = "edge".to_owned();
+        plan.images.push(second);
+        assert!(select_container_system_variant(&plan).is_err());
+
+        // Empty image matrix fails closed.
+        plan.images.clear();
+        assert!(select_container_system_variant(&plan).is_err());
+
+        let dir = tempfile::tempdir()?;
+        let expr = container_publication_inputs_nix_expr(
+            dir.path(),
+            "aos-experimental",
+            "2026.12.0-dev.20261229.1",
+            &[Platform::Aarch64Linux],
+        )?;
+        assert!(expr.contains(r#"releaseIdentity = "2026.12.0-dev.20261229.1";"#));
+        assert!(expr.contains(r#"systems."aos-experimental".build.containers.aos"#));
+        assert!(expr.contains(r#"deferredPlatforms = [ "aarch64-linux" ];"#));
+        assert!(expr.contains("mkOciMultiPlatformContainer"));
+        assert!(expr.contains(".publicationInputs"));
         Ok(())
     }
 }

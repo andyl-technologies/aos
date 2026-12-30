@@ -224,6 +224,7 @@ fn args(fixture: &ConfigFixture, registry: &str) -> Result<ReleaseNewArgs> {
         source_registry: None,
         request_only: false,
         images: Some(images),
+        packages_only: false,
     })
 }
 
@@ -1104,5 +1105,33 @@ async fn hub_has_published_releases_requires_fresh_matching_index_and_checks_rel
     assert!(err.contains("last_indexed_commit"), "{err}");
     assert!(err.contains(ROOT_COMMIT), "{err}");
     assert_eq!(captured.await?.len(), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn packages_only_skips_image_derivation_and_conflicts_with_images() -> Result<()> {
+    let fixture = config_fixture()?;
+    let live = StubLive::serving();
+    let mut pkg_only = args(&fixture, "andyl/experimental")?;
+    pkg_only.images = None;
+    pkg_only.packages_only = true;
+
+    let prepared = prepare(&pkg_only, &fixture.path, &fixture.config, &live).await?;
+    assert!(prepared.request.images.is_empty());
+    assert!(prepared.request.containers.is_empty());
+    assert!(
+        live.evaluated_images
+            .lock()
+            .map_err(|_| anyhow::anyhow!("mutex poisoned"))?
+            .is_empty(),
+        "--packages-only must not evaluate unsignedImageAssembly derivations"
+    );
+
+    // Supplying both --packages-only and --images fails closed even outside clap.
+    let conflict_fixture = config_fixture()?;
+    let mut conflicting = args(&conflict_fixture, "andyl/experimental")?;
+    conflicting.packages_only = true;
+    let err = prepare_error(&conflicting, &conflict_fixture, &StubLive::serving()).await;
+    assert!(err.contains("mutually exclusive"), "{err}");
     Ok(())
 }

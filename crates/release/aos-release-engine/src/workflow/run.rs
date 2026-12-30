@@ -99,6 +99,7 @@ pub(super) async fn run(args: &ReleaseRunArgs, nix: &NixRunner, printer: &Printe
                 version,
                 release_id,
                 images: args.images.clone(),
+                packages_only: args.packages_only,
                 branch_prefix: args.branch_prefix.clone(),
                 override_dir: args.override_dir.clone(),
                 first_release: args.first_release,
@@ -677,6 +678,7 @@ pub(super) fn checkpoint_key(step: &Step, destination: &str) -> String {
                 .join(",");
             format!("containers:{names}")
         }
+        Step::PrepareContainer => "container:prepare".to_owned(),
         Step::PrepareRegistry => "registry:prepare".to_owned(),
         Step::AcceptTransaction => "registry:accept".to_owned(),
         Step::FinalizeRegistry => "registry:finalize".to_owned(),
