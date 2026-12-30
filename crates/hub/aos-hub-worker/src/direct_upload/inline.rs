@@ -16,7 +16,7 @@
 //! reply uses the inline control bound because it may carry 256 statuses.
 
 #[cfg(target_arch = "wasm32")]
-use anyhow::{ensure, Result};
+use anyhow::{Result, ensure};
 #[cfg(target_arch = "wasm32")]
 use aos_hub_db::direct_upload::*;
 #[cfg(target_arch = "wasm32")]
@@ -39,8 +39,9 @@ use plan::{Committing, Outcome};
 
 /// Serves one public inline batch.
 ///
-/// A request-level refusal returns 409 without detail; item refusals are
-/// values inside a 200 reply.
+/// Native authentication/authorization refusals propagate as `401`/`403`,
+/// transient pre-effect failures return `503`, request validation refusals
+/// return `409`, and per-item refusals are values inside a `200` reply.
 ///
 /// # Errors
 /// Returns a Worker error when a response cannot be constructed.
@@ -53,33 +54,62 @@ pub(crate) async fn fetch(mut request: Request, env: &Env) -> worker::Result<Res
             headers.set("cache-control", "private, no-store")?;
             Ok(Response::from_bytes(body)?.with_headers(headers))
         }
-        Err(error) if error.is::<AuthorizeUnavailable>() => {
-            worker::console_error!("direct_upload_inline_authorize_unavailable");
-            Response::error("direct upload control unavailable", 503)
-        }
-        Err(_) => {
-            worker::console_error!("direct_upload_inline_request_refused");
-            Response::error("direct upload control unavailable", 409)
+        Err(error) => {
+            let (status, message) = public_error_status(&error);
+            match status {
+                401 | 403 => worker::console_error!("direct_upload_inline_auth_refused"),
+                503 => worker::console_error!("direct_upload_inline_authorize_unavailable"),
+                _ => worker::console_error!("direct_upload_inline_request_refused"),
+            }
+            Response::error(message, status)
         }
     }
 }
 
-/// Marks an InlineAuthorize exchange that failed before any guard effect.
+/// Maps a pre-response inline execution error to its public HTTP status.
+///
+/// Native `401`/`403` auth refusals take precedence over `AuthorizeUnavailable`
+/// so clients with refreshing bearer tokens renew expired credentials
+/// immediately. Other pre-effect failures return `503` (retryable); request
+/// shape/hash validation failures remain `409`.
+pub(super) fn public_error_status(error: &anyhow::Error) -> (u16, &'static str) {
+    if let Some(auth) = error
+        .downcast_ref::<control::NativeAuthRefusal>()
+        .or_else(|| {
+            error
+                .chain()
+                .find_map(|cause| cause.downcast_ref::<control::NativeAuthRefusal>())
+        })
+    {
+        return match auth.0 {
+            401 => (401, "unauthorized"),
+            403 => (403, "forbidden"),
+            status => (status, "direct upload authorization refused"),
+        };
+    }
+    if error.is::<AuthorizeUnavailable>()
+        || error
+            .chain()
+            .any(|cause| cause.is::<AuthorizeUnavailable>())
+    {
+        return (503, "direct upload control unavailable");
+    }
+    (409, "direct upload control unavailable")
+}
+
+/// Marks a transient pre-effect failure before any guard write has started.
 ///
 /// No pointer has a provider effect yet, so the client may replay the whole
-/// batch; the 503 keeps that failure retryable instead of a terminal refusal.
-#[cfg(target_arch = "wasm32")]
+/// batch; the `503` keeps that failure retryable instead of a terminal refusal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct AuthorizeUnavailable;
+pub(super) struct AuthorizeUnavailable;
 
-#[cfg(target_arch = "wasm32")]
 impl std::fmt::Display for AuthorizeUnavailable {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter.write_str("direct inline authorization unavailable before effects")
     }
 }
 
-#[cfg(target_arch = "wasm32")]
 impl std::error::Error for AuthorizeUnavailable {}
 
 #[cfg(target_arch = "wasm32")]
@@ -97,7 +127,9 @@ async fn execute(request: &mut Request, env: &Env) -> Result<Vec<u8>> {
     // Every body is hashed before any control; one invalid body refuses all.
     batch.validate()?;
 
-    let qualified = QualifiedConfig::load(env).await?;
+    let qualified = QualifiedConfig::load(env)
+        .await
+        .map_err(|error| error.context(AuthorizeUnavailable))?;
     let context = broker::context(request, env, &bytes, foreground, &qualified)?;
     ensure!(
         context.public_path == DIRECT_INLINE_PUBLIC_PATH,
@@ -113,10 +145,12 @@ async fn execute(request: &mut Request, env: &Env) -> Result<Vec<u8>> {
         .iter()
         .map(|item| item.intent.clone())
         .collect::<Vec<_>>();
+    let fresh = broker::fresh_context(&qualified, &context)
+        .map_err(|error| error.context(AuthorizeUnavailable))?;
     let authorized = control::exchange(
         &transport,
         &key,
-        &broker::fresh_context(&qualified, &context)?,
+        &fresh,
         DirectInlineLogicalRequest::Authorize { intents },
         latest_now,
     )

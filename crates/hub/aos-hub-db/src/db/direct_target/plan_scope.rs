@@ -9,6 +9,7 @@
 //! shared plan.
 
 use std::future::Future;
+use std::sync::Arc;
 
 use anyhow::Result;
 
@@ -16,11 +17,7 @@ use super::super::Database;
 use crate::backend::CheckedStatement;
 
 #[cfg(not(target_arch = "wasm32"))]
-use std::{
-    cell::RefCell,
-    sync::{Arc, Mutex},
-    time::Duration,
-};
+use std::{cell::RefCell, sync::Mutex, time::Duration};
 
 #[cfg(not(target_arch = "wasm32"))]
 const PLAN_TTL: Duration = Duration::from_secs(300);
@@ -28,7 +25,7 @@ const PLAN_TTL: Duration = Duration::from_secs(300);
 #[cfg(not(target_arch = "wasm32"))]
 struct BuiltPlan {
     completed: tokio::time::Instant,
-    statements: Vec<CheckedStatement>,
+    statements: Arc<[CheckedStatement]>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -144,7 +141,7 @@ pub(super) async fn publication_plan<F, B>(
     database: &Database,
     publication: &str,
     build: B,
-) -> Result<Vec<CheckedStatement>>
+) -> Result<Arc<[CheckedStatement]>>
 where
     F: Future<Output = Result<Vec<CheckedStatement>>>,
     B: FnOnce() -> F,
@@ -171,21 +168,21 @@ where
         if let Some(cell) = cell {
             return cell
                 .get_or_try_init(|| async {
-                    let statements = build().await?;
+                    let statements = Arc::<[CheckedStatement]>::from(build().await?);
                     Ok(BuiltPlan {
                         completed: tokio::time::Instant::now(),
                         statements,
                     })
                 })
                 .await
-                .map(|built| built.statements.clone());
+                .map(|built| Arc::clone(&built.statements));
         }
     }
 
     #[cfg(target_arch = "wasm32")]
     let _ = (database, publication);
 
-    build().await
+    Ok(Arc::from(build().await?))
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]

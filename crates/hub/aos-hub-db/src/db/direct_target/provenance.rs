@@ -3,7 +3,9 @@
 //! An observationally equal hash or ETag cannot reconstruct this source link.
 //! Only the verified final transaction installs it; ordinary replacement clears it.
 
-use anyhow::{ensure, Context as _, Result};
+use std::sync::Arc;
+
+use anyhow::{Context as _, Result, ensure};
 
 use crate::direct_upload::DirectObjectIncarnation;
 use crate::direct_upload::DirectSessionState;
@@ -12,6 +14,7 @@ use crate::direct_upload::DirectUploadTarget;
 use super::super::DirectUploadSessionRecord;
 use crate::backend::{CheckedStatement, PostgresLockSql};
 use crate::db::Database;
+use crate::value::Value;
 
 mod postgres;
 mod reads;
@@ -31,7 +34,23 @@ fn copy_lock(
     if native_postgres {
         lock.postgres_lock_sql = Some(PostgresLockSql::new(postgres::copy_locks(predicates.len())));
     }
+    // Immutable provenance copies are read-only fences; pointer commits never
+    // mutate immutable rows, so PostgreSQL acquires FOR SHARE even in exclusive
+    // pointer-commit batches.
+    lock.share_postgres_authority();
     lock
+}
+
+/// Extracts the exact direct-copy count pinned by a provenance plan's trailing
+/// `registry_publications` cardinality fence.
+pub(super) fn provenance_direct_copy_count(statements: &[CheckedStatement]) -> Result<i64> {
+    let fence = statements
+        .last()
+        .context("direct provenance cardinality fence absent")?;
+    match fence.statement.params.get(1) {
+        Some(Value::Int(count)) if *count >= 0 => Ok(*count),
+        _ => anyhow::bail!("direct provenance cardinality count malformed"),
+    }
 }
 
 /// Describes the SQL copy whose explicit DirectUpload source is being checked.
@@ -174,6 +193,17 @@ impl Database {
         &self,
         publication: &str,
     ) -> Result<Vec<CheckedStatement>> {
+        Ok(self
+            .direct_publication_provenance_locks_shared(publication)
+            .await?
+            .to_vec())
+    }
+
+    /// Returns the shared cached provenance plan without deep-cloning it.
+    pub(super) async fn direct_publication_provenance_locks_shared(
+        &self,
+        publication: &str,
+    ) -> Result<Arc<[CheckedStatement]>> {
         super::plan_scope::publication_plan(self, publication, || {
             self.build_direct_publication_provenance_locks(publication)
         })
@@ -211,8 +241,9 @@ impl Database {
              JOIN object_placements presence ON presence.surface_object_id = object.surface_object_id AND presence.placement_id = required.placement_id
              JOIN direct_upload_sessions session ON session.session_id = presence.direct_upload_session_id
              WHERE object.publication_id = ?1 AND object.object_kind = 'immutable'
-               AND (presence.surface_object_id > ?2 OR (presence.surface_object_id = ?2 AND presence.placement_id > ?3))
-             ORDER BY presence.surface_object_id, presence.placement_id LIMIT {copy_page_size}"
+               AND object.surface_object_id >= ?2
+               AND (object.surface_object_id > ?2 OR required.placement_id > ?3)
+             ORDER BY object.surface_object_id, required.placement_id LIMIT {copy_page_size}"
         );
         let mut sources = std::collections::BTreeMap::<String, (String, i64, String)>::new();
         let mut copy_checks = Vec::new();
@@ -268,28 +299,26 @@ impl Database {
             copy_checks.push(copy_lock(&copy_predicates, copy_values, native_postgres));
         }
 
-        // These fixed set-based locks precede all exact copy locks. Original and
-        // evidence digests fence immutable terminal facts without duplicating JSON.
-        let selected = "SELECT DISTINCT presence.direct_upload_session_id FROM registry_publication_objects object
-            JOIN registry_publication_placements required ON required.publication_id = object.publication_id AND required.required = 1
-            JOIN object_placements presence ON presence.surface_object_id = object.surface_object_id AND presence.placement_id = required.placement_id
-            WHERE object.publication_id = ?1 AND object.object_kind = 'immutable' AND presence.direct_upload_session_id IS NOT NULL";
-        let mut statements = vec![
-            CheckedStatement::row_lock(
-                "direct_upload_sessions",
-                "updated_at",
-                format!("state = 'committed' AND session_id IN ({selected})"),
-                vals![publication],
-                sources.len() as u64,
-            ),
-            CheckedStatement::row_lock(
+        // Lock terminal completion receipts before exact source and copy tuple
+        // fences. The tuple locks below already lock every committed source in
+        // `direct_upload_sessions` and every direct copy in `object_placements`,
+        // avoiding redundant set-level double-locking of those rows.
+        let mut statements = Vec::new();
+        if !sources.is_empty() {
+            let selected = "SELECT DISTINCT presence.direct_upload_session_id FROM registry_publication_objects object
+                JOIN registry_publication_placements required ON required.publication_id = object.publication_id AND required.required = 1
+                JOIN object_placements presence ON presence.surface_object_id = object.surface_object_id AND presence.placement_id = required.placement_id
+                WHERE object.publication_id = ?1 AND object.object_kind = 'immutable' AND presence.direct_upload_session_id IS NOT NULL";
+            let mut receipts_lock = CheckedStatement::row_lock(
                 "direct_upload_completion_receipts",
                 "committed_at",
                 format!("session_id IN ({selected})"),
                 vals![publication],
                 sources.len() as u64,
-            ),
-        ];
+            );
+            receipts_lock.share_postgres_authority();
+            statements.push(receipts_lock);
+        }
         let source_rows = sources.into_iter().collect::<Vec<_>>();
         for group in source_rows.chunks(source_group_size) {
             let mut predicates = Vec::new();
@@ -311,10 +340,15 @@ impl Database {
                 lock.postgres_lock_sql =
                     Some(PostgresLockSql::new(postgres::source_locks(group.len())));
             }
+            lock.share_postgres_authority();
             statements.push(lock);
         }
         statements.extend(copy_checks);
         // New links appearing after preflight cannot bypass typed validation.
+        // Kept FOR UPDATE by default so exclusive pointer commits match
+        // `parent_locks`'s exclusive `registry_publications` lock (zero
+        // lock-upgrade deadlock); shared-mode transactions convert both to
+        // FOR SHARE together.
         statements.push(CheckedStatement::row_lock("registry_publications", "mutation_version", "publication_id = ?1
                AND (SELECT COUNT(*) FROM registry_publication_objects object
                  JOIN registry_publication_placements required ON required.publication_id = object.publication_id AND required.required = 1

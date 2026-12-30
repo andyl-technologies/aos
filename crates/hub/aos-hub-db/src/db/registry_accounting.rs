@@ -4,11 +4,34 @@
 //! standalone mirror insertion. Legacy catalogue rows never acquire an inferred
 //! charge from placement, hash, time or provider observations.
 
+use std::collections::{BTreeSet, HashMap};
+
 use anyhow::{Context as _, Result, ensure};
 
 use crate::backend::CheckedStatement;
+use crate::value::Value;
 
 use super::Database;
+
+// Stay within SQLite/MySQL's 96-parameter bound while batching full PostgreSQL
+// inline commit groups in one query.
+const PORTABLE_ACCOUNTING_BATCH_SIZE: usize = 64;
+const POSTGRES_ACCOUNTING_BATCH_SIZE: usize = 512;
+
+/// Pre-loaded billing parent for one publication's registry.
+pub(crate) struct PublicationAccountingOwner {
+    pub(crate) registry_id: i64,
+    pub(crate) org_id: Option<i64>,
+}
+
+/// Pre-loaded accounting eligibility and retained charge for one object.
+pub(crate) struct SurfaceObjectAccountingSnapshot {
+    pub(crate) registry_id: Option<i64>,
+    pub(crate) cache_id: Option<i64>,
+    pub(crate) lifecycle_state: String,
+    pub(crate) accounting_origin_version: Option<i64>,
+    pub(crate) prior_usage: Option<SurfaceObjectUsageRecord>,
+}
 
 /// Retains the logical charge independently of placement loss or copy retirement.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -45,18 +68,38 @@ impl SurfaceObjectUsageRecord {
 
 /// Asserts that every immutable object of a registry publication is present on
 /// every required placement before mutable pointers advance.
+///
+/// The `surface_placement_effective` + `bindings` readiness check is hoisted so
+/// the view is evaluated once per required placement rather than correlated per
+/// immutable object. Every required placement must be `ready`, `complete`, and
+/// `active`, and every immutable copy must match that placement's current
+/// `resource_version`, `write_spec_version`, and `binding.resource_version`.
 pub(crate) const IMMUTABLE_BARRIER: &str = "
   EXISTS (SELECT 1 FROM registry_publication_placements required
     WHERE required.publication_id = ?1 AND required.required = 1)
   AND NOT EXISTS (
+    SELECT 1 FROM registry_publication_placements required
+    WHERE required.publication_id = ?1 AND required.required = 1
+      AND NOT EXISTS (SELECT 1 FROM surface_placement_effective placement JOIN bindings binding
+        ON binding.id = placement.binding_id
+        WHERE placement.id = required.placement_id AND placement.registry_id = required.registry_id
+          AND placement.state = 'ready' AND placement.completeness = 'complete'
+          AND placement.desired_state = 'active'))
+  AND NOT EXISTS (
     SELECT 1 FROM registry_publication_objects object
     JOIN registry_publication_placements required
       ON required.publication_id = object.publication_id AND required.required = 1
+    JOIN surface_placements placement
+      ON placement.id = required.placement_id AND placement.registry_id = required.registry_id
+    JOIN bindings binding ON binding.id = placement.binding_id
     WHERE object.publication_id = ?1 AND object.object_kind = 'immutable'
       AND NOT EXISTS (SELECT 1 FROM object_placements presence
         WHERE presence.surface_object_id = object.surface_object_id
           AND presence.placement_id = required.placement_id AND presence.state = 'present'
           AND presence.observed_hash = object.expected_hash AND presence.observed_size = object.expected_size
+          AND presence.observed_placement_resource_version = placement.resource_version
+          AND presence.observed_write_spec_version = placement.write_spec_version
+          AND presence.observed_binding_resource_version = binding.resource_version
           AND EXISTS (SELECT 1 FROM surface_objects catalogue
             WHERE catalogue.id = object.surface_object_id AND catalogue.lifecycle_state = 'active'
               AND catalogue.content_hash = object.expected_hash AND catalogue.size = object.expected_size
@@ -67,14 +110,6 @@ pub(crate) const IMMUTABLE_BARRIER: &str = "
             WHERE source.session_id = presence.direct_upload_session_id
               AND source.state = 'committed' AND source.surface_object_id = presence.surface_object_id))
           AND presence.etag IS NOT NULL
-          AND EXISTS (SELECT 1 FROM surface_placement_effective placement JOIN bindings binding
-            ON binding.id = placement.binding_id
-            WHERE placement.id = required.placement_id AND placement.registry_id = required.registry_id
-              AND placement.state = 'ready' AND placement.completeness = 'complete'
-              AND placement.desired_state = 'active'
-              AND placement.resource_version = presence.observed_placement_resource_version
-              AND placement.write_spec_version = presence.observed_write_spec_version
-              AND binding.resource_version = presence.observed_binding_resource_version)
           AND EXISTS (SELECT 1 FROM registry_publication_object_evidence evidence
             WHERE evidence.publication_id = object.publication_id
               AND evidence.surface_object_id = object.surface_object_id
@@ -113,6 +148,112 @@ impl Database {
             .transpose()
     }
 
+    /// Batch-loads registry and organization billing parents for publications.
+    pub(crate) async fn batch_publication_accounting_owners(
+        &self,
+        publications: &BTreeSet<&str>,
+    ) -> Result<HashMap<String, PublicationAccountingOwner>> {
+        if publications.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let ids: Vec<&str> = publications.iter().copied().collect();
+        let chunk_size = if self.backend.dialect() == crate::dialect::Dialect::Postgres {
+            POSTGRES_ACCOUNTING_BATCH_SIZE
+        } else {
+            PORTABLE_ACCOUNTING_BATCH_SIZE
+        };
+        let mut owners = HashMap::with_capacity(ids.len());
+        for chunk in ids.chunks(chunk_size) {
+            let placeholders = (0..chunk.len())
+                .map(|index| format!("?{}", index + 1))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let params: Vec<Value> = chunk
+                .iter()
+                .map(|publication| Value::Text((*publication).to_owned()))
+                .collect();
+            let sql = format!(
+                "SELECT publication.publication_id, registry.id, registry.org_id
+                   FROM registry_publications publication
+                   JOIN registries registry ON registry.id = publication.registry_id
+                  WHERE publication.publication_id IN ({placeholders})"
+            );
+            for row in self.backend.query(&sql, &params).await? {
+                owners.insert(
+                    row.get::<String>(0)?,
+                    PublicationAccountingOwner {
+                        registry_id: row.get(1)?,
+                        org_id: row.get(2)?,
+                    },
+                );
+            }
+        }
+        Ok(owners)
+    }
+
+    /// Batch-loads accounting eligibility and retained charges for objects.
+    pub(crate) async fn batch_surface_object_accounting(
+        &self,
+        object_ids: &BTreeSet<i64>,
+    ) -> Result<HashMap<i64, SurfaceObjectAccountingSnapshot>> {
+        if object_ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let ids: Vec<i64> = object_ids.iter().copied().collect();
+        let chunk_size = if self.backend.dialect() == crate::dialect::Dialect::Postgres {
+            POSTGRES_ACCOUNTING_BATCH_SIZE
+        } else {
+            PORTABLE_ACCOUNTING_BATCH_SIZE
+        };
+        let mut snapshots = HashMap::with_capacity(ids.len());
+        for chunk in ids.chunks(chunk_size) {
+            let placeholders = (0..chunk.len())
+                .map(|index| format!("?{}", index + 1))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let params: Vec<Value> = chunk.iter().copied().map(Value::Int).collect();
+            let sql = format!(
+                "SELECT object.id, object.registry_id, object.cache_id, object.lifecycle_state,
+                        object.accounting_origin_version,
+                        usage.org_id, usage.accounted_bytes, usage.resource_version, usage.updated_at
+                   FROM surface_objects object
+                   LEFT JOIN surface_object_usage usage ON usage.surface_object_id = object.id
+                  WHERE object.id IN ({placeholders})"
+            );
+            for row in self.backend.query(&sql, &params).await? {
+                let surface_object_id: i64 = row.get(0)?;
+                let prior_usage = if let Some(accounted_bytes) = row.get::<Option<i64>>(6)? {
+                    let record = SurfaceObjectUsageRecord {
+                        surface_object_id,
+                        org_id: row.get(5)?,
+                        accounted_bytes,
+                        resource_version: row
+                            .get::<Option<i64>>(7)?
+                            .context("surface object usage version absent")?,
+                        updated_at: row
+                            .get::<Option<i64>>(8)?
+                            .context("surface object usage timestamp absent")?,
+                    };
+                    record.validate()?;
+                    Some(record)
+                } else {
+                    None
+                };
+                snapshots.insert(
+                    surface_object_id,
+                    SurfaceObjectAccountingSnapshot {
+                        registry_id: row.get(1)?,
+                        cache_id: row.get(2)?,
+                        lifecycle_state: row.get(3)?,
+                        accounting_origin_version: row.get(4)?,
+                        prior_usage,
+                    },
+                );
+            }
+        }
+        Ok(snapshots)
+    }
+
     /// Builds an exact logical charge shared by verified registry publishers.
     ///
     /// The caller holds current organization, quota, usage, registry and catalogue
@@ -131,6 +272,55 @@ impl Database {
         size: i64,
         now: i64,
     ) -> Result<Vec<CheckedStatement>> {
+        let origin_if_existing = if prior.is_some() {
+            None
+        } else if let Some(row) = self
+            .backend
+            .query_opt(
+                "SELECT object.registry_id, object.cache_id, object.lifecycle_state,
+                        object.accounting_origin_version, registry.org_id
+                   FROM surface_objects object
+                   LEFT JOIN registries registry ON registry.id = object.registry_id
+                  WHERE object.id = ?1",
+                &vals![object_id],
+            )
+            .await?
+        {
+            let registry_id: Option<i64> = row.get(0)?;
+            let cache_id: Option<i64> = row.get(1)?;
+            let lifecycle_state: String = row.get(2)?;
+            let origin: Option<i64> = row.get(3)?;
+            let row_org_id: Option<i64> = row.get(4)?;
+            ensure!(
+                registry_id.is_some()
+                    && cache_id.is_none()
+                    && lifecycle_state == "active"
+                    && row_org_id == org_id,
+                "verified registry accounting object is absent"
+            );
+            Some(origin)
+        } else {
+            None
+        };
+        Self::verified_registry_object_usage_statements_from_context(
+            object_id,
+            org_id,
+            origin_if_existing,
+            prior,
+            size,
+            now,
+        )
+    }
+
+    /// Builds verified logical charge statements from pre-loaded accounting metadata.
+    pub(crate) fn verified_registry_object_usage_statements_from_context(
+        object_id: i64,
+        org_id: Option<i64>,
+        origin_if_existing: Option<Option<i64>>,
+        prior: Option<&SurfaceObjectUsageRecord>,
+        size: i64,
+        now: i64,
+    ) -> Result<Vec<CheckedStatement>> {
         ensure!(
             object_id > 0 && org_id.is_none_or(|id| id > 0) && size >= 0 && now > 0,
             "verified registry logical charge is invalid"
@@ -145,9 +335,15 @@ impl Database {
                 prior.surface_object_id == object_id && prior.org_id == org_id,
                 "verified registry logical charge changed ownership"
             );
-        } else if self.surface_object(object_id).await?.is_some() {
-            self.verified_registry_object_accounting_eligibility(object_id)
-                .await?;
+        } else if let Some(origin) = origin_if_existing {
+            ensure!(
+                origin.is_none_or(|version| version == 7),
+                "registry accounting origin is invalid"
+            );
+            ensure!(
+                origin == Some(7),
+                "registry accounting origin is unknown; explicit reset or import is required"
+            );
         }
         let delta_bytes = size
             .checked_sub(prior.map_or(0, |usage| usage.accounted_bytes))
@@ -446,27 +642,15 @@ impl Database {
             return Vec::new();
         };
         vec![
-            CheckedStatement::exact(
-                "UPDATE orgs SET updated_at = updated_at WHERE id = ?1",
-                vals![org_id],
-                1,
-            ),
+            CheckedStatement::point_lock("orgs", "updated_at", "id = ?1", vals![org_id]),
             // Materializing an unlimited cap row makes a concurrent first cap
             // insertion serialize with verification instead of racing absence.
             CheckedStatement::unchecked(
                 "INSERT INTO org_quotas(org_id) VALUES (?1) ON CONFLICT(org_id) DO NOTHING",
                 vals![org_id],
             ),
-            CheckedStatement::exact(
-                "UPDATE org_quotas SET max_bytes = max_bytes WHERE org_id = ?1",
-                vals![org_id],
-                1,
-            ),
-            CheckedStatement::exact(
-                "UPDATE org_usage SET updated_at = updated_at WHERE org_id = ?1",
-                vals![org_id],
-                1,
-            ),
+            CheckedStatement::point_lock("org_quotas", "max_bytes", "org_id = ?1", vals![org_id]),
+            CheckedStatement::point_lock("org_usage", "used_bytes", "org_id = ?1", vals![org_id]),
         ]
     }
 
@@ -474,9 +658,10 @@ impl Database {
         object_id: i64,
         org_id: Option<i64>,
     ) -> CheckedStatement {
-        CheckedStatement::exact(
-            "UPDATE surface_objects SET updated_at = updated_at
-              WHERE id = ?1 AND cache_id IS NULL AND lifecycle_state = 'active'
+        CheckedStatement::row_lock(
+            "surface_objects",
+            "updated_at",
+            "id = ?1 AND cache_id IS NULL AND lifecycle_state = 'active'
                 AND EXISTS (SELECT 1 FROM registries registry WHERE registry.id = surface_objects.registry_id
                   AND (registry.org_id = CAST(?2 AS BIGINT)
                     OR (registry.org_id IS NULL AND CAST(?2 AS BIGINT) IS NULL)))
@@ -484,7 +669,8 @@ impl Database {
                   (SELECT 1 FROM surface_object_usage charge WHERE charge.surface_object_id = surface_objects.id
                     AND (charge.org_id = CAST(?2 AS BIGINT)
                       OR (charge.org_id IS NULL AND CAST(?2 AS BIGINT) IS NULL))))",
-            vals![object_id, org_id], 1,
+            vals![object_id, org_id],
+            1,
         )
     }
 }

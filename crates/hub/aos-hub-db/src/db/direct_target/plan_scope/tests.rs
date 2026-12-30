@@ -19,7 +19,7 @@ async fn database() -> Database {
     db
 }
 
-async fn plan(db: &Database, calls: &AtomicUsize) -> Result<Vec<CheckedStatement>> {
+async fn plan(db: &Database, calls: &AtomicUsize) -> Result<Arc<[CheckedStatement]>> {
     plan_for(db, "publication", calls).await
 }
 
@@ -27,7 +27,7 @@ async fn plan_for(
     db: &Database,
     publication: &str,
     calls: &AtomicUsize,
-) -> Result<Vec<CheckedStatement>> {
+) -> Result<Arc<[CheckedStatement]>> {
     publication_plan(db, publication, || async {
         calls.fetch_add(1, Ordering::SeqCst);
         tokio::task::yield_now().await;
