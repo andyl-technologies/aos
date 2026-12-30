@@ -121,26 +121,36 @@ impl Database {
     ///
     /// The `registry_publications` row is locked and its durable
     /// `mutation_version` counter is incremented inside a single checked batch
-    /// whenever a session is created or taken over after expiry. Because the
-    /// counter lives on the publication row, it survives session deletion and
-    /// guarantees every new or reclaimed session fences every earlier token.
-    /// Unsealed creation, same-caller resumption, and expired takeover require
-    /// the publication to remain in `preparing`. An unexpired exact session may
-    /// be resumed only by the same caller scope (preserving idempotent retries
-    /// after a lost `begin` reply without disclosing tokens to competing
-    /// callers). Resuming an already-sealed manifest session with exact
-    /// matching metadata is permitted while the publication is in `preparing`
-    /// or `writing_pointers`, and returns its continuation cursor with
-    /// `lease_token` cleared so persisted tokens are never disclosed after
-    /// sealing. A publication that already contains untracked declarations
-    /// cannot be converted into the chunked protocol.
+    /// whenever a session is created, restored, or taken over after expiry.
+    /// Because the counter lives on the publication row, it survives session
+    /// deletion and guarantees every new, restored, or reclaimed session fences
+    /// every earlier token. Unsealed creation, same-caller resumption, expired
+    /// takeover, and sealed-session restoration require the publication to
+    /// remain in `preparing`. An unexpired exact session may be resumed only by
+    /// the same caller scope (preserving idempotent retries after a lost
+    /// `begin` reply without disclosing tokens to competing callers). Resuming
+    /// an already-sealed manifest session with exact matching metadata is
+    /// permitted while the publication is in `preparing` or `writing_pointers`,
+    /// and returns its continuation cursor with `lease_token` cleared so
+    /// persisted tokens are never disclosed after sealing.
+    ///
+    /// When no session row exists in `preparing` — for example after a failed
+    /// sealed publication is retried back into `preparing` — the method inspects
+    /// persisted declarations: an empty inventory opens a fresh `accepting`
+    /// session, while a complete inventory that has frozen required placements
+    /// and matches `expected_object_count` and the recomputed canonical SHA-256
+    /// `manifest_digest` atomically advances `mutation_version` and restores
+    /// the `sealed` session (returned with `lease_token` cleared). Partial,
+    /// unplaced, or divergent inventories fail closed.
     ///
     /// # Errors
     ///
     /// Returns an error for malformed identity or counts, incompatible session
     /// metadata, an active lease owned by another caller, an unsealed session
     /// outside `preparing`, a sealed session outside `preparing` or
-    /// `writing_pointers`, post-restore quarantine, or persistence failure.
+    /// `writing_pointers`, a partial/unplaced/divergent persisted inventory
+    /// when restoring a dropped session, post-restore quarantine, or
+    /// persistence failure.
     pub async fn begin_registry_publication_manifest_session(
         &self,
         publication_id: &str,
@@ -335,54 +345,164 @@ impl Database {
                         }
                         Some(_) => bail!("publication manifest session is in an unexpected state"),
                         None => {
-                            // Fresh session creation (including after a dropped session)
-                            // atomically advances the durable publication epoch counter
-                            // so earlier dropped tokens can never replay.
-                            self.backend
-                                .checked_batch(&[
-                                    CheckedStatement::exact(
-                                        "UPDATE registry_publications
-                                            SET mutation_version = ?4
-                                          WHERE publication_id = ?1 AND registry_id = ?2
-                                            AND manifest_digest = ?3 AND state = 'preparing'
-                                            AND mutation_version = ?5",
-                                        vals![
-                                            publication_id,
-                                            registry_id,
-                                            manifest_digest,
-                                            next_epoch,
-                                            mutation_version
-                                        ],
-                                        1,
-                                    ),
-                                    CheckedStatement::exact(
-                                        "INSERT INTO registry_publication_manifest_sessions
-                                           (publication_id, registry_id, lease_token, manifest_digest,
-                                            expected_object_count, admitted_object_count,
-                                            next_chunk_index, state, lease_expires_at, created_at,
-                                            updated_at)
-                                         SELECT publication_id, registry_id, ?4, manifest_digest, ?5,
-                                                0, 0, 'accepting', ?6, ?7, ?7
-                                           FROM registry_publications publication
-                                          WHERE publication_id = ?1 AND registry_id = ?2
-                                            AND manifest_digest = ?3 AND state = 'preparing'
-                                            AND NOT EXISTS (SELECT 1
-                                              FROM registry_publication_objects object
-                                             WHERE object.publication_id = publication.publication_id)
-                                         ON CONFLICT(publication_id) DO NOTHING",
-                                        vals![
-                                            publication_id,
-                                            registry_id,
-                                            manifest_digest,
-                                            issued_token.as_str(),
-                                            expected_object_count,
-                                            lease_expires_at,
-                                            now
-                                        ],
-                                        1,
-                                    ),
-                                ])
-                                .await
+                            let inventory_row = self
+                                .backend
+                                .query_opt(
+                                    "SELECT (SELECT COUNT(*)
+                                               FROM registry_publication_objects object
+                                              WHERE object.publication_id = publication.publication_id),
+                                            (SELECT COUNT(*)
+                                               FROM registry_publication_placements pp
+                                              WHERE pp.publication_id = publication.publication_id
+                                                AND pp.required = 1)
+                                       FROM registry_publications publication
+                                      WHERE publication.publication_id = ?1
+                                        AND publication.registry_id = ?2
+                                        AND publication.manifest_digest = ?3",
+                                    &vals![publication_id, registry_id, manifest_digest],
+                                )
+                                .await?
+                                .ok_or_else(|| {
+                                    anyhow::anyhow!(
+                                        "publication does not exist for manifest session"
+                                    )
+                                })?;
+                            let admitted_count: i64 = inventory_row.get(0)?;
+                            let required_placement_count: i64 = inventory_row.get(1)?;
+                            let has_required_placements = required_placement_count > 0;
+
+                            if admitted_count == 0 {
+                                // Fresh session creation (including after a dropped session)
+                                // atomically advances the durable publication epoch counter
+                                // so earlier dropped tokens can never replay.
+                                self.backend
+                                    .checked_batch(&[
+                                        CheckedStatement::exact(
+                                            "UPDATE registry_publications
+                                                SET mutation_version = ?4
+                                              WHERE publication_id = ?1 AND registry_id = ?2
+                                                AND manifest_digest = ?3 AND state = 'preparing'
+                                                AND mutation_version = ?5",
+                                            vals![
+                                                publication_id,
+                                                registry_id,
+                                                manifest_digest,
+                                                next_epoch,
+                                                mutation_version
+                                            ],
+                                            1,
+                                        ),
+                                        CheckedStatement::exact(
+                                            "INSERT INTO registry_publication_manifest_sessions
+                                               (publication_id, registry_id, lease_token, manifest_digest,
+                                                expected_object_count, admitted_object_count,
+                                                next_chunk_index, state, lease_expires_at, created_at,
+                                                updated_at)
+                                             SELECT publication_id, registry_id, ?4, manifest_digest, ?5,
+                                                    0, 0, 'accepting', ?6, ?7, ?7
+                                               FROM registry_publications publication
+                                              WHERE publication_id = ?1 AND registry_id = ?2
+                                                AND manifest_digest = ?3 AND state = 'preparing'
+                                                AND NOT EXISTS (SELECT 1
+                                                  FROM registry_publication_objects object
+                                                 WHERE object.publication_id = publication.publication_id)
+                                             ON CONFLICT(publication_id) DO NOTHING",
+                                            vals![
+                                                publication_id,
+                                                registry_id,
+                                                manifest_digest,
+                                                issued_token.as_str(),
+                                                expected_object_count,
+                                                lease_expires_at,
+                                                now
+                                            ],
+                                            1,
+                                        ),
+                                    ])
+                                    .await
+                            } else if admitted_count == expected_object_count
+                                && has_required_placements
+                            {
+                                // Restoring a previously sealed publication after failure
+                                // and retry requires verifying the exact persisted object
+                                // count and canonical SHA-256 manifest digest before
+                                // atomically advancing the epoch and recreating the sealed
+                                // session row.
+                                let objects = self
+                                    .registry_publication_upload_objects(publication_id)
+                                    .await?;
+                                if i64::try_from(objects.len())? != expected_object_count {
+                                    bail!(
+                                        "persisted publication object count does not match declared manifest count"
+                                    );
+                                }
+                                let computed_digest =
+                                    super::publication_delta::canonical_upload_objects_digest(
+                                        &objects,
+                                    )?;
+                                if computed_digest != manifest_digest {
+                                    bail!(
+                                        "persisted publication inventory digest does not match declared manifest digest"
+                                    );
+                                }
+
+                                self.backend
+                                    .checked_batch(&[
+                                        CheckedStatement::exact(
+                                            "UPDATE registry_publications
+                                                SET mutation_version = ?4
+                                              WHERE publication_id = ?1 AND registry_id = ?2
+                                                AND manifest_digest = ?3 AND state = 'preparing'
+                                                AND mutation_version = ?5",
+                                            vals![
+                                                publication_id,
+                                                registry_id,
+                                                manifest_digest,
+                                                next_epoch,
+                                                mutation_version
+                                            ],
+                                            1,
+                                        ),
+                                        CheckedStatement::exact(
+                                            "INSERT INTO registry_publication_manifest_sessions
+                                               (publication_id, registry_id, lease_token, manifest_digest,
+                                                expected_object_count, admitted_object_count,
+                                                next_chunk_index, state, lease_expires_at, created_at,
+                                                updated_at)
+                                             SELECT publication_id, registry_id, ?4, manifest_digest, ?5,
+                                                    ?5, 0, 'sealed', NULL, ?6, ?6
+                                               FROM registry_publications publication
+                                              WHERE publication_id = ?1 AND registry_id = ?2
+                                                AND manifest_digest = ?3 AND state = 'preparing'
+                                                AND (SELECT COUNT(*)
+                                                  FROM registry_publication_objects object
+                                                 WHERE object.publication_id = publication.publication_id) = ?5
+                                                AND EXISTS (SELECT 1
+                                                  FROM registry_publication_placements pp
+                                                 WHERE pp.publication_id = publication.publication_id
+                                                   AND pp.required = 1)
+                                             ON CONFLICT(publication_id) DO NOTHING",
+                                            vals![
+                                                publication_id,
+                                                registry_id,
+                                                manifest_digest,
+                                                issued_token.as_str(),
+                                                expected_object_count,
+                                                now
+                                            ],
+                                            1,
+                                        ),
+                                    ])
+                                    .await
+                            } else if admitted_count != expected_object_count {
+                                bail!(
+                                    "publication already contains {admitted_count} admitted objects but manifest declares {expected_object_count}"
+                                );
+                            } else {
+                                bail!(
+                                    "publication has {admitted_count} admitted objects without frozen required placements"
+                                );
+                            }
                         }
                     }
                 }
@@ -1663,6 +1783,375 @@ mod tests {
         )
         .await
         .unwrap();
+    }
+
+    #[tokio::test]
+    async fn manifest_session_restores_sealed_on_retry_and_fails_closed() {
+        let db = Database::open_in_memory().await.unwrap();
+        let org_id = db
+            .create_org("manifest-retry-org", "Manifest Retry")
+            .await
+            .unwrap();
+        let org = db.org_by_id(org_id).await.unwrap().unwrap();
+        let binding_id = db
+            .create_topology_binding(
+                Some(org_id),
+                "manifest-retry-binding",
+                &org.stable_id,
+                "registry",
+                "r2",
+                None,
+                Some("manifest-retry-bucket"),
+                Some("registry"),
+                Some("https"),
+                Some("dns"),
+                Some(b"storage.example.invalid"),
+                Some(443),
+                Some("auto"),
+                Some("private"),
+            )
+            .await
+            .unwrap();
+        let registry_id = db
+            .create_managed_registry(org_id, "", "retry-sealed", "public", &[], false)
+            .await
+            .unwrap();
+        let placement = db
+            .create_surface_placement(&crate::db::NewSurfacePlacementSpec {
+                surface: crate::db::SurfaceTarget::Registry(registry_id),
+                name: "primary".into(),
+                binding_id,
+                prefix: "p1".into(),
+                kind: "complete".into(),
+                desired_state: "active".into(),
+                hash_range: None,
+                desired_read_enabled: true,
+                read_order: 0,
+                requires_conditional_writes: false,
+            })
+            .await
+            .unwrap();
+
+        let objects = [
+            RegistryPublicationManifestObject {
+                object_key: "HEAD".into(),
+                expected_hash: "a".repeat(64),
+                expected_size: 16,
+                object_kind: "mutable_pointer".into(),
+            },
+            RegistryPublicationManifestObject {
+                object_key: "objects/aa/0123456789abcdef0123456789abcdef012345".into(),
+                expected_hash: "c".repeat(64),
+                expected_size: 32,
+                object_kind: "immutable".into(),
+            },
+        ];
+        let inventory = objects
+            .iter()
+            .map(|object| {
+                (
+                    object.object_key.as_str(),
+                    (
+                        object.expected_hash.as_str(),
+                        object.expected_size,
+                        object.object_kind.as_str(),
+                    ),
+                )
+            })
+            .collect::<std::collections::BTreeMap<_, _>>();
+        let manifest_digest =
+            crate::db::publication_delta::canonical_inventory_digest(&inventory).unwrap();
+
+        let pub_id = "publication-retry-sealed";
+        db.create_registry_publication(&NewRegistryPublication {
+            publication_id: pub_id.into(),
+            registry_id,
+            generation: "gen-retry-sealed".into(),
+            manifest_digest: manifest_digest.clone(),
+            refs_digest: "b".repeat(64),
+            default_commit: None,
+            parent_publication_id: None,
+        })
+        .await
+        .unwrap();
+
+        let initial = db
+            .begin_registry_publication_manifest_session(
+                pub_id,
+                registry_id,
+                &manifest_digest,
+                2,
+                "caller-initial",
+                100,
+            )
+            .await
+            .unwrap();
+        let initial_epoch = initial.epoch().unwrap();
+        db.append_registry_publication_manifest_chunk(
+            pub_id,
+            &initial.lease_token,
+            0,
+            &"d".repeat(64),
+            &objects,
+            101,
+        )
+        .await
+        .unwrap();
+        db.seal_registry_publication_manifest_session(
+            pub_id,
+            &initial.lease_token,
+            &[placement.id],
+            102,
+        )
+        .await
+        .unwrap();
+
+        // Failing the publication drops the manifest session row while
+        // retaining admitted objects and frozen placements.
+        db.fail_registry_publication(pub_id, 200).await.unwrap();
+        assert!(
+            db.registry_publication_manifest_session(pub_id)
+                .await
+                .unwrap()
+                .is_none(),
+            "fail_registry_publication must drop the manifest session row"
+        );
+
+        db.retry_failed_registry_publication(pub_id, 201)
+            .await
+            .unwrap();
+        let version_before_restore: i64 = db
+            .backend
+            .query_opt(
+                "SELECT mutation_version FROM registry_publications WHERE publication_id = ?1",
+                &vals![pub_id],
+            )
+            .await
+            .unwrap()
+            .unwrap()
+            .get(0)
+            .unwrap();
+
+        let restored = db
+            .begin_registry_publication_manifest_session(
+                pub_id,
+                registry_id,
+                &manifest_digest,
+                2,
+                "caller-retry",
+                202,
+            )
+            .await
+            .unwrap();
+        assert_eq!(restored.publication_id, pub_id);
+        assert_eq!(restored.state, "sealed");
+        assert!(restored.lease_token.is_empty());
+        assert_eq!(restored.lease_expires_at, None);
+        assert_eq!(restored.expected_object_count, 2);
+        assert_eq!(restored.admitted_object_count, 2);
+        assert_eq!(restored.next_chunk_index, 0);
+
+        let version_after_restore: i64 = db
+            .backend
+            .query_opt(
+                "SELECT mutation_version FROM registry_publications WHERE publication_id = ?1",
+                &vals![pub_id],
+            )
+            .await
+            .unwrap()
+            .unwrap()
+            .get(0)
+            .unwrap();
+        assert!(
+            version_after_restore > version_before_restore,
+            "restoring a sealed session must advance mutation_version"
+        );
+
+        let persisted = db
+            .registry_publication_manifest_session(pub_id)
+            .await
+            .unwrap()
+            .expect("restored sealed session must be persisted");
+        assert_eq!(persisted.state, "sealed");
+        assert_eq!(persisted.lease_expires_at, None);
+        assert_eq!(persisted.admitted_object_count, 2);
+        assert!(
+            persisted.epoch().unwrap() > initial_epoch,
+            "restored sealed session must fence prior lease epochs"
+        );
+        assert!(
+            db.seal_registry_publication_manifest_session(
+                pub_id,
+                &initial.lease_token,
+                &[placement.id],
+                203,
+            )
+            .await
+            .is_err(),
+            "prior dropped lease token must remain rejected after restore"
+        );
+
+        // Fail-closed case 1: partial objects (admitted_count < expected_object_count).
+        let partial_objects = [
+            RegistryPublicationManifestObject {
+                object_key: "HEAD".into(),
+                expected_hash: "1".repeat(64),
+                expected_size: 16,
+                object_kind: "mutable_pointer".into(),
+            },
+            RegistryPublicationManifestObject {
+                object_key: "objects/bb/0123456789abcdef0123456789abcdef012345".into(),
+                expected_hash: "2".repeat(64),
+                expected_size: 32,
+                object_kind: "immutable".into(),
+            },
+        ];
+        let partial_inventory = partial_objects
+            .iter()
+            .map(|object| {
+                (
+                    object.object_key.as_str(),
+                    (
+                        object.expected_hash.as_str(),
+                        object.expected_size,
+                        object.object_kind.as_str(),
+                    ),
+                )
+            })
+            .collect::<std::collections::BTreeMap<_, _>>();
+        let partial_digest =
+            crate::db::publication_delta::canonical_inventory_digest(&partial_inventory).unwrap();
+
+        let pub_partial = "publication-retry-partial";
+        db.create_registry_publication(&NewRegistryPublication {
+            publication_id: pub_partial.into(),
+            registry_id,
+            generation: "gen-retry-partial".into(),
+            manifest_digest: partial_digest.clone(),
+            refs_digest: "b".repeat(64),
+            default_commit: None,
+            parent_publication_id: None,
+        })
+        .await
+        .unwrap();
+        let partial_session = db
+            .begin_registry_publication_manifest_session(
+                pub_partial,
+                registry_id,
+                &partial_digest,
+                2,
+                "caller-partial",
+                300,
+            )
+            .await
+            .unwrap();
+        db.append_registry_publication_manifest_chunk(
+            pub_partial,
+            &partial_session.lease_token,
+            0,
+            &"e".repeat(64),
+            &partial_objects[..1],
+            301,
+        )
+        .await
+        .unwrap();
+        db.fail_registry_publication(pub_partial, 302)
+            .await
+            .unwrap();
+        db.retry_failed_registry_publication(pub_partial, 303)
+            .await
+            .unwrap();
+        assert!(
+            db.begin_registry_publication_manifest_session(
+                pub_partial,
+                registry_id,
+                &partial_digest,
+                2,
+                "caller-partial",
+                304,
+            )
+            .await
+            .is_err(),
+            "partial object inventory must fail closed instead of restoring a sealed session"
+        );
+        assert!(
+            db.registry_publication_manifest_session(pub_partial)
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        // Fail-closed case 2: missing required placements even when objects match.
+        db.backend
+            .execute(
+                "DELETE FROM registry_publication_manifest_sessions WHERE publication_id = ?1",
+                &vals![pub_id],
+            )
+            .await
+            .unwrap();
+        db.backend
+            .execute(
+                "UPDATE registry_publication_placements SET required = 0 WHERE publication_id = ?1",
+                &vals![pub_id],
+            )
+            .await
+            .unwrap();
+        assert!(
+            db.begin_registry_publication_manifest_session(
+                pub_id,
+                registry_id,
+                &manifest_digest,
+                2,
+                "caller-no-placements",
+                400,
+            )
+            .await
+            .is_err(),
+            "inventory without required placements must fail closed"
+        );
+        assert!(
+            db.registry_publication_manifest_session(pub_id)
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        // Restore required placement flag, then fail-closed case 3: tampered object hash.
+        db.backend
+            .execute(
+                "UPDATE registry_publication_placements SET required = 1 WHERE publication_id = ?1",
+                &vals![pub_id],
+            )
+            .await
+            .unwrap();
+        db.backend
+            .execute(
+                "UPDATE registry_publication_objects
+                    SET expected_hash = ?2
+                  WHERE publication_id = ?1 AND object_kind = 'mutable_pointer'",
+                &vals![pub_id, "f".repeat(64)],
+            )
+            .await
+            .unwrap();
+        assert!(
+            db.begin_registry_publication_manifest_session(
+                pub_id,
+                registry_id,
+                &manifest_digest,
+                2,
+                "caller-tampered",
+                401,
+            )
+            .await
+            .is_err(),
+            "tampered persisted object hash must fail canonical digest verification"
+        );
+        assert!(
+            db.registry_publication_manifest_session(pub_id)
+                .await
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[cfg(feature = "query-timing")]

@@ -1680,6 +1680,215 @@ async fn begin_registry_publication_manifest_resumes_sealed_writing_pointers() {
 }
 
 #[tokio::test]
+async fn begin_registry_publication_manifest_retries_failed_sealed_publication() {
+    let (service, db, _lease, auth) = injected_service(vec![], vec![]).await;
+    let org_id = db
+        .create_org("mretry", "Manifest Retry Failed Sealed")
+        .await
+        .unwrap();
+    let registry_id = db
+        .create_managed_registry(org_id, "", "main", "public", &[], false)
+        .await
+        .unwrap();
+    let org = db.org_by_id(org_id).await.unwrap().unwrap();
+    let binding_id = db
+        .create_topology_binding(
+            Some(org_id),
+            "mretry-binding",
+            &org.stable_id,
+            "registry",
+            "r2",
+            None,
+            Some("mretry-bucket"),
+            Some("registry"),
+            Some("https"),
+            Some("dns"),
+            Some(b"storage.example.invalid"),
+            Some(443),
+            Some("auto"),
+            Some("private"),
+        )
+        .await
+        .unwrap();
+    let placement = db
+        .create_surface_placement(&NewSurfacePlacementSpec {
+            surface: SurfaceTarget::Registry(registry_id),
+            name: "primary".into(),
+            binding_id,
+            prefix: "p1".into(),
+            kind: "complete".into(),
+            desired_state: "active".into(),
+            hash_range: None,
+            desired_read_enabled: true,
+            read_order: 0,
+            requires_conditional_writes: false,
+        })
+        .await
+        .unwrap();
+    db.fixture_backend()
+        .execute(
+            "UPDATE surface_placement_observations
+             SET state = 'ready', completeness = 'complete'
+             WHERE placement_id = ?1",
+            &[aos_hub_db::value::Value::Int(placement.id)],
+        )
+        .await
+        .unwrap();
+    db.fixture_backend()
+        .execute(
+            "INSERT INTO binding_credential_revisions
+             (binding_id, purpose, generation, secret_version_ref, validation_state,
+              validated_at, credential_fingerprint, created_by, created_at)
+             VALUES (?1, 'write', 1, 'secret://write', 'valid', 1, 'w-fp', 'test', 1)",
+            &[aos_hub_db::value::Value::Int(binding_id)],
+        )
+        .await
+        .unwrap();
+    db.fixture_backend()
+        .execute(
+            "INSERT INTO binding_credential_heads
+             (binding_id, purpose, current_generation, updated_at)
+             VALUES (?1, 'write', 1, 1)",
+            &[aos_hub_db::value::Value::Int(binding_id)],
+        )
+        .await
+        .unwrap();
+    let rev = db
+        .create_binding_write_revision(&aos_hub_db::db::NewBindingWriteRevision {
+            binding_id,
+            write_credential_generation: 1,
+            writes_supported: true,
+            conditional_writes_supported: false,
+            revision_fingerprint: "rfp".into(),
+            capability_fingerprint: "cfp".into(),
+        })
+        .await
+        .unwrap();
+    db.observe_binding_write_revision(binding_id, rev.revision, "valid", None, None)
+        .await
+        .unwrap();
+    db.bind_surface_placement_write_capability(placement.id, rev.revision)
+        .await
+        .unwrap();
+
+    let objects = vec![
+        pb::RegistryPublicationObjectInput {
+            media_type: "text/plain; charset=utf-8".into(),
+            path: "HEAD".into(),
+            sha256: "a".repeat(64),
+            byte_size: 16,
+            kind: "mutable_pointer".into(),
+        },
+        pb::RegistryPublicationObjectInput {
+            media_type: "application/octet-stream".into(),
+            path: "objects/aa/0123456789abcdef0123456789abcdef012345".into(),
+            sha256: "c".repeat(64),
+            byte_size: 32,
+            kind: "immutable".into(),
+        },
+    ];
+    let manifest_digest =
+        crate::service::publication_manifest::canonical_registry_publication_manifest_digest(
+            &objects,
+        )
+        .unwrap();
+    let begin_req = pb::BeginRegistryPublicationManifestRequest {
+        registry: "mretry/main".into(),
+        generation: "gen-retry-failed-sealed".into(),
+        refs_digest: "b".repeat(64),
+        default_commit: String::new(),
+        parent_publication_id: String::new(),
+        manifest_digest,
+        object_count: 2,
+    };
+
+    let session = service
+        .begin_registry_publication_manifest(Some(&auth), begin_req.clone())
+        .await
+        .unwrap();
+    let chunk_digest =
+        crate::service::publication_manifest::registry_publication_manifest_chunk_digest(&objects)
+            .unwrap();
+    service
+        .append_registry_publication_manifest(
+            Some(&auth),
+            pb::AppendRegistryPublicationManifestRequest {
+                publication_id: session.publication_id.clone(),
+                lease_token: session.lease_token.clone(),
+                chunk_index: 0,
+                chunk_digest,
+                objects,
+            },
+        )
+        .await
+        .unwrap();
+    let initial_sealed = service
+        .seal_registry_publication_manifest(
+            Some(&auth),
+            pb::SealRegistryPublicationManifestRequest {
+                publication_id: session.publication_id.clone(),
+                lease_token: session.lease_token.clone(),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(initial_sealed.objects.len(), 2);
+
+    // Fail the sealed publication, which deletes the manifest session row while
+    // retaining admitted objects and frozen placements.
+    db.fail_registry_publication(&session.publication_id, 10)
+        .await
+        .unwrap();
+    assert!(
+        db.registry_publication_manifest_session(&session.publication_id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    // Retrying via BeginRegistryPublicationManifest auto-retries the failed
+    // publication back to `preparing` and reconstructs the sealed session.
+    let retried_session = service
+        .begin_registry_publication_manifest(Some(&auth), begin_req)
+        .await
+        .unwrap();
+    assert_eq!(retried_session.publication_id, session.publication_id);
+    assert_eq!(retried_session.state, "sealed");
+    assert!(retried_session.lease_token.is_empty());
+    assert_eq!(retried_session.lease_expires_at, 0);
+    assert_eq!(retried_session.object_count, 2);
+    assert_eq!(retried_session.admitted_object_count, 2);
+
+    let retried_pub = service
+        .seal_registry_publication_manifest(
+            Some(&auth),
+            pb::SealRegistryPublicationManifestRequest {
+                publication_id: retried_session.publication_id.clone(),
+                lease_token: retried_session.lease_token,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(retried_pub.publication_id, session.publication_id);
+    assert_eq!(retried_pub.state, "preparing");
+    assert_eq!(retried_pub.objects.len(), 2);
+
+    // Pre-failure lease token remains permanently fenced.
+    assert!(matches!(
+        service
+            .seal_registry_publication_manifest(
+                Some(&auth),
+                pb::SealRegistryPublicationManifestRequest {
+                    publication_id: session.publication_id,
+                    lease_token: session.lease_token,
+                },
+            )
+            .await,
+        Err(RpcError::FailedPrecondition(_))
+    ));
+}
+
+#[tokio::test]
 async fn binary_cache_abort_upload_handles_uninitialized_and_possibly_completed() {
     let payload = b"cache-mp-completed-bytes".to_vec();
     let payload_size = i64::try_from(payload.len()).unwrap();
