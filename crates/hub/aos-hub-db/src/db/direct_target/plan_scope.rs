@@ -112,7 +112,7 @@ impl Drop for BuildCleanupGuard {
         if let Ok(mut guard) = self.cell.state.lock()
             && matches!(*guard, PlanState::Building { .. })
         {
-            *guard = PlanState::Idle;
+            *guard = PlanState::Invalidated;
         }
         if let Ok(mut selected) = self.cache_slots.lock() {
             selected.retain(|entry| !Arc::ptr_eq(&entry.statements, &self.cell));
@@ -251,92 +251,118 @@ async fn wait_for_outcome(
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-async fn resolve_plan_cell<F, B>(
-    cell: PlanCell,
-    cache_slots: Arc<Mutex<Vec<CachedPlan>>>,
-    build: B,
-) -> Result<Arc<[CheckedStatement]>>
+enum CellAcquisition {
+    Ready(Arc<[CheckedStatement]>),
+    Wait(tokio::sync::watch::Receiver<Option<BuildOutcome>>),
+    Invalidated,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn acquire_plan_cell<F, B>(
+    cell: &PlanCell,
+    cache_slots: &Arc<Mutex<Vec<CachedPlan>>>,
+    build: &mut Option<B>,
+) -> Result<CellAcquisition>
 where
     F: Future<Output = Result<Vec<CheckedStatement>>> + Send + 'static,
     B: FnOnce() -> F,
 {
-    let rx = {
-        let mut guard = cell
-            .state
-            .lock()
-            .map_err(|_| anyhow::anyhow!("direct provenance plan cache lock poisoned"))?;
-        match &*guard {
-            PlanState::Ready(built) => return Ok(Arc::clone(&built.statements)),
-            PlanState::Building { rx, .. } => rx.clone(),
-            PlanState::Invalidated => {
-                anyhow::bail!("direct provenance plan invalidated");
-            }
-            PlanState::Idle => {
-                let (tx, rx) = tokio::sync::watch::channel::<Option<BuildOutcome>>(None);
-                let future = build();
-                let cell_ref = Arc::clone(&cell);
-                let slots_ref = Arc::clone(&cache_slots);
-                let handle = tokio::spawn(async move {
-                    let mut cleanup = BuildCleanupGuard {
-                        cell: Arc::clone(&cell_ref),
-                        cache_slots: Arc::clone(&slots_ref),
-                        disarmed: false,
-                    };
-                    let outcome = match tokio::time::timeout(BUILD_TIMEOUT, future).await {
-                        Ok(Ok(statements)) => BuildOutcome::Ready(BuiltPlan {
-                            completed: tokio::time::Instant::now(),
-                            statements: Arc::from(statements),
-                        }),
-                        Ok(Err(error)) => BuildOutcome::Failed(format!("{error:#}")),
-                        Err(_) => BuildOutcome::Failed(
-                            "direct provenance plan build exceeded safety timeout".to_owned(),
-                        ),
-                    };
-
-                    match &outcome {
-                        BuildOutcome::Ready(built) => {
-                            let mut kept = false;
-                            if let Ok(mut state) = cell_ref.state.lock()
-                                && matches!(*state, PlanState::Building { .. })
-                            {
-                                *state = PlanState::Ready(built.clone());
-                                kept = true;
-                            }
-                            cleanup.disarmed = true;
-                            let published = if kept {
-                                outcome
-                            } else {
-                                BuildOutcome::Failed(
-                                    "direct provenance plan invalidated during build".to_owned(),
-                                )
-                            };
-                            let _ = tx.send(Some(published));
-                        }
-                        BuildOutcome::Failed(_) => {
-                            if let Ok(mut state) = cell_ref.state.lock()
-                                && matches!(*state, PlanState::Building { .. })
-                            {
-                                *state = PlanState::Idle;
-                            }
-                            if let Ok(mut selected) = slots_ref.lock() {
-                                selected.retain(|entry| !Arc::ptr_eq(&entry.statements, &cell_ref));
-                            }
-                            cleanup.disarmed = true;
-                            let _ = tx.send(Some(outcome));
-                        }
-                    }
-                });
-                let abort = handle.abort_handle();
-                *guard = PlanState::Building {
-                    rx: rx.clone(),
-                    abort,
+    let mut guard = cell
+        .state
+        .lock()
+        .map_err(|_| anyhow::anyhow!("direct provenance plan cache lock poisoned"))?;
+    match &*guard {
+        PlanState::Ready(built) => Ok(CellAcquisition::Ready(Arc::clone(&built.statements))),
+        PlanState::Building { rx, .. } => Ok(CellAcquisition::Wait(rx.clone())),
+        PlanState::Invalidated => Ok(CellAcquisition::Invalidated),
+        PlanState::Idle => {
+            let build = build
+                .take()
+                .ok_or_else(|| anyhow::anyhow!("direct provenance plan builder exhausted"))?;
+            let (tx, rx) = tokio::sync::watch::channel::<Option<BuildOutcome>>(None);
+            let future = build();
+            let cell_ref = Arc::clone(cell);
+            let slots_ref = Arc::clone(cache_slots);
+            let handle = tokio::spawn(async move {
+                let mut cleanup = BuildCleanupGuard {
+                    cell: Arc::clone(&cell_ref),
+                    cache_slots: Arc::clone(&slots_ref),
+                    disarmed: false,
                 };
-                rx
-            }
-        }
-    };
+                let outcome = match tokio::time::timeout(BUILD_TIMEOUT, future).await {
+                    Ok(Ok(statements)) => BuildOutcome::Ready(BuiltPlan {
+                        completed: tokio::time::Instant::now(),
+                        statements: Arc::from(statements),
+                    }),
+                    Ok(Err(error)) => BuildOutcome::Failed(format!("{error:#}")),
+                    Err(_) => BuildOutcome::Failed(
+                        "direct provenance plan build exceeded safety timeout".to_owned(),
+                    ),
+                };
 
-    wait_for_outcome(rx).await
+                match &outcome {
+                    BuildOutcome::Ready(built) => {
+                        let mut kept = false;
+                        if let Ok(mut state) = cell_ref.state.lock()
+                            && matches!(*state, PlanState::Building { .. })
+                        {
+                            *state = PlanState::Ready(built.clone());
+                            kept = true;
+                        }
+                        cleanup.disarmed = true;
+                        let published = if kept {
+                            outcome
+                        } else {
+                            BuildOutcome::Failed(
+                                "direct provenance plan invalidated during build".to_owned(),
+                            )
+                        };
+                        let _ = tx.send(Some(published));
+                    }
+                    BuildOutcome::Failed(_) => {
+                        if let Ok(mut state) = cell_ref.state.lock()
+                            && matches!(*state, PlanState::Building { .. })
+                        {
+                            *state = PlanState::Invalidated;
+                        }
+                        if let Ok(mut selected) = slots_ref.lock() {
+                            selected.retain(|entry| !Arc::ptr_eq(&entry.statements, &cell_ref));
+                        }
+                        cleanup.disarmed = true;
+                        let _ = tx.send(Some(outcome));
+                    }
+                }
+            });
+            let abort = handle.abort_handle();
+            *guard = PlanState::Building {
+                rx: rx.clone(),
+                abort,
+            };
+            Ok(CellAcquisition::Wait(rx))
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn select_scoped_cell(database: &Database, identity: usize, publication: &str) -> Option<PlanCell> {
+    PLAN.try_with(|scope| {
+        let mut selected = scope.try_borrow_mut().ok()?;
+        let plan = selected.get_or_insert_with(|| PublicationPlan {
+            database: identity,
+            publication: publication.to_owned(),
+            statements: database.direct_dependency_plans.select(publication),
+        });
+        if plan.database == identity && plan.publication == publication {
+            if plan.statements.is_invalidated() {
+                plan.statements = database.direct_dependency_plans.select(publication);
+            }
+            Some(Arc::clone(&plan.statements))
+        } else {
+            None
+        }
+    })
+    .ok()
+    .flatten()
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -349,39 +375,33 @@ where
     F: Future<Output = Result<Vec<CheckedStatement>>> + Send + 'static,
     B: FnOnce() -> F,
 {
+    const MAX_RESELECT_ATTEMPTS: usize = 4;
+
     // The address distinguishes handles only inside this request. It never
     // crosses a process boundary or substitutes for a SQL identity fence.
     let identity = std::ptr::from_ref(database) as usize;
-    let cell = PLAN
-        .try_with(|scope| {
-            let mut selected = scope.try_borrow_mut().ok()?;
-            let plan = selected.get_or_insert_with(|| PublicationPlan {
-                database: identity,
-                publication: publication.to_owned(),
-                statements: database.direct_dependency_plans.select(publication),
-            });
-            if plan.database == identity && plan.publication == publication {
-                if plan.statements.is_invalidated() {
-                    plan.statements = database.direct_dependency_plans.select(publication);
-                }
-                Some(Arc::clone(&plan.statements))
-            } else {
-                None
-            }
-        })
-        .ok()
-        .flatten();
+    let mut build = Some(build);
 
-    if let Some(cell) = cell {
-        return resolve_plan_cell(
-            cell,
-            Arc::clone(&database.direct_dependency_plans.selected),
-            build,
-        )
-        .await;
+    for _ in 0..MAX_RESELECT_ATTEMPTS {
+        let Some(cell) = select_scoped_cell(database, identity, publication) else {
+            let build = build
+                .take()
+                .ok_or_else(|| anyhow::anyhow!("direct provenance plan builder exhausted"))?;
+            return Ok(Arc::from(build().await?));
+        };
+
+        match acquire_plan_cell(
+            &cell,
+            &database.direct_dependency_plans.selected,
+            &mut build,
+        )? {
+            CellAcquisition::Ready(statements) => return Ok(statements),
+            CellAcquisition::Wait(rx) => return wait_for_outcome(rx).await,
+            CellAcquisition::Invalidated => continue,
+        }
     }
 
-    Ok(Arc::from(build().await?))
+    anyhow::bail!("direct provenance plan invalidated")
 }
 
 #[cfg(target_arch = "wasm32")]

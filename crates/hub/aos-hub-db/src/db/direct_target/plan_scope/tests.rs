@@ -236,6 +236,62 @@ async fn failed_builds_are_not_retained_as_successful_plans() {
 }
 
 #[tokio::test]
+async fn same_scope_retry_after_failed_build_stays_tracked_and_invalidatable() {
+    let db = database().await;
+    let calls = Arc::new(AtomicUsize::new(0));
+
+    Database::with_direct_dependency_plan_scope(async {
+        let failed = publication_plan(&db, "publication", || async {
+            anyhow::bail!("transient failure")
+        })
+        .await;
+        assert!(failed.is_err());
+
+        // Retrying inside the same request scope must re-select a tracked cell
+        // in `PublicationPlanCache` rather than spawning on the evicted cell.
+        let built = plan(&db, &calls).await.unwrap();
+        db.backend.checked_batch(&built).await.unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // Another request scope reuses that tracked cell.
+        let shared = Database::with_direct_dependency_plan_scope(plan(&db, &calls))
+            .await
+            .unwrap();
+        db.backend.checked_batch(&shared).await.unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // Invalidating the database plan cache cleanly invalidates the retried
+        // cell so a subsequent call in the same scope rebuilds.
+        db.invalidate_direct_dependency_plan();
+        let rebuilt = plan(&db, &calls).await.unwrap();
+        db.backend.checked_batch(&rebuilt).await.unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn invalidated_cell_triggers_fresh_reselection_without_orphaning() {
+    let db = database().await;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let stale = db.direct_dependency_plans.select("publication");
+    stale.invalidate();
+
+    let mut builder = Some(|| async { Ok(Vec::new()) });
+    let outcome =
+        acquire_plan_cell(&stale, &db.direct_dependency_plans.selected, &mut builder).unwrap();
+    assert!(matches!(outcome, CellAcquisition::Invalidated));
+    assert!(builder.is_some());
+
+    // Subsequent scoped call re-selects a fresh tracked cell and builds cleanly.
+    let built = Database::with_direct_dependency_plan_scope(plan(&db, &calls))
+        .await
+        .unwrap();
+    db.backend.checked_batch(&built).await.unwrap();
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
 async fn cancelling_first_caller_mid_build_still_populates_cache_for_next_caller() {
     let db = database().await;
     let calls = Arc::new(AtomicUsize::new(0));
