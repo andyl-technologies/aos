@@ -76,11 +76,21 @@
       ];
     }
   ];
+  swapDisabled = project [
+    valid
+    {
+      aos.provisioning.storage.swap.enable = false;
+    }
+  ];
 in {
   actualDeclarationAndDefaults = assert selected.partitions.var.sizeMin == "8G";
   assert selected.partitions.swap.format == "swap";
+  assert selected.swap.enable == true;
   assert selected.arrays.data.members == ["member-a" "member-b"];
   assert selected.arrays.data.encryption == "tpm2"; true;
+  swapOptOutOmitsSwapPartition = assert swapDisabled.swap.enable == false;
+  assert !(swapDisabled.partitions ? swap);
+  assert swapDisabled.partitions.var.sizeMin == "8G"; true;
   copiedSourceViewsRetainTypedStorage = assert builtins.all (record:
     builtins.toString packageImportRoots.${builtins.unsafeDiscardStringContext record.configRoot} != record.configRoot)
   packageModules;
@@ -98,6 +108,7 @@ in {
   .storage; true;
   provisioningTypoRejected = assert rejects (project [valid {aos.provisioning.stroage = {};}]); true;
   storageTypoRejected = assert rejects (project [valid {aos.provisioning.storage.partitons = {};}]); true;
+  unknownSwapFieldRejected = assert rejects (project [valid {aos.provisioning.storage.swap.enabel = false;}]); true;
   malformedAncestorRejected = assert rejects (project [{aos.provisioning = 42;}]); true;
   malformedStorageTypeRejected = assert rejects (project [valid {aos.provisioning.storage.partitions.var.sizeMin = lib.mkForce 42;}]); true;
   unknownPartitionFieldRejected = assert rejects (project [valid {aos.provisioning.storage.partitions.var.sizeMni = "8G";}]); true;

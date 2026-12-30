@@ -156,6 +156,21 @@ pub struct StoragePlan {
     /// Logical MD array definitions, validated against declared partitions.
     #[serde(default)]
     pub arrays: BTreeMap<String, ArraySpec>,
+    /// Optional default swap-partition toggle evaluated from
+    /// `aos.provisioning.storage.swap`.
+    ///
+    /// Older projections omit this field. Canonical plans encode the resolved
+    /// partition table directly without carrying this evaluation-time toggle.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub swap: Option<SwapSpec>,
+}
+
+/// Default swap-partition toggle evaluated from `aos.provisioning.storage.swap`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SwapSpec {
+    /// Whether initial provisioning declares the default 2 GiB swap partition.
+    pub enable: bool,
 }
 
 /// One Linux MD array bound from declared partitions.
