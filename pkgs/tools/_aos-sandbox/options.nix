@@ -111,6 +111,12 @@
         description = "Optional `aos-net-proxy` hostname allowlist patterns (`host.example` or `*.example.com`).";
       };
 
+      proxyOnly = lib.mkOption {
+        type = lib.types.bool;
+        default = false;
+        description = "Authorize external egress (`internet` and `cidr` rules) exclusively through `aos-net-proxy`, omitting direct raw nftables forward rules in `e_<ID>`.";
+      };
+
       publish = lib.mkOption {
         type = lib.types.listOf lib.types.str;
         default = [];

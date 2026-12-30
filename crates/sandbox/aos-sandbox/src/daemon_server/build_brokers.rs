@@ -8,7 +8,7 @@
 //! commands run with zero guest `nix-daemon` and a strictly read-only
 //! `/nix/store`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write as _};
 use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt};
@@ -17,7 +17,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use aos_sandbox_core::alloc::{UID_SPAN, host_uid};
 use aos_sandbox_core::host_policy::HostPolicy;
@@ -25,6 +25,15 @@ use aos_sandbox_core::layout::{Runtime, STATE_ROOT, daemon_socket, run_dir};
 use aos_sandbox_core::nesting::effective_disclosure_domain;
 use serde_json::json;
 use sha2::{Digest as _, Sha256};
+
+use crate::sys::FileLock;
+
+/// Default maximum number of cached NAR SHA-256 digest files retained under
+/// `/var/lib/aos-sandbox/.nar-hashes`.
+pub(crate) const DEFAULT_NAR_HASH_CACHE_MAX_ENTRIES: usize = 16_384;
+
+const NAR_HASH_CACHE_LOCK_FILE: &str = ".cache.lock";
+const HOST_NIX_STORE_DIR: &str = "/nix/store";
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -114,11 +123,170 @@ fn resolve_broker_bin(config: &DaemonConfig) -> Option<PathBuf> {
     None
 }
 
-/// Computes or loads the cached canonical NAR SHA-256 hex digest for a read-only
-/// store entry so `broker-closure.json` carries real verifiable digests (never
-/// `"000...0"`) without re-hashing unchanged `/nix/store` paths on every start.
-fn compute_or_load_nar_sha256_hex(store_stage: &Path, name: &str) -> Option<String> {
+fn valid_nar_cache_entry_name(name: &str) -> bool {
+    !name.is_empty()
+        && !name.starts_with('.')
+        && !name.contains('/')
+        && !name.contains('\\')
+        && !name.contains('\0')
+}
+
+/// Evicts the oldest `.nar-hashes` entries under `cache_dir` until at most
+/// `max_entries` regular cache files remain. Caller must hold
+/// `NAR_HASH_CACHE_LOCK_FILE` exclusively.
+fn evict_nar_hash_cache_locked(
+    cache_dir: &Path,
+    max_entries: usize,
+    protected_name: Option<&str>,
+) -> usize {
+    let Ok(read_dir) = fs::read_dir(cache_dir) else {
+        return 0;
+    };
+
+    let mut entries: Vec<(SystemTime, String, PathBuf)> = Vec::new();
+    for item in read_dir.flatten() {
+        let name_os = item.file_name();
+        let Some(name_str) = name_os.to_str() else {
+            continue;
+        };
+        if !valid_nar_cache_entry_name(name_str) {
+            continue;
+        }
+        let path = item.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        let mtime = meta.modified().unwrap_or(UNIX_EPOCH);
+        entries.push((mtime, name_str.to_string(), path));
+    }
+
+    if entries.len() <= max_entries {
+        return 0;
+    }
+
+    // Oldest-first ordering with deterministic tie-breaking on entry name.
+    entries.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+
+    let mut excess = entries.len() - max_entries;
+    let mut removed = 0usize;
+    for (_, name, path) in entries {
+        if excess == 0 {
+            break;
+        }
+        if max_entries > 0 && protected_name == Some(name.as_str()) {
+            continue;
+        }
+        if fs::remove_file(&path).is_ok() {
+            excess -= 1;
+            removed += 1;
+        }
+    }
+    removed
+}
+
+/// Collects all store basenames currently present across every domain
+/// subdirectory of `broker_store_dir` (`.broker-store/<domain-slug>/<name>`).
+fn collect_broker_store_entry_names(broker_store_dir: &Path) -> BTreeSet<String> {
+    let mut names = BTreeSet::new();
+    let Ok(domains) = fs::read_dir(broker_store_dir) else {
+        return names;
+    };
+    for domain_entry in domains.flatten() {
+        let domain_path = domain_entry.path();
+        if !domain_path.is_dir() {
+            continue;
+        }
+        let Ok(items) = fs::read_dir(&domain_path) else {
+            continue;
+        };
+        for item in items.flatten() {
+            if let Some(name) = item.file_name().to_str()
+                && valid_nar_cache_entry_name(name)
+            {
+                names.insert(name.to_string());
+            }
+        }
+    }
+    names
+}
+
+/// Prunes stale `.nar-hashes` entries that no longer exist in `host_store_dir`
+/// or `broker_store_dir`, cleans up stray `.tmp` files, and enforces the
+/// `max_entries` cap with oldest-first eviction under an exclusive `flock`.
+pub(crate) fn prune_nar_hash_cache(
+    cache_dir: &Path,
+    host_store_dir: &Path,
+    broker_store_dir: &Path,
+    max_entries: usize,
+) -> usize {
+    if !cache_dir.is_dir() {
+        return 0;
+    }
+    let Ok(_lock) = FileLock::lock_exclusive(&cache_dir.join(NAR_HASH_CACHE_LOCK_FILE)) else {
+        return 0;
+    };
+
+    let host_store_present = host_store_dir.is_dir();
+    let broker_names = collect_broker_store_entry_names(broker_store_dir);
+    let mut removed = 0usize;
+
+    if let Ok(read_dir) = fs::read_dir(cache_dir) {
+        for item in read_dir.flatten() {
+            let name_os = item.file_name();
+            let Some(name_str) = name_os.to_str() else {
+                continue;
+            };
+            if name_str == NAR_HASH_CACHE_LOCK_FILE {
+                continue;
+            }
+            let path = item.path();
+            if name_str.starts_with('.') && name_str.ends_with(".tmp") {
+                let _ = fs::remove_file(&path);
+                continue;
+            }
+            if !valid_nar_cache_entry_name(name_str) {
+                continue;
+            }
+            if host_store_present
+                && fs::symlink_metadata(host_store_dir.join(name_str)).is_err()
+                && !broker_names.contains(name_str)
+                && fs::remove_file(&path).is_ok()
+            {
+                removed += 1;
+            }
+        }
+    }
+
+    removed += evict_nar_hash_cache_locked(cache_dir, max_entries, None);
+    removed
+}
+
+/// Prunes stale and excess `.nar-hashes` entries under `STATE_ROOT` during
+/// daemon startup recovery.
+pub(crate) fn prune_nar_hash_cache_on_startup() {
     let cache_dir = PathBuf::from(STATE_ROOT).join(".nar-hashes");
+    let broker_store_dir = PathBuf::from(STATE_ROOT).join(".broker-store");
+    let _ = prune_nar_hash_cache(
+        &cache_dir,
+        Path::new(HOST_NIX_STORE_DIR),
+        &broker_store_dir,
+        DEFAULT_NAR_HASH_CACHE_MAX_ENTRIES,
+    );
+}
+
+fn compute_or_load_nar_sha256_hex_in(
+    cache_dir: &Path,
+    store_stage: &Path,
+    name: &str,
+    max_entries: usize,
+) -> Option<String> {
+    if !valid_nar_cache_entry_name(name) {
+        return None;
+    }
+
     let cache_file = cache_dir.join(name);
     if let Ok(cached) = fs::read_to_string(&cache_file) {
         let trimmed = cached.trim();
@@ -132,9 +300,27 @@ fn compute_or_load_nar_sha256_hex(store_stage: &Path, name: &str) -> Option<Stri
     hash_nar_path(&entry_path, &mut hasher).ok()?;
     let hex_digest = hex::encode(hasher.finalize());
 
-    let _ = fs::create_dir_all(&cache_dir);
-    let _ = write_atomic_mode(&cache_file, format!("{hex_digest}\n").as_bytes(), 0o644);
+    if max_entries > 0 && fs::create_dir_all(cache_dir).is_ok() {
+        let _ = fs::set_permissions(cache_dir, fs::Permissions::from_mode(0o700));
+        if let Ok(_lock) = FileLock::lock_exclusive(&cache_dir.join(NAR_HASH_CACHE_LOCK_FILE)) {
+            let _ = write_atomic_mode(&cache_file, format!("{hex_digest}\n").as_bytes(), 0o644);
+            let _ = evict_nar_hash_cache_locked(cache_dir, max_entries, Some(name));
+        }
+    }
     Some(hex_digest)
+}
+
+/// Computes or loads the cached canonical NAR SHA-256 hex digest for a read-only
+/// store entry so `broker-closure.json` carries real verifiable digests (never
+/// `"000...0"`) without re-hashing unchanged `/nix/store` paths on every start.
+fn compute_or_load_nar_sha256_hex(store_stage: &Path, name: &str) -> Option<String> {
+    let cache_dir = PathBuf::from(STATE_ROOT).join(".nar-hashes");
+    compute_or_load_nar_sha256_hex_in(
+        &cache_dir,
+        store_stage,
+        name,
+        DEFAULT_NAR_HASH_CACHE_MAX_ENTRIES,
+    )
 }
 
 fn hash_nar_str(h: &mut Sha256, bytes: &[u8]) {
@@ -474,10 +660,14 @@ fn build_broker_optional_args(
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
-    use super::{build_broker_optional_args, write_atomic_mode};
+    use super::{
+        NAR_HASH_CACHE_LOCK_FILE, build_broker_optional_args, compute_or_load_nar_sha256_hex_in,
+        prune_nar_hash_cache, write_atomic_mode,
+    };
     use crate::daemon_server::DaemonConfig;
-    use std::fs;
+    use std::fs::{self, OpenOptions};
     use std::os::unix::fs::PermissionsExt as _;
+    use std::time::{Duration, UNIX_EPOCH};
 
     #[test]
     fn write_atomic_mode_creates_0600_file_without_leaving_temp_files() {
@@ -529,5 +719,103 @@ mod tests {
                 "cache.aos.example-2:BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=",
             ]
         );
+    }
+
+    #[test]
+    fn nar_hash_cache_enforces_max_entries_with_oldest_first_eviction() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache_dir = dir.path().join(".nar-hashes");
+        let store_stage = dir.path().join("store");
+        fs::create_dir_all(&store_stage).unwrap();
+
+        for (idx, name) in ["aaa-first", "bbb-second", "ccc-third"].iter().enumerate() {
+            fs::write(store_stage.join(name), format!("payload-{idx}")).unwrap();
+        }
+
+        let h1 = compute_or_load_nar_sha256_hex_in(&cache_dir, &store_stage, "aaa-first", 2)
+            .expect("hash first");
+        // Set explicit ascending mtimes so oldest-first order is deterministic regardless
+        // of filesystem timestamp granularity.
+        OpenOptions::new()
+            .write(true)
+            .open(cache_dir.join("aaa-first"))
+            .unwrap()
+            .set_modified(UNIX_EPOCH + Duration::from_secs(100))
+            .unwrap();
+
+        let h2 = compute_or_load_nar_sha256_hex_in(&cache_dir, &store_stage, "bbb-second", 2)
+            .expect("hash second");
+        OpenOptions::new()
+            .write(true)
+            .open(cache_dir.join("bbb-second"))
+            .unwrap()
+            .set_modified(UNIX_EPOCH + Duration::from_secs(200))
+            .unwrap();
+
+        assert!(cache_dir.join("aaa-first").exists());
+        assert!(cache_dir.join("bbb-second").exists());
+        assert!(cache_dir.join(NAR_HASH_CACHE_LOCK_FILE).exists());
+
+        // Inserting a third entry with max_entries = 2 must evict the oldest entry ("aaa-first").
+        let h3 = compute_or_load_nar_sha256_hex_in(&cache_dir, &store_stage, "ccc-third", 2)
+            .expect("hash third");
+        assert_eq!(h1.len(), 64);
+        assert_eq!(h2.len(), 64);
+        assert_eq!(h3.len(), 64);
+        assert!(!cache_dir.join("aaa-first").exists());
+        assert!(cache_dir.join("bbb-second").exists());
+        assert!(cache_dir.join("ccc-third").exists());
+
+        // Cache hit returns the exact persisted digest without recomputing.
+        let cached_h2 =
+            compute_or_load_nar_sha256_hex_in(&cache_dir, &store_stage, "bbb-second", 2)
+                .expect("cached hit");
+        assert_eq!(cached_h2, h2);
+    }
+
+    #[test]
+    fn prune_nar_hash_cache_removes_stale_and_excess_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache_dir = dir.path().join(".nar-hashes");
+        let host_store = dir.path().join("nix-store");
+        let broker_store = dir.path().join(".broker-store");
+        fs::create_dir_all(&cache_dir).unwrap();
+        fs::create_dir_all(&host_store).unwrap();
+        fs::create_dir_all(broker_store.join("public")).unwrap();
+
+        let digest = format!("{}\n", "a".repeat(64));
+        fs::write(host_store.join("live-host-1"), b"h1").unwrap();
+        fs::write(host_store.join("live-host-2"), b"h2").unwrap();
+        fs::write(broker_store.join("public/live-broker-1"), b"b1").unwrap();
+
+        for (name, secs) in [
+            ("stale-missing", 50u64),
+            ("live-host-1", 100),
+            ("live-broker-1", 200),
+            ("live-host-2", 300),
+        ] {
+            let p = cache_dir.join(name);
+            fs::write(&p, &digest).unwrap();
+            OpenOptions::new()
+                .write(true)
+                .open(&p)
+                .unwrap()
+                .set_modified(UNIX_EPOCH + Duration::from_secs(secs))
+                .unwrap();
+        }
+        // Orphaned temp file left by a crashed writer.
+        fs::write(cache_dir.join(".live-host-1.123.1.tmp"), b"partial").unwrap();
+
+        // Prune with max_entries = 2:
+        // - `stale-missing` is removed because it is absent from both host_store and broker_store.
+        // - `live-host-1` (oldest live entry) is evicted to satisfy max_entries = 2.
+        // - `live-broker-1` (present only in .broker-store) and `live-host-2` survive.
+        let removed = prune_nar_hash_cache(&cache_dir, &host_store, &broker_store, 2);
+        assert_eq!(removed, 2);
+        assert!(!cache_dir.join("stale-missing").exists());
+        assert!(!cache_dir.join(".live-host-1.123.1.tmp").exists());
+        assert!(!cache_dir.join("live-host-1").exists());
+        assert!(cache_dir.join("live-broker-1").exists());
+        assert!(cache_dir.join("live-host-2").exists());
     }
 }

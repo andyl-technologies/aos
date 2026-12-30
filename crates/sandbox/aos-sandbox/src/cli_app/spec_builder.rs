@@ -287,6 +287,7 @@ fn default_spec(name: String, base: String) -> Spec {
             allow: Vec::new(),
             publish: Vec::new(),
             host_allowlist: Vec::new(),
+            proxy_only: false,
         },
         attachments: Vec::new(),
         secrets: Vec::new(),

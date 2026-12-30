@@ -164,6 +164,10 @@ pub struct Network {
     /// Optional hostname allowlist patterns (`github.com` or `*.crates.io`)
     /// enforced by `aos-net-proxy`.
     pub host_allowlist: Vec<String>,
+    /// When `true`, external egress (`internet` and `cidr` rules) is authorized
+    /// exclusively through `aos-net-proxy` (`CONNECT` / fetch proxy) and direct
+    /// forwarding rules are omitted from `e_<ID>`.
+    pub proxy_only: bool,
 }
 
 impl Network {
@@ -1044,6 +1048,7 @@ impl Network {
                 .map(Publish::from_json)
                 .collect::<Result<Vec<_>, _>>()?,
             host_allowlist: get_str_list(obj, "hostAllowlist")?,
+            proxy_only: get_bool_or(obj, "proxyOnly", false)?,
         })
     }
 
@@ -1065,6 +1070,9 @@ impl Network {
                 "hostAllowlist".to_string(),
                 Value::from(self.host_allowlist.clone()),
             );
+        }
+        if self.proxy_only {
+            obj.insert("proxyOnly".to_string(), Value::from(true));
         }
         Value::Object(obj)
     }
@@ -1424,5 +1432,31 @@ mod tests {
             assert!(!valid_terrane_base(bad), "expected `{bad}` to be rejected");
             assert!(!valid_base(bad), "expected valid_base(`{bad}`) to be false");
         }
+    }
+
+    #[test]
+    fn network_proxy_only_defaults_false_and_roundtrips() {
+        let default_net = Network::from_json(&serde_json::json!({
+            "dns": true,
+            "allow": [{"to": "internet", "port": 443, "proto": "tcp"}],
+            "publish": [],
+        }))
+        .unwrap();
+        assert!(!default_net.proxy_only);
+        assert!(default_net.to_json().get("proxyOnly").is_none());
+
+        let proxy_only_net = Network::from_json(&serde_json::json!({
+            "dns": true,
+            "allow": [{"to": "internet", "port": 443, "proto": "tcp"}],
+            "publish": [],
+            "hostAllowlist": ["github.com"],
+            "proxyOnly": true,
+        }))
+        .unwrap();
+        assert!(proxy_only_net.proxy_only);
+        assert!(!proxy_only_net.is_offline());
+        let encoded = proxy_only_net.to_json();
+        assert_eq!(encoded.get("proxyOnly"), Some(&Value::Bool(true)));
+        assert_eq!(Network::from_json(&encoded).unwrap(), proxy_only_net);
     }
 }

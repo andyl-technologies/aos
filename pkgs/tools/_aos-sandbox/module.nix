@@ -353,6 +353,11 @@ in {
             default = [];
             description = "Hostname allowlist patterns for `aos-net-proxy`.";
           };
+          proxy_only = lib.mkOption {
+            type = lib.types.bool;
+            default = false;
+            description = "Restrict external egress to `aos-net-proxy` by omitting direct `e_<ID>` forward rules.";
+          };
           publish = lib.mkOption {
             type = lib.types.listOf lib.types.str;
             default = [];
@@ -1036,6 +1041,7 @@ in {
               kvm = sbx.kvm;
               allow = sbx.allow;
               host_allowlist = sbx.hostAllowlist;
+              proxy_only = sbx.proxyOnly;
               publish = sbx.publish;
               roots = map builtins.toString sbx.roots;
               workdir = sbx.workdir;

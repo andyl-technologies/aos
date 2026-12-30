@@ -414,7 +414,7 @@ theorem ipv6_disabled_denies_native_v6 {net : Spec.Network}
 /-! ## Monotonic proxy network attenuation & taint rules -/
 
 /-- Strictly offline network (zero DNS, zero allow rules, zero published ports). -/
-def offlineNet : Spec.Network := ⟨false, [], [], []⟩
+def offlineNet : Spec.Network := ⟨false, [], [], [], false⟩
 
 /-- Computes the monotonically attenuated [`Spec.Network`] granted to a proxy
 request or FOD worker under `parentNet` and disclosure `domain`. -/
@@ -430,7 +430,7 @@ def attenuateProxyNetwork (parentNet : Spec.Network) (allowNet isEligible : Bool
       | .cidr _ => true
       | .sandbox _ => false
     if filtered.isEmpty then offlineNet
-    else ⟨parentNet.dns, filtered, [], parentNet.hostAllowlist⟩
+    else ⟨parentNet.dns, filtered, [], parentNet.hostAllowlist, parentNet.proxyOnly⟩
 
 theorem non_eligible_always_offline (parentNet : Spec.Network) (allowNet : Bool) (dom : String) :
     attenuateProxyNetwork parentNet allowNet false dom = offlineNet := by
@@ -518,7 +518,7 @@ theorem attenuateProxyNetwork_refines_parent (parentNet : Spec.Network)
     · simp [offlineNet, Nesting.networkAttenuated, Nesting.hostAllowlistAttenuated]
     · simp only [Nesting.networkAttenuated, Bool.and_eq_true, List.isEmpty_nil,
         List.all_eq_true, List.any_eq_true]
-      refine ⟨⟨⟨by cases parentNet.dns <;> rfl, trivial⟩, ?_⟩, ?_⟩
+      refine ⟨⟨⟨⟨by cases parentNet.dns <;> rfl, trivial⟩, ?_⟩, ?_⟩, by cases parentNet.proxyOnly <;> simp⟩
       · intro cRule hcMem
         simp only [List.mem_filter] at hcMem
         exact ⟨cRule, hcMem.1, withinAllow_refl (hCidrsValid cRule hcMem.1)⟩
@@ -668,7 +668,7 @@ def authorizeResolvedAddr (net : Spec.Network) (domain : String)
     (ip : IpAddr) (port : Nat) (allowV6 : Bool) : Bool :=
   let effNet : Spec.Network :=
     if domain == "public" then net
-    else ⟨net.dns, net.allow.filter fun r => match r.target with | .cidr _ => true | _ => false, [], net.hostAllowlist⟩
+    else ⟨net.dns, net.allow.filter fun r => match r.target with | .cidr _ => true | _ => false, [], net.hostAllowlist, net.proxyOnly⟩
   isIpAllowed effNet ip port allowV6
 
 /-- Route component used in singleflight deduplication keys.

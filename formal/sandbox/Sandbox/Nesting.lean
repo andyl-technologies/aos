@@ -163,13 +163,15 @@ def hostAllowlistAttenuated (parent child : List Text) (childAllowEmpty : Bool) 
 
 /-- Whether `childNet` is a valid attenuation of `parentNet`:
 child DNS requires parent DNS, child host port publishing is empty, every
-child allow rule lies within some parent allow rule, and any parent hostname
-allowlist is preserved or narrowed. -/
+child allow rule lies within some parent allow rule, any parent hostname
+allowlist is preserved or narrowed, and a `proxyOnly` parent cannot spawn a
+direct-egress child with non-empty allow rules. -/
 def networkAttenuated (parentNet childNet : Spec.Network) : Bool :=
   (!childNet.dns || parentNet.dns) &&
     childNet.publish.isEmpty &&
     childNet.allow.all (fun cRule => parentNet.allow.any fun pRule => withinAllow pRule cRule) &&
-    hostAllowlistAttenuated parentNet.hostAllowlist childNet.hostAllowlist childNet.allow.isEmpty
+    hostAllowlistAttenuated parentNet.hostAllowlist childNet.hostAllowlist childNet.allow.isEmpty &&
+    (!parentNet.proxyOnly || childNet.proxyOnly || childNet.allow.isEmpty)
 
 /-! ## Host authority and child admission -/
 
@@ -463,9 +465,24 @@ theorem child_attenuated_dns_monotonic
     (childDns : childSpec.network.dns = true) :
     parentSpec.network.dns = true := by
   simp only [childAttenuated, networkAttenuated, Bool.and_eq_true, Bool.or_eq_true] at h
-  obtain ⟨⟨⟨_, ⟨⟨⟨hnot | hpar, _⟩, _⟩, _⟩⟩, _⟩, _⟩ := h
+  obtain ⟨⟨⟨_, ⟨⟨⟨⟨hnot | hpar, _⟩, _⟩, _⟩, _⟩⟩, _⟩, _⟩ := h
   · simp [childDns] at hnot
   · exact hpar
+
+/-- A `proxyOnly` parent never admits a direct-egress child with non-empty allow rules. -/
+theorem child_attenuated_proxyOnly_monotonic
+    {parentSpec childSpec : Spec.Spec} {parentNesting childNesting : NestingPolicy}
+    {parentDomain childDomain : String} {activeChildren usedDisk : Nat}
+    (h : childAttenuated parentSpec parentNesting parentDomain activeChildren usedDisk
+      childSpec childNesting childDomain = true)
+    (hParentProxy : parentSpec.network.proxyOnly = true)
+    (hChildHasAllow : childSpec.network.allow.isEmpty = false) :
+    childSpec.network.proxyOnly = true := by
+  simp only [childAttenuated, networkAttenuated, Bool.and_eq_true, Bool.or_eq_true] at h
+  obtain ⟨⟨⟨_, ⟨_, (hnot | hchild) | hempty⟩⟩, _⟩, _⟩ := h
+  · simp [hParentProxy] at hnot
+  · exact hchild
+  · simp [hChildHasAllow] at hempty
 
 /-- Resource ceilings, fan-out, sub-pool budgets, `buildBroker`, `fuse`, and
 `kvm` are all monotonic across nested child creation. -/

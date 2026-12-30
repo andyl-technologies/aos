@@ -65,6 +65,7 @@ fn internet_network() -> Network {
         }],
         publish: Vec::new(),
         host_allowlist: Vec::new(),
+        proxy_only: false,
     }
 }
 
@@ -999,6 +1000,7 @@ async fn fetch_socket_scm_rights_and_admin_socket_roundtrip() {
             }],
             publish: Vec::new(),
             host_allowlist: Vec::new(),
+            proxy_only: false,
         },
         host_allowlist: vec![HostPattern::Wildcard("example.org".to_string())],
         connect_allowed: true,
@@ -1329,6 +1331,7 @@ fn h4_authorizer_blocks_sandbox_subnet_and_local_interface_ips_even_on_cidr() {
             }],
             publish: Vec::new(),
             host_allowlist: Vec::new(),
+            proxy_only: false,
         },
         allow_fetch_network: true,
     };
@@ -2995,6 +2998,7 @@ async fn daemon_config_wires_denied_cidrs_suffixes_and_fetch_semaphore_eviction(
         }],
         publish: Vec::new(),
         host_allowlist: Vec::new(),
+        proxy_only: false,
     };
     let digest = hex::encode(Sha256::digest(b"hello"));
 
@@ -3021,4 +3025,141 @@ async fn daemon_config_wires_denied_cidrs_suffixes_and_fetch_semaphore_eviction(
     let mut bad_cfg = cfg;
     bad_cfg.denied_cidrs = vec!["not-a-cidr".to_string()];
     assert!(crate::NetProxyServer::from_config(&bad_cfg).is_err());
+}
+
+#[test]
+fn proxy_only_egress_omits_direct_forward_rules_while_proxy_enforces_host_policy() {
+    use crate::policy::EgressAuthorizer as _;
+    use aos_sandbox_core::addr::parse_dotted;
+    use aos_sandbox_core::firewall::{egress, host_in, install_with_proxy};
+    use std::collections::BTreeMap;
+
+    let subnet = Cidr::parse("10.200.0.0/16").unwrap();
+    let gw = parse_dotted("10.200.0.1").unwrap();
+    let sbx_ip = parse_dotted("10.200.0.5").unwrap();
+
+    let net = Network {
+        dns: true,
+        allow: vec![Allow {
+            target: Target::Internet,
+            port: Some(443),
+            proto: Some(Proto::Tcp),
+        }],
+        publish: Vec::new(),
+        host_allowlist: vec!["github.com".to_string(), "*.crates.io".to_string()],
+        proxy_only: true,
+    };
+
+    // 1. Firewall chains omit direct internet forward rules in `e_<ID>` while
+    //    allowing gateway DNS (:53) and SO_MARK proxy port (:3128) in `h_<ID>`.
+    let forward = egress(sbx_ip, &BTreeMap::new(), &net);
+    let host = host_in(sbx_ip, gw, &net);
+    let script = install_with_proxy(subnet, 7, &forward, &host, gw, Some(3128));
+    assert!(
+        !script
+            .iter()
+            .any(|line| line.contains("e_7 ip daddr != @reserved")),
+        "proxy_only sandbox must not receive raw e_7 internet forward rules"
+    );
+    assert!(script.iter().any(|line| {
+        line == "add rule inet aos_sbx h_7 ip daddr 10.200.0.1 meta l4proto { tcp, udp } th dport 53 accept"
+    }));
+    assert!(script.iter().any(|line| {
+        line == "add rule inet aos_sbx h_7 ip daddr 10.200.0.1 meta l4proto tcp th dport 3128 meta mark set 0x80000007 accept"
+    }));
+
+    // 2. `aos-net-proxy` still authorizes allowlisted hosts and denies
+    //    non-allowlisted hosts as well as `deniedHostSuffixes` hosts.
+    let auth = SandboxNetworkAuthorizer::new().with_denied_host_suffixes(vec![
+        ".internal".to_string(),
+        ".run.app".to_string(),
+        ".googleapis.com".to_string(),
+    ]);
+    let policy = SandboxProxyPolicy {
+        sandbox_id: 7,
+        disclosure_domain: "public".to_string(),
+        network: net,
+        host_allowlist: vec![
+            HostPattern::Exact("github.com".to_string()),
+            HostPattern::Wildcard("crates.io".to_string()),
+        ],
+        connect_allowed: true,
+        require_sni_match: true,
+        allow_fetch_network: false,
+        assigned_ip: Some(Ipv4Addr::new(10, 200, 0, 5)),
+    };
+    let mode = FetchEgressMode::AttenuatedNetwork {
+        mirrors: Vec::new(),
+        allow_http: false,
+        allow_ipv6: false,
+        allow_tainted_explicit_cidr: false,
+        max_url_len: 2048,
+    };
+
+    assert!(
+        auth.authorize_connect(&policy, &mode, "github.com", 443, false, Some("github.com"))
+            .is_ok()
+    );
+    assert!(
+        auth.authorize_connect(
+            &policy,
+            &mode,
+            "static.crates.io",
+            443,
+            false,
+            Some("static.crates.io")
+        )
+        .is_ok()
+    );
+    assert!(
+        auth.authorize_connect(
+            &policy,
+            &mode,
+            "evil.example",
+            443,
+            false,
+            Some("evil.example")
+        )
+        .is_err()
+    );
+    assert!(
+        auth.authorize_connect(
+            &policy,
+            &mode,
+            "metadata.google.internal",
+            443,
+            false,
+            Some("metadata.google.internal")
+        )
+        .is_err()
+    );
+    assert!(
+        auth.authorize_connect(
+            &policy,
+            &mode,
+            "storage.googleapis.com",
+            443,
+            false,
+            Some("storage.googleapis.com")
+        )
+        .is_err()
+    );
+
+    // Even if a denied suffix were somehow present in host_allowlist,
+    // `deniedHostSuffixes` takes precedence and fails closed.
+    let mut suffix_policy = policy;
+    suffix_policy
+        .host_allowlist
+        .push(HostPattern::Wildcard("run.app".to_string()));
+    assert!(
+        auth.authorize_connect(
+            &suffix_policy,
+            &mode,
+            "svc.run.app",
+            443,
+            false,
+            Some("svc.run.app")
+        )
+        .is_err()
+    );
 }

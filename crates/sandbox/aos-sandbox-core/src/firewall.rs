@@ -220,6 +220,10 @@ fn range_rule(allow: &Allow) -> Option<Rule> {
 }
 
 /// Builds a sandbox's forward chain (`e_<ID>`).
+///
+/// When `network.proxy_only` is `true`, external CIDR and `internet` forwarding
+/// rules are omitted so direct external packets drop in `from_sbx` and all
+/// external egress must pass through `aos-net-proxy`.
 #[must_use]
 pub fn egress(address: u32, peers: &BTreeMap<u64, u32>, network: &Network) -> Vec<Rule> {
     let mut rules = vec![
@@ -242,7 +246,9 @@ pub fn egress(address: u32, peers: &BTreeMap<u64, u32>, network: &Network) -> Ve
         conds: vec![Cond::ToAnySandbox],
         verdict: Verdict::Drop,
     });
-    rules.extend(network.allow.iter().filter_map(range_rule));
+    if !network.proxy_only {
+        rules.extend(network.allow.iter().filter_map(range_rule));
+    }
     rules
 }
 
@@ -724,5 +730,116 @@ mod tests {
         // Removing a sandbox while proxy is active preserves the non-sbx* drop rule.
         let rm_with_proxy = remove_with_proxy(subnet, 42, gw, Some(3128));
         assert!(rm_with_proxy.iter().any(|line| line == expected_drop));
+    }
+
+    #[test]
+    fn proxy_only_omits_direct_external_forward_rules_while_keeping_dns_and_proxy() {
+        let subnet = Cidr::parse("10.207.0.0/24").unwrap();
+        let gw = parse_dotted("10.207.0.1").unwrap();
+        let addr = parse_dotted("10.207.0.5").unwrap();
+        let public_ip = parse_dotted("93.184.216.34").unwrap();
+        let explicit_cidr = Cidr::parse("198.51.100.0/24").unwrap();
+        let explicit_ip = parse_dotted("198.51.100.10").unwrap();
+        let peers = BTreeMap::new();
+
+        let allow = vec![
+            Allow {
+                target: Target::Internet,
+                port: Some(443),
+                proto: Some(Proto::Tcp),
+            },
+            Allow {
+                target: Target::Cidr(explicit_cidr),
+                port: Some(443),
+                proto: Some(Proto::Tcp),
+            },
+        ];
+
+        let direct_net = Network {
+            dns: true,
+            allow: allow.clone(),
+            publish: Vec::new(),
+            host_allowlist: vec!["github.com".to_string()],
+            proxy_only: false,
+        };
+        let proxy_only_net = Network {
+            proxy_only: true,
+            ..direct_net.clone()
+        };
+
+        // Direct mode installs raw `e_42` internet & CIDR accept rules.
+        let direct_forward = egress(addr, &peers, &direct_net);
+        let direct_host = host_in(addr, gw, &direct_net);
+        let direct_script =
+            install_with_proxy(subnet, 42, &direct_forward, &direct_host, gw, Some(3128));
+        assert!(direct_script.iter().any(|line| {
+            line == "add rule inet aos_sbx e_42 ip daddr != @reserved meta l4proto tcp th dport 443 accept"
+        }));
+        assert!(direct_script.iter().any(|line| {
+            line == "add rule inet aos_sbx e_42 ip daddr 198.51.100.0/24 meta l4proto tcp th dport 443 accept"
+        }));
+
+        // Proxy-only mode omits ALL direct external forward rules from `e_42`
+        // while keeping gateway DNS (`:53`) and gateway proxy (`:3128`) in `h_42`.
+        let proxy_forward = egress(addr, &peers, &proxy_only_net);
+        let proxy_host = host_in(addr, gw, &proxy_only_net);
+        let proxy_script =
+            install_with_proxy(subnet, 42, &proxy_forward, &proxy_host, gw, Some(3128));
+        assert!(
+            !proxy_script
+                .iter()
+                .any(|line| line.contains("e_42 ip daddr != @reserved")),
+            "proxy_only must omit direct internet forward rules"
+        );
+        assert!(
+            !proxy_script
+                .iter()
+                .any(|line| line.contains("e_42 ip daddr 198.51.100.0/24")),
+            "proxy_only must omit direct CIDR forward rules"
+        );
+        assert!(proxy_script.iter().any(|line| {
+            line == "add rule inet aos_sbx h_42 ip daddr 10.207.0.1 meta l4proto { tcp, udp } th dport 53 accept"
+        }));
+        assert!(proxy_script.iter().any(|line| {
+            line == "add rule inet aos_sbx h_42 ip daddr 10.207.0.1 meta l4proto tcp th dport 3128 meta mark set 0x8000002a accept"
+        }));
+
+        // Concrete packet verdicts confirm direct public & CIDR packets drop under proxy_only.
+        let direct_internet_pkt = Packet {
+            source: addr,
+            dest: public_ip,
+            transport: Transport::Tcp,
+            port: 443,
+            route: Route::External,
+            established: false,
+        };
+        let direct_cidr_pkt = Packet {
+            dest: explicit_ip,
+            ..direct_internet_pkt
+        };
+        let dns_pkt = Packet {
+            source: addr,
+            dest: gw,
+            transport: Transport::Udp,
+            port: 53,
+            route: Route::Host,
+            established: false,
+        };
+        assert_eq!(
+            verdict(addr, gw, &peers, &direct_net, &direct_internet_pkt),
+            Verdict::Accept
+        );
+        assert_eq!(
+            verdict(addr, gw, &peers, &proxy_only_net, &direct_internet_pkt),
+            Verdict::Drop
+        );
+        assert_eq!(
+            verdict(addr, gw, &peers, &proxy_only_net, &direct_cidr_pkt),
+            Verdict::Drop
+        );
+        assert_eq!(
+            verdict(addr, gw, &peers, &proxy_only_net, &dns_pkt),
+            Verdict::Accept
+        );
     }
 }

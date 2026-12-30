@@ -416,6 +416,7 @@ mod tests {
                 allow: Vec::new(),
                 publish: Vec::new(),
                 host_allowlist: Vec::new(),
+                proxy_only: false,
             },
             roots: Vec::new(),
             caches: Vec::new(),

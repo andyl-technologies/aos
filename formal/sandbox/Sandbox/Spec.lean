@@ -73,6 +73,10 @@ structure Network where
   publish : List Publish
   /-- Optional hostname allowlist patterns (`host` or `*.suffix`) enforced by `aos-net-proxy`. -/
   hostAllowlist : List Text := []
+  /-- When `true`, external egress (`internet` and `cidr` rules) is authorized
+  exclusively through `aos-net-proxy` (`CONNECT` / fetch proxy) and direct
+  forwarding rules are omitted from `e_<ID>`. -/
+  proxyOnly : Bool := false
   deriving Repr, DecidableEq
 
 /-- What an attachment shows at `/mnt/NAME`. -/

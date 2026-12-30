@@ -90,7 +90,10 @@
       disk
       dns
       fuse
+      kvm
       allow
+      hostAllowlist
+      proxyOnly
       publish
       workdir
       env
@@ -121,6 +124,8 @@
       capacity
       pool
       maxPerUser
+      rootExemptFromMaxPerUser
+      allowKvm
       maxDisk
       maxMemory
       maxCpu
@@ -153,6 +158,20 @@
         networkPolicyPath
         domain
         retireHostNixDaemon
+        closureManifest
+        parentStoreStage
+        workerMemoryBytes
+        workerDiskBytes
+        workerCpuPercent
+        workerTasks
+        maxActiveBuilds
+        maxPromoteBytes
+        maxAddToStoreBytes
+        substituterUrls
+        allowOnDemandSubstitute
+        readOnlyUpstream
+        socketGroup
+        socketMode
         ;
     };
     netProxy = {
@@ -171,6 +190,8 @@
         cacheMaxBytes
         maxFetchBytes
         maxRedirects
+        deniedCidrs
+        deniedHostSuffixes
         extraCaBundle
         terraneReapiSocket
         memoryMaxBytes
