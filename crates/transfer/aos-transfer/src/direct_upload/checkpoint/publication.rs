@@ -155,6 +155,14 @@ impl SqliteDirectCheckpoints {
     /// manifest/count and monotonic accepted progress. This changes metadata
     /// lease custody, never a provider grant or an unknown provider effect.
     ///
+    /// `next_chunk_index` is enforced as monotonic only while a session is
+    /// `"accepting"`. Once `"sealed"` (`admitted_object_count == object_count`),
+    /// no further manifest chunks can be appended, so a reconstructed sealed
+    /// replay (for example after retrying a failed publication whose manifest
+    /// session row was rebuilt from persisted objects) may carry a different
+    /// or lower `next_chunk_index` (such as `0`) as long as it remains within
+    /// `object_count` and every publication/manifest/count invariant holds.
+    ///
     /// # Errors
     /// Rejects missing original intent, changed owner/manifest/count, regressing
     /// progress, unsupported state or private persistence failure.
@@ -178,6 +186,7 @@ impl SqliteDirectCheckpoints {
                 sqlite::read(transaction, "publication_header", "publication", 0, 0)?
                     .ok_or(DirectClientError::Checkpoint)?;
             original.validate()?;
+
             // Sealed manifest sessions intentionally mask persisted lease
             // tokens to `""` and `lease_expires_at` to `0` on replay; accepting
             // sessions still require a valid non-empty lease identity.
@@ -198,21 +207,34 @@ impl SqliteDirectCheckpoints {
             {
                 return Err(DirectClientError::Checkpoint);
             }
+
             let previous: Option<Admission> =
                 sqlite::read(transaction, "publication_admission", "publication", 0, 0)?;
-            if let Some(previous) = previous
-                && (value.publication_id != previous.publication_id
+            if let Some(previous) = previous {
+                // `next_chunk_index` only governs chunk append ordering while
+                // the session is `"accepting"`. Once `"sealed"`, all objects
+                // are admitted (`admitted_object_count == object_count`) and no
+                // further chunks can be appended; a server replay reconstructed
+                // from the complete persisted object inventory after a retry
+                // may therefore report a different or lower `next_chunk_index`
+                // (such as `0`).
+                let accepting_chunk_regressed = value.state == "accepting"
+                    && value.next_chunk_index < previous.next_chunk_index;
+                let sealed_regressed = previous.state == "sealed"
+                    && (value.state != "sealed"
+                        || value.admitted_object_count != previous.admitted_object_count);
+
+                if value.publication_id != previous.publication_id
                     || value.manifest_digest != previous.manifest_digest
                     || value.object_count != previous.object_count
                     || value.admitted_object_count < previous.admitted_object_count
-                    || value.next_chunk_index < previous.next_chunk_index
-                    || (previous.state == "sealed"
-                        && (value.state != "sealed"
-                            || value.admitted_object_count != previous.admitted_object_count
-                            || value.next_chunk_index != previous.next_chunk_index)))
-            {
-                return Err(DirectClientError::Checkpoint);
+                    || accepting_chunk_regressed
+                    || sealed_regressed
+                {
+                    return Err(DirectClientError::Checkpoint);
+                }
             }
+
             sqlite::write(
                 transaction,
                 "publication_admission",
