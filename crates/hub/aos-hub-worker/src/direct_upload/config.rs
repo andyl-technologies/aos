@@ -285,6 +285,11 @@ pub(crate) fn managed_descriptor(
         },
         clock_qualification: clock_qualification.to_owned(),
         clock_uncertainty_seconds: WireInteger::new(uncertainty),
+        s3_endpoint_origin: env
+            .var("HUB_DIRECT_UPLOAD_R2_S3_ENDPOINT")
+            .ok()
+            .map(|value| value.to_string())
+            .filter(|value| !value.is_empty()),
     };
     ensure!(
         profile.account_id.len() == 32

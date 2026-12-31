@@ -348,6 +348,11 @@ pub struct HybridDirectUploadDeployConfig {
     /// Worker's configured `HUB_DIRECT_UPLOAD_MAX_OBJECT_BYTES` (default 5 GiB).
     #[serde(default)]
     pub maximum_object_bytes: Option<u64>,
+    /// Optional canonical HTTPS S3 endpoint origin override (`https://host[:port]`).
+    ///
+    /// Defaults to `https://<account_id>.r2.cloudflarestorage.com` when omitted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub s3_endpoint_origin: Option<String>,
 }
 
 const fn default_clock_uncertainty_seconds() -> u64 {
@@ -434,6 +439,21 @@ impl HybridDirectUploadDeployConfig {
             anyhow::ensure!(
                 (1..=MAX_DIRECT_OBJECT_BYTES).contains(&maximum_object_bytes),
                 "direct upload maximum_object_bytes must be within 1..={MAX_DIRECT_OBJECT_BYTES}"
+            );
+        }
+        if let Some(origin) = &self.s3_endpoint_origin {
+            let parsed = url::Url::parse(origin)
+                .context("direct upload s3_endpoint_origin must be a valid HTTPS origin")?;
+            anyhow::ensure!(
+                parsed.scheme() == "https"
+                    && parsed.host_str().is_some()
+                    && parsed.path() == "/"
+                    && parsed.username().is_empty()
+                    && parsed.password().is_none()
+                    && parsed.query().is_none()
+                    && parsed.fragment().is_none()
+                    && parsed.origin().ascii_serialization() == *origin,
+                "direct upload s3_endpoint_origin must be a canonical https:// origin"
             );
         }
         Ok(())
@@ -3148,6 +3168,7 @@ mod tests {
                 private_policy_id: "private-stage-v1".into(),
                 clock_uncertainty_seconds: 2,
                 maximum_object_bytes: None,
+                s3_endpoint_origin: None,
             }),
             direct_upload_queues: Some(HybridDirectUploadQueueConfig {
                 bulk: "aos-hub-verify-bulk".into(),

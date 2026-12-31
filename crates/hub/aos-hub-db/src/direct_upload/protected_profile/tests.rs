@@ -17,6 +17,7 @@ fn managed() -> DirectProtectedProfile {
         checksum_algorithm: DirectChecksumAlgorithm::Sha256,
         clock_qualification: "11".repeat(32),
         clock_uncertainty_seconds: WireInteger::new(2),
+        s3_endpoint_origin: None,
     };
     // Static fixture material is computed, never advertised as runtime qualification.
     profile.credential_fingerprint = profile

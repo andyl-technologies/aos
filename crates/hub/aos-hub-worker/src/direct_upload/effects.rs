@@ -244,7 +244,7 @@ async fn grant_inner(
             let (_, credentials) = authority.managed(env)?;
             let key = direct_staging_key(&admission.session_id, placement)?;
             let path = format!("/{}/{}", profile.bucket_name, key);
-            let host = format!("{}.r2.cloudflarestorage.com", profile.account_id);
+            let host = profile.s3_host()?;
             let date =
                 aos_hub_service::sigv4::amz_date_from_unix(i64::try_from(record.issued_at.get())?);
             let seconds = u32::try_from(

@@ -20,6 +20,7 @@ fn fixture() -> (
         checksum_algorithm: DirectChecksumAlgorithm::Sha256,
         clock_qualification: "22".repeat(32),
         clock_uncertainty_seconds: WireInteger::new(2),
+        s3_endpoint_origin: None,
     };
     let policy = DirectPrivateStagePolicyRef {
         policy_id: "private-policy".into(),

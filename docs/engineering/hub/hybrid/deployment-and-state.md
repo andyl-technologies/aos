@@ -89,7 +89,16 @@ read-only hardlinked layouts, canonical `release-<ver>` publication with
 `AdvanceReleaseChannel`, `> 8 MiB` streamed Connect RPC responses, declarative
 direct-upload profile discovery and session admission over distinct probe and
 public Worker origins, public HTML browse caching (including empty-registry
-`/-/abilities`), and raw uncompressed WASM asset delivery.
+`/-/abilities`), raw uncompressed WASM asset delivery, full `direct_required`
+release lifecycle verification (detached `HEAD` indexing distinct from the
+SemVer release tag, staged direct uploads over a local HTTPS S3-to-Miniflare-R2
+bridge, `PublishInlineBatch` small mutable pointers, CDN read-back verification,
+channel promotion across all 256 partitions, OCI tag promotion, `aos image list`
+and `ImageService/ResolveImage`, and public browse-route cache hits), and
+failure-recovery resume checks (reconstructed sealed manifest sessions, stale
+verified and aborted local SQLite checkpoint journal entries, idempotent
+`CompleteBatch` replay on already-committed sessions, and idempotent
+`CommitRegistryPublication` replay after a failed index job).
 
 The suite runs hermetically inside the Nix build sandbox with no network or KVM
 requirement (`nix-build -A checks.integration.aos-hub-hybrid-e2e-live-hybrid-topology`)

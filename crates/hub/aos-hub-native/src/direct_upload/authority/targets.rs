@@ -615,9 +615,7 @@ impl NativeDirectUploadAuthority {
                 })
                 .context("direct accepted profile absent")?;
             let provider_origin = match selected {
-                DirectProtectedProfile::Managed { profile, .. } => {
-                    managed_storage_origin(&profile.account_id)
-                }
+                DirectProtectedProfile::Managed { profile, .. } => profile.s3_origin()?,
                 DirectProtectedProfile::External { profile, .. } => {
                     minimum_object_bytes = 1;
                     use aos_hub_db::storage_authority::StorageAuthorityHost;

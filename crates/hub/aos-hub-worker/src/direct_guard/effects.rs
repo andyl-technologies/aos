@@ -393,11 +393,17 @@ pub(super) async fn managed_promote(
         let DirectProtectedProfile::Managed { profile, .. } = protected else {
             anyhow::bail!("direct managed producer physical profile differs");
         };
+        let s3_host_override = profile
+            .s3_endpoint_origin
+            .as_ref()
+            .map(|_| profile.s3_host())
+            .transpose()?;
         let endpoint = ManagedS3Endpoint {
             account_id: &profile.account_id,
             bucket_name: &profile.bucket_name,
             access_key: &credentials.access_key,
             secret_key: &credentials.secret_key,
+            s3_host_override: s3_host_override.as_deref(),
         };
         let specs =
             managed_copy::plan_copy_parts(owner.source.byte_size.get(), SERVER_COPY_PART_BYTES)?;

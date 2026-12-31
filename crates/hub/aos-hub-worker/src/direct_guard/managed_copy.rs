@@ -108,6 +108,8 @@ pub(crate) struct ManagedS3Endpoint<'a> {
     pub(crate) access_key: &'a str,
     /// Worker-owned R2 S3 secret access key.
     pub(crate) secret_key: &'a str,
+    /// Optional SigV4 `Host` authority override (`host` or `host:port`).
+    pub(crate) s3_host_override: Option<&'a str>,
 }
 
 impl std::fmt::Debug for ManagedS3Endpoint<'_> {
@@ -481,7 +483,10 @@ fn with_presign_params<T>(
             && !destination_key.starts_with('/'),
         "invalid managed server copy endpoint"
     );
-    let host = format!("{}.r2.cloudflarestorage.com", endpoint.account_id);
+    let host = match endpoint.s3_host_override {
+        Some(override_host) => override_host.to_owned(),
+        None => format!("{}.r2.cloudflarestorage.com", endpoint.account_id),
+    };
     let path = format!("/{}/{}", endpoint.bucket_name, destination_key);
     let amz_date = amz_date_from_unix(now);
     sign(&PresignParams {

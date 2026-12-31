@@ -48,6 +48,7 @@ fn worker_managed_profile(
         checksum_algorithm: profile.checksum_algorithm_kind().unwrap(),
         clock_qualification,
         clock_uncertainty_seconds: WireInteger::new(profile.clock_uncertainty_seconds),
+        s3_endpoint_origin: profile.s3_endpoint_origin.clone(),
     };
     managed.credential_fingerprint = managed
         .fingerprint_with_credentials(access_key, secret_key)

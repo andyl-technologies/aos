@@ -350,6 +350,7 @@ fn managed_profile_commitment_uses_actual_secret_coordinates_and_generation() {
         checksum_algorithm: DirectChecksumAlgorithm::Sha256,
         clock_qualification: "66".repeat(32),
         clock_uncertainty_seconds: WireInteger::new(1),
+        s3_endpoint_origin: None,
     };
     let commitment = profile
         .fingerprint_with_credentials("access-canary", "secret-canary")
