@@ -1,10 +1,12 @@
 ##! Target GCC shared runtimes separated from the Linux-hosted cross compiler.
 {
   buildStdenv,
+  buildPackages,
   buildPlatform,
   hostPlatform,
   binutils,
   gcc,
+  glibc,
 }: let
   runtimeLibraryDirectory =
     if buildPlatform.config == hostPlatform.config
@@ -35,11 +37,14 @@ in
         done
 
         # GCC installs libgcc_s.so as a linker script. Strip the remaining
-        # target ELF libraries so their debug tables cannot retain build inputs.
+        # target ELF libraries so their debug tables cannot retain build inputs,
+        # and set RUNPATH to target glibc plus $ORIGIN so DT_RUNPATH consumers
+        # resolve transitive runtime dependencies such as libstdc++ -> libgcc_s.
         for library in "$out/lib/"*.so.*; do
           if test ! -L "$library"; then
             ${buildStdenv.coreutils}/bin/chmod u+w "$library"
             ${binutils}/bin/strip --strip-unneeded "$library"
+            ${buildPackages.patchelf}/bin/patchelf --set-rpath '${glibc}/lib:$ORIGIN' "$library"
           fi
         done
       ''

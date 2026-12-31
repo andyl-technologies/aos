@@ -28,6 +28,9 @@ done
 
 "$READELF" -d "$out/bin/aos-linux-cxx-smoke" | grep -Fq 'Shared library: [libstdc++.so.6]'
 "$READELF" -d "$out/bin/aos-linux-cxx-smoke" | grep -Fq "$COMPILER_RUNTIME_DIR"
+for runtime_lib in "$COMPILER_RUNTIME_DIR/libstdc++.so.6" "$COMPILER_RUNTIME_DIR/libgcc_s.so.1"; do
+  "$READELF" -d "$runtime_lib" | grep -Fq "Library runpath: [$TARGET_GLIBC_LIB:\$ORIGIN]"
+done
 
 for package in "$TARGET_BASH" "$TARGET_COREUTILS"; do
   grep -Fx "$TARGET_SYSTEM" "$package/nix-support/aos-target-platform"
