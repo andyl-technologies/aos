@@ -14,7 +14,8 @@ use aos_hub_client::hub_types::direct_upload::{
     DirectDependencyPhase, DirectUploadTarget, WireInteger,
 };
 use aos_hub_client::{
-    DirectStageFile, DirectUploadCoordinator, DirectUploadOptions, HubClient, hub_types,
+    DirectStageFile, DirectUploadCoordinator, DirectUploadOptions, DirectVerifiedObject, HubClient,
+    hub_types,
 };
 use aos_transfer::direct_upload::{
     AdmittedSource, DirectTransferMetrics, DirectTransferSummary, SourceWaveBudget,
@@ -84,6 +85,23 @@ async fn upload_with_coordinator(
                 && input.media_type == object.media_type,
             "publication direct response changed the exact declared object set"
         );
+    }
+
+    // Tell the coordinator which exact `(target, sha256, byte_size)` objects
+    // are already verified on the server so completion barriers do not replay
+    // stale or expired local checkpoint rows from earlier interrupted runs.
+    let mut verified_objects = Vec::new();
+    for object in objects.iter().copied().filter(|object| object.verified) {
+        let byte_size = u64::try_from(object.byte_size)
+            .context("publication direct verified object size is invalid")?;
+        verified_objects.push(DirectVerifiedObject {
+            target: publication_target(publication_id, object)?,
+            sha256: object.sha256.clone(),
+            byte_size,
+        });
+    }
+    if !verified_objects.is_empty() {
+        coordinator.record_verified_objects(verified_objects)?;
     }
 
     let has_pending_pointers = !immutable_only

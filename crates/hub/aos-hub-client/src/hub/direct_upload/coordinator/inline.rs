@@ -219,7 +219,12 @@ impl DirectUploadCoordinator {
             let mut unresolved = Vec::new();
             for (member, disposition) in members.into_iter().zip(dispositions) {
                 match disposition {
-                    Disposition::Settled(outcome) => settled.push((member.0, outcome)),
+                    Disposition::Settled(outcome) => {
+                        if outcome == DirectInlineOutcome::Committed {
+                            self.record_verified_intent(&member.1.intent);
+                        }
+                        settled.push((member.0, outcome));
+                    }
                     Disposition::Retry => unresolved.push(member),
                 }
             }

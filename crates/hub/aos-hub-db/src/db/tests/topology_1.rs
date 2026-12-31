@@ -682,6 +682,84 @@ async fn signed_images_require_complete_exact_placement_presence_and_remain_gc_r
     db.record_registry_image_presence(registry_id, replica.id, &identities, unix_now())
         .await
         .unwrap();
+
+    // Seed direct-upload provenance and placement-version pins on one indexed
+    // image placement, then re-record identical image presence. Re-indexing
+    // must preserve provenance so subsequent delta publications keep passing
+    // IMMUTABLE_BARRIER, while a changed strong ETag must clear provenance
+    // fail-closed.
+    let target_identity = &identities[0];
+    db.backend
+        .execute(
+            "UPDATE object_placements
+                SET provider_version = 'prov-v1',
+                    observed_placement_resource_version = 7,
+                    observed_write_spec_version = 8,
+                    observed_binding_resource_version = 9
+              WHERE registry_id = ?1 AND placement_id = ?2
+                AND surface_object_id IN (
+                    SELECT id FROM surface_objects
+                     WHERE registry_id = ?1 AND object_key = ?3
+                )",
+            &vals![registry_id, replica.id, target_identity.object_key],
+        )
+        .await
+        .unwrap();
+    db.record_registry_image_presence(registry_id, replica.id, &identities, unix_now() + 1)
+        .await
+        .unwrap();
+    let preserved = db
+        .backend
+        .query_opt(
+            "SELECT provider_version, observed_placement_resource_version,
+                    observed_write_spec_version, observed_binding_resource_version
+               FROM object_placements
+              WHERE registry_id = ?1 AND placement_id = ?2
+                AND surface_object_id IN (
+                    SELECT id FROM surface_objects
+                     WHERE registry_id = ?1 AND object_key = ?3
+                )",
+            &vals![registry_id, replica.id, target_identity.object_key],
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        preserved.get::<Option<String>>(0).unwrap().as_deref(),
+        Some("prov-v1")
+    );
+    assert_eq!(preserved.get::<Option<i64>>(1).unwrap(), Some(7));
+    assert_eq!(preserved.get::<Option<i64>>(2).unwrap(), Some(8));
+    assert_eq!(preserved.get::<Option<i64>>(3).unwrap(), Some(9));
+
+    let mut changed_identities = identities.clone();
+    changed_identities[0].strong_etag = "\"changed-etag-v2\"".into();
+    db.record_registry_image_presence(registry_id, replica.id, &changed_identities, unix_now() + 2)
+        .await
+        .unwrap();
+    let cleared = db
+        .backend
+        .query_opt(
+            "SELECT provider_version, observed_placement_resource_version,
+                    observed_write_spec_version, observed_binding_resource_version
+               FROM object_placements
+              WHERE registry_id = ?1 AND placement_id = ?2
+                AND surface_object_id IN (
+                    SELECT id FROM surface_objects
+                     WHERE registry_id = ?1 AND object_key = ?3
+                )",
+            &vals![registry_id, replica.id, target_identity.object_key],
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(cleared.get::<Option<String>>(0).unwrap(), None);
+    assert_eq!(cleared.get::<Option<i64>>(1).unwrap(), None);
+    assert_eq!(cleared.get::<Option<i64>>(2).unwrap(), None);
+    assert_eq!(cleared.get::<Option<i64>>(3).unwrap(), None);
+    db.record_registry_image_presence(registry_id, replica.id, &identities, unix_now() + 3)
+        .await
+        .unwrap();
     assert!(
         db.collectible_image_snapshots(100)
             .await

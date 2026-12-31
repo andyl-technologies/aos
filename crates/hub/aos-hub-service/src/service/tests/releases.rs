@@ -4,10 +4,25 @@ use super::*;
 
 #[tokio::test]
 async fn publication_index_refresh_is_safe_to_retry() {
+    struct FailFirstReindexer {
+        calls: Arc<AtomicUsize>,
+    }
+
+    #[async_trait::async_trait]
+    impl Reindexer for FailFirstReindexer {
+        async fn reindex(&self, _registry: &RegistryRecord) -> Result<Option<String>> {
+            let call = self.calls.fetch_add(1, Ordering::SeqCst);
+            if call == 0 {
+                bail!("injected transient indexer failure");
+            }
+            Ok(Some("1".repeat(64)))
+        }
+    }
+
     let reindex_calls = Arc::new(AtomicUsize::new(0));
     let (service, db, _lease, _auth) =
-        injected_service_with_reindexer(Arc::new(InjectedReindexer {
-            calls: Some(Arc::clone(&reindex_calls)),
+        injected_service_with_reindexer(Arc::new(FailFirstReindexer {
+            calls: Arc::clone(&reindex_calls),
         }))
         .await;
     let org_id = db
@@ -22,13 +37,36 @@ async fn publication_index_refresh_is_safe_to_retry() {
         .await
         .unwrap()
         .unwrap();
-    service
-        .refresh_registry_index_after_publication(&registry, "ready-publication")
-        .await;
-    service
-        .refresh_registry_index_after_publication(&registry, "ready-publication")
-        .await;
 
+    // First refresh fails and records a durable `failed` index job.
+    service
+        .refresh_registry_index_after_publication(&registry, "ready-publication")
+        .await;
+    assert_eq!(reindex_calls.load(Ordering::SeqCst), 1);
+    let failed_job = db
+        .latest_registry_index_job(registry.id, Some("ready-publication"))
+        .await
+        .unwrap()
+        .expect("failed durable index job must exist");
+    assert_eq!(failed_job.state, "failed");
+
+    // Retrying after a failed job enqueues a fresh job and succeeds.
+    service
+        .refresh_registry_index_after_publication(&registry, "ready-publication")
+        .await;
+    assert_eq!(reindex_calls.load(Ordering::SeqCst), 2);
+    let succeeded_job = db
+        .latest_registry_index_job(registry.id, Some("ready-publication"))
+        .await
+        .unwrap()
+        .expect("succeeded durable index job must exist");
+    assert_eq!(succeeded_job.state, "succeeded");
+    assert_ne!(succeeded_job.id, failed_job.id);
+
+    // Repeating once a succeeded job exists deduplicates without spawning another pass.
+    service
+        .refresh_registry_index_after_publication(&registry, "ready-publication")
+        .await;
     assert_eq!(reindex_calls.load(Ordering::SeqCst), 2);
 }
 

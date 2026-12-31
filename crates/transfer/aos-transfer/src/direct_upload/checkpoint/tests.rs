@@ -697,13 +697,13 @@ async fn publication_admission_retains_exact_owner_monotonic_progress_private_le
             .unwrap_err(),
         DirectClientError::Checkpoint
     );
-    let changed_chunk = aos_hub_api::RegistryPublicationManifestSession {
-        next_chunk_index: rotated.next_chunk_index + 1,
+    let out_of_range_chunk = aos_hub_api::RegistryPublicationManifestSession {
+        next_chunk_index: rotated.object_count + 1,
         ..rotated.clone()
     };
     assert_eq!(
         store
-            .retain_publication_admission(&changed_chunk)
+            .retain_publication_admission(&out_of_range_chunk)
             .await
             .unwrap_err(),
         DirectClientError::Checkpoint
@@ -828,7 +828,8 @@ async fn sealed_publication_resume_accepts_masked_lease_while_accepting_requires
         sealed_masked
     );
 
-    // Mutating admitted_object_count (or any non-lease field) after seal fails.
+    // Mutating admitted_object_count, exceeding object_count with
+    // next_chunk_index, or reopening state after seal fails.
     let mut bad_admitted = sealed_masked.clone();
     bad_admitted.admitted_object_count -= 1;
     assert_eq!(
@@ -839,7 +840,7 @@ async fn sealed_publication_resume_accepts_masked_lease_while_accepting_requires
         DirectClientError::Checkpoint
     );
     let mut bad_chunk = sealed_masked.clone();
-    bad_chunk.next_chunk_index += 1;
+    bad_chunk.next_chunk_index = sealed_masked.object_count + 1;
     assert_eq!(
         transition_store
             .retain_publication_admission(&bad_chunk)
@@ -856,6 +857,160 @@ async fn sealed_publication_resume_accepts_masked_lease_while_accepting_requires
             .await
             .unwrap_err(),
         DirectClientError::Checkpoint
+    );
+}
+
+#[tokio::test]
+async fn reconstructed_sealed_admission_allows_different_chunk_index_while_preserving_invariants() {
+    let namespace = "16".repeat(32);
+
+    // 1. Sealed -> sealed replay with a lower/different next_chunk_index
+    //    (e.g. 908 -> 0 after a failed publication retry reconstructs the
+    //    sealed session from registry_publication_objects) succeeds when
+    //    publication_id, manifest_digest, object_count, and
+    //    admitted_object_count == object_count match.
+    let sealed_dir = directory();
+    let sealed_path = sealed_dir.path().join("sealed-reconstructed.sqlite");
+    let sealed_store = SqliteDirectCheckpoints::open(&sealed_path, &namespace, true)
+        .await
+        .unwrap();
+    sealed_store
+        .retain_publication_header(&publication_header())
+        .await
+        .unwrap();
+
+    let mut original_sealed = publication_session();
+    original_sealed.admitted_object_count = original_sealed.object_count;
+    original_sealed.next_chunk_index = 908;
+    original_sealed.state = "sealed".into();
+    assert_eq!(
+        sealed_store
+            .retain_publication_admission(&original_sealed)
+            .await
+            .unwrap()
+            .reply(),
+        original_sealed
+    );
+
+    let reconstructed_sealed = aos_hub_api::RegistryPublicationManifestSession {
+        next_chunk_index: 0,
+        lease_token: String::new(),
+        lease_expires_at: 0,
+        ..original_sealed.clone()
+    };
+    assert_eq!(
+        sealed_store
+            .retain_publication_admission(&reconstructed_sealed)
+            .await
+            .unwrap()
+            .reply(),
+        reconstructed_sealed
+    );
+
+    drop(sealed_store);
+    let reopened_sealed = SqliteDirectCheckpoints::open(&sealed_path, &namespace, false)
+        .await
+        .unwrap();
+    assert_eq!(
+        reopened_sealed
+            .retain_publication_admission(&reconstructed_sealed)
+            .await
+            .unwrap()
+            .reply(),
+        reconstructed_sealed
+    );
+
+    for rejected in [
+        aos_hub_api::RegistryPublicationManifestSession {
+            state: "accepting".into(),
+            lease_token: "reopened-lease".into(),
+            ..reconstructed_sealed.clone()
+        },
+        aos_hub_api::RegistryPublicationManifestSession {
+            publication_id: "different-publication".into(),
+            ..reconstructed_sealed.clone()
+        },
+        aos_hub_api::RegistryPublicationManifestSession {
+            manifest_digest: "99".repeat(32),
+            ..reconstructed_sealed.clone()
+        },
+        aos_hub_api::RegistryPublicationManifestSession {
+            object_count: reconstructed_sealed.object_count + 1,
+            admitted_object_count: reconstructed_sealed.object_count + 1,
+            ..reconstructed_sealed.clone()
+        },
+        aos_hub_api::RegistryPublicationManifestSession {
+            admitted_object_count: reconstructed_sealed.object_count - 1,
+            ..reconstructed_sealed.clone()
+        },
+        aos_hub_api::RegistryPublicationManifestSession {
+            next_chunk_index: reconstructed_sealed.object_count + 1,
+            ..reconstructed_sealed.clone()
+        },
+    ] {
+        assert_eq!(
+            reopened_sealed
+                .retain_publication_admission(&rejected)
+                .await
+                .unwrap_err(),
+            DirectClientError::Checkpoint
+        );
+    }
+
+    // 2. Accepting -> sealed replay with a lower next_chunk_index (50 -> 0)
+    //    succeeds when all objects are admitted and sealed, while accepting ->
+    //    accepting regression remains rejected.
+    let accepting_dir = directory();
+    let accepting_path = accepting_dir.path().join("accepting-reconstructed.sqlite");
+    let accepting_store = SqliteDirectCheckpoints::open(&accepting_path, &namespace, true)
+        .await
+        .unwrap();
+    accepting_store
+        .retain_publication_header(&publication_header())
+        .await
+        .unwrap();
+
+    let mut accepting = publication_session();
+    accepting.admitted_object_count = 3_200;
+    accepting.next_chunk_index = 50;
+    accepting.state = "accepting".into();
+    assert_eq!(
+        accepting_store
+            .retain_publication_admission(&accepting)
+            .await
+            .unwrap()
+            .reply(),
+        accepting
+    );
+
+    let regressed_chunk = aos_hub_api::RegistryPublicationManifestSession {
+        admitted_object_count: 3_264,
+        next_chunk_index: 49,
+        ..accepting.clone()
+    };
+    assert_eq!(
+        accepting_store
+            .retain_publication_admission(&regressed_chunk)
+            .await
+            .unwrap_err(),
+        DirectClientError::Checkpoint
+    );
+
+    let sealed_from_accepting = aos_hub_api::RegistryPublicationManifestSession {
+        admitted_object_count: accepting.object_count,
+        next_chunk_index: 0,
+        state: "sealed".into(),
+        lease_token: String::new(),
+        lease_expires_at: 0,
+        ..accepting.clone()
+    };
+    assert_eq!(
+        accepting_store
+            .retain_publication_admission(&sealed_from_accepting)
+            .await
+            .unwrap()
+            .reply(),
+        sealed_from_accepting
     );
 }
 

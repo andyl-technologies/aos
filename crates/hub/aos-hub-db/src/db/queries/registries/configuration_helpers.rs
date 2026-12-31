@@ -56,17 +56,10 @@ impl Database {
                     .expecting(1),
                 );
             }
-            statements.push(
-                Statement::new(
-                    "DELETE FROM object_placements
-                 WHERE registry_id = ?1 AND placement_id = ?2
-                   AND surface_object_id IN (
-                     SELECT id FROM surface_objects
-                     WHERE registry_id = ?1 AND object_key = ?3)",
-                    vals![registry_id, placement_id, object.object_key].to_vec(),
-                )
-                .unchecked(),
-            );
+            // Upsert presence without dropping direct-upload provenance or
+            // placement-version pins when the indexer re-observes the exact
+            // same `(observed_hash, observed_size, etag)`. Clear those columns
+            // fail-closed if the observed bytes or strong ETag changed.
             statements.push(
                 Statement::new(
                     "INSERT INTO object_placements
@@ -91,6 +84,54 @@ impl Database {
                      SELECT 1 FROM image_snapshot_references reference
                      WHERE reference.digest = ?4 AND reference.registry_id = ?1
                        AND reference.placement_id = ?2 AND reference.object_key = ?3))
+                 ON CONFLICT(surface_object_id, placement_id) DO UPDATE SET
+                   state = 'present',
+                   observed_hash = excluded.observed_hash,
+                   observed_size = excluded.observed_size,
+                   etag = excluded.etag,
+                   observed_inventory_generation = excluded.observed_inventory_generation,
+                   observed_at = excluded.observed_at,
+                   catalog_object_resource_version = excluded.catalog_object_resource_version,
+                   direct_upload_session_id = CASE
+                     WHEN object_placements.state = 'present'
+                      AND object_placements.observed_hash = excluded.observed_hash
+                      AND object_placements.observed_size = excluded.observed_size
+                      AND object_placements.etag = excluded.etag
+                     THEN object_placements.direct_upload_session_id
+                     ELSE NULL
+                   END,
+                   provider_version = CASE
+                     WHEN object_placements.state = 'present'
+                      AND object_placements.observed_hash = excluded.observed_hash
+                      AND object_placements.observed_size = excluded.observed_size
+                      AND object_placements.etag = excluded.etag
+                     THEN object_placements.provider_version
+                     ELSE NULL
+                   END,
+                   observed_placement_resource_version = CASE
+                     WHEN object_placements.state = 'present'
+                      AND object_placements.observed_hash = excluded.observed_hash
+                      AND object_placements.observed_size = excluded.observed_size
+                      AND object_placements.etag = excluded.etag
+                     THEN object_placements.observed_placement_resource_version
+                     ELSE NULL
+                   END,
+                   observed_write_spec_version = CASE
+                     WHEN object_placements.state = 'present'
+                      AND object_placements.observed_hash = excluded.observed_hash
+                      AND object_placements.observed_size = excluded.observed_size
+                      AND object_placements.etag = excluded.etag
+                     THEN object_placements.observed_write_spec_version
+                     ELSE NULL
+                   END,
+                   observed_binding_resource_version = CASE
+                     WHEN object_placements.state = 'present'
+                      AND object_placements.observed_hash = excluded.observed_hash
+                      AND object_placements.observed_size = excluded.observed_size
+                      AND object_placements.etag = excluded.etag
+                     THEN object_placements.observed_binding_resource_version
+                     ELSE NULL
+                   END
                  ",
                     vals![
                         registry_id,

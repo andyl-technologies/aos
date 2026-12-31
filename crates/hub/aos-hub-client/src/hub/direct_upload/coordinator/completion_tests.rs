@@ -1450,3 +1450,279 @@ async fn stage_batch_replays_rotated_attempt_generation_after_transient_unavaila
     drop(coordinator);
     std::fs::remove_dir_all(directory).unwrap();
 }
+
+#[tokio::test]
+async fn barrier_skips_server_verified_stale_checkpoint_entries_and_completes_active_ones() {
+    let Fixture {
+        directory,
+        checkpoint,
+        listener,
+        hub,
+        profile,
+        capabilities,
+    } = fixture();
+    let coordinator =
+        DirectUploadCoordinator::open(&hub, capabilities, &checkpoint, ProviderOptions::default())
+            .await
+            .unwrap();
+
+    // Seed two retained completions from an earlier interrupted run:
+    // object 1 is already verified on the server (and its old session may be
+    // expired/aborted), while object 2 still needs completion.
+    let stale_verified = retain_completion(
+        &coordinator,
+        &profile,
+        "stale-verified-session",
+        1,
+        "nar/already-verified.nar",
+        DirectDependencyPhase::Content,
+    )
+    .await;
+    let active = retain_completion(
+        &coordinator,
+        &profile,
+        "active-pending-session",
+        2,
+        "nar/still-pending.nar",
+        DirectDependencyPhase::Content,
+    )
+    .await;
+
+    coordinator
+        .record_verified_objects([DirectVerifiedObject {
+            target: stale_verified.1.intent.target.clone(),
+            sha256: stale_verified.1.intent.expected_sha256.clone(),
+            byte_size: stale_verified.1.intent.byte_size.get(),
+        }])
+        .unwrap();
+
+    let active_expected = active.0.clone();
+    let active_status = active.1.clone();
+    let worker = std::thread::spawn(move || {
+        // Only the active (unverified) completion may be sent to the server;
+        // the server-verified stale entry must never be replayed.
+        let (mut stream, batch) = request(&listener);
+        assert_eq!(batch.items, vec![active_expected]);
+        reply(
+            &mut stream,
+            &batch,
+            DirectSessionStatus {
+                state: DirectSessionState::Committed,
+                resource_version: WireInteger::new(2),
+                ..active_status
+            },
+        );
+        listener
+    });
+
+    coordinator
+        .finish_staged_content(Duration::from_secs(10))
+        .await
+        .unwrap();
+    coordinator.finish(Duration::from_secs(10)).await.unwrap();
+
+    let listener = worker.join().unwrap();
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock,
+        "stale verified completion must never be sent"
+    );
+    drop(coordinator);
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[tokio::test]
+async fn barrier_does_not_skip_retained_completion_when_verified_digest_or_size_differs() {
+    let Fixture {
+        directory,
+        checkpoint,
+        listener,
+        hub,
+        profile,
+        capabilities,
+    } = fixture();
+    let coordinator =
+        DirectUploadCoordinator::open(&hub, capabilities, &checkpoint, ProviderOptions::default())
+            .await
+            .unwrap();
+    let retained = retain_completion(
+        &coordinator,
+        &profile,
+        "digest-mismatch-session",
+        1,
+        "nar/changed.nar",
+        DirectDependencyPhase::Content,
+    )
+    .await;
+
+    // Recording a different sha256 or byte_size for the same target must NOT
+    // suppress barrier verification of the retained completion.
+    coordinator
+        .record_verified_objects([
+            DirectVerifiedObject {
+                target: retained.1.intent.target.clone(),
+                sha256: "00".repeat(32),
+                byte_size: retained.1.intent.byte_size.get(),
+            },
+            DirectVerifiedObject {
+                target: retained.1.intent.target.clone(),
+                sha256: retained.1.intent.expected_sha256.clone(),
+                byte_size: retained.1.intent.byte_size.get() + 1,
+            },
+        ])
+        .unwrap();
+
+    let expected = retained.0.clone();
+    let status = retained.1.clone();
+    let worker = std::thread::spawn(move || {
+        let (mut stream, batch) = request(&listener);
+        assert_eq!(batch.items, vec![expected]);
+        reply(
+            &mut stream,
+            &batch,
+            DirectSessionStatus {
+                state: DirectSessionState::Committed,
+                resource_version: WireInteger::new(2),
+                ..status
+            },
+        );
+    });
+
+    coordinator.finish(Duration::from_secs(10)).await.unwrap();
+    worker.join().unwrap();
+    drop(coordinator);
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[tokio::test]
+async fn stage_rotates_aborted_retained_completion_to_next_generation_and_reuploads() {
+    let Fixture {
+        directory,
+        checkpoint,
+        listener,
+        hub,
+        profile,
+        capabilities,
+    } = fixture();
+    let coordinator =
+        DirectUploadCoordinator::open(&hub, capabilities, &checkpoint, ProviderOptions::default())
+            .await
+            .unwrap();
+
+    let source_path = directory.join("aborted-resume.bin");
+    std::fs::write(&source_path, b"abc").unwrap();
+    let (old_complete, old_status) = retain_completion(
+        &coordinator,
+        &profile,
+        "session-gen0-aborted",
+        91,
+        "nar/aborted-resume.nar",
+        DirectDependencyPhase::Content,
+    )
+    .await;
+    let expected_gen1_op = aos_transfer::direct_upload::direct_attempt_operation_id(
+        &old_status.intent.client_operation_id,
+        1,
+    )
+    .unwrap();
+    let placement = old_status.placements[0].clone();
+    let target = old_status.intent.target.clone();
+    let sha256 = old_status.intent.expected_sha256.clone();
+
+    let worker = std::thread::spawn(move || {
+        // 1. Probing the retained gen-0 completion receives terminal Aborted.
+        let (mut stream, complete_batch) = request(&listener);
+        assert_eq!(complete_batch.items, vec![old_complete]);
+        reply(
+            &mut stream,
+            &complete_batch,
+            DirectSessionStatus {
+                state: DirectSessionState::Aborted,
+                resource_version: WireInteger::new(2),
+                ..old_status
+            },
+        );
+
+        // 2. Coordinator rotates to gen 1 and begins a fresh session that
+        //    commits directly (avoiding external provider I/O in this test).
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let mut stream = loop {
+            match listener.accept() {
+                Ok((stream, _)) => break stream,
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    assert!(std::time::Instant::now() < deadline);
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(error) => panic!("{error}"),
+            }
+        };
+        stream.set_nonblocking(false).unwrap();
+        let mut bytes = Vec::new();
+        let mut header_end = None;
+        let mut content_length = 0usize;
+        let mut chunk = [0u8; 4096];
+        while header_end.is_none() || bytes.len() < header_end.unwrap() + content_length {
+            let read = stream.read(&mut chunk).unwrap();
+            assert!(read > 0);
+            bytes.extend_from_slice(&chunk[..read]);
+            if header_end.is_none()
+                && let Some(pos) = bytes.windows(4).position(|window| window == b"\r\n\r\n")
+            {
+                let head = std::str::from_utf8(&bytes[..pos]).unwrap();
+                assert!(head.starts_with("POST /aos.hub.v1.DirectUploadService/BeginBatch "));
+                content_length = head
+                    .lines()
+                    .find_map(|line| {
+                        let (name, value) = line.split_once(':')?;
+                        name.eq_ignore_ascii_case("content-length")
+                            .then(|| value.trim().parse().unwrap())
+                    })
+                    .unwrap();
+                header_end = Some(pos + 4);
+            }
+        }
+        let body = &bytes[header_end.unwrap()..header_end.unwrap() + content_length];
+        let begin: DirectBeginBatch = decode_direct_control(body).unwrap();
+        assert_eq!(begin.items.len(), 1);
+        assert_eq!(begin.items[0].client_operation_id, expected_gen1_op);
+
+        let response = DirectUploadResponse {
+            operation_id: begin.operation_id,
+            sessions: vec![DirectSessionStatus {
+                session: DirectSessionRef {
+                    session_id: "session-gen1-committed".into(),
+                    logical_fingerprint: begin.items[0].fingerprint().unwrap(),
+                },
+                resource_version: WireInteger::new(2),
+                intent: begin.items[0].clone(),
+                placements: vec![placement],
+                state: DirectSessionState::Committed,
+                parts: Vec::new(),
+                next_cursor: None,
+                outstanding_grants: false,
+            }],
+            grants: Vec::new(),
+            errors: Vec::new(),
+        };
+        respond(&mut stream, &response);
+        listener
+    });
+
+    coordinator
+        .stage_paths(vec![super::super::DirectStagePath {
+            source: source_path,
+            expected_sha256: Some(sha256),
+            target,
+            phase: DirectDependencyPhase::Content,
+        }])
+        .await
+        .unwrap();
+
+    let listener = worker.join().unwrap();
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    drop(coordinator);
+    std::fs::remove_dir_all(directory).unwrap();
+}

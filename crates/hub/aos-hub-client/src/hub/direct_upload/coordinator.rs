@@ -9,10 +9,13 @@ mod background;
 mod barrier;
 mod inline;
 mod metadata;
+mod resume;
 mod staging;
 
+use std::collections::BTreeSet;
 use std::fmt;
 use std::path::Path;
+use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use aos_hub_api::direct_upload::*;
@@ -48,6 +51,21 @@ pub struct DirectStageFile {
     pub phase: DirectDependencyPhase,
 }
 
+/// One exact object identity already verified on the server for this run.
+///
+/// Recording server-verified objects lets completion barriers skip stale or
+/// expired local checkpoint rows from earlier interrupted runs while keeping
+/// exact target, digest, and byte-size binding intact.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DirectVerifiedObject {
+    /// Publication, cache, or OCI target owned by the authenticated discovery.
+    pub target: DirectUploadTarget,
+    /// Lowercase hexadecimal SHA-256 verified by the server.
+    pub sha256: String,
+    /// Exact object byte length verified by the server.
+    pub byte_size: u64,
+}
+
 /// Reuses private retry custody and one provider pool across packed file waves.
 pub struct DirectUploadCoordinator {
     control: super::refresh::RefreshingControl,
@@ -60,6 +78,9 @@ pub struct DirectUploadCoordinator {
     barrier_millis: std::sync::atomic::AtomicU64,
     inline_committed: std::sync::atomic::AtomicU64,
     background: background::BackgroundCompletion,
+    /// Canonical `(target_json, sha256, byte_size)` tuples already verified on
+    /// the server or committed inline in this coordinator.
+    verified_objects: Mutex<BTreeSet<(String, String, u64)>>,
 }
 
 impl fmt::Debug for DirectUploadCoordinator {
@@ -155,7 +176,75 @@ impl DirectUploadCoordinator {
             barrier_millis: std::sync::atomic::AtomicU64::new(0),
             inline_committed: std::sync::atomic::AtomicU64::new(0),
             background: background::BackgroundCompletion::default(),
+            verified_objects: Mutex::new(BTreeSet::new()),
         })
+    }
+
+    /// Records objects the server has already verified for this authenticated
+    /// owner so completion barriers skip stale local checkpoint entries for
+    /// those exact `(target, sha256, byte_size)` identities.
+    ///
+    /// # Errors
+    /// Returns [`DirectClientError::Invalid`] when any target belongs to a
+    /// different owner or carries a malformed SHA-256 digest.
+    pub fn record_verified_objects(
+        &self,
+        verified: impl IntoIterator<Item = DirectVerifiedObject>,
+    ) -> Result<(), DirectClientError> {
+        let mut keys = Vec::new();
+        for object in verified {
+            if !target_matches(&object.target, &self.capabilities.target)
+                || !valid_direct_digest(&object.sha256)
+            {
+                return Err(DirectClientError::Invalid);
+            }
+            let target_json = encode_direct_control(&object.target)
+                .map_err(|_| DirectClientError::Invalid)
+                .and_then(|bytes| {
+                    String::from_utf8(bytes).map_err(|_| DirectClientError::Invalid)
+                })?;
+            keys.push((target_json, object.sha256, object.byte_size));
+        }
+        let mut guard = self
+            .verified_objects
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.extend(keys);
+        Ok(())
+    }
+
+    pub(super) fn record_verified_intent(&self, intent: &DirectUploadIntent) {
+        if let Ok(bytes) = encode_direct_control(&intent.target)
+            && let Ok(target_json) = String::from_utf8(bytes)
+        {
+            let mut guard = self
+                .verified_objects
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.insert((
+                target_json,
+                intent.expected_sha256.clone(),
+                intent.byte_size.get(),
+            ));
+        }
+    }
+
+    pub(super) fn is_verified_intent(&self, intent: &DirectUploadIntent) -> bool {
+        let Ok(bytes) = encode_direct_control(&intent.target) else {
+            return false;
+        };
+        let Ok(target_json) = String::from_utf8(bytes) else {
+            return false;
+        };
+        let guard = self
+            .verified_objects
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.contains(&(
+            target_json,
+            intent.expected_sha256.clone(),
+            intent.byte_size.get(),
+        ))
     }
 
     /// Returns a compact value-free diagnostic observation, including failures.
@@ -311,7 +400,7 @@ impl DirectUploadCoordinator {
         }
         let mut single_part = std::collections::VecDeque::with_capacity(objects.len());
         let mut multipart = std::collections::VecDeque::new();
-        let mut resumed = Vec::new();
+        let mut resumed_pairs = Vec::new();
         for (object, completion) in objects.into_iter().zip(completions) {
             if let Some(completion) = completion {
                 let placements: Vec<_> = completion
@@ -323,14 +412,33 @@ impl DirectUploadCoordinator {
                 discovery
                     .validate_placements_for(&discovery_target(&discovery), &placements, now()?)
                     .map_err(|_| DirectClientError::Invalid)?;
-                resumed.push(completion);
+                resumed_pairs.push((object, completion));
             } else if object.intent.byte_size.get() <= object.intent.part_size.get() {
                 single_part.push_back(object);
             } else {
                 multipart.push_back(object);
             }
         }
-        // A resumed original needs no new staging effect; its pending
+        // Probe resumed completions before discarding open sources so any
+        // session that expired or was aborted on the server rotates to its
+        // next attempt generation and re-uploads cleanly.
+        let resumed = if resumed_pairs.is_empty() {
+            Vec::new()
+        } else {
+            let reconciled = self.reconcile_resumed(resumed_pairs).await?;
+            if !reconciled.confirmed.is_empty() {
+                self.background.record_committed(reconciled.confirmed);
+            }
+            for object in reconciled.rotated {
+                if object.intent.byte_size.get() <= object.intent.part_size.get() {
+                    single_part.push_back(object);
+                } else {
+                    multipart.push_back(object);
+                }
+            }
+            reconciled.pending
+        };
+        // A live resumed original needs no new staging effect; its pending
         // completion may already be re-driven while this wave stages.
         if let Some(permit) = permit.as_mut() {
             let resumed_permit = permit.split(resumed.len());

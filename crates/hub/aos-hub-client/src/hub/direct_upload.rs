@@ -34,7 +34,7 @@ mod refresh;
 #[cfg(unix)]
 pub use coordinator::{
     DirectInlineFile, DirectInlineOutcome, DirectStageFile, DirectUploadCoordinator,
-    checkpoint_namespace,
+    DirectVerifiedObject, checkpoint_namespace,
 };
 #[cfg(unix)]
 pub use local::DirectStagePath;
