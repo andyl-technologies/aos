@@ -9,7 +9,7 @@ use aos_hub_db::db::{
     ReleaseRow,
 };
 use aos_registry_format::object::{ObjectKind, Oid};
-use aos_registry_format::refs::{parse_head, parse_info_refs};
+use aos_registry_format::refs::{ParsedHead, parse_head_target, parse_info_refs};
 use aos_registry_format::sshsig;
 use aos_registry_format::tag::{parse_signed_tag, verify_signed_tag};
 use aos_registry_format::tagobject::TagTarget;
@@ -227,18 +227,23 @@ pub(super) async fn index_registry_inner(
     let refs_digest = hex::encode(Sha256::digest(&refs_bytes));
 
     let head = match fetch.fetch("HEAD").await? {
-        Some(bytes) => parse_head(&String::from_utf8_lossy(&bytes)),
+        Some(bytes) => parse_head_target(&String::from_utf8_lossy(&bytes)),
         None => None,
     };
     validate_ref_cardinality(&refs)?;
-    let default_channel = head.filter(|name| refs.branches.contains_key(name));
+    let (default_channel, head_commit) = match head {
+        Some(ParsedHead::Symbolic(name)) => match refs.branches.get(&name).copied() {
+            Some(oid) => (Some(name), Some(oid)),
+            None => (None, None),
+        },
+        Some(ParsedHead::Detached(oid)) => (None, Some(oid)),
+        None => (None, None),
+    };
     let status = db.index_status(registry.id).await?;
 
     if !options.force_full_reindex
         && !options.scrub_storage
-        && let Some(commit_oid) = default_channel
-            .as_ref()
-            .and_then(|name| refs.branches.get(name))
+        && let Some(commit_oid) = head_commit
     {
         let advertised_commit = commit_oid.to_hex();
         *observed_commit = Some(advertised_commit.clone());
@@ -301,12 +306,10 @@ pub(super) async fn index_registry_inner(
     )
     .await?;
 
-    // HEAD names the default channel's authenticated roster frontier. A draft
-    // branch is never an implicit fallback when that symref is absent.
-    let commit_oid = match default_channel
-        .as_ref()
-        .and_then(|name| refs.branches.get(name).copied())
-    {
+    // HEAD names either the default channel's authenticated roster frontier
+    // (symbolic ref) or an explicit detached commit OID. A draft branch is
+    // never an implicit fallback when HEAD is absent or unresolved.
+    let commit_oid = match head_commit {
         Some(oid) => oid,
         None => match refs
             .tags
