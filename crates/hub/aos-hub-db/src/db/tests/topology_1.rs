@@ -760,6 +760,14 @@ async fn signed_images_require_complete_exact_placement_presence_and_remain_gc_r
     db.record_registry_image_presence(registry_id, replica.id, &identities, unix_now() + 3)
         .await
         .unwrap();
+    let mut mismatched = identities.clone();
+    mismatched[0].sha256 = "f".repeat(64);
+    assert!(
+        db.record_registry_image_presence(registry_id, replica.id, &mismatched, unix_now() + 4)
+            .await
+            .is_err(),
+        "mismatched object hash must fail closed on the checked existence guard"
+    );
     assert!(
         db.collectible_image_snapshots(100)
             .await
@@ -2125,6 +2133,92 @@ async fn registry_publication_verified_objects_at_placement_merges_multi_chunk_b
         assert_eq!(verified.sha256, entry.expected_hash);
         assert_eq!(verified.byte_size, entry.expected_size);
         assert_eq!(verified.strong_etag, "\"etag-chunk\"");
+    }
+}
+
+#[test]
+fn registry_image_presence_upsert_is_mysql_dialect_safe() {
+    let object = VerifiedRegistryImageObject {
+        object_key: "releases/edge/2026.12.0/images/server/x86_64-linux/raw".into(),
+        sha256: "a".repeat(64),
+        byte_size: 4096,
+        strong_etag: "\"etag-v1\"".into(),
+    };
+    let statements =
+        Database::registry_image_presence_statements(10, 20, &[object], 1_700_000_000).unwrap();
+
+    let upsert = statements
+        .iter()
+        .find(|stmt| stmt.statement.sql.contains("INSERT INTO object_placements"))
+        .expect("expected object_placements upsert statement");
+    assert_eq!(
+        upsert.expected_rows, None,
+        "upsert must be unchecked so MySQL ON DUPLICATE KEY UPDATE rows_affected=2/0 does not fail"
+    );
+
+    let guard = statements
+        .iter()
+        .find(|stmt| {
+            stmt.statement
+                .sql
+                .contains("UPDATE surface_objects SET resource_version = resource_version")
+        })
+        .expect("expected paired surface_objects existence guard");
+    assert_eq!(
+        guard.expected_rows,
+        Some(1),
+        "paired existence/presence guard must expect exactly one matched row"
+    );
+
+    let mysql_sql = crate::dialect::Dialect::Mysql
+        .translate(&upsert.statement.sql)
+        .unwrap()
+        .sql;
+    let dup_pos = mysql_sql
+        .find("ON DUPLICATE KEY UPDATE")
+        .expect("expected MySQL ON DUPLICATE KEY UPDATE translation");
+    let assignments = &mysql_sql[dup_pos + "ON DUPLICATE KEY UPDATE".len()..];
+    assert!(assignments.contains("VALUES(observed_hash)"));
+
+    // Split top-level `col = expr` assignments (none of the CASE expressions
+    // contain commas) so we verify exact left-to-right MySQL evaluation order.
+    let lhs_columns: Vec<&str> = assignments
+        .split(',')
+        .map(|clause| {
+            clause
+                .split_once('=')
+                .expect("expected `column = expr` assignment")
+                .0
+                .trim()
+        })
+        .collect();
+
+    let earliest_predicate_write = ["state", "observed_hash", "observed_size", "etag"]
+        .into_iter()
+        .map(|col| {
+            lhs_columns
+                .iter()
+                .position(|lhs| *lhs == col)
+                .unwrap_or_else(|| panic!("missing predicate column write `{col}`"))
+        })
+        .min()
+        .unwrap();
+
+    for provenance_col in [
+        "direct_upload_session_id",
+        "provider_version",
+        "observed_placement_resource_version",
+        "observed_write_spec_version",
+        "observed_binding_resource_version",
+    ] {
+        let pos = lhs_columns
+            .iter()
+            .position(|lhs| *lhs == provenance_col)
+            .unwrap_or_else(|| panic!("missing provenance assignment `{provenance_col}`"));
+        assert!(
+            pos < earliest_predicate_write,
+            "`{provenance_col}` must precede predicate column writes for MySQL left-to-right evaluation"
+        );
     }
 }
 
