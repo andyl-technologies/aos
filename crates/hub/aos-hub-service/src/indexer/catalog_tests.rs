@@ -897,3 +897,66 @@ async fn index_build_lease_heartbeat_stops_when_lease_is_lost_or_finished() {
         "heartbeat task must exit cleanly once the build lease is lost or finished"
     );
 }
+
+#[tokio::test]
+async fn detached_head_oid_verifies_commit_signature_and_uses_incremental_fast_path() {
+    let db = Database::open_in_memory().await.unwrap();
+    let key = SigningKey::from_bytes(&[31; 32]);
+    let reg = registry(&db, &key).await;
+
+    let mut surface = CatalogSurface::default();
+    let head_commit = surface.commit("Detached HEAD commit", 10, &key);
+    let tagged_commit = surface.commit("Tagged release commit", 20, &key);
+    assert_ne!(head_commit, tagged_commit);
+    let tag = surface.tag("1.0.0", tagged_commit, "commit", &key);
+    surface.objects.insert(
+        "info/refs".into(),
+        format!("{tag}\trefs/tags/1.0.0\n").into_bytes(),
+    );
+    surface
+        .objects
+        .insert("HEAD".into(), format!("{head_commit}\n").into_bytes());
+
+    let first = index_registry(&db, &surface, &reg, None).await.unwrap();
+    assert_eq!(first.commit, head_commit.to_hex());
+    assert!(!first.incremental);
+    assert_eq!(first.releases, 1);
+    assert_eq!(first.packages, 0);
+    assert_eq!(
+        db.index_status(reg.id).await.unwrap().unwrap().state,
+        "fresh"
+    );
+    assert_eq!(
+        db.release_browse_packages(reg.id, "1.0.0")
+            .await
+            .unwrap()
+            .unwrap()[0]
+            .package
+            .description,
+        "Tagged release commit"
+    );
+
+    let second = index_registry(&db, &surface, &reg, None).await.unwrap();
+    assert!(second.incremental);
+    assert_eq!(second.commit, head_commit.to_hex());
+
+    // An unsigned detached HEAD commit must still fail closed when signatures
+    // are required.
+    let reg_blob = surface.object(ObjectKind::Blob, b"[registry]\nname = \"Unsigned\"\n");
+    let root = surface.tree(&[("100644", "registry.toml", reg_blob)]);
+    let unsigned_commit = surface.object(
+        ObjectKind::Commit,
+        format!(
+            "tree {root}\nauthor Fixture <fixture@example.org> 30 +0000\ncommitter Fixture <fixture@example.org> 30 +0000\n\nUnsigned\n"
+        )
+        .as_bytes(),
+    );
+    surface
+        .objects
+        .insert("HEAD".into(), format!("{unsigned_commit}\n").into_bytes());
+    let err = index_registry(&db, &surface, &reg, None).await.unwrap_err();
+    assert!(
+        format!("{err:#}").contains("is unsigned"),
+        "expected unsigned detached HEAD rejection, got: {err:#}"
+    );
+}

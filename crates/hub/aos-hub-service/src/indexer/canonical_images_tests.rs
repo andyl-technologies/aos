@@ -72,6 +72,10 @@ impl CanonicalReleaseSurface {
     }
 
     fn commit(&mut self, key: &SigningKey) -> Oid {
+        self.commit_with_timestamp(100, key)
+    }
+
+    fn commit_with_timestamp(&mut self, when: i64, key: &SigningKey) -> Oid {
         let registry = self.object(ObjectKind::Blob, b"[registry]\nname = \"Canonical\"\n");
         let package = r#"[package]
 name = "hello"
@@ -96,7 +100,7 @@ source_nar_hash = ""
             ("100644", "registry.toml", registry),
         ]);
         let headers = format!(
-            "tree {root}\nauthor Release <release@example.org> 100 +0000\ncommitter Release <release@example.org> 100 +0000\n"
+            "tree {root}\nauthor Release <release@example.org> {when} +0000\ncommitter Release <release@example.org> {when} +0000\n"
         );
         let payload = format!("{headers}\nCanonical release\n");
         let armor = sshsig::sign_armored(payload.as_bytes(), key);
@@ -1230,4 +1234,90 @@ async fn private_registry_control_signed_image_requires_authorization() {
             .unwrap();
         assert_eq!(body.as_ref(), surface.objects.get(key).unwrap().as_slice());
     }
+}
+
+#[tokio::test]
+async fn detached_head_oid_canonical_release_images_index_and_refresh_incrementally() {
+    let db = Database::open_in_memory().await.unwrap();
+    let key = SigningKey::from_bytes(&[89; 32]);
+    let trusted = sshsig::trusted_key_line("release", &key.verifying_key());
+    let (registry, placement_id) =
+        setup_registry_and_placement(&db, "detached-head-canonical", &[trusted], true).await;
+
+    let mut surface = CanonicalReleaseSurface::default();
+    let head_commit = surface.commit_with_timestamp(100, &key);
+    let release_commit = surface.commit_with_timestamp(200, &key);
+    assert_ne!(head_commit, release_commit);
+
+    let tag = surface.signed_tag(RELEASE_VERSION, release_commit, "commit", &key);
+    surface.channel(tag, &key);
+    let refs = format!("{release_commit}\trefs/heads/edge\n{tag}\trefs/tags/{RELEASE_VERSION}\n");
+    let refs_digest = hex::encode(Sha256::digest(refs.as_bytes()));
+    surface.insert_object("info/refs", refs.into_bytes());
+    surface.insert_object("HEAD", format!("{head_commit}\n").into_bytes());
+    surface.add_canonical_platform_images("edge", "server", "x86_64-linux");
+    surface.add_canonical_platform_images("edge", "server", "aarch64-linux");
+
+    // Static registry publication records the detached HEAD commit OID in
+    // `registry_publications.default_commit`, distinct from the tag target.
+    commit_publication_from_surface(
+        &db,
+        registry.id,
+        placement_id,
+        "pub-detached-head-1",
+        "gen-detached-head-1",
+        &head_commit.to_hex(),
+        &refs_digest,
+        &surface,
+        &[],
+    )
+    .await;
+
+    let first = index_registry(&db, &surface, &registry, Some(placement_id))
+        .await
+        .unwrap();
+    assert_eq!(first.commit, head_commit.to_hex());
+    assert_ne!(first.commit, release_commit.to_hex());
+    assert!(!first.incremental);
+    assert_eq!(first.releases, 1);
+    assert_eq!(first.channels, 1);
+    assert_eq!(surface.metadata_fetches.load(Ordering::SeqCst), 2);
+    assert_eq!(surface.disk_fetches.load(Ordering::SeqCst), 0);
+
+    let status = db.index_status(registry.id).await.unwrap().unwrap();
+    assert_eq!(status.state, "fresh");
+    assert_eq!(
+        status.last_indexed_commit.as_deref(),
+        Some(head_commit.to_hex().as_str())
+    );
+    let release_packages = db
+        .release_browse_packages(registry.id, RELEASE_VERSION)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(release_packages.len(), 1);
+    assert_eq!(release_packages[0].package.name, "hello");
+    assert_eq!(db.list_system_images(registry.id).await.unwrap().len(), 8);
+
+    // Second pass must take the incremental no-op fast path using the detached
+    // HEAD commit OID without re-fetching metadata or disk objects.
+    surface.metadata_fetches.store(0, Ordering::SeqCst);
+    surface.disk_fetches.store(0, Ordering::SeqCst);
+    let second = index_registry(&db, &surface, &registry, Some(placement_id))
+        .await
+        .unwrap();
+    assert!(second.incremental);
+    assert_eq!(second.commit, head_commit.to_hex());
+    assert_eq!(second.releases, 1);
+    assert_eq!(second.channels, 1);
+    assert_eq!(surface.metadata_fetches.load(Ordering::SeqCst), 0);
+    assert_eq!(surface.disk_fetches.load(Ordering::SeqCst), 0);
+
+    let status_after = db.index_status(registry.id).await.unwrap().unwrap();
+    assert_eq!(status_after.state, "fresh");
+    assert_eq!(
+        status_after.last_indexed_commit.as_deref(),
+        Some(head_commit.to_hex().as_str())
+    );
+    assert_eq!(db.list_system_images(registry.id).await.unwrap().len(), 8);
 }
