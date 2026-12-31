@@ -86,6 +86,141 @@ impl Database {
         Ok(statements)
     }
 
+    /// Builds channel-rewrite statements for full and incremental index passes
+    /// while preserving ledger-advanced channels.
+    ///
+    /// Channels recorded in `release_channel_advances` or
+    /// `release_direct_channel_advances` are never deactivated when omitted
+    /// from an indexer snapshot, are never overwritten by a snapshot entry
+    /// carrying a null frontier, and self-heal back to `active = 1` when they
+    /// retain a non-null frontier after a prior deactivation.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if querying existing channel state or chunking
+    /// partition inserts fails.
+    pub(in crate::db) async fn channel_snapshot_statements(
+        &self,
+        registry_id: i64,
+        channels: &[ChannelSummary],
+    ) -> Result<Vec<Statement>> {
+        let mut stmts = Vec::new();
+        // Preserve ledger-advanced channels recorded in
+        // `release_channel_advances` or `release_direct_channel_advances`
+        // so an indexer snapshot that omits them or carries a null frontier
+        // cannot deactivate or rewind an authorized channel advance.
+        stmts.push(Statement::new(
+            "UPDATE channels SET active = 0
+             WHERE registry_id = ?1
+               AND NOT EXISTS (
+                 SELECT 1 FROM release_channel_advances advance
+                 WHERE advance.registry_id = channels.registry_id
+                   AND advance.channel = channels.name
+               )
+               AND NOT EXISTS (
+                 SELECT 1 FROM release_direct_channel_advances direct_advance
+                 WHERE direct_advance.registry_id = channels.registry_id
+                   AND direct_advance.channel = channels.name
+               )",
+            vals![registry_id].to_vec(),
+        ));
+        // Self-heal any ledger-advanced channel that a prior index pass
+        // deactivated while retaining its non-null frontier and partitions.
+        stmts.push(Statement::new(
+            "UPDATE channels SET active = 1
+             WHERE registry_id = ?1
+               AND active = 0
+               AND frontier IS NOT NULL
+               AND (
+                 EXISTS (
+                   SELECT 1 FROM release_channel_advances advance
+                   WHERE advance.registry_id = channels.registry_id
+                     AND advance.channel = channels.name
+                 )
+                 OR EXISTS (
+                   SELECT 1 FROM release_direct_channel_advances direct_advance
+                   WHERE direct_advance.registry_id = channels.registry_id
+                     AND direct_advance.channel = channels.name
+                 )
+               )",
+            vals![registry_id].to_vec(),
+        ));
+        if channels.is_empty() {
+            return Ok(stmts);
+        }
+        // Client-side channel ids (assigned in order) so the caller executes
+        // one batch with no mid-flight `last_insert_rowid`; the per-registry
+        // sequential indexer rules out concurrent writers colliding on the id base.
+        let mut next_channel = self.max_id("channels").await?;
+        let existing_channels: std::collections::BTreeMap<String, i64> = self
+            .backend
+            .query(
+                "SELECT name, id FROM channels WHERE registry_id = ?1",
+                &vals![registry_id],
+            )
+            .await?
+            .into_iter()
+            .map(|row| Ok((row.get::<String>(0)?, row.get::<i64>(1)?)))
+            .collect::<Result<_>>()?;
+        let advanced_channels: std::collections::BTreeSet<String> =
+            if channels.iter().any(|c| c.frontier.is_none()) {
+                self.backend
+                    .query(
+                        "SELECT DISTINCT channel FROM release_channel_advances
+                         WHERE registry_id = ?1
+                         UNION
+                         SELECT DISTINCT channel FROM release_direct_channel_advances
+                         WHERE registry_id = ?1",
+                        &vals![registry_id],
+                    )
+                    .await?
+                    .into_iter()
+                    .map(|row| row.get::<String>(0))
+                    .collect::<Result<_>>()?
+            } else {
+                std::collections::BTreeSet::new()
+            };
+        for channel in channels {
+            if channel.frontier.is_none() && advanced_channels.contains(&channel.name) {
+                continue;
+            }
+            let channel_id = if let Some(&id) = existing_channels.get(&channel.name) {
+                id
+            } else {
+                next_channel += 1;
+                next_channel
+            };
+            stmts.push(Statement::new(
+                "INSERT INTO channels (id, registry_id, name, frontier, active)
+                 VALUES (?1, ?2, ?3, ?4, 1)
+                 ON CONFLICT(registry_id, name) DO UPDATE SET
+                   frontier = excluded.frontier, active = 1",
+                vals![channel_id, registry_id, channel.name, channel.frontier].to_vec(),
+            ));
+            stmts.push(Statement::new(
+                "DELETE FROM channel_partitions WHERE channel_id = ?1",
+                vals![channel_id].to_vec(),
+            ));
+            let partition_rows = channel
+                .partitions
+                .iter()
+                .enumerate()
+                .filter_map(|(bucket, release)| {
+                    release
+                        .as_ref()
+                        .map(|release| vals![channel_id, bucket as i64, release])
+                })
+                .collect::<Vec<_>>();
+            extend_multirow_insert_owned(
+                &mut stmts,
+                "INSERT INTO channel_partitions (channel_id, bucket, release)",
+                partition_rows,
+                "",
+            )?;
+        }
+        Ok(stmts)
+    }
+
     pub(in crate::db) async fn channel_floor_guard_statements(
         &self,
         registry_id: i64,

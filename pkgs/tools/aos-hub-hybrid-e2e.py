@@ -1397,6 +1397,36 @@ def scenario_g_direct_release_lifecycle(env: HybridEnv, oci_info: dict) -> dict:
         f"[promote] AdvanceReleaseChannel advanced edge across all 256 partitions to release-{rc2['version']}",
     )
 
+    # Trigger an incremental re-index on the same commit after AdvanceReleaseChannel
+    # (clearing the prior succeeded job row while keeping registry_index fresh so
+    # CommitRegistryPublication replay enters the incremental channel refresh path)
+    # and assert that `edge` stays active with all 256 partitions intact.
+    before_gen = int(env.psql(
+        "SELECT generation FROM registry_index "
+        "WHERE registry_id = (SELECT id FROM registries WHERE slug = 'andyl/main');"
+    ))
+    env.psql(f"DELETE FROM registry_index_jobs WHERE target_publication_id = '{pub_id}';")
+    reindexed = env.rpc("PublishService", "CommitRegistryPublication", {"publicationId": pub_id})
+    env.ok(reindexed.get("state") == "ready", "CommitRegistryPublication replay triggered incremental re-index")
+    _wait_registry_index(env, "andyl/main", pub_id, rc2["head_commit"])
+    after_gen = int(env.psql(
+        "SELECT generation FROM registry_index "
+        "WHERE registry_id = (SELECT id FROM registries WHERE slug = 'andyl/main');"
+    ))
+    env.ok(
+        after_gen > before_gen,
+        f"incremental re-index after AdvanceReleaseChannel incremented registry_index.generation ({before_gen} -> {after_gen})",
+    )
+    edge_channel = env.rpc("ChannelService", "GetChannel", {"slug": "andyl/main", "name": "edge"}, auth="").get("channel") or {}
+    edge_parts = edge_channel.get("partitions") or []
+    env.ok(
+        edge_channel.get("name") == "edge"
+        and edge_channel.get("frontier") == f"release-{rc2['version']}"
+        and len(edge_parts) == 256
+        and all(p.get("release") == f"release-{rc2['version']}" for p in edge_parts),
+        f"GetChannel(edge) remained active with all 256 partitions at release-{rc2['version']} after incremental re-index",
+    )
+
     st, tok_body, _ = env.http(
         "GET", "/v2/token?" + urllib.parse.urlencode([
             ("service", oci_info["authority"]),

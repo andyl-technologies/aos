@@ -152,7 +152,6 @@ impl Database {
         // reads their id back.
         let mut next_package = self.max_id("packages").await?;
         let mut next_version = self.max_id("package_versions").await?;
-        let mut next_channel = self.max_id("channels").await?;
         let mut image_roots: std::collections::BTreeMap<(String, String, String), (String, i64)> =
             std::collections::BTreeMap::new();
 
@@ -809,95 +808,10 @@ impl Database {
             ));
         }
 
-        // Preserve ledger-advanced channels recorded in
-        // `release_channel_advances` or `release_direct_channel_advances`
-        // so an indexer snapshot that omits them or carries a null frontier
-        // cannot deactivate or rewind an authorized channel advance.
-        stmts.push(Statement::new(
-            "UPDATE channels SET active = 0
-             WHERE registry_id = ?1
-               AND NOT EXISTS (
-                 SELECT 1 FROM release_channel_advances advance
-                 WHERE advance.registry_id = channels.registry_id
-                   AND advance.channel = channels.name
-               )
-               AND NOT EXISTS (
-                 SELECT 1 FROM release_direct_channel_advances direct_advance
-                 WHERE direct_advance.registry_id = channels.registry_id
-                   AND direct_advance.channel = channels.name
-               )",
-            vals![registry_id].to_vec(),
-        ));
-        let existing_channels: std::collections::BTreeMap<String, i64> =
-            if snapshot.channels.is_empty() {
-                std::collections::BTreeMap::new()
-            } else {
-                self.backend
-                    .query(
-                        "SELECT name, id FROM channels WHERE registry_id = ?1",
-                        &vals![registry_id],
-                    )
-                    .await?
-                    .into_iter()
-                    .map(|row| Ok((row.get::<String>(0)?, row.get::<i64>(1)?)))
-                    .collect::<Result<_>>()?
-            };
-        let advanced_channels: std::collections::BTreeSet<String> =
-            if snapshot.channels.iter().any(|c| c.frontier.is_none()) {
-                self.backend
-                    .query(
-                        "SELECT DISTINCT channel FROM release_channel_advances
-                         WHERE registry_id = ?1
-                         UNION
-                         SELECT DISTINCT channel FROM release_direct_channel_advances
-                         WHERE registry_id = ?1",
-                        &vals![registry_id],
-                    )
-                    .await?
-                    .into_iter()
-                    .map(|row| row.get::<String>(0))
-                    .collect::<Result<_>>()?
-            } else {
-                std::collections::BTreeSet::new()
-            };
-        for channel in &snapshot.channels {
-            if channel.frontier.is_none() && advanced_channels.contains(&channel.name) {
-                continue;
-            }
-            let channel_id = if let Some(&id) = existing_channels.get(&channel.name) {
-                id
-            } else {
-                next_channel += 1;
-                next_channel
-            };
-            stmts.push(Statement::new(
-                "INSERT INTO channels (id, registry_id, name, frontier, active)
-                 VALUES (?1, ?2, ?3, ?4, 1)
-                 ON CONFLICT(registry_id, name) DO UPDATE SET
-                   frontier = excluded.frontier, active = 1",
-                vals![channel_id, registry_id, channel.name, channel.frontier].to_vec(),
-            ));
-            stmts.push(Statement::new(
-                "DELETE FROM channel_partitions WHERE channel_id = ?1",
-                vals![channel_id].to_vec(),
-            ));
-            let partition_rows = channel
-                .partitions
-                .iter()
-                .enumerate()
-                .filter_map(|(bucket, release)| {
-                    release
-                        .as_ref()
-                        .map(|release| vals![channel_id, bucket as i64, release])
-                })
-                .collect::<Vec<_>>();
-            extend_multirow_insert_owned(
-                &mut stmts,
-                "INSERT INTO channel_partitions (channel_id, bucket, release)",
-                partition_rows,
-                "",
-            )?;
-        }
+        stmts.extend(
+            self.channel_snapshot_statements(registry_id, &snapshot.channels)
+                .await?,
+        );
 
         let roster_rows = snapshot
             .roster
