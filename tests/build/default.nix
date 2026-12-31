@@ -94,6 +94,16 @@
   gcc-config-shell = import ./mk-gcc-config-shell.nix {inherit pkgs lib;};
   hardening-probe = import ./hardening-probe.nix {inherit pkgs lib;};
   kernel-config = import ./kernel-config.nix {inherit pkgs lib;};
+  aarch64-kernel-config =
+    if crossAarch64 != null
+    then
+      import ./kernel-config.nix {
+        pkgs = crossAarch64.pkgs;
+        inherit lib;
+      }
+    else if hostPlatform.system == "aarch64-linux"
+    then kernel-config
+    else null;
   rootfs-kernel-modules = import ./rootfs-kernel-modules.nix {inherit pkgs lib;};
   python-bytecode = import ./python-bytecode.nix {pkgs = buildPackages;};
   linux-cross-smoke = import ./linux-cross-smoke.nix {
@@ -298,6 +308,7 @@ in
       native-stage-replay
       native-profile-replay
       kernel-config
+      aarch64-kernel-config
       rootfs-kernel-modules
       linux-cross-smoke
       linux-hosted-toolchain
@@ -382,6 +393,7 @@ in
         ++ builtins.attrValues linux-hosted-rust
         ++ builtins.attrValues golden-image-budgets
         ++ builtins.attrValues system-structure-variants
+        ++ lib.optional (aarch64-kernel-config != null) aarch64-kernel-config
         ++ lib.optional (aarch64-signed-image-budget != null) aarch64-signed-image-budget
         ++ lib.optional (x86_64-signed-image-budget != null) x86_64-signed-image-budget;
       extraCheck = ''

@@ -71,7 +71,7 @@
     };
 
   gccRuntime = import ./gcc-runtime.nix {
-    inherit buildStdenv buildPlatform hostPlatform binutils gcc;
+    inherit buildStdenv buildPackages buildPlatform hostPlatform binutils gcc glibc;
   };
 in {
   inherit gcc gccRuntime binutils glibc linuxHeaders;

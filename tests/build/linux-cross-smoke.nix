@@ -87,6 +87,7 @@ in
             ''
               READELF=${pkgs.lib.escapeShellArg "${cross.stdenv.binutils}/bin/readelf"}
               DYNAMIC_LINKER=${pkgs.lib.escapeShellArg "${cross.stdenv.glibc}/lib/${cross.stdenv.hostPlatform.dynamicLinker}"}
+              TARGET_GLIBC_LIB=${pkgs.lib.escapeShellArg "${cross.stdenv.glibc}/lib"}
               LD_GOLD=${pkgs.lib.escapeShellArg "${cross.stdenv.binutils}/bin/${cross.stdenv.hostPlatform.config}-ld.gold"}
               COMPILER_RUNTIME_DIR=${pkgs.lib.escapeShellArg compilerRuntimeDirectory}
               TARGET_BASH=${pkgs.lib.escapeShellArg "${targetBash}"}
