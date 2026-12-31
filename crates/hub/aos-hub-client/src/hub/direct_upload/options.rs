@@ -1,7 +1,8 @@
 //! Shared local retry and provider-network options for product upload adapters.
 //!
-//! Journals retain unresolved server effects across restarts. A new run selects
-//! a distinct file; it never truncates or adopts an existing operation namespace.
+//! Journals retain unresolved server effects across restarts and automatically
+//! prune settled (`Committed`) and confirmed-terminal (`Aborted`) session
+//! records so the default owner journal stays bounded and reusable across runs.
 
 use std::path::PathBuf;
 
@@ -20,8 +21,6 @@ pub struct DirectUploadOptions {
     pub journal: Option<PathBuf>,
     /// Optional closed provider origin/CIDR/public-CA operator policy pathname.
     pub provider_policy: Option<PathBuf>,
-    /// Selects a new journal file while preserving unresolved older runs.
-    pub new_run: bool,
     /// Optional smaller aggregate provider request count, from1 through32.
     pub maximum_parallel_parts: Option<usize>,
     /// Aggregate direct streamed bytes per second; zero is unlimited.
@@ -37,8 +36,8 @@ impl DirectUploadOptions {
     ///
     /// Without an explicit journal, state lives under XDG_STATE_HOME or the
     /// user's HOME/.local/state. Existing unsafe directories are refused rather
-    /// than chmodded. New-run suffixes affect local operation identity only;
-    /// they never replace a server control effect or make unknown work safe.
+    /// than chmodded. Settled and confirmed-terminal sessions are pruned
+    /// automatically while unresolved effects survive restarts.
     ///
     /// # Errors
     /// Refuses missing/relative state roots, unsafe file custody, expired
@@ -49,21 +48,10 @@ impl DirectUploadOptions {
         capabilities: DirectUploadCapabilities,
     ) -> Result<DirectUploadCoordinator, DirectClientError> {
         let namespace = checkpoint_namespace(hub, &capabilities)?;
-        let mut journal = match &self.journal {
+        let journal = match &self.journal {
             Some(path) => path.clone(),
             None => state_directory()?.join(format!("{namespace}.sqlite")),
         };
-        if self.new_run {
-            let parent = journal.parent().ok_or(DirectClientError::Checkpoint)?;
-            let name = journal
-                .file_name()
-                .and_then(|value| value.to_str())
-                .filter(|value| !value.is_empty() && value.len() <= 90)
-                .ok_or(DirectClientError::Checkpoint)?;
-            let nonce = aos_crypto::nonce::try_random_hex_fixed::<16>()
-                .map_err(|_| DirectClientError::Checkpoint)?;
-            journal = parent.join(format!("{name}.{nonce}"));
-        }
         let parent = journal.parent().ok_or(DirectClientError::Checkpoint)?;
         ensure_private_checkpoint_directory(parent)?;
         let policy = self.provider_policy.clone();
@@ -137,7 +125,7 @@ impl DirectUploadOptions {
             digest.update(field);
         }
         let namespace = hex::encode(digest.finalize());
-        let mut journal = match &self.journal {
+        let journal = match &self.journal {
             Some(path) => {
                 let name = path
                     .file_name()
@@ -147,16 +135,6 @@ impl DirectUploadOptions {
             }
             None => state_directory()?.join(format!("admission-{namespace}.sqlite")),
         };
-        if self.new_run {
-            let name = journal
-                .file_name()
-                .and_then(|name| name.to_str())
-                .filter(|name| name.len() <= 90)
-                .ok_or(DirectClientError::Checkpoint)?;
-            let nonce = aos_crypto::nonce::try_random_hex_fixed::<16>()
-                .map_err(|_| DirectClientError::Checkpoint)?;
-            journal = journal.with_file_name(format!("{name}.{nonce}"));
-        }
         ensure_private_checkpoint_directory(
             journal.parent().ok_or(DirectClientError::Checkpoint)?,
         )?;

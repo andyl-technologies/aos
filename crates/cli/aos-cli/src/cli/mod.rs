@@ -58,11 +58,8 @@ pub struct DirectUploadArgs {
     #[arg(long, value_name = "FILE")]
     pub direct_provider_policy: Option<std::path::PathBuf>,
     /// Resume or create this owner-private direct upload journal
-    #[arg(long, value_name = "FILE")]
+    #[arg(long, hide = true, value_name = "FILE")]
     pub direct_upload_journal: Option<std::path::PathBuf>,
-    /// Use a new direct upload run while preserving prior journals
-    #[arg(long)]
-    pub new_direct_upload_run: bool,
 }
 
 impl DirectUploadArgs {
@@ -72,7 +69,6 @@ impl DirectUploadArgs {
         aos_hub_client::DirectUploadOptions {
             journal: self.direct_upload_journal.clone(),
             provider_policy: self.direct_provider_policy.clone(),
-            new_run: self.new_direct_upload_run,
             ..aos_hub_client::DirectUploadOptions::default()
         }
     }

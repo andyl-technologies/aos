@@ -68,10 +68,21 @@ pub(super) const BLOCKED_PATIENCE: Duration = if cfg!(test) {
     Duration::from_secs(60)
 };
 
+/// One original whose latest validated reply confirmed terminal `Committed`.
+#[derive(Clone, Debug)]
+pub(super) struct ConfirmedSession {
+    /// Canonical fingerprint of the retained `DirectCompleteRequest`.
+    pub(super) fingerprint: String,
+    /// Server-confirmed settled session reference eligible for journal pruning.
+    pub(super) session: DirectSessionRef,
+    /// Dependency phase of the settled object.
+    pub(super) phase: DirectDependencyPhase,
+}
+
 /// Validated outcome of one completion page.
 pub(super) struct Progress {
-    /// Fingerprints of originals whose validated reply was Committed.
-    pub(super) confirmed: Vec<String>,
+    /// Originals whose validated reply was Committed.
+    pub(super) confirmed: Vec<ConfirmedSession>,
     /// Originals whose validated reply was not yet Committed.
     pub(super) unconfirmed: Vec<Unconfirmed>,
 }
@@ -121,7 +132,12 @@ impl<'a> InFlight<'a> {
     }
 
     /// Waits for one dispatched page and folds its result into the pass.
-    async fn next(&mut self, confirmed: &mut BTreeSet<String>, pending: &mut Vec<Unconfirmed>) {
+    async fn next(
+        &mut self,
+        confirmed: &mut BTreeSet<String>,
+        settled: &mut Vec<ConfirmedSession>,
+        pending: &mut Vec<Unconfirmed>,
+    ) {
         let Some((items, serial, result)) = self.waves.next().await else {
             return;
         };
@@ -129,7 +145,10 @@ impl<'a> InFlight<'a> {
         self.serial -= usize::from(serial);
         match result {
             Ok(progress) => {
-                confirmed.extend(progress.confirmed);
+                for entry in progress.confirmed {
+                    confirmed.insert(entry.fingerprint.clone());
+                    settled.push(entry);
+                }
                 pending.extend(progress.unconfirmed);
             }
             Err(error) => {
@@ -146,6 +165,7 @@ impl<'a> InFlight<'a> {
         items: usize,
         serial: bool,
         confirmed: &mut BTreeSet<String>,
+        settled: &mut Vec<ConfirmedSession>,
         pending: &mut Vec<Unconfirmed>,
     ) -> Result<(), DirectClientError> {
         while self.failure.is_none()
@@ -154,10 +174,10 @@ impl<'a> InFlight<'a> {
                 || self.queued + items > MAX_IN_FLIGHT_COMPLETION_ITEMS
                 || (serial && self.serial > 0))
         {
-            self.next(confirmed, pending).await;
+            self.next(confirmed, settled, pending).await;
         }
         if self.failure.is_some() {
-            return self.drain(confirmed, pending).await;
+            return self.drain(confirmed, settled, pending).await;
         }
 
         Ok(())
@@ -167,10 +187,11 @@ impl<'a> InFlight<'a> {
     async fn drain(
         &mut self,
         confirmed: &mut BTreeSet<String>,
+        settled: &mut Vec<ConfirmedSession>,
         pending: &mut Vec<Unconfirmed>,
     ) -> Result<(), DirectClientError> {
         while !self.waves.is_empty() {
-            self.next(confirmed, pending).await;
+            self.next(confirmed, settled, pending).await;
         }
         self.failure.take().map_or(Ok(()), Err)
     }
@@ -203,8 +224,14 @@ impl DirectUploadCoordinator {
 
         // Every Content original of this run has now committed, which is
         // when Native admits Visibility, so background pages may re-drive it.
+        // Once the full barrier (`phase == None`) completes cleanly and zero
+        // unresolved rows remain, rotate `run_id` so subsequent runs against
+        // the default journal derive fresh operation identities.
         if result.is_ok() {
             self.background.open_visibility();
+            if phase.is_none() {
+                self.store.rotate_run_id_if_empty().await?;
+            }
         }
         result
     }
@@ -223,27 +250,72 @@ impl DirectUploadCoordinator {
         loop {
             let committed_before = confirmed.len();
             let mut pending = Vec::new();
+            let mut pass_settled = Vec::new();
             let mut in_flight = InFlight::new();
-            match retained.take() {
+            let pass_result = match retained.take() {
                 None => {
-                    self.first_pass(deadline, phase, &mut in_flight, confirmed, &mut pending)
-                        .await?;
+                    self.first_pass(
+                        deadline,
+                        phase,
+                        &mut in_flight,
+                        confirmed,
+                        &mut pass_settled,
+                        &mut pending,
+                    )
+                    .await
                 }
                 Some(originals) => {
                     let page = (self.capabilities.maximum_batch_items as usize).max(1);
                     let mut originals = originals.into_iter().peekable();
+                    let mut dispatch_result = Ok(());
                     while originals.peek().is_some() {
                         let items: Vec<_> = originals.by_ref().take(page).collect();
-                        self.dispatch(deadline, &mut in_flight, items, confirmed, &mut pending)
-                            .await?;
+                        if let Err(error) = self
+                            .dispatch(
+                                deadline,
+                                &mut in_flight,
+                                items,
+                                confirmed,
+                                &mut pass_settled,
+                                &mut pending,
+                            )
+                            .await
+                        {
+                            dispatch_result = Err(error);
+                            break;
+                        }
                         if tokio::time::Instant::now() >= deadline {
-                            in_flight.drain(confirmed, &mut pending).await?;
-                            return Err(DirectClientError::ControlUnavailable);
+                            let _ = in_flight
+                                .drain(confirmed, &mut pass_settled, &mut pending)
+                                .await;
+                            dispatch_result = Err(DirectClientError::ControlUnavailable);
+                            break;
                         }
                     }
+                    dispatch_result
+                }
+            };
+            let drain_result = in_flight
+                .drain(confirmed, &mut pass_settled, &mut pending)
+                .await;
+
+            // Prune every session authoritatively confirmed `Committed` (or
+            // already server-verified) in this pass once pagination has ended,
+            // strictly preserving any still-pending or blocked originals.
+            if !pass_settled.is_empty() {
+                self.background.record_committed_sessions(&pass_settled);
+                let sessions: Vec<_> = pass_settled
+                    .iter()
+                    .map(|entry| entry.session.clone())
+                    .collect();
+                let prune_result = self.store.prune_settled_sessions(&sessions).await;
+                if pass_result.is_ok() && drain_result.is_ok() {
+                    prune_result?;
                 }
             }
-            in_flight.drain(confirmed, &mut pending).await?;
+            pass_result?;
+            drain_result?;
+
             if pending.is_empty() {
                 return Ok(());
             }
@@ -296,6 +368,7 @@ impl DirectUploadCoordinator {
         phase: Option<DirectDependencyPhase>,
         in_flight: &mut InFlight<'a>,
         confirmed: &mut BTreeSet<String>,
+        settled: &mut Vec<ConfirmedSession>,
         pending: &mut Vec<Unconfirmed>,
     ) -> Result<(), DirectClientError> {
         let mut after = None;
@@ -312,7 +385,7 @@ impl DirectUploadCoordinator {
             {
                 Ok(page) => page,
                 Err(error) => {
-                    in_flight.drain(confirmed, pending).await?;
+                    in_flight.drain(confirmed, settled, pending).await?;
                     return Err(error);
                 }
             };
@@ -323,12 +396,17 @@ impl DirectUploadCoordinator {
                 }
                 let checked = count.checked_add(1).zip(item.request.fingerprint().ok());
                 let Some((next_count, fingerprint)) = checked else {
-                    in_flight.drain(confirmed, pending).await?;
+                    in_flight.drain(confirmed, settled, pending).await?;
                     return Err(DirectClientError::Invalid);
                 };
                 count = next_count;
                 if self.is_verified_intent(&item.intent) {
-                    confirmed.insert(fingerprint);
+                    confirmed.insert(fingerprint.clone());
+                    settled.push(ConfirmedSession {
+                        fingerprint,
+                        session: item.request.session,
+                        phase: item.intent.dependency_phase,
+                    });
                     continue;
                 }
                 if !confirmed.contains(&fingerprint) {
@@ -336,7 +414,7 @@ impl DirectUploadCoordinator {
                 }
             }
             if !items.is_empty() {
-                self.dispatch(deadline, in_flight, items, confirmed, pending)
+                self.dispatch(deadline, in_flight, items, confirmed, settled, pending)
                     .await?;
             }
             let Some(next) = page.next_after else {
@@ -344,12 +422,16 @@ impl DirectUploadCoordinator {
             };
             after = Some(next);
             if tokio::time::Instant::now() >= deadline {
-                in_flight.drain(confirmed, pending).await?;
+                in_flight.drain(confirmed, settled, pending).await?;
                 return Err(DirectClientError::ControlUnavailable);
             }
         }
-        if count == 0 {
-            in_flight.drain(confirmed, pending).await?;
+        let previously_confirmed = match phase {
+            Some(phase) => self.background.has_committed_phase(phase),
+            None => self.background.has_any_committed(),
+        };
+        if count == 0 && !previously_confirmed {
+            in_flight.drain(confirmed, settled, pending).await?;
             return Err(DirectClientError::Invalid);
         }
 
@@ -363,6 +445,7 @@ impl DirectUploadCoordinator {
         in_flight: &mut InFlight<'a>,
         items: Vec<DirectRetainedCompletion>,
         confirmed: &mut BTreeSet<String>,
+        settled: &mut Vec<ConfirmedSession>,
         pending: &mut Vec<Unconfirmed>,
     ) -> Result<(), DirectClientError> {
         let (parallel, serial): (Vec<_>, Vec<_>) = items
@@ -373,7 +456,7 @@ impl DirectUploadCoordinator {
                 continue;
             }
             in_flight
-                .reserve(items.len(), serial, confirmed, pending)
+                .reserve(items.len(), serial, confirmed, settled, pending)
                 .await?;
             in_flight.push(
                 items.len(),
@@ -502,11 +585,14 @@ impl DirectUploadCoordinator {
             }
             match status.state {
                 DirectSessionState::Committed => {
-                    confirmed.push(
-                        item.request
+                    confirmed.push(ConfirmedSession {
+                        fingerprint: item
+                            .request
                             .fingerprint()
                             .map_err(|_| DirectClientError::Invalid)?,
-                    );
+                        session: item.request.session.clone(),
+                        phase: item.intent.dependency_phase,
+                    });
                 }
                 DirectSessionState::Freezing
                 | DirectSessionState::CompletingStaging

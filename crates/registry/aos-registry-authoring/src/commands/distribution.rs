@@ -230,11 +230,8 @@ pub struct CacheUploadAuthArgs {
     #[arg(long, value_name = "FILE")]
     pub direct_provider_policy: Option<PathBuf>,
     /// Resume or create this owner-private direct retry journal
-    #[arg(long, value_name = "FILE")]
+    #[arg(long, hide = true, value_name = "FILE")]
     pub direct_upload_journal: Option<PathBuf>,
-    /// Use a new direct upload run while preserving prior journals
-    #[arg(long)]
-    pub new_direct_upload_run: bool,
     /// AOS provisioning token (AOS_CACHE_TOKEN or AOS_TOKEN env)
     #[arg(long, env = "AOS_CACHE_TOKEN", hide_env_values = true)]
     pub token: Option<String>,
@@ -312,7 +309,6 @@ impl CacheUploadAuthArgs {
             if let Some(journal) = &self.direct_upload_journal {
                 auth.direct_upload.journal = Some(journal.clone());
             }
-            auth.direct_upload.new_run = self.new_direct_upload_run;
         }
         let resolved_token = self
             .token

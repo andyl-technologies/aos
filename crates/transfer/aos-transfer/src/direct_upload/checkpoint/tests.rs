@@ -1137,3 +1137,207 @@ async fn session_resume_mask_commits_exact_originals_atomically_and_survives_res
         vec![true, true]
     );
 }
+
+#[tokio::test]
+async fn prune_settled_sessions_clears_committed_records_lineage_and_oci_while_preserving_pending()
+{
+    let directory = directory();
+    let path = directory.path().join("prune.sqlite");
+    let namespace = "77".repeat(32);
+    let store = SqliteDirectCheckpoints::open(&path, &namespace, true)
+        .await
+        .unwrap();
+
+    // Session 1: rotated once (gen 0 aborted -> gen 1 committed), with grants,
+    // receipts, observed parts, and completion.
+    let gen0 = admitted(&store, 1).await;
+    store
+        .grant_attempts(&[attempt(&gen0, false)])
+        .await
+        .unwrap();
+    store
+        .record_receipt(&DirectPartReceipt {
+            session: gen0.session.clone(),
+            placement: gen0.placements[0].clone(),
+            grant_id: "aa".repeat(32),
+            grant_revision: WireInteger::new(1),
+            observed: part(),
+        })
+        .await
+        .unwrap();
+    store
+        .record_server_part(&gen0.session, &gen0.placements[0], &part())
+        .await
+        .unwrap();
+    store.admit_complete(&complete(&gen0)).await.unwrap();
+
+    let gen1_intent = store
+        .rotate_aborted_attempt(&gen0.intent, &gen0.session)
+        .await
+        .unwrap();
+    // Dead gen-0 session/part/complete rows were pruned on rotation while
+    // attempt lineage and gen-1 intent remain intact.
+    assert!(
+        store
+            .retained_session_for_intent(&gen0.intent.client_operation_id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        store
+            .attempt_lineage(&gen0.intent.client_operation_id)
+            .await
+            .unwrap()
+            .is_some()
+    );
+
+    let gen1 = DirectSessionStatus {
+        session: DirectSessionRef {
+            session_id: "session-1-gen1".into(),
+            logical_fingerprint: gen1_intent.fingerprint().unwrap(),
+        },
+        intent: gen1_intent,
+        ..gen0.clone()
+    };
+    store.admit_session(&gen1).await.unwrap();
+    store
+        .grant_attempts(&[attempt(&gen1, false)])
+        .await
+        .unwrap();
+    store
+        .record_server_part(&gen1.session, &gen1.placements[0], &part())
+        .await
+        .unwrap();
+    store.admit_complete(&complete(&gen1)).await.unwrap();
+
+    // Session 2: unresolved sibling session that MUST be preserved intact.
+    let pending = admitted(&store, 2).await;
+    store
+        .grant_attempts(&[attempt(&pending, false)])
+        .await
+        .unwrap();
+    store
+        .record_server_part(&pending.session, &pending.placements[0], &part())
+        .await
+        .unwrap();
+    let pending_complete = store.admit_complete(&complete(&pending)).await.unwrap();
+
+    // Session 3: OCI blob session with a matching logical oci_allocation row.
+    let oci_sha = hex::encode(Sha256::digest(b"abc"));
+    let oci_alloc = store.prepare_oci_allocation(&oci_sha, 3).await.unwrap();
+    let oci_alloc = store
+        .retain_oci_allocation(&oci_alloc, "oci-upload-3")
+        .await
+        .unwrap();
+    let oci_intent = DirectUploadIntent {
+        target: DirectUploadTarget::OciBlob {
+            upload_id: "oci-upload-3".into(),
+        },
+        ..intent(3)
+    };
+    let oci_status = DirectSessionStatus {
+        session: DirectSessionRef {
+            session_id: "session-oci-3".into(),
+            logical_fingerprint: oci_intent.fingerprint().unwrap(),
+        },
+        intent: oci_intent,
+        ..status(3)
+    };
+    store.admit_intent(&oci_status.intent).await.unwrap();
+    store.admit_session(&oci_status).await.unwrap();
+    store.admit_complete(&complete(&oci_status)).await.unwrap();
+
+    // Prune settled sessions 1 (gen1) and 3 (OCI); leave session 2 pending.
+    let deleted = store
+        .prune_settled_sessions(&[gen1.session.clone(), oci_status.session.clone()])
+        .await
+        .unwrap();
+    assert!(deleted > 0);
+    // Idempotent second prune of already-pruned sessions deletes zero rows.
+    assert_eq!(
+        store
+            .prune_settled_sessions(&[gen1.session.clone(), oci_status.session.clone()])
+            .await
+            .unwrap(),
+        0
+    );
+
+    // Lineage, gen-1 records, and OCI allocation for settled sessions are gone.
+    assert!(
+        store
+            .attempt_lineage(&gen0.intent.client_operation_id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let fresh_oci_alloc = store.prepare_oci_allocation(&oci_sha, 3).await.unwrap();
+    assert!(
+        fresh_oci_alloc.upload_id.is_none(),
+        "settled oci_allocation row must be pruned"
+    );
+    // Remove the freshly inserted oci_allocation probe row.
+    assert!(store.prune_oci_allocation(&fresh_oci_alloc).await.unwrap());
+    assert_eq!(oci_alloc.upload_id.as_deref(), Some("oci-upload-3"));
+
+    // Pending session 2 is completely intact and prevents run_id rotation.
+    let original_run_id = store.run_id();
+    assert!(!store.rotate_run_id_if_empty().await.unwrap());
+    assert_eq!(store.run_id(), original_run_id);
+    let page = store.completion_page(None, 16).await.unwrap();
+    assert_eq!(page.items.len(), 1);
+    assert_eq!(page.items[0].request, pending_complete);
+    assert_eq!(
+        store
+            .observed_part(&pending.session, &pending.placements[0], 1)
+            .await
+            .unwrap(),
+        Some(part())
+    );
+
+    // Once session 2 settles and is pruned, direct_records is empty and
+    // rotate_run_id_if_empty rotates direct_identity.run_id durably.
+    assert!(
+        store
+            .prune_settled_sessions(&[pending.session.clone()])
+            .await
+            .unwrap()
+            > 0
+    );
+    assert_eq!(store.retained_record_count().await.unwrap(), 0);
+    assert!(store.rotate_run_id_if_empty().await.unwrap());
+    let rotated_run_id = store.run_id();
+    assert_ne!(rotated_run_id, original_run_id);
+    drop(store);
+
+    let reopened = SqliteDirectCheckpoints::open(&path, &namespace, false)
+        .await
+        .unwrap();
+    assert_eq!(reopened.run_id(), rotated_run_id);
+    assert_eq!(reopened.retained_record_count().await.unwrap(), 0);
+}
+
+#[tokio::test]
+async fn prune_oci_allocation_refuses_mismatched_record_and_handles_missing_idempotently() {
+    let directory = directory();
+    let path = directory.path().join("oci-prune.sqlite");
+    let namespace = "78".repeat(32);
+    let store = SqliteDirectCheckpoints::open(&path, &namespace, true)
+        .await
+        .unwrap();
+    let sha = "46".repeat(32);
+    let alloc = store.prepare_oci_allocation(&sha, 64).await.unwrap();
+
+    let wrong_op = DirectOciAllocation {
+        operation_id: "ff".repeat(32),
+        ..alloc.clone()
+    };
+    assert_eq!(
+        store.prune_oci_allocation(&wrong_op).await.unwrap_err(),
+        DirectClientError::Checkpoint
+    );
+
+    assert!(store.prune_oci_allocation(&alloc).await.unwrap());
+    assert!(!store.prune_oci_allocation(&alloc).await.unwrap());
+    assert_eq!(store.retained_record_count().await.unwrap(), 0);
+}

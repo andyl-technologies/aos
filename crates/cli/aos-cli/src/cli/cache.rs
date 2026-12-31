@@ -69,6 +69,8 @@ pub enum CacheCmd {
         #[arg(long)]
         dry_run: bool,
         #[command(flatten)]
+        direct_upload: super::DirectUploadArgs,
+        #[command(flatten)]
         auth: CacheAuthArgs,
     },
     /// Pull store paths from a binary cache
@@ -147,6 +149,8 @@ pub enum CacheCmd {
         #[arg(long)]
         dry_run: bool,
         #[command(flatten)]
+        direct_upload: super::DirectUploadArgs,
+        #[command(flatten)]
         auth: CacheAuthArgs,
     },
     /// List cached paths, optionally filtered by installable closure
@@ -181,9 +185,6 @@ pub enum CacheCmd {
 /// Shared authentication flags across all cache subcommands.
 #[derive(Args)]
 pub struct CacheAuthArgs {
-    #[command(flatten)]
-    pub direct_upload: super::DirectUploadArgs,
-
     /// AOS provisioning token (AOS_CACHE_TOKEN or AOS_TOKEN env)
     #[arg(long, env = "AOS_CACHE_TOKEN", hide_env_values = true)]
     pub token: Option<String>,

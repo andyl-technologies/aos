@@ -4,12 +4,12 @@
 //! original bodyless URI operation and full source fingerprint survive restart.
 
 use aos_hub_api::direct_upload::{
-    valid_direct_digest, valid_direct_identity, MAX_DIRECT_OBJECT_BYTES,
+    MAX_DIRECT_OBJECT_BYTES, valid_direct_digest, valid_direct_identity,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
-use super::{sqlite, SqliteDirectCheckpoints};
+use super::{SqliteDirectCheckpoints, sqlite};
 use crate::direct_upload::DirectClientError;
 
 /// Original exact source commitment and stable logical allocation operation.
@@ -103,6 +103,48 @@ impl SqliteDirectCheckpoints {
             prior.upload_id = Some(upload_id);
             sqlite::write(transaction, "oci_allocation", &prior.sha256, 0, 0, &prior)?;
             Ok(prior)
+        })
+        .await
+    }
+
+    /// Prunes an exact logical OCI allocation once the server confirms the blob
+    /// is already published (for example after verified `201 Created` reuse).
+    ///
+    /// Returns `Ok(true)` if the matching row was deleted, or `Ok(false)` if no
+    /// row existed for `original.sha256`.
+    ///
+    /// # Errors
+    /// Refuses malformed source identities, mismatched retained allocation
+    /// records, or private custody failures.
+    pub async fn prune_oci_allocation(
+        &self,
+        original: &DirectOciAllocation,
+    ) -> Result<bool, DirectClientError> {
+        if !valid_direct_digest(&original.sha256)
+            || !valid_direct_digest(&original.operation_id)
+            || original.byte_size > MAX_DIRECT_OBJECT_BYTES
+        {
+            return Err(DirectClientError::Invalid);
+        }
+        let permit = self.reserve().await?;
+        let original = original.clone();
+        self.wave(permit, move |transaction| {
+            let Some(prior) = sqlite::read::<DirectOciAllocation>(
+                transaction,
+                "oci_allocation",
+                &original.sha256,
+                0,
+                0,
+            )?
+            else {
+                return Ok(false);
+            };
+            if prior != original {
+                return Err(DirectClientError::Checkpoint);
+            }
+            let deleted =
+                sqlite::delete_exact(transaction, "oci_allocation", &original.sha256, 0, 0)?;
+            Ok(deleted > 0)
         })
         .await
     }

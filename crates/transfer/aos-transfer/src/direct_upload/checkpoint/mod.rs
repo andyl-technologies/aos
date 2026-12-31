@@ -41,7 +41,7 @@ struct State {
     file: PrivateFile,
     connection: Mutex<Connection>,
     budget: Arc<tokio::sync::Semaphore>,
-    run_id: String,
+    run_id: Mutex<String>,
     waves: Mutex<waves::Queue>,
 }
 
@@ -113,7 +113,7 @@ impl SqliteDirectCheckpoints {
                     file,
                     connection: Mutex::new(connection),
                     budget: Arc::new(tokio::sync::Semaphore::new(waves::MAX_PENDING_WAVES)),
-                    run_id,
+                    run_id: Mutex::new(run_id),
                     waves: Mutex::new(waves::Queue::default()),
                 }),
             })
@@ -125,10 +125,78 @@ impl SqliteDirectCheckpoints {
     /// Returns the fresh run identity durably retained before any capability.
     ///
     /// Adapters include it in cache workflow operation commitments, so exact
-    /// restart replays the same run while a deliberately new journal represents
-    /// a new operation. It never erases earlier provider-control fences.
-    pub fn run_id(&self) -> &str {
-        &self.state.run_id
+    /// restart replays the same run while a completely settled empty journal
+    /// rotates to a fresh run identity for subsequent uploads. It never erases
+    /// earlier provider-control fences.
+    pub fn run_id(&self) -> String {
+        self.state
+            .run_id
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Returns the total number of retained checkpoint rows currently stored in
+    /// `direct_records`.
+    ///
+    /// # Errors
+    /// Returns [`DirectClientError::Checkpoint`] on file custody or SQLite failure.
+    pub async fn retained_record_count(&self) -> Result<usize, DirectClientError> {
+        let reservation = self.reserve().await?;
+        self.wave(reservation, move |transaction| {
+            let count: i64 = transaction
+                .query_row("SELECT COUNT(*) FROM direct_records", [], |row| row.get(0))
+                .map_err(|_| DirectClientError::Checkpoint)?;
+            usize::try_from(count).map_err(|_| DirectClientError::Checkpoint)
+        })
+        .await
+    }
+
+    /// Rotates `direct_identity.run_id` to a fresh random 32-byte lowercase hex
+    /// digest only when `direct_records` holds zero unresolved rows.
+    ///
+    /// Returns `Ok(true)` if the journal was empty and rotated, or `Ok(false)`
+    /// if any unresolved checkpoint record remains (leaving `run_id` unchanged).
+    ///
+    /// # Errors
+    /// Returns [`DirectClientError::Checkpoint`] on file custody or SQLite failure.
+    pub async fn rotate_run_id_if_empty(&self) -> Result<bool, DirectClientError> {
+        let reservation = self.reserve().await?;
+        let rotated = self
+            .wave(reservation, move |transaction| {
+                let has_rows: bool = transaction
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM direct_records)",
+                        [],
+                        |row| row.get(0),
+                    )
+                    .map_err(|_| DirectClientError::Checkpoint)?;
+                if has_rows {
+                    return Ok(None);
+                }
+                let next_run_id = hex::encode(rand::random::<[u8; 32]>());
+                let updated = transaction
+                    .execute(
+                        "UPDATE direct_identity SET run_id = ?1 WHERE id = 1",
+                        rusqlite::params![&next_run_id],
+                    )
+                    .map_err(|_| DirectClientError::Checkpoint)?;
+                if updated != 1 {
+                    return Err(DirectClientError::Checkpoint);
+                }
+                Ok(Some(next_run_id))
+            })
+            .await?;
+        if let Some(next_run_id) = rotated {
+            *self
+                .state
+                .run_id
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = next_run_id;
+            Ok(true)
+        } else {
+            Ok(false)
+        }
     }
 
     async fn reserve(&self) -> Result<tokio::sync::OwnedSemaphorePermit, DirectClientError> {

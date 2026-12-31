@@ -253,6 +253,7 @@ async fn allocate(
             "direct blob reuse lacks exact size/digest evidence"
         );
         super::push::validate_remote_blob_head(&head, descriptor)?;
+        coordinator.prune_oci_allocation(&original).await?;
         return Ok(None);
     }
     check_response(

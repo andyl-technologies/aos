@@ -360,6 +360,221 @@ impl SqliteDirectCheckpoints {
         })
         .await
     }
+
+    /// Prunes every local checkpoint record belonging to confirmed-settled
+    /// sessions (`intent`, `session`, `grant`, `receipt`, `observed`,
+    /// `complete`, attempt lineage, and matching `oci_allocation`).
+    ///
+    /// Callers must invoke this only after the server has authoritatively
+    /// confirmed terminal settlement (such as `Committed`). Unresolved sibling
+    /// sessions in the same journal remain untouched. Missing sessions are
+    /// treated idempotently so duplicate settlement confirmations are safe.
+    ///
+    /// Returns the total number of deleted SQLite rows.
+    ///
+    /// # Errors
+    /// Refuses malformed session references, conflicting retained session
+    /// identities, file replacement, or SQLite failures.
+    pub async fn prune_settled_sessions(
+        &self,
+        sessions: &[DirectSessionRef],
+    ) -> Result<usize, DirectClientError> {
+        if sessions.is_empty() {
+            return Ok(0);
+        }
+        for session in sessions {
+            session
+                .validate()
+                .map_err(|_| DirectClientError::Checkpoint)?;
+        }
+
+        let mut total_deleted = 0usize;
+        for chunk in sessions.chunks(MAX_DIRECT_BATCH_ITEMS) {
+            let chunk = chunk.to_vec();
+            let reservation = self.reserve().await?;
+            let deleted = self
+                .wave(reservation, move |transaction| {
+                    let mut deleted = 0usize;
+                    for session_ref in &chunk {
+                        deleted = deleted
+                            .checked_add(prune_settled_session_tx(transaction, session_ref)?)
+                            .ok_or(DirectClientError::Checkpoint)?;
+                    }
+                    Ok(deleted)
+                })
+                .await?;
+            total_deleted = total_deleted
+                .checked_add(deleted)
+                .ok_or(DirectClientError::Checkpoint)?;
+        }
+        Ok(total_deleted)
+    }
+}
+
+/// Deletes every per-session record (`session`, `intent`, `grant`, `receipt`,
+/// `observed`, `complete`, and any legacy `superseded-*` marker) for one
+/// session attempt.
+fn delete_session_rows(
+    transaction: &Transaction<'_>,
+    session_id: &str,
+    client_operation_id: &str,
+) -> Result<usize, DirectClientError> {
+    let mut deleted = 0usize;
+    for count in [
+        sqlite::delete_exact(
+            transaction,
+            "session",
+            &format!("session-{session_id}"),
+            0,
+            0,
+        )?,
+        sqlite::delete_exact(
+            transaction,
+            "session",
+            &format!("client-{client_operation_id}"),
+            0,
+            0,
+        )?,
+        sqlite::delete_exact(
+            transaction,
+            "session",
+            &format!("superseded-{session_id}"),
+            0,
+            0,
+        )?,
+        sqlite::delete_exact(transaction, "intent", client_operation_id, 0, 0)?,
+        sqlite::delete_owner(transaction, "grant", session_id)?,
+        sqlite::delete_owner(transaction, "receipt", session_id)?,
+        sqlite::delete_owner(transaction, "observed", session_id)?,
+        sqlite::delete_exact(transaction, "complete", session_id, 0, 0)?,
+    ] {
+        deleted = deleted
+            .checked_add(count)
+            .ok_or(DirectClientError::Checkpoint)?;
+    }
+    Ok(deleted)
+}
+
+/// Atomically prunes a confirmed-settled session, its attempt-rotation lineage,
+/// and any matching logical OCI blob allocation.
+fn prune_settled_session_tx(
+    transaction: &Transaction<'_>,
+    session_ref: &DirectSessionRef,
+) -> Result<usize, DirectClientError> {
+    let session_key = format!("session-{}", session_ref.session_id);
+    let Some(record) = sqlite::read::<Session>(transaction, "session", &session_key, 0, 0)? else {
+        // Already pruned or only residual session-keyed rows exist. Verify any
+        // remaining completion matches the confirmed session before deleting.
+        if let Some(existing) = sqlite::read::<DirectCompleteRequest>(
+            transaction,
+            "complete",
+            &session_ref.session_id,
+            0,
+            0,
+        )? && existing.session != *session_ref
+        {
+            return Err(DirectClientError::Checkpoint);
+        }
+        let mut deleted = 0usize;
+        for count in [
+            sqlite::delete_exact(
+                transaction,
+                "session",
+                &format!("superseded-{}", session_ref.session_id),
+                0,
+                0,
+            )?,
+            sqlite::delete_owner(transaction, "grant", &session_ref.session_id)?,
+            sqlite::delete_owner(transaction, "receipt", &session_ref.session_id)?,
+            sqlite::delete_owner(transaction, "observed", &session_ref.session_id)?,
+            sqlite::delete_exact(transaction, "complete", &session_ref.session_id, 0, 0)?,
+        ] {
+            deleted = deleted
+                .checked_add(count)
+                .ok_or(DirectClientError::Checkpoint)?;
+        }
+        return Ok(deleted);
+    };
+
+    if record.session != *session_ref {
+        return Err(DirectClientError::Checkpoint);
+    }
+
+    let op_id = &record.intent.client_operation_id;
+    let mut deleted = delete_session_rows(transaction, &session_ref.session_id, op_id)?;
+
+    let base_key = format!("base-{op_id}");
+    let base_id = match sqlite::read::<String>(transaction, "intent", &base_key, 0, 0)? {
+        Some(base) => {
+            deleted = deleted
+                .checked_add(sqlite::delete_exact(
+                    transaction,
+                    "intent",
+                    &base_key,
+                    0,
+                    0,
+                )?)
+                .ok_or(DirectClientError::Checkpoint)?;
+            base
+        }
+        None => op_id.clone(),
+    };
+
+    let attempt_key = format!("attempt-{base_id}");
+    if let Some(lineage) =
+        sqlite::read::<DirectAttemptLineage>(transaction, "intent", &attempt_key, 0, 0)?
+    {
+        for aborted in &lineage.aborted_attempts {
+            deleted = deleted
+                .checked_add(delete_session_rows(
+                    transaction,
+                    &aborted.session.session_id,
+                    &aborted.client_operation_id,
+                )?)
+                .ok_or(DirectClientError::Checkpoint)?;
+            deleted = deleted
+                .checked_add(sqlite::delete_exact(
+                    transaction,
+                    "intent",
+                    &format!("base-{}", aborted.client_operation_id),
+                    0,
+                    0,
+                )?)
+                .ok_or(DirectClientError::Checkpoint)?;
+        }
+        for count in [
+            sqlite::delete_exact(transaction, "intent", &attempt_key, 0, 0)?,
+            sqlite::delete_exact(transaction, "intent", &base_id, 0, 0)?,
+            sqlite::delete_exact(transaction, "session", &format!("client-{base_id}"), 0, 0)?,
+        ] {
+            deleted = deleted
+                .checked_add(count)
+                .ok_or(DirectClientError::Checkpoint)?;
+        }
+    }
+
+    if let DirectUploadTarget::OciBlob { upload_id } = &record.intent.target
+        && let Some(allocation) = sqlite::read::<super::DirectOciAllocation>(
+            transaction,
+            "oci_allocation",
+            &record.intent.expected_sha256,
+            0,
+            0,
+        )?
+        && allocation.upload_id.as_deref() == Some(upload_id.as_str())
+    {
+        deleted = deleted
+            .checked_add(sqlite::delete_exact(
+                transaction,
+                "oci_allocation",
+                &record.intent.expected_sha256,
+                0,
+                0,
+            )?)
+            .ok_or(DirectClientError::Checkpoint)?;
+    }
+
+    Ok(deleted)
 }
 
 #[async_trait]
@@ -887,9 +1102,17 @@ impl DirectCheckpointStore for SqliteDirectCheckpoints {
             lineage.aborted_attempts.push(aborted_record.clone());
             lineage.active_generation = next_generation;
 
-            // Preserve all prior intent/session/part/complete rows intact while
-            // advancing the object's active generation and marking the aborted
-            // session superseded so completion barriers skip it.
+            // Advance the object's active generation and lineage while pruning
+            // the confirmed-aborted attempt's dead session/part/complete rows
+            // so aborted uploads never accumulate stale records in SQLite.
+            delete_session_rows(
+                transaction,
+                &aborted_session.session_id,
+                &aborted_intent.client_operation_id,
+            )?;
+            if aborted_intent.client_operation_id != base_id {
+                sqlite::delete_exact(transaction, "intent", &base_key, 0, 0)?;
+            }
             sqlite::write(transaction, "intent", &attempt_key, 0, 0, &lineage)?;
             sqlite::immutable(
                 transaction,
@@ -906,14 +1129,6 @@ impl DirectCheckpointStore for SqliteDirectCheckpoints {
                 0,
                 0,
                 &next_intent,
-            )?;
-            sqlite::immutable(
-                transaction,
-                "session",
-                &format!("superseded-{}", aborted_session.session_id),
-                0,
-                0,
-                &aborted_record,
             )?;
             Ok(next_intent)
         })

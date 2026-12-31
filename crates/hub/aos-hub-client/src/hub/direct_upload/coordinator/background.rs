@@ -46,7 +46,7 @@ use aos_transfer::direct_upload::DirectRetainedCompletion;
 use futures_util::stream::{FuturesUnordered, StreamExt as _};
 use tokio::time::Instant;
 
-use super::barrier::Progress;
+use super::barrier::{ConfirmedSession, Progress};
 use super::*;
 
 /// Completion pages the background pump keeps in flight at once.
@@ -111,6 +111,16 @@ struct Entry {
 struct State {
     /// Validated Committed fingerprints observed by this coordinator.
     committed: BTreeSet<String>,
+    /// Whether at least one `Content` session has been confirmed `Committed`
+    /// in this coordinator (so barriers succeed cleanly after settled rows are
+    /// pruned from SQLite).
+    committed_content: bool,
+    /// Whether at least one `LeafMetadata` session has been confirmed `Committed`
+    /// in this coordinator.
+    committed_leaf_metadata: bool,
+    /// Whether at least one `Visibility` session has been confirmed `Committed`
+    /// in this coordinator.
+    committed_visibility: bool,
     /// Queued originals keyed by due time and an insertion tiebreak.
     queue: BTreeMap<(Instant, u64), Entry>,
     /// Fingerprints queued or in flight, to avoid duplicate tracking.
@@ -243,6 +253,27 @@ impl BackgroundCompletion {
         self.lock().committed.clone()
     }
 
+    /// Returns whether this coordinator has already confirmed at least one
+    /// `Committed` session across any dependency phase.
+    pub(super) fn has_any_committed(&self) -> bool {
+        let state = self.lock();
+        !state.committed.is_empty()
+            || state.committed_content
+            || state.committed_leaf_metadata
+            || state.committed_visibility
+    }
+
+    /// Returns whether this coordinator has already confirmed at least one
+    /// `Committed` session in `phase`.
+    pub(super) fn has_committed_phase(&self, phase: DirectDependencyPhase) -> bool {
+        let state = self.lock();
+        match phase {
+            DirectDependencyPhase::Content => state.committed_content,
+            DirectDependencyPhase::LeafMetadata => state.committed_leaf_metadata,
+            DirectDependencyPhase::Visibility => state.committed_visibility,
+        }
+    }
+
     /// Fails closed if a non-transient background error has stopped the pump.
     ///
     /// # Errors
@@ -302,6 +333,30 @@ impl BackgroundCompletion {
         }
     }
 
+    /// Records validated Committed fingerprints and phases from confirmed
+    /// sessions and clears any matching tracked entries so window capacity
+    /// opens promptly.
+    pub(super) fn record_committed_sessions(&self, sessions: &[ConfirmedSession]) {
+        let capacity_opened = {
+            let mut state = self.lock();
+            let mut removed = false;
+            for entry in sessions {
+                state.committed.insert(entry.fingerprint.clone());
+                state.mark_committed_phase(entry.phase);
+                if state.tracked.remove(&entry.fingerprint) {
+                    removed = true;
+                }
+            }
+            if removed {
+                state.prune_committed_queue();
+            }
+            removed && state.tracked.len().saturating_add(state.reserved) < self.max_uncommitted
+        };
+        if capacity_opened {
+            self.capacity.notify_waiters();
+        }
+    }
+
     /// Records validated Committed fingerprints from any completion path and
     /// clears any matching tracked entries so window capacity opens promptly.
     pub(super) fn record_committed(&self, fingerprints: impl IntoIterator<Item = String>) {
@@ -349,6 +404,7 @@ impl BackgroundCompletion {
     pub(super) fn record_staged(
         &self,
         committed: Vec<String>,
+        committed_phases: Vec<DirectDependencyPhase>,
         pending: Vec<DirectRetainedCompletion>,
         permit: WindowPermit<'_>,
     ) {
@@ -356,6 +412,9 @@ impl BackgroundCompletion {
         let (queued, capacity_opened) = {
             let mut state = self.lock();
             state.reserved = state.reserved.saturating_sub(reserved);
+            for phase in committed_phases {
+                state.mark_committed_phase(phase);
+            }
             let mut removed_tracked = false;
             for fingerprint in committed {
                 state.committed.insert(fingerprint.clone());
@@ -491,9 +550,10 @@ impl BackgroundCompletion {
                 Ok(progress) => {
                     let mut freed = false;
                     let committed = progress.confirmed.len() as u64;
-                    for fingerprint in progress.confirmed {
-                        freed |= state.tracked.remove(&fingerprint);
-                        state.committed.insert(fingerprint);
+                    for entry in progress.confirmed {
+                        freed |= state.tracked.remove(&entry.fingerprint);
+                        state.committed.insert(entry.fingerprint);
+                        state.mark_committed_phase(entry.phase);
                     }
                     self.commits.fetch_add(committed, Ordering::Relaxed);
                     let now = Instant::now();
@@ -592,6 +652,14 @@ impl BackgroundCompletion {
 }
 
 impl State {
+    fn mark_committed_phase(&mut self, phase: DirectDependencyPhase) {
+        match phase {
+            DirectDependencyPhase::Content => self.committed_content = true,
+            DirectDependencyPhase::LeafMetadata => self.committed_leaf_metadata = true,
+            DirectDependencyPhase::Visibility => self.committed_visibility = true,
+        }
+    }
+
     fn push(&mut self, due: Instant, entry: Entry) {
         self.sequence = self.sequence.wrapping_add(1);
         self.queue.insert((due, self.sequence), entry);
@@ -655,23 +723,34 @@ impl DirectUploadCoordinator {
         };
 
         let mut committed = Vec::new();
+        let mut committed_phases = Vec::new();
+        let mut committed_sessions = Vec::new();
         let mut pending = Vec::new();
         for (status, completion) in statuses.iter().zip(completions) {
+            if status.state == DirectSessionState::Committed {
+                committed_phases.push(status.intent.dependency_phase);
+                committed_sessions.push(status.session.clone());
+                if let Some(completion) = completion
+                    && completion.request.session == status.session
+                    && let Ok(fingerprint) = completion.request.fingerprint()
+                {
+                    committed.push(fingerprint);
+                }
+                continue;
+            }
             let Some(completion) = completion else {
                 continue;
             };
             if completion.request.session != status.session {
                 continue;
             }
-            if status.state == DirectSessionState::Committed {
-                if let Ok(fingerprint) = completion.request.fingerprint() {
-                    committed.push(fingerprint);
-                }
-            } else {
-                pending.push(completion);
-            }
+            pending.push(completion);
         }
-        self.background.record_staged(committed, pending, permit);
+        if !committed_sessions.is_empty() {
+            let _ = self.store.prune_settled_sessions(&committed_sessions).await;
+        }
+        self.background
+            .record_staged(committed, committed_phases, pending, permit);
     }
 
     /// Runs `staging` while re-driving queued completions in the background.
@@ -748,6 +827,14 @@ impl DirectUploadCoordinator {
                 Some((serial, sent, result)) = in_flight.next(), if !in_flight.is_empty() => {
                     if serial {
                         serial_in_flight = false;
+                    }
+                    if let Ok(progress) = &result && !progress.confirmed.is_empty() {
+                        let sessions: Vec<_> = progress
+                            .confirmed
+                            .iter()
+                            .map(|entry| entry.session.clone())
+                            .collect();
+                        let _ = self.store.prune_settled_sessions(&sessions).await;
                     }
                     self.background.finish_page(sent, result);
                 }
@@ -918,7 +1005,11 @@ mod tests {
         }
 
         let sent = take_sent(&background, 1);
-        let confirmed = vec![sent[0].1.clone()];
+        let confirmed = vec![ConfirmedSession {
+            fingerprint: sent[0].1.clone(),
+            session: sent[0].0.request.session.clone(),
+            phase: sent[0].0.intent.dependency_phase,
+        }];
         background.finish_page(
             sent,
             Ok(Progress {

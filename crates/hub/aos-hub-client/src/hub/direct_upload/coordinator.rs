@@ -99,8 +99,9 @@ impl DirectUploadCoordinator {
     /// principal IDs, and canonical resource owner. The caller selects a local
     /// journal pathname in an admitted mode0700 directory. An existing file is
     /// resumed exactly; it is never truncated, migrated or silently reset.
-    /// Explicit new runs select a new pathname and preserve old journals and
-    /// unresolved server fences. No provider body is sent by this constructor.
+    /// Settled (`Committed`) and confirmed-terminal (`Aborted`) session records
+    /// are pruned automatically while unresolved server fences are preserved.
+    /// No provider body is sent by this constructor.
     ///
     /// # Errors
     /// Refuses legacy/expired discovery, invalid actor identity, unsafe provider
@@ -357,6 +358,7 @@ impl DirectUploadCoordinator {
         let discovery = self.control.snapshot().await?;
         let mut objects = Vec::with_capacity(files.len());
         let mut identities = std::collections::BTreeSet::new();
+        let run_id = self.store.run_id();
         for file in files {
             let target =
                 encode_direct_control(&file.target).map_err(|_| DirectClientError::Invalid)?;
@@ -364,7 +366,7 @@ impl DirectUploadCoordinator {
                 version: 1,
                 client_operation_id: commitment(
                     "object-operation",
-                    &[self.store.run_id().as_bytes(), &target],
+                    &[run_id.as_bytes(), &target],
                 ),
                 target: file.target,
                 expected_sha256: file.source.sha256().to_owned(),
@@ -427,7 +429,8 @@ impl DirectUploadCoordinator {
         } else {
             let reconciled = self.reconcile_resumed(resumed_pairs).await?;
             if !reconciled.confirmed.is_empty() {
-                self.background.record_committed(reconciled.confirmed);
+                self.background
+                    .record_committed_sessions(&reconciled.confirmed);
             }
             for object in reconciled.rotated {
                 if object.intent.byte_size.get() <= object.intent.part_size.get() {
@@ -443,7 +446,7 @@ impl DirectUploadCoordinator {
         if let Some(permit) = permit.as_mut() {
             let resumed_permit = permit.split(resumed.len());
             self.background
-                .record_staged(Vec::new(), resumed, resumed_permit);
+                .record_staged(Vec::new(), Vec::new(), resumed, resumed_permit);
         } else {
             self.background.enqueue(resumed);
         }
@@ -603,9 +606,9 @@ impl DirectUploadCoordinator {
     /// Completes retained content while leaving visibility requests in the journal.
     ///
     /// Stage-only publication uses the same sealed manifest and durable run as
-    /// ordinary publication. This barrier selects only original Content intents;
-    /// a later [`Self::finish`] still replays both content and visibility originals.
-    /// It never rewrites a session, completion request or manifest commitment.
+    /// ordinary publication. This barrier selects only original Content intents,
+    /// pruning settled Content sessions as they confirm `Committed` while
+    /// preserving any unresolved Visibility requests for a later [`Self::finish`].
     ///
     /// # Errors
     /// Refuses stale discovery, invalid retained content, mismatched completion
@@ -1147,6 +1150,23 @@ impl DirectUploadCoordinator {
             return Err(DirectClientError::Invalid);
         }
         self.store.retain_oci_allocation(original, upload_id).await
+    }
+
+    /// Prunes a logical OCI allocation once server-side blob reuse is verified.
+    ///
+    /// # Errors
+    /// Refuses a non-OCI owner, mismatched allocation record, or custody failure.
+    pub async fn prune_oci_allocation(
+        &self,
+        original: &aos_transfer::direct_upload::DirectOciAllocation,
+    ) -> Result<bool, DirectClientError> {
+        if !matches!(
+            self.target(),
+            DirectCapabilitiesTarget::OciRepository { .. }
+        ) {
+            return Err(DirectClientError::Invalid);
+        }
+        self.store.prune_oci_allocation(original).await
     }
 }
 
