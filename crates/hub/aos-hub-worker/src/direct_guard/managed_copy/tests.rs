@@ -28,6 +28,7 @@ fn endpoint() -> ManagedS3Endpoint<'static> {
         bucket_name: "hub-managed-surfaces",
         access_key: "AKIAMANAGEDR2COPY00001",
         secret_key: "managed-r2-secret-key-for-unit-tests-only",
+        s3_host_override: None,
     }
 }
 

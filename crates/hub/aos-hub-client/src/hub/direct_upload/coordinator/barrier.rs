@@ -327,6 +327,10 @@ impl DirectUploadCoordinator {
                     return Err(DirectClientError::Invalid);
                 };
                 count = next_count;
+                if self.is_verified_intent(&item.intent) {
+                    confirmed.insert(fingerprint);
+                    continue;
+                }
                 if !confirmed.contains(&fingerprint) {
                     items.push(item);
                 }

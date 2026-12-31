@@ -19,6 +19,7 @@
   git,
   miniflare,
   nodejs,
+  openssh,
   openssl,
   postgresql,
   python3,
@@ -42,6 +43,7 @@ in
       git
       miniflare
       nodejs
+      openssh
       openssl
       postgresql
       python3
@@ -67,6 +69,7 @@ in
             --worker-dist "${aos-hub-worker-dist}" \\
             --miniflare "${miniflare}" \\
             --nodejs "${nodejs}/bin/node" \\
+            --openssh "${openssh}/bin/ssh-keygen" \\
             --openssl "${openssl}/bin/openssl" \\
             --postgresql "${postgresql}" \\
             --workerd "${workerd-source}/bin/workerd" \\

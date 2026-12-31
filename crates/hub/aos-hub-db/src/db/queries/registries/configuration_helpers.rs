@@ -10,7 +10,7 @@ impl Database {
         observed_at: i64,
     ) -> Result<Vec<CheckedStatement>> {
         let generation = observed_at.max(1);
-        let mut statements = Vec::with_capacity(objects.len().saturating_mul(3) + 2);
+        let mut statements = Vec::with_capacity(objects.len().saturating_mul(4) + 2);
         for object in objects {
             if object.byte_size <= 0 {
                 bail!("verified registry image object size must be positive");
@@ -56,17 +56,21 @@ impl Database {
                     .expecting(1),
                 );
             }
-            statements.push(
-                Statement::new(
-                    "DELETE FROM object_placements
-                 WHERE registry_id = ?1 AND placement_id = ?2
-                   AND surface_object_id IN (
-                     SELECT id FROM surface_objects
-                     WHERE registry_id = ?1 AND object_key = ?3)",
-                    vals![registry_id, placement_id, object.object_key].to_vec(),
-                )
-                .unchecked(),
-            );
+            // Upsert presence without dropping direct-upload provenance or
+            // placement-version pins when the indexer re-observes the exact
+            // same `(observed_hash, observed_size, etag)`. Clear those columns
+            // fail-closed if the observed bytes or strong ETag changed.
+            //
+            // Assign the five provenance columns BEFORE `state`,
+            // `observed_hash`, `observed_size`, and `etag`: MySQL translates
+            // `ON CONFLICT ... DO UPDATE SET` to `ON DUPLICATE KEY UPDATE` and
+            // evaluates assignments left-to-right, so updating the predicate
+            // columns first would defeat fail-closed clearing on MySQL.
+            //
+            // Leave the upsert `.unchecked()` because MySQL `ON DUPLICATE KEY
+            // UPDATE` reports `rows_affected() == 2` on update (and `0` when
+            // unchanged); the immediately following `.expecting(1)` guard
+            // enforces fail-closed existence and exact presence on all dialects.
             statements.push(
                 Statement::new(
                     "INSERT INTO object_placements
@@ -91,7 +95,97 @@ impl Database {
                      SELECT 1 FROM image_snapshot_references reference
                      WHERE reference.digest = ?4 AND reference.registry_id = ?1
                        AND reference.placement_id = ?2 AND reference.object_key = ?3))
+                 ON CONFLICT(surface_object_id, placement_id) DO UPDATE SET
+                   direct_upload_session_id = CASE
+                     WHEN object_placements.state = 'present'
+                      AND object_placements.observed_hash = excluded.observed_hash
+                      AND object_placements.observed_size = excluded.observed_size
+                      AND object_placements.etag = excluded.etag
+                     THEN object_placements.direct_upload_session_id
+                     ELSE NULL
+                   END,
+                   provider_version = CASE
+                     WHEN object_placements.state = 'present'
+                      AND object_placements.observed_hash = excluded.observed_hash
+                      AND object_placements.observed_size = excluded.observed_size
+                      AND object_placements.etag = excluded.etag
+                     THEN object_placements.provider_version
+                     ELSE NULL
+                   END,
+                   observed_placement_resource_version = CASE
+                     WHEN object_placements.state = 'present'
+                      AND object_placements.observed_hash = excluded.observed_hash
+                      AND object_placements.observed_size = excluded.observed_size
+                      AND object_placements.etag = excluded.etag
+                     THEN object_placements.observed_placement_resource_version
+                     ELSE NULL
+                   END,
+                   observed_write_spec_version = CASE
+                     WHEN object_placements.state = 'present'
+                      AND object_placements.observed_hash = excluded.observed_hash
+                      AND object_placements.observed_size = excluded.observed_size
+                      AND object_placements.etag = excluded.etag
+                     THEN object_placements.observed_write_spec_version
+                     ELSE NULL
+                   END,
+                   observed_binding_resource_version = CASE
+                     WHEN object_placements.state = 'present'
+                      AND object_placements.observed_hash = excluded.observed_hash
+                      AND object_placements.observed_size = excluded.observed_size
+                      AND object_placements.etag = excluded.etag
+                     THEN object_placements.observed_binding_resource_version
+                     ELSE NULL
+                   END,
+                   state = 'present',
+                   observed_hash = excluded.observed_hash,
+                   observed_size = excluded.observed_size,
+                   etag = excluded.etag,
+                   observed_inventory_generation = excluded.observed_inventory_generation,
+                   observed_at = excluded.observed_at,
+                   catalog_object_resource_version = excluded.catalog_object_resource_version
                  ",
+                    vals![
+                        registry_id,
+                        placement_id,
+                        object.object_key,
+                        object.sha256,
+                        object.byte_size,
+                        object.strong_etag,
+                        generation,
+                        is_snapshot
+                    ]
+                    .to_vec(),
+                )
+                .unchecked(),
+            );
+            statements.push(
+                Statement::new(
+                    "UPDATE surface_objects SET resource_version = resource_version
+                 WHERE registry_id = ?1 AND object_key = ?3
+                   AND content_hash = ?4 AND size = ?5
+                   AND EXISTS (
+                     SELECT 1 FROM surface_placements placement
+                     WHERE placement.id = ?2
+                       AND placement.registry_id = surface_objects.registry_id)
+                   AND EXISTS (
+                     SELECT 1 FROM registry_image_roots root
+                     WHERE root.registry_id = surface_objects.registry_id
+                       AND root.surface_object_id = surface_objects.id
+                       AND root.expected_hash = ?4 AND root.expected_size = ?5)
+                   AND (?8 = 0 OR EXISTS (
+                     SELECT 1 FROM image_snapshot_references reference
+                     WHERE reference.digest = ?4 AND reference.registry_id = ?1
+                       AND reference.placement_id = ?2 AND reference.object_key = ?3))
+                   AND EXISTS (
+                     SELECT 1 FROM object_placements presence
+                     WHERE presence.surface_object_id = surface_objects.id
+                       AND presence.registry_id = ?1 AND presence.placement_id = ?2
+                       AND presence.state = 'present' AND presence.observed_hash = ?4
+                       AND presence.observed_size = ?5 AND presence.etag = ?6
+                       AND presence.observed_inventory_generation = ?7
+                       AND presence.observed_at = ?7
+                       AND presence.catalog_object_resource_version =
+                           surface_objects.resource_version)",
                     vals![
                         registry_id,
                         placement_id,

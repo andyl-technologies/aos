@@ -56,8 +56,15 @@ impl DeclarativeManagedR2Trust {
         Ok(())
     }
 
-    pub(super) fn managed_account_id(&self, deployment: &str) -> Option<String> {
-        (deployment == self.profile.deployment_id).then(|| self.account_id().to_owned())
+    pub(super) fn managed_upload_origin(&self, deployment: &str) -> Option<String> {
+        if deployment != self.profile.deployment_id {
+            return None;
+        }
+        Some(
+            self.profile.s3_endpoint_origin.clone().unwrap_or_else(|| {
+                format!("https://{}.r2.cloudflarestorage.com", self.account_id())
+            }),
+        )
     }
 
     pub(super) fn verify_discovered(
@@ -91,7 +98,8 @@ impl DeclarativeManagedR2Trust {
                 && profile.checksum_algorithm == self.checksum_algorithm
                 && profile.clock_uncertainty_seconds.get()
                     == self.profile.clock_uncertainty_seconds
-                && profile.clock_qualification == self.clock_qualification,
+                && profile.clock_qualification == self.clock_qualification
+                && profile.s3_endpoint_origin == self.profile.s3_endpoint_origin,
             "direct Worker managed R2 coordinates differ from declarative profile"
         );
         ensure!(

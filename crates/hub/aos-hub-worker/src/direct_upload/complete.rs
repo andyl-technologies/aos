@@ -248,7 +248,7 @@ async fn run<R: Runtime>(
                 complete_intent: Some(complete.clone()),
             };
             if !frozen.reply.authorizations.contains(&expected) {
-                if !is_aborted(&complete, &frozen.reply) {
+                if !is_settled_terminal(&complete, &frozen.reply) {
                     runtime.failed(FailurePhase::FreezeAuthorization, context);
                     missing_authorization(response, &complete, &frozen.reply);
                 }
@@ -365,7 +365,7 @@ async fn run<R: Runtime>(
             Ok(reply) => {
                 pending.retain(|item| {
                     let allowed = authorized(item, &reply.reply);
-                    if !allowed && !is_aborted(&item.complete, &reply.reply) {
+                    if !allowed && !is_settled_terminal(&item.complete, &reply.reply) {
                         runtime.failed(FailurePhase::BaselineAuthorization, context);
                         missing_authorization(response, &item.complete, &reply.reply);
                     }
@@ -423,7 +423,7 @@ async fn run<R: Runtime>(
             Ok(reply) => {
                 reserved.retain(|item| {
                     let allowed = authorized(&item.ready, &reply.reply);
-                    if !allowed && !is_aborted(&item.ready.complete, &reply.reply) {
+                    if !allowed && !is_settled_terminal(&item.ready.complete, &reply.reply) {
                         runtime.failed(FailurePhase::PromotionAuthorization, context);
                         missing_authorization(response, &item.ready.complete, &reply.reply);
                     }
@@ -643,9 +643,18 @@ fn fail_ready(response: &mut DirectUploadResponse, ready: &[Ready], error: &anyh
     }
 }
 
-fn is_aborted(complete: &DirectCompleteRequest, reply: &DirectUploadLogicalReply) -> bool {
+fn is_settled_terminal(complete: &DirectCompleteRequest, reply: &DirectUploadLogicalReply) -> bool {
     reply.sessions.iter().any(|status| {
-        status.session == complete.session && status.state == DirectSessionState::Aborted
+        status.session == complete.session
+            && (status.state == DirectSessionState::Aborted
+                || (status.state == DirectSessionState::Committed
+                    && status.resource_version.get() > complete.expected_resource_version.get()
+                    && status.placements
+                        == complete
+                            .manifests
+                            .iter()
+                            .map(|value| value.placement.clone())
+                            .collect::<Vec<_>>()))
     })
 }
 

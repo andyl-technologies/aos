@@ -4,10 +4,40 @@
 use super::*;
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use aos_module_docs::SearchDocument;
 use aos_registry_format::manifest::PackageToml;
 use sha2::Sha256;
+
+/// Generates a 32-character lowercase hexadecimal job ID whose high 64 bits
+/// increase monotonically (microseconds since UNIX epoch from the portable
+/// hub clock with an in-process monotonic floor) and whose low 64 bits carry
+/// random entropy.
+///
+/// Because `latest_registry_index_job` orders by `created_at DESC, id DESC`
+/// and `created_at` has 1-second resolution, a time-ordered ID ensures rapid
+/// retries within the same second always sort after earlier failed jobs, and
+/// using [`aos_hub_model::clock::observation_unix_micros`] avoids panicking on
+/// `wasm32-unknown-unknown`.
+fn next_registry_index_job_id() -> String {
+    static LAST_ORDER: AtomicU64 = AtomicU64::new(0);
+    let now_micros = aos_hub_model::clock::observation_unix_micros()
+        .and_then(|us| u64::try_from(us).ok())
+        .unwrap_or(0);
+    let order = loop {
+        let prev = LAST_ORDER.load(Ordering::Relaxed);
+        let candidate = now_micros.max(prev.saturating_add(1));
+        if LAST_ORDER
+            .compare_exchange_weak(prev, candidate, Ordering::SeqCst, Ordering::Relaxed)
+            .is_ok()
+        {
+            break candidate;
+        }
+    };
+    let random_low = uuid::Uuid::new_v4().as_u128() as u64;
+    format!("{order:016x}{random_low:016x}")
+}
 
 /// Maps a `registry_index_jobs` query row into [`RegistryIndexJobRecord`].
 fn row_to_registry_index_job(row: &crate::value::Row) -> Result<RegistryIndexJobRecord> {
@@ -38,7 +68,7 @@ impl Database {
         now: i64,
     ) -> Result<RegistryIndexJobRecord> {
         anyhow::ensure!(now >= 0, "index job timestamp cannot be negative");
-        let id = uuid::Uuid::new_v4().simple().to_string();
+        let id = next_registry_index_job_id();
         self.backend
             .execute(
                 "INSERT INTO registry_index_jobs

@@ -53,6 +53,7 @@ pub(in crate::direct_upload::authority) fn managed_declarative_fixture()
         checksum_algorithm: config.checksum_algorithm_kind().unwrap(),
         clock_qualification,
         clock_uncertainty_seconds: WireInteger::new(config.clock_uncertainty_seconds),
+        s3_endpoint_origin: config.s3_endpoint_origin.clone(),
     };
     managed.credential_fingerprint = managed
         .fingerprint_with_credentials("AKIA_FIXTURE_ACCESS_KEY", "fixture-secret-access-key")

@@ -87,11 +87,6 @@ impl NativeDirectUploadRuntime {
     }
 }
 
-/// Returns the storage origin of one managed object-store account.
-fn managed_storage_origin(account_id: &str) -> String {
-    format!("https://{account_id}.r2.cloudflarestorage.com")
-}
-
 impl super::DirectUploadTransportFactory for NativeDirectUploadRuntime {
     fn build(
         &self,
@@ -142,9 +137,7 @@ impl super::DirectUploadTransportFactory for NativeDirectUploadRuntime {
     }
 
     fn managed_upload_origin(&self) -> Option<String> {
-        self.trust
-            .managed_account_id(&self.deployment)
-            .map(|account_id| managed_storage_origin(&account_id))
+        self.trust.managed_upload_origin(&self.deployment)
     }
 }
 

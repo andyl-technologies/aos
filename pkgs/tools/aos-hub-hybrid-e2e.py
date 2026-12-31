@@ -14,6 +14,15 @@ Scenarios:
   e. Declarative direct-upload profile handshake with distinct probe/public URLs
   f. Public HTML browse cache (including empty registry `/-/abilities`) and raw
      uncompressed `\\0asm` asset integrity
+  g. Full `direct_required` release lifecycle via real `aos` CLI: detached HEAD
+     distinct from SemVer tag, staged + inline uploads (`<= 64 KiB` inline and
+     `> 64 KiB` staged), post-commit index convergence, CDN read-back, channel
+     advance, OCI tag promotion, `aos image list` / `ResolveImage`, and full
+     public browse + cache-hit verification
+  h. Failure-recovery & resume: stale/expired local checkpoint journal entries,
+     aborted unverified session rotation, reconstructed sealed manifest session
+     resume, and idempotent `CommitRegistryPublication` replay after a failed
+     index job
 """
 
 import argparse
@@ -114,6 +123,8 @@ def make_tls(work: Path, openssl: str):
                        stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
     (work / "ca.key").chmod(0o600)
     (work / "tls.key").chmod(0o600)
+    (work / "ca.crt").chmod(0o644)
+    (work / "tls.crt").chmod(0o644)
 
 
 def ed25519_pair(openssl: str, work: Path, name: str) -> tuple[str, str]:
@@ -144,6 +155,7 @@ class StrictProxy:
         self.lock = threading.Lock()
         self.rejected_411 = 0
         self.empty_cl0 = 0
+        self.recent_errors: list[str] = []
         outer = self
 
         class Handler(http.server.BaseHTTPRequestHandler):
@@ -202,11 +214,21 @@ class StrictProxy:
                         self.send_header("Transfer-Encoding", "chunked")
                     self.send_header("Connection", "close")
                     self.end_headers()
+                    captured = bytearray()
                     if self.command != "HEAD":
                         while chunk := resp.read(65536):
+                            if (resp.status >= 400 or "/direct-upload/" in self.path) and len(captured) < 2048:
+                                captured.extend(chunk[: 2048 - len(captured)])
                             self.wfile.write(f"{len(chunk):x}\r\n".encode() + chunk + b"\r\n" if chunked else chunk)
                         if chunked:
                             self.wfile.write(b"0\r\n\r\n")
+                    text_err = captured.decode("utf-8", "replace")
+                    if resp.status >= 400 or ('"errors":[{' in text_err):
+                        with outer.lock:
+                            outer.recent_errors.append(
+                                f"{self.command} {self.path} -> {resp.status}: {text_err}"
+                            )
+                            del outer.recent_errors[:-10]
                 except (ConnectionError, OSError):
                     try:
                         self.send_response(502)
@@ -247,12 +269,18 @@ class HybridEnv:
         self.pg_root = Path(tempfile.mkdtemp(prefix="aos-hub-hybrid-pg-"))
         self.pg_root.chmod(0o755)
 
-        self.pg_port, self.native_port, self.origin_port, self.worker_port, self.probe_port = (
-            free_port() for _ in range(5)
-        )
+        (
+            self.pg_port,
+            self.native_port,
+            self.origin_port,
+            self.worker_port,
+            self.probe_port,
+            self.s3_port,
+        ) = (free_port() for _ in range(6))
         self.public_url = f"https://localhost:{self.worker_port}"
         self.probe_url = f"https://localhost:{self.probe_port}"
         self.origin_url = f"https://localhost:{self.origin_port}"
+        self.s3_url = f"https://localhost:{self.s3_port}"
         self.db_url = f"postgresql://postgres@127.0.0.1:{self.pg_port}/hubtest"
 
         make_tls(self.work, args.openssl)
@@ -278,6 +306,15 @@ class HybridEnv:
             "secret_version_ref": "r2-direct-e2e-v1", "checksum_algorithm": "sha256",
             "private_policy_id": "deployment-r2-private-stage", "clock_uncertainty_seconds": 2,
         }
+        profile_local_s3 = {**profile, "s3_endpoint_origin": self.s3_url}
+        direct_policy = {
+            "version": 1,
+            "privateEndpoints": [{
+                "origin": self.s3_url,
+                "privateCidrs": ["127.0.0.1/32", "::1/128"],
+            }],
+            "rootCertificateFiles": [str(self.ca_crt)],
+        }
         self.files = {
             k: write_secret(self.secrets / name, val + "\n")
             for k, name, val in (
@@ -293,6 +330,8 @@ class HybridEnv:
                 ("pub_keys", "pub-keys.json", json.dumps({"pub-v1": pub_pub})),
                 ("qual_keys", "qual-keys.json", "{}"),
                 ("profile", "direct-profile.json", json.dumps(profile, indent=2)),
+                ("profile_local_s3", "direct-profile-local-s3.json", json.dumps(profile_local_s3, indent=2)),
+                ("direct_policy", "direct-provider-policy.json", json.dumps(direct_policy, indent=2)),
             )
         }
 
@@ -354,7 +393,22 @@ class HybridEnv:
                        input=(ROOT_PASSWORD + "\n").encode(), check=True, stdout=log, stderr=log,
                        env=dict(self.base_env, HUB_TOPOLOGY="hybrid", HUB_DATABASE_URL_FILE=str(self.files["db"])))
 
-    def native_env(self, upload_mode: str, *, with_direct_profile: bool = False) -> dict:
+    def psql(self, sql: str) -> str:
+        pg = Path(self.args.postgresql) / "bin" / "psql"
+        res = subprocess.run(
+            [str(pg), "-h", "127.0.0.1", "-p", str(self.pg_port), "-U", "postgres",
+             "-d", "hubtest", "-v", "ON_ERROR_STOP=1", "-At", "-c", sql],
+            env=self.base_env, capture_output=True, text=True, check=True, timeout=30,
+        )
+        return res.stdout.strip()
+
+    def native_env(
+        self,
+        upload_mode: str,
+        *,
+        with_direct_profile: bool = False,
+        local_s3: bool = False,
+    ) -> dict:
         env = dict(self.base_env, **{
             "HUB_TOPOLOGY": "hybrid", "HUB_HYBRID_UPLOAD_MODE": upload_mode,
             "HUB_LISTEN": f"127.0.0.1:{self.native_port}",
@@ -378,11 +432,12 @@ class HybridEnv:
             "HUB_REINDEX_INTERVAL": "0",
         })
         if with_direct_profile:
-            env["HUB_DIRECT_UPLOAD_PROFILE_FILE"] = str(self.files["profile"])
+            profile_key = "profile_local_s3" if local_s3 else "profile"
+            env["HUB_DIRECT_UPLOAD_PROFILE_FILE"] = str(self.files[profile_key])
             env["HUB_DIRECT_UPLOAD_GUARD_KEY_FILE"] = str(self.files["guard"])
         return env
 
-    def start_worker(self, *, direct: bool = False):
+    def start_worker(self, *, direct: bool = False, local_s3: bool = False):
         dist = Path(self.args.worker_dist)
         bindings = {
             "HUB_TOPOLOGY": "hybrid", "HUB_DEPLOYMENT_ID": DEPLOYMENT_ID,
@@ -410,7 +465,9 @@ class HybridEnv:
                 "HUB_DIRECT_VERIFY_METADATA_NAME": "hybrid-e2e-meta",
                 "HUB_DIRECT_VERIFY_MAX_PARALLEL_OBJECTS": "4",
             })
-        cfg = write_secret(self.work / "worker.json", json.dumps({
+            if local_s3:
+                bindings["HUB_DIRECT_UPLOAD_R2_S3_ENDPOINT"] = self.s3_url
+        worker_cfg = {
             "name": "aos-hub-hybrid-e2e", "scriptPath": str(dist / "shim.mjs"),
             "assets": {"directory": str(dist / "assets"),
                        "routerConfig": {"has_user_worker": True},
@@ -433,7 +490,11 @@ class HybridEnv:
             "queueConsumers": {"hybrid-e2e-bulk": {"maxBatchSize": 10},
                                "hybrid-e2e-meta": {"maxBatchSize": 10}},
             "bindings": bindings,
-        }))
+        }
+        if direct and local_s3:
+            worker_cfg["s3Port"] = self.s3_port
+            worker_cfg["s3BucketName"] = R2_BUCKET
+        cfg = write_secret(self.work / "worker.json", json.dumps(worker_cfg))
         env = dict(self.base_env)
         if self.args.workerd:
             env["MINIFLARE_WORKERD_PATH"] = self.args.workerd
@@ -443,12 +504,24 @@ class HybridEnv:
             stdout=log, stderr=subprocess.STDOUT, env=env,
         )
         wait_port(self.worker_proc, self.worker_port, "workerd")
+        if direct and local_s3:
+            wait_port(self.worker_proc, self.s3_port, "s3-bridge")
 
-    def start_native(self, upload_mode: str, *, with_direct_profile: bool = False):
+    def start_native(
+        self,
+        upload_mode: str,
+        *,
+        with_direct_profile: bool = False,
+        local_s3: bool = False,
+    ):
         log = (self.work / "native.log").open("ab")
         self.native_proc = subprocess.Popen(
             [self.args.aos_hub, "serve"], stdout=log, stderr=subprocess.STDOUT,
-            env=self.native_env(upload_mode, with_direct_profile=with_direct_profile),
+            env=self.native_env(
+                upload_mode,
+                with_direct_profile=with_direct_profile,
+                local_s3=local_s3,
+            ),
         )
         wait_port(self.native_proc, self.native_port, "aos-hub")
 
@@ -532,6 +605,10 @@ class HybridEnv:
         return shell
 
     def dump_logs(self):
+        if self.origin_proxy.recent_errors:
+            print("=== recent origin_proxy >=400 responses ===", flush=True)
+            for line in self.origin_proxy.recent_errors:
+                print(line, flush=True)
         for name in ("native.log", "workerd.log", "postgres.log"):
             p = self.work / name
             if p.exists():
@@ -668,7 +745,7 @@ def scenario_c_namespaced_oci(env: HybridEnv):
         "--listener-provider", "layer7", "--listener-resource-id", "aos-hub-worker",
         "--tls-provider", "external", "--certificate-ref", "credential:hybrid-e2e-tls",
         "--probe-provider", "native-file", "--probe-signer-secret-ref", "e2e-probe-v1",
-        "--probe-public-key", env.probe_pubkey,
+        f"--probe-public-key={env.probe_pubkey}",
     ])
     ep = env.cli_hub(["endpoint", "show", "hybrid-e2e-endpoint"])["data"]["endpoint"]
     gen = int(ep["desired_generation"])
@@ -778,6 +855,14 @@ def scenario_c_namespaced_oci(env: HybridEnv):
            "GET namespaced mounted manifest returns 200 with exact digest and bytes")
     st, body, _ = env.http("GET", f"/v2/andyl/main/app/blobs/sha256:{layer_h}")
     env.ok(st == 200 and body == layer, "GET namespaced blob streams exact bytes from Worker R2")
+    return {
+        "ctrl_tok": ctrl_tok,
+        "authority": authority,
+        "index": index,
+        "index_digest": index_digest,
+        "manifest": manifest,
+        "manifest_h": manifest_h,
+    }
 
 
 def scenario_d_release_and_large_rpc(env: HybridEnv, base_pub_id: str, base_commit: str, refs_digest: str):
@@ -945,10 +1030,686 @@ def scenario_e_declarative_direct_upload(env: HybridEnv):
     env.ok(not aborted.get("errors"), "DirectUploadService/Abort cleanly retired admitted session")
 
 
+def _wait_registry_index(env: HybridEnv, registry: str, publication_id: str, expected_commit: str, timeout: float = 60.0) -> dict:
+    deadline = time.monotonic() + timeout
+    last = {}
+    while time.monotonic() < deadline:
+        last = env.rpc("RegistryService", "GetRegistryIndexStatus", {
+            "registry": registry, "publicationId": publication_id,
+        })
+        job = last.get("latestJob") or {}
+        if job.get("state") == "failed":
+            raise AssertionError(f"registry index job failed: {job}")
+        if (
+            last.get("indexState") == "fresh"
+            and last.get("lastIndexedCommit") == expected_commit
+            and job.get("state") == "succeeded"
+        ):
+            return last
+        time.sleep(0.25)
+    raise AssertionError(f"registry index did not converge to fresh/{expected_commit}: {last}")
+
+
+def _build_composed_release_surface(
+    env: HybridEnv,
+    *,
+    version: str,
+    seed_label: str,
+) -> dict:
+    """Authors a signed Git release surface with detached HEAD, OS images, .nar/.narinfo, TUF, and >64 KiB metadata."""
+    apr_home = env.work / "apr-home"
+    repo = apr_home / ".local/share/apm/registries/main"
+    key_path = apr_home / ".config/apm/keys/main-initial.key"
+    ssh_keygen = env.args.openssh or shutil.which("ssh-keygen") or "ssh-keygen"
+    aenv = dict(
+        env.base_env,
+        HOME=str(apr_home),
+        USER="hybrid-e2e",
+        XDG_CONFIG_HOME=str(apr_home / ".config"),
+        XDG_DATA_HOME=str(apr_home / ".local/share"),
+        PATH=f"{Path(env.args.git).parent}:{Path(ssh_keygen).parent}:{env.base_env.get('PATH', '')}",
+    )
+
+    def run_git(*git_args: str) -> str:
+        res = subprocess.run(
+            [
+                env.args.git, "-C", str(repo),
+                "-c", "gpg.format=ssh",
+                "-c", f"gpg.ssh.program={ssh_keygen}",
+                "-c", f"user.signingkey={key_path}",
+                *git_args,
+            ],
+            env=aenv, capture_output=True, text=True, check=True, timeout=60,
+        )
+        return res.stdout.strip()
+
+    nar_bytes = f"hybrid-direct-nar-{version}-{seed_label}-".encode() + secrets.token_bytes(8192)
+    nar_sha = sha256_hex(nar_bytes)
+    store_hash = hashlib.sha256(f"store-{version}-{seed_label}".encode()).hexdigest()[:32]
+    nar_rel = f"nar/{store_hash}-sha256-{nar_sha}.nar.zst"
+    store_path = f"/nix/store/{store_hash}-hello-{version}"
+
+    # Commit 1: signed release commit with package + docs.
+    (repo / "packages/00").mkdir(parents=True, exist_ok=True)
+    (repo / "docs").mkdir(parents=True, exist_ok=True)
+    (repo / "packages/00/hello.toml").write_text(
+        f'[package]\nname = "hello"\ndescription = "Hybrid E2E release package {version}"\n'
+        f'license = "MIT"\nmaintainer = "aos"\n\n[[versions]]\nversion = "{version}"\n\n'
+        f'[versions.platforms.x86_64-linux]\nstore_path = "{store_path}"\n'
+        f'closure_size = {len(nar_bytes)}\nsource_drv = ""\nsource_nar_hash = "sha256:{nar_sha}"\n',
+        encoding="utf-8",
+    )
+    (repo / "docs/hello.md").write_text(
+        f"# hello {version}\n\nPublished via hybrid direct_required E2E ({seed_label}).\n",
+        encoding="utf-8",
+    )
+    run_git("add", "packages/00/hello.toml", "docs/hello.md")
+    run_git("commit", "-S", "-m", f"Release {version} ({seed_label})")
+    release_commit = run_git("rev-parse", "HEAD")
+
+    # Signed annotated SemVer tag pointing at release_commit.
+    run_git("tag", "-s", version, "-m", f"Canonical release {version}")
+    tag_oid = run_git("rev-parse", f"refs/tags/{version}")
+
+    # Commit 2: distinct detached HEAD commit OID so HEAD != SemVer tag commit.
+    (repo / "docs/release-note.md").write_text(
+        f"# Post-tag head {version}\n\nDetached HEAD marker for {seed_label}.\n",
+        encoding="utf-8",
+    )
+    run_git("add", "docs/release-note.md")
+    run_git("commit", "-S", "-m", f"Post-tag detached HEAD for {version}")
+    head_commit = run_git("rev-parse", "HEAD")
+    assert head_commit != release_commit, "detached HEAD commit must differ from SemVer tag commit"
+
+    surface = env.work / f"surface-{seed_label}"
+    if surface.exists():
+        shutil.rmtree(surface)
+    surface.mkdir(parents=True)
+    subprocess.run(
+        [env.args.apr, "origin", "upload", "--registry", "main", "--upload-url", f"file://{surface}"],
+        env=aenv, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=120,
+    )
+
+    # Write detached HEAD commit OID and explicit info/refs including the SemVer tag.
+    (surface / "HEAD").write_text(f"{head_commit}\n", encoding="utf-8")
+    refs_text = (
+        f"{head_commit}\trefs/heads/edge\n"
+        f"{tag_oid}\trefs/tags/{version}\n"
+    )
+    (surface / "info").mkdir(parents=True, exist_ok=True)
+    (surface / "info/refs").write_text(refs_text, encoding="utf-8")
+
+    # Immutable .nar.zst + multiple small mutable .narinfo files (<= 64 KiB -> inline path).
+    (surface / "nar").mkdir(parents=True, exist_ok=True)
+    (surface / nar_rel).write_bytes(nar_bytes)
+    narinfo_primary = (
+        f"StorePath: {store_path}\nURL: {nar_rel}\nCompression: zstd\n"
+        f"FileHash: sha256:{nar_sha}\nFileSize: {len(nar_bytes)}\n"
+        f"NarHash: sha256:{nar_sha}\nNarSize: {len(nar_bytes)}\nReferences: \n"
+    ).encode("utf-8")
+    narinfo_path = f"{store_hash}.narinfo"
+    (surface / narinfo_path).write_bytes(narinfo_primary)
+    extra_bytes = f"hybrid-direct-extra-nar-{version}-{seed_label}-".encode() + secrets.token_bytes(4096)
+    extra_sha = sha256_hex(extra_bytes)
+    extra_hash = hashlib.sha256(f"extra-{version}-{seed_label}".encode()).hexdigest()[:32]
+    extra_nar_rel = f"nar/{extra_hash}-sha256-{extra_sha}.nar.zst"
+    (surface / extra_nar_rel).write_bytes(extra_bytes)
+    (surface / f"{extra_hash}.narinfo").write_bytes(
+        f"StorePath: /nix/store/{extra_hash}-extra-{version}\nURL: {extra_nar_rel}\n"
+        f"Compression: zstd\nFileHash: sha256:{extra_sha}\nFileSize: {len(extra_bytes)}\n"
+        f"NarHash: sha256:{extra_sha}\nNarSize: {len(extra_bytes)}\nReferences: \n".encode("utf-8")
+    )
+    (surface / "nix-cache-info").write_bytes(b"StoreDir: /nix/store\nWantMassQuery: 1\nPriority: 30\n")
+
+    # Small mutable TUF timestamp pointer (<= 64 KiB -> inline path).
+    (surface / "tuf").mkdir(parents=True, exist_ok=True)
+    tuf_bytes = json.dumps({
+        "signed": {
+            "_type": "timestamp",
+            "spec_version": "1.0.31",
+            "version": 1,
+            "release": f"release-{version}",
+            "commit": head_commit,
+        },
+        "signatures": [],
+    }, separators=(",", ":")).encode("utf-8")
+    (surface / "tuf/timestamp.json").write_bytes(tuf_bytes)
+
+    # Large metadata objects (> 64 KiB -> staged direct-upload path):
+    # - versioned immutable TUF targets (`tuf/<seed>.targets.json`, CDN-readable)
+    # - large mutable pointer (`web/index.json`, exercises staged upload on mutable_pointer > 64 KiB)
+    tuf_targets_rel = f"tuf/{seed_label}.targets.json"
+    large_catalog_bytes = json.dumps({
+        "schema": "aos.hybrid-e2e.catalog/v1",
+        "release": f"release-{version}",
+        "headCommit": head_commit,
+        "entries": [
+            {"index": i, "pkg": f"hello-{i:04d}", "pad": "x" * 160}
+            for i in range(480)
+        ],
+    }, separators=(",", ":")).encode("utf-8")
+    assert len(large_catalog_bytes) > 64 * 1024, f"expected >64 KiB catalog, got {len(large_catalog_bytes)}"
+    (surface / tuf_targets_rel).write_bytes(large_catalog_bytes)
+    (surface / "web").mkdir(parents=True, exist_ok=True)
+    (surface / "web/index.json").write_bytes(large_catalog_bytes)
+
+    # Canonical OS disk images + aos.image.metadata/v2 under releases/edge/<version>/images/server/x86_64-linux/.
+    img_dir = surface / f"releases/edge/{version}/images/server/x86_64-linux"
+    img_dir.mkdir(parents=True, exist_ok=True)
+    logical_bytes = f"logical-disk-server-x86_64-linux-{version}".encode("utf-8")
+    formats_spec = (
+        ("raw", "aos.raw.zst", f"raw-disk-{version}-{seed_label}-".encode() + secrets.token_bytes(16384)),
+        ("qcow2", "aos.qcow2", f"qcow2-disk-{version}-{seed_label}-".encode() + secrets.token_bytes(16384)),
+        ("vmdk", "aos.vmdk", f"vmdk-disk-{version}-{seed_label}-".encode() + secrets.token_bytes(4096)),
+        ("vhd", "aos.vhd", f"vhd-disk-{version}-{seed_label}-".encode() + secrets.token_bytes(4096)),
+    )
+    format_entries = []
+    image_payloads = {}
+    for fmt_id, filename, payload in formats_spec:
+        (img_dir / fmt_id).write_bytes(payload)
+        image_payloads[fmt_id] = payload
+        format_entries.append({
+            "id": fmt_id,
+            "path": filename,
+            "size_bytes": len(payload),
+            "sha256": f"sha256:{sha256_hex(payload)}",
+        })
+    meta_bytes = json.dumps({
+        "schema_version": "aos.image.metadata/v2",
+        "version": version,
+        "release_id": version,
+        "platform": "x86_64-linux",
+        "system_variant": "server",
+        "disk": {
+            "logical": {
+                "id": "logical-disk",
+                "path": "image.logical.raw",
+                "size_bytes": len(logical_bytes),
+                "sha256": f"sha256:{sha256_hex(logical_bytes)}",
+            }
+        },
+        "formats": format_entries,
+    }, separators=(",", ":")).encode("utf-8")
+    (img_dir / "metadata").write_bytes(meta_bytes)
+
+    return {
+        "version": version,
+        "surface": surface,
+        "release_commit": release_commit,
+        "head_commit": head_commit,
+        "nar_rel": nar_rel,
+        "nar_bytes": nar_bytes,
+        "narinfo_path": narinfo_path,
+        "narinfo_bytes": narinfo_primary,
+        "tuf_bytes": tuf_bytes,
+        "tuf_targets_rel": tuf_targets_rel,
+        "large_catalog_bytes": large_catalog_bytes,
+        "image_payloads": image_payloads,
+        "refs_bytes": refs_text.encode("utf-8"),
+    }
+
+
+def _upload_direct_publication(env: HybridEnv, surface: Path, journal: Path, *, timeout: int = 300) -> tuple[dict, str]:
+    res = subprocess.run(
+        [
+            env.args.aos, "--json", "--progress", "off", "--color", "never",
+            "hub", "registry", "publish", "upload", "andyl/main",
+            "--hub", env.public_url, "--token", env.token,
+            "--root", str(surface),
+            "--direct-provider-policy", str(env.files["direct_policy"]),
+            "--direct-upload-journal", str(journal),
+        ],
+        env=env.base_env, capture_output=True, text=True, timeout=timeout,
+    )
+    if res.returncode != 0:
+        raise RuntimeError(
+            f"aos hub registry publish upload failed (rc={res.returncode}):\n"
+            f"STDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}"
+        )
+    return json.loads(res.stdout), res.stderr
+
+
+def scenario_g_direct_release_lifecycle(env: HybridEnv, oci_info: dict) -> dict:
+    print("==> Scenario (g): Full direct_required release upload, index, verify, promote & browse", flush=True)
+    # Restart Worker + Native in direct mode wired to the local HTTPS S3-to-Miniflare-R2 bridge.
+    stop_proc(env.native_proc); env.native_proc = None
+    stop_proc(env.worker_proc); env.worker_proc = None
+    env.start_worker(direct=True, local_s3=True)
+    env.start_native("direct", with_direct_profile=True, local_s3=True)
+    env.wait_ready()
+    env.login()
+
+    rc2 = _build_composed_release_surface(env, version="2026.12.0-rc.2", seed_label="rc2")
+    journal_dir = env.work / "direct-journals"
+    journal_dir.mkdir(mode=0o700, exist_ok=True)
+    journal_rc2 = journal_dir / "rc2.sqlite"
+
+    uploaded, stderr = _upload_direct_publication(env, rc2["surface"], journal_rc2)
+    pub_data = uploaded["data"].get("publication", uploaded["data"])
+    pub_id = pub_data["publication_id"]
+    env.ok(pub_data.get("state") == "ready", f"direct_required release publication {pub_id} committed ready")
+    env.ok(
+        "inline_committed=" in stderr or "Direct upload client:" in stderr,
+        "aos CLI emitted direct-upload client diagnostics",
+    )
+
+    # Verify both staged direct sessions AND inline pointer sessions landed in PostgreSQL.
+    staged_count = int(env.psql(
+        f"SELECT COUNT(*) FROM direct_upload_sessions "
+        f"WHERE publication_id = '{pub_id}' AND state = 'committed';"
+    ))
+    env.ok(staged_count >= 5, f"direct_required staged uploads committed via S3-R2 bridge + Queue ({staged_count} sessions)")
+    inline_count = int(env.psql(
+        f"SELECT COUNT(*) FROM direct_inline_objects "
+        f"WHERE publication_id = '{pub_id}' AND state = 'committed';"
+    ))
+    env.ok(inline_count >= 3, f"direct_required small mutable pointers published via PublishInlineBatch ({inline_count} objects)")
+
+    # Verify post-commit index convergence to detached HEAD commit OID with zero failed index jobs.
+    idx_status = _wait_registry_index(env, "andyl/main", pub_id, rc2["head_commit"])
+    env.ok(
+        idx_status.get("indexState") == "fresh"
+        and idx_status.get("lastIndexedCommit") == rc2["head_commit"]
+        and rc2["head_commit"] != rc2["release_commit"],
+        "post-commit index converged fresh at detached HEAD commit OID distinct from SemVer tag",
+    )
+    failed_jobs = int(env.psql("SELECT COUNT(*) FROM registry_index_jobs WHERE state = 'failed';"))
+    env.ok(failed_jobs == 0, "zero failed registry_index_jobs after direct_required publication")
+
+    # Refresh endpoint health observation and add a public delivery route so canonical surface + CDN read-back work.
+    ep = env.cli_hub(["endpoint", "show", "hybrid-e2e-endpoint"])["data"]["endpoint"]
+    gen = int(ep["desired_generation"])
+    env.rpc("DeliveryControllerService", "ReportEndpoint", {
+        "stableId": "hybrid-e2e-endpoint", "expectedObservationVersion": ep["resource_version"],
+        "controllerLeaseId": "hybrid-e2e-lease", "controllerGeneration": 1,
+        "observation": {"observedGeneration": gen, "boundaryRevision": ep["desired"]["boundary_revision"],
+                        "state": "healthy", "listenerObserved": True, "tlsObserved": True},
+    }, auth=oci_info["ctrl_tok"])
+    env.reviewed_cli("main-route-add", ["route", "add"], [
+        "registry:andyl/main", "--stable-id", "hybrid-e2e-main-route",
+        "--endpoint", f"hybrid-e2e-endpoint@{gen}", "--base-path", "/andyl/main",
+        "--mode", "hub-proxy", "--placement", "primary",
+        "--serves", "git", "--serves", "cache", "--serves", "web", "--access", "public",
+    ])
+    routes = env.cli_hub(["route", "list", "registry:andyl/main"])["data"]["routes"]
+    route = next(r for r in routes if r["stable_id"] == "hybrid-e2e-main-route")
+    env.reviewed_cli("main-route-en", ["route", "enable"], [
+        "hybrid-e2e-main-route", "--if-version", route["resource_version"],
+    ])
+    for audience in ("git", "nix_cache", "web"):
+        env.reviewed_cli(f"main-route-canon-{audience}", ["route", "canonical"], [
+            "registry:andyl/main", "hybrid-e2e-main-route", "--audience", audience,
+        ])
+
+    # Wait for the topology probe controller to observe the newly enabled hub-proxy route as healthy.
+    route_deadline = time.monotonic() + 30.0
+    route_ready = False
+    while time.monotonic() < route_deadline:
+        cur_routes = env.cli_hub(["route", "list", "registry:andyl/main"])["data"]["routes"]
+        cur = next((r for r in cur_routes if r["stable_id"] == "hybrid-e2e-main-route"), {})
+        if (cur.get("observation") or {}).get("state") == "healthy":
+            route_ready = True
+            break
+        time.sleep(0.2)
+    env.ok(route_ready, "topology probe controller observed hybrid-e2e-main-route healthy")
+
+    # [verify] CDN read-back for sampled .narinfo, .nar.zst, TUF, >64 KiB catalog, OS images, info/refs, HEAD.
+    for rel, expected_bytes in (
+        (rc2["narinfo_path"], rc2["narinfo_bytes"]),
+        (rc2["nar_rel"], rc2["nar_bytes"]),
+        ("tuf/timestamp.json", rc2["tuf_bytes"]),
+        (rc2["tuf_targets_rel"], rc2["large_catalog_bytes"]),
+        ("info/refs", rc2["refs_bytes"]),
+        ("HEAD", f"{rc2['head_commit']}\n".encode("utf-8")),
+        (f"releases/edge/{rc2['version']}/images/server/x86_64-linux/raw", rc2["image_payloads"]["raw"]),
+        (f"releases/edge/{rc2['version']}/images/server/x86_64-linux/qcow2", rc2["image_payloads"]["qcow2"]),
+    ):
+        st, body, _ = env.http("GET", f"/andyl/main/{rel}")
+        env.ok(
+            st == 200 and sha256_hex(body) == sha256_hex(expected_bytes) and len(body) == len(expected_bytes),
+            f"[verify] CDN read-back GET /andyl/main/{rel} returned exact bytes ({len(body)} B)",
+        )
+
+    # [promote] Release publication + AdvanceReleaseChannel (edge, all 256 partitions) + OCI tag promotions.
+    bundle_d = f"sha256:{sha256_hex(b'hybrid-e2e-bundle-rc2')}"
+    manifest_d = f"sha256:{sha256_hex(b'hybrid-e2e-manifest-rc2')}"
+    env.rpc("PublishService", "BeginReleasePublication", {
+        "registry": "andyl/main", "bundleDigest": bundle_d, "releaseId": f"release-{rc2['version']}",
+        "manifestDigest": manifest_d, "registryBaseCommit": rc2["head_commit"],
+        "stagingDeploymentId": DEPLOYMENT_ID, "productionDeploymentId": "prod-deployment-e2e",
+        "backingPublicationId": pub_id,
+    })
+    rel_commit = env.rpc("PublishService", "CommitReleasePublication", {
+        "registry": "andyl/main", "bundleDigest": bundle_d, "environment": "staging",
+        "publicationId": pub_id, "expectedDeploymentId": DEPLOYMENT_ID,
+        "stagingReceiptDigest": "", "destination": "staging/edge",
+    })
+    adv = env.rpc("PublishService", "AdvanceReleaseChannel", {
+        "registry": "andyl/main", "channel": "edge", "priorGeneration": 1,
+        "firstPartition": 0, "lastPartition": 255, "manifestDigest": manifest_d,
+        "publicationReceiptDigest": rel_commit["receiptDigest"],
+        "destination": "staging/edge", "ring": 1,
+    })
+    adv_payload = json.loads(adv["signedReceiptJson"])["payload"]
+    env.ok(
+        adv_payload["channel"] == "edge" and adv_payload["ring"] == 1
+        and adv_payload.get("manifest_digest") == manifest_d,
+        f"[promote] AdvanceReleaseChannel advanced edge across all 256 partitions to release-{rc2['version']}",
+    )
+
+    st, tok_body, _ = env.http(
+        "GET", "/v2/token?" + urllib.parse.urlencode([
+            ("service", oci_info["authority"]),
+            ("scope", "repository:andyl/main/app:pull,push"),
+        ]), headers={"Authorization": f"Bearer {oci_info['ctrl_tok']}"},
+    )
+    env.ok(st == 200, "OCI token minted for release tag promotion")
+    oci_auth = {"Authorization": f"Bearer {json.loads(tok_body)['token']}"}
+    for tag in ("edge", rc2["version"], "latest"):
+        st, _, _ = env.http(
+            "PUT", f"/v2/andyl/main/app/manifests/{tag}", oci_info["index"],
+            {**oci_auth, "Content-Type": "application/vnd.oci.image.index.v1+json"},
+        )
+        env.ok(st == 201, f"[promote] OCI container tag andyl/main/app:{tag} promoted")
+
+    # Consumer verification: aos image list (both bare and --channel edge) + ResolveImage (bare & release- prefixed).
+    for extra_args, label in (([], "default"), (["--channel", "edge"], "--channel edge")):
+        res = subprocess.run(
+            [
+                env.args.aos, "--json", "--progress", "off", "--color", "never",
+                "image", "list", "--hub", env.public_url, "--registry", "andyl/main", *extra_args,
+            ],
+            env=env.base_env, capture_output=True, text=True, timeout=60,
+        )
+        env.ok(
+            res.returncode == 0 and rc2["version"] in res.stdout,
+            f"aos image list ({label}) returned verified {rc2['version']} OS images",
+        )
+
+    download_url = None
+    for req_label, req_payload in (
+        (f"bare {rc2['version']}", {"slug": "andyl/main", "release": rc2["version"],
+                                    "architecture": "x86_64", "format": "raw"}),
+        (f"release-{rc2['version']}", {"slug": "andyl/main", "release": f"release-{rc2['version']}",
+                                       "architecture": "x86_64", "format": "raw"}),
+        ("channel=edge", {"slug": "andyl/main", "channel": "edge",
+                          "architecture": "x86_64", "format": "raw"}),
+    ):
+        resolved = env.rpc("ImageService", "ResolveImage", req_payload, auth="")
+        img = resolved.get("image") or {}
+        url = img.get("downloadUrl", "")
+        expected_sha = sha256_hex(rc2["image_payloads"]["raw"])
+        env.ok(
+            img.get("sha256") in (expected_sha, f"sha256:{expected_sha}") and bool(url),
+            f"ResolveImage ({req_label}) resolved verified raw disk image",
+        )
+        download_url = download_url or url
+
+    st_head, _, hdrs_head = env.http("HEAD", download_url)
+    st_get, dl_body, _ = env.http("GET", download_url)
+    env.ok(
+        st_head == 200 and st_get == 200
+        and len(dl_body) == len(rc2["image_payloads"]["raw"])
+        and sha256_hex(dl_body) == sha256_hex(rc2["image_payloads"]["raw"]),
+        "direct OS image HEAD + GET returned HTTP 200 with exact size and SHA-256",
+    )
+
+    # OCI manifest GET on promoted tags.
+    for tag in ("edge", rc2["version"], "latest"):
+        st, body, hdrs = env.http("GET", f"/v2/andyl/main/app/manifests/{tag}")
+        env.ok(
+            st == 200 and hdrs.get("docker-content-digest") == oci_info["index_digest"] and body == oci_info["index"],
+            f"anonymous GET /v2/andyl/main/app/manifests/{tag} returned HTTP 200 with exact digest",
+        )
+
+    # Public HTML browse routes: canonical routes must also hit the Worker browse cache on second GET;
+    # channel-filtered views must resolve to 200 HTML containing the promoted release.
+    browse_routes = (
+        ("/andyl/main/-/images", True),
+        ("/andyl/main/-/images?channel=edge", False),
+        ("/andyl/main/-/releases", True),
+        ("/andyl/main/-/packages", True),
+        ("/andyl/main/-/abilities", True),
+        ("/andyl/main/-/docs", True),
+        ("/andyl/main/-/containers", True),
+        ("/andyl/main/-/containers?channel=edge", False),
+        ("/andyl/main/-/channels", True),
+    )
+    for route_path, expect_cache_hit in browse_routes:
+        st1, body1, h1 = env.http("GET", route_path, headers={"Accept": "text/html"})
+        target_path = route_path
+        if st1 == 307 and h1.get("location"):
+            target_path = h1["location"]
+            st1, body1, h1 = env.http("GET", target_path, headers={"Accept": "text/html"})
+        env.ok(
+            st1 == 200 and b"<html" in body1.lower(),
+            f"anonymous GET {route_path} resolved to 200 HTML ({target_path})",
+        )
+        if expect_cache_hit:
+            hit = False
+            for _ in range(15):
+                time.sleep(0.1)
+                st2, _, h2 = env.http("GET", target_path, headers={"Accept": "text/html"})
+                if st2 == 200 and h2.get("x-aos-browse-cache") == "hit":
+                    hit = True
+                    break
+            env.ok(hit, f"second anonymous GET {target_path} returned x-aos-browse-cache: hit")
+
+    rc2["publication_id"] = pub_id
+    return rc2
+
+
+def scenario_h_resume_and_index_recovery(env: HybridEnv, rc2: dict):
+    print("==> Scenario (h): Resume recovery (stale/aborted journal, reconstructed sealed manifest, failed index replay)", flush=True)
+    rc3 = _build_composed_release_surface(env, version="2026.12.0-rc.3", seed_label="rc3")
+    journal_dir = env.work / "direct-journals"
+    journal_dir.mkdir(mode=0o700, exist_ok=True)
+    journal_rc3 = journal_dir / "rc3-resume.sqlite"
+
+    # Run 1: upload rc.3 cleanly so the client populates a genuine SQLite checkpoint journal
+    # (publication_header, sealed publication_admission with next_chunk_index >= 1, and complete rows).
+    first_upload, _ = _upload_direct_publication(env, rc3["surface"], journal_rc3)
+    first_pub = first_upload["data"].get("publication", first_upload["data"])
+    rc3_pub_id = first_pub["publication_id"]
+    env.ok(first_pub["state"] == "ready", f"initial rc.3 publication {rc3_pub_id} committed")
+    _wait_registry_index(env, "andyl/main", rc3_pub_id, rc3["head_commit"])
+
+    # Simulate an interrupted/failed publication + server cleanup + session expiry/abort:
+    # 1. Roll publication state back to rc.2 and mark rc.3 as failed.
+    # 2. Delete rc.3's registry_publication_manifest_sessions row so retry reconstructs it
+    #    as state='sealed' with next_chunk_index=0.
+    # 3. Keep rc3["nar_rel"] verified in registry_publication_object_evidence while marking its
+    #    direct_upload_sessions row state='aborted' (stale/aborted local completion for already-verified object).
+    # 4. Remove tuf/targets.json (and pointers) from registry_publication_object_evidence
+    #    AND mark tuf/targets.json's direct_upload_sessions row state='aborted'
+    #    (aborted local completion for still-unverified object requiring generation rotation).
+    # Mark the 3 target sessions terminally aborted (with valid direct_upload_abort_intents rows,
+    # matching server-side expiry reaping) while keeping the client's local SQLite journal intact:
+    # - rc3["nar_rel"] stays verified in object_placements + registry_publication_object_evidence
+    #   (stale/aborted local completion for an already-verified object).
+    # - tuf/rc3.targets.json & web/index.json have their verification evidence cleared
+    #   (aborted local completions for unverified objects requiring generation rotation & re-upload).
+    abort_targets = env.psql(
+        f"SELECT session_id, logical_fingerprint FROM direct_upload_sessions "
+        f"WHERE publication_id = '{rc3_pub_id}' "
+        f"AND object_path IN ('{rc3['nar_rel']}', '{rc3['tuf_targets_rel']}', 'web/index.json');"
+    ).splitlines()
+    assert len(abort_targets) == 3, f"expected 3 direct sessions to abort, got {abort_targets}"
+    abort_ids = [line.split("|")[0] for line in abort_targets]
+    ids_sql = ", ".join(f"'{sid}'" for sid in abort_ids)
+    now_ts = int(time.time())
+    abort_inserts = []
+    for line in abort_targets:
+        sid, fp = line.split("|")
+        op_id = secrets.token_hex(32)
+        receipt = secrets.token_hex(32)
+        intent_json = json.dumps({
+            "session": {"sessionId": sid, "logicalFingerprint": fp},
+            "operationId": op_id,
+            "expectedResourceVersion": "1",
+        }, separators=(",", ":"))
+        intent_digest = sha256_hex(intent_json.encode("utf-8"))
+        abort_inserts.append(
+            f"INSERT INTO direct_upload_abort_intents "
+            f"(deployment_id, session_id, operation_id, expected_resource_version, "
+            f" intent_digest, intent_json, admitted_at, terminal_receipt_digest, settled_at) "
+            f"VALUES ('{DEPLOYMENT_ID}', '{sid}', '{op_id}', 1, "
+            f"        '{intent_digest}', '{intent_json}', {now_ts}, '{receipt}', {now_ts});"
+        )
+    abort_inserts_sql = "\n        ".join(abort_inserts)
+
+    env.psql(f"""
+        BEGIN;
+        UPDATE registry_publication_state
+           SET current_publication_id = '{rc2["publication_id"]}',
+               resource_version = resource_version + 1
+         WHERE registry_id = (SELECT id FROM registries WHERE slug = 'andyl/main');
+        UPDATE registry_index_publication_state
+           SET publication_id = '{rc2["publication_id"]}'
+         WHERE registry_id = (SELECT id FROM registries WHERE slug = 'andyl/main');
+        UPDATE registry_placement_publication_watermarks
+           SET mutable_publication_id = '{rc2["publication_id"]}',
+               pending_publication_id = NULL,
+               resource_version = resource_version + 1
+         WHERE registry_id = (SELECT id FROM registries WHERE slug = 'andyl/main');
+        UPDATE registry_publications
+           SET state = 'preparing', completed_at = NULL
+         WHERE publication_id = '{rc3_pub_id}';
+        UPDATE registry_publication_placements
+           SET state = 'preparing'
+         WHERE publication_id = '{rc3_pub_id}';
+        DELETE FROM registry_publication_manifest_sessions
+         WHERE publication_id = '{rc3_pub_id}';
+        DELETE FROM direct_upload_completion_receipts
+         WHERE session_id IN ({ids_sql});
+        DELETE FROM direct_upload_stage_receipts
+         WHERE session_id IN ({ids_sql});
+        DELETE FROM direct_upload_baselines
+         WHERE session_id IN ({ids_sql});
+        DELETE FROM direct_upload_completion_intents
+         WHERE session_id IN ({ids_sql});
+        DELETE FROM direct_upload_abort_intents
+         WHERE session_id IN ({ids_sql});
+        UPDATE direct_upload_sessions
+           SET state = 'aborted',
+               final_dependency_phase = NULL,
+               completed_at = NULL,
+               promotion_state = 'rolled_back',
+               promotion_deadline = NULL,
+               resource_version = resource_version + 1
+         WHERE session_id IN ({ids_sql});
+        {abort_inserts_sql}
+        DELETE FROM direct_inline_objects
+         WHERE publication_id = '{rc3_pub_id}';
+        DELETE FROM registry_publication_object_evidence
+         WHERE publication_id = '{rc3_pub_id}'
+           AND surface_object_id IN (
+               SELECT id FROM surface_objects
+                WHERE object_key IN ('{rc3["tuf_targets_rel"]}', 'web/index.json', 'HEAD', 'info/refs', 'tuf/timestamp.json')
+           );
+        UPDATE object_placements
+           SET provider_version = 'e2e-verified-v1',
+               direct_upload_session_id = NULL
+         WHERE surface_object_id IN (
+               SELECT id FROM surface_objects
+                WHERE registry_id = (SELECT id FROM registries WHERE slug = 'andyl/main')
+                  AND object_key = '{rc3["nar_rel"]}'
+           );
+        DELETE FROM object_placements
+         WHERE surface_object_id IN (
+               SELECT id FROM surface_objects
+                WHERE registry_id = (SELECT id FROM registries WHERE slug = 'andyl/main')
+                  AND object_key IN ('{rc3["tuf_targets_rel"]}', 'web/index.json', 'HEAD', 'info/refs', 'tuf/timestamp.json')
+           );
+        COMMIT;
+    """)
+
+    # Also remove the unverified objects from Miniflare R2 so the destination baseline
+    # matches an interrupted upload that never promoted them.
+    for key in (rc3["tuf_targets_rel"], "web/index.json"):
+        st, _, _ = env.http("DELETE", f"https://localhost:{env.s3_port}/{R2_BUCKET}/registries/main/{key}")
+        env.ok(st == 204, f"cleared R2 object registries/main/{key} for interrupted-upload simulation")
+
+    # Run 2: resume the EXACT same aos CLI upload with the EXACT same local SQLite journal.
+    resumed_upload, _ = _upload_direct_publication(env, rc3["surface"], journal_rc3)
+    resumed_pub = resumed_upload["data"].get("publication", resumed_upload["data"])
+    env.ok(
+        resumed_pub["publication_id"] == rc3_pub_id and resumed_pub["state"] == "ready",
+        "resumed upload accepted reconstructed sealed session, skipped stale verified entry, rotated aborted session, and committed ready",
+    )
+    catalog_sessions = int(env.psql(
+        f"SELECT COUNT(*) FROM direct_upload_sessions "
+        f"WHERE publication_id = '{rc3_pub_id}' "
+        f"AND object_path IN ('{rc3['tuf_targets_rel']}', 'web/index.json') "
+        f"AND state = 'committed';"
+    ))
+    env.ok(
+        catalog_sessions == 2,
+        f"aborted unverified {rc3['tuf_targets_rel']} and web/index.json rotated to fresh generations and committed",
+    )
+    _wait_registry_index(env, "andyl/main", rc3_pub_id, rc3["head_commit"])
+
+    # Sub-scenario (h1b): Idempotent CompleteBatch replay on an already-Committed session
+    # must return state=committed with zero errors (never FreezeAuthorization Unavailable).
+    import sqlite3
+    committed_ids = set(
+        env.psql(
+            f"SELECT session_id FROM direct_upload_sessions "
+            f"WHERE publication_id = '{rc3_pub_id}' AND state = 'committed';"
+        ).splitlines()
+    )
+    complete_item = None
+    with sqlite3.connect(str(journal_rc3)) as conn:
+        for (body_blob,) in conn.execute("SELECT body FROM direct_records WHERE kind = 'complete'"):
+            rec = json.loads(body_blob.decode("utf-8") if isinstance(body_blob, bytes) else body_blob)
+            req = rec["value"]
+            if req["session"]["sessionId"] in committed_ids:
+                complete_item = req
+                break
+    assert complete_item is not None, "expected retained committed CompleteBatch item in SQLite journal"
+    replay_batch = {
+        "operationId": secrets.token_hex(32),
+        "items": [complete_item],
+    }
+    replay_resp = env.rpc("DirectUploadService", "CompleteBatch", replay_batch)
+    env.ok(
+        not replay_resp.get("errors")
+        and len(replay_resp.get("sessions", [])) == 1
+        and replay_resp["sessions"][0].get("state") == "committed",
+        "idempotent CompleteBatch replay on already-Committed session returned committed with zero errors",
+    )
+
+    # Sub-scenario (h2): Idempotent CommitRegistryPublication replay after a failed index job.
+    prior_jobs = int(env.psql(
+        f"SELECT COUNT(*) FROM registry_index_jobs WHERE target_publication_id = '{rc3_pub_id}';"
+    ))
+    env.psql(f"""
+        BEGIN;
+        UPDATE registry_index_jobs
+           SET state = 'failed', error_message = 'injected e2e indexer failure'
+         WHERE target_publication_id = '{rc3_pub_id}';
+        UPDATE registry_index
+           SET state = 'failed', error = 'injected e2e indexer failure'
+         WHERE registry_id = (SELECT id FROM registries WHERE slug = 'andyl/main');
+        COMMIT;
+    """)
+    replayed = env.rpc("PublishService", "CommitRegistryPublication", {"publicationId": rc3_pub_id})
+    env.ok(replayed.get("state") == "ready", "idempotent CommitRegistryPublication replay returned ready")
+    recovered = _wait_registry_index(env, "andyl/main", rc3_pub_id, rc3["head_commit"])
+    after_jobs = int(env.psql(
+        f"SELECT COUNT(*) FROM registry_index_jobs WHERE target_publication_id = '{rc3_pub_id}';"
+    ))
+    env.ok(
+        after_jobs > prior_jobs and recovered.get("indexState") == "fresh",
+        f"idempotent CommitRegistryPublication replay after failed index job enqueued fresh job ({prior_jobs} -> {after_jobs}) and converged fresh",
+    )
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     for f in ("aos", "apr", "git", "aos-hub", "worker-dist", "miniflare", "nodejs", "openssl", "postgresql", "worker-runner"):
         p.add_argument(f"--{f}", required=True)
+    p.add_argument("--openssh", default="")
     p.add_argument("--workerd", default="")
     env = HybridEnv(p.parse_args())
     try:
@@ -971,10 +1732,12 @@ def main():
         provision_surface(env, "registry:andyl/main", "registries/main", "main")
 
         base_pub_id = scenario_b_concurrent_burst(env, base_commit, surface_files)
-        scenario_c_namespaced_oci(env)
+        oci_info = scenario_c_namespaced_oci(env)
         scenario_d_release_and_large_rpc(env, base_pub_id, base_commit, sha256_hex(dict(surface_files)["info/refs"]))
         scenario_f_browse_cache_and_wasm(env, instance_html)
         scenario_e_declarative_direct_upload(env)
+        rc2 = scenario_g_direct_release_lifecycle(env, oci_info)
+        scenario_h_resume_and_index_recovery(env, rc2)
         print(f"PASS aos-hub-hybrid-e2e ({len(env.checks)} checks)", flush=True)
     except Exception:
         env.dump_logs()

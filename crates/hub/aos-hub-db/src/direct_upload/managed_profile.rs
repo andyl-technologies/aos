@@ -111,6 +111,11 @@ pub struct DirectManagedR2Profile {
     pub clock_qualification: String,
     /// Conservative qualified clock uncertainty, canonical seconds in 1..29.
     pub clock_uncertainty_seconds: WireInteger,
+    /// Optional canonical HTTPS S3 endpoint origin override (`https://host[:port]`).
+    ///
+    /// When omitted, defaults to `https://<account_id>.r2.cloudflarestorage.com`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub s3_endpoint_origin: Option<String>,
 }
 
 impl DirectManagedR2Profile {
@@ -173,7 +178,39 @@ impl DirectManagedR2Profile {
         digest.update([match self.checksum_algorithm {
             DirectChecksumAlgorithm::Sha256 => 2,
         }]);
+        if let Some(origin) = &self.s3_endpoint_origin {
+            let length = u32::try_from(origin.len())
+                .map_err(|_| anyhow::anyhow!("managed direct endpoint exceeds limit"))?;
+            digest.update(b"s3-endpoint-origin\0");
+            digest.update(length.to_be_bytes());
+            digest.update(origin.as_bytes());
+        }
         Ok(hex::encode(digest.finalize()))
+    }
+
+    /// Returns the SigV4 `Host` authority (`host` or `host:port`) for this profile.
+    ///
+    /// # Errors
+    /// Returns an error when an overridden `s3_endpoint_origin` is invalid.
+    pub fn s3_host(&self) -> Result<String> {
+        match &self.s3_endpoint_origin {
+            Some(origin) => canonical_s3_endpoint_host(origin),
+            None => Ok(format!("{}.r2.cloudflarestorage.com", self.account_id)),
+        }
+    }
+
+    /// Returns the canonical HTTPS S3 origin for this profile.
+    ///
+    /// # Errors
+    /// Returns an error when an overridden `s3_endpoint_origin` is invalid.
+    pub fn s3_origin(&self) -> Result<String> {
+        match &self.s3_endpoint_origin {
+            Some(origin) => canonical_s3_endpoint_origin(origin),
+            None => Ok(format!(
+                "https://{}.r2.cloudflarestorage.com",
+                self.account_id
+            )),
+        }
     }
 
     fn validate_coordinates(&self) -> Result<()> {
@@ -195,10 +232,41 @@ impl DirectManagedR2Profile {
                 "invalid managed direct profile coordinate"
             );
         }
+        if let Some(origin) = &self.s3_endpoint_origin {
+            let canonical = canonical_s3_endpoint_origin(origin)?;
+            ensure!(
+                canonical == *origin,
+                "invalid managed direct S3 endpoint origin"
+            );
+        }
         ensure!(
             (1..=i64::MAX as u64).contains(&self.credential_generation.get()),
             "invalid managed direct credential generation"
         );
         Ok(())
     }
+}
+
+fn canonical_s3_endpoint_origin(raw: &str) -> Result<String> {
+    let parsed = url::Url::parse(raw)
+        .map_err(|_| anyhow::anyhow!("invalid managed direct S3 endpoint origin"))?;
+    ensure!(
+        parsed.scheme() == "https"
+            && parsed.host_str().is_some()
+            && parsed.path() == "/"
+            && parsed.username().is_empty()
+            && parsed.password().is_none()
+            && parsed.query().is_none()
+            && parsed.fragment().is_none(),
+        "invalid managed direct S3 endpoint origin"
+    );
+    Ok(parsed.origin().ascii_serialization())
+}
+
+fn canonical_s3_endpoint_host(raw: &str) -> Result<String> {
+    let canonical = canonical_s3_endpoint_origin(raw)?;
+    canonical
+        .strip_prefix("https://")
+        .map(str::to_owned)
+        .ok_or_else(|| anyhow::anyhow!("invalid managed direct S3 endpoint host"))
 }
