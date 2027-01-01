@@ -302,6 +302,8 @@ mod tests {
         assert!(css.contains(".ref-layout"));
         assert!(css.contains(".ref-option"));
         assert!(css.contains(".ref-op"));
+        assert!(css.contains(".ref-doc-card"));
+        assert!(css.contains(".ref-inline-cta"));
         assert!(css.contains("@media (max-width: 60rem)"));
         assert!(!css.contains(".doc-browser"));
         assert!(!css.contains(".doc-layout"));
@@ -310,6 +312,12 @@ mod tests {
         let js = crate::web::assets::APP_JS;
         assert!(js.contains("[data-ref-scope]"));
         assert!(js.contains("[data-ref-local-filter]"));
+        assert!(js.contains("data-ref-total"));
+        assert!(js.contains("!isCapped"));
+        assert!(js.contains(" (preview)."));
+        assert!(js.contains(" shown ("));
+        assert!(js.contains("querySelectorAll(\"[data-ref-local-filter]\")"));
+        assert!(js.contains("getBoundingClientRect()"));
         assert!(js.contains("[data-ref-tree-filter]"));
         assert!(js.contains("[data-ref-toggle-all]"));
         assert!(js.contains("[data-copy-anchor]"));

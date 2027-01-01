@@ -1,10 +1,14 @@
 //! One package: how to install it, what it contains, and what it needs.
 
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
 use aos_hub_db::db::{IndexStatus, PackageDetail, PlatformDetail, RegistryRecord, VersionDetail};
 use aos_hub_model::clock::Instant;
-use aos_module_docs::runtime::RuntimeDocument;
+use aos_module_docs::Visibility;
+use aos_module_docs::runtime::{
+    ModuleReference, NativeOption, OperationReference, RuntimeDocument,
+};
 use maud::{Html, html};
 
 use super::RegistrySetup;
@@ -12,8 +16,23 @@ use super::chrome::{command, crumb, document, hash, query_string, registry_crumb
 use super::setup::{narinfo_link, store_path_link};
 use crate::web::console::manage::ui::{self, Tone};
 use crate::web::console_render::{SessionIndicator, urlencode};
+use crate::web::reference_ui::{
+    AbilityOperationRow, OptionRow, ReferenceContext, ReferenceFacetBar,
+};
 use crate::web::release_browse::ReleaseContext;
 use crate::web::render::human_size;
+
+/// Maximum ability operations rendered inline on a package detail page.
+const INLINE_ABILITY_LIMIT: usize = 10;
+
+/// Minimum inline ability operations before rendering a local quick-filter bar.
+const INLINE_ABILITY_FILTER_THRESHOLD: usize = 5;
+
+/// Maximum configuration options rendered inline on a package detail page.
+const INLINE_OPTION_LIMIT: usize = 20;
+
+/// Maximum compatibility requirement badges shown per kind in the docs summary card.
+const DOC_CARD_MAX_COMPAT_BADGES: usize = 4;
 
 /// One store reference, resolved to the package that publishes it if possible.
 ///
@@ -63,6 +82,9 @@ pub struct PackageDocumentationReference {
     pub document_sha256: String,
     /// Signed NAR identity of the referenced object.
     pub nar_hash: String,
+    /// All documented `(platform, document_sha256)` siblings for this package
+    /// version in the selected release, sorted lexically by platform.
+    pub platforms: Vec<(String, String)>,
 }
 
 /// Renders a package's page for the selected release.
@@ -90,8 +112,28 @@ pub fn package_page(
     let latest = detail.versions.first().map(|version| &version.version);
     let page_path = format!("/{slug}/-/packages/{}", urlencode(&detail.name));
     let has_images = artifacts(detail).any(|(_, artifact)| !artifact.images.is_empty());
+
+    let module_ref = ability_reference.and_then(RuntimeDocument::reference);
+    let total_operations = module_ref.map_or(0, count_operations);
+    let total_visible_options = module_ref.map_or(0, count_visible_options);
+
     let show_docs = documentation.is_some() || documentation_unavailable;
-    let show_abilities = ability_reference.is_some() || ability_reference_unavailable;
+    let show_abilities = module_ref.is_some() || ability_reference_unavailable;
+    let show_options = module_ref.is_some() || ability_reference_unavailable;
+
+    let mut ref_ctx = ReferenceContext::new(slug).with_release(release);
+    if let Some(doc) = documentation {
+        ref_ctx = ref_ctx
+            .with_coordinate(&doc.package, &doc.version, &doc.platform)
+            .with_digest(Some(&doc.document_sha256));
+    }
+
+    let scope_platform = documentation
+        .map(|doc| doc.platform.as_str())
+        .or_else(|| module_ref.map(|reference| reference.system.as_str()));
+    let scope_version = documentation
+        .map(|doc| doc.version.as_str())
+        .or_else(|| latest.map(String::as_str));
 
     let body = html! {
         (context.bar(slug, "packages", &page_path, &[]))
@@ -104,7 +146,18 @@ pub fn package_page(
             a href="#versions" { "Versions" }
             a href="#about" { "About" }
             @if show_docs { a href="#configure" { "Documentation" } }
-            @if show_abilities { a href="#abilities" { "Abilities" } }
+            @if show_abilities {
+                a href="#abilities" {
+                    "Abilities"
+                    @if module_ref.is_some() { " (" (total_operations) ")" }
+                }
+            }
+            @if show_options {
+                a href="#options" {
+                    "Options"
+                    @if module_ref.is_some() { " (" (total_visible_options) ")" }
+                }
+            }
             a href="#dependencies" { "Dependencies" }
             a href="#integrity" { "Integrity" }
         }
@@ -113,10 +166,42 @@ pub fn package_page(
         (versions(detail, setup))
         (about(detail, latest.map(String::as_str)))
         @if show_docs {
-            (documentation_link(slug, release, documentation, documentation_unavailable))
+            (documentation_section(
+                slug,
+                release,
+                documentation,
+                module_ref,
+                show_options,
+                documentation_unavailable,
+            ))
         }
         @if show_abilities {
-            (abilities(ability_reference, ability_reference_unavailable))
+            (abilities_section(
+                slug,
+                release,
+                &detail.name,
+                &page_path,
+                scope_platform,
+                scope_version,
+                documentation,
+                module_ref,
+                ability_reference_unavailable,
+                &ref_ctx,
+            ))
+        }
+        @if show_options {
+            (options_section(
+                slug,
+                release,
+                &detail.name,
+                &page_path,
+                scope_platform,
+                scope_version,
+                documentation,
+                module_ref,
+                ability_reference_unavailable,
+                &ref_ctx,
+            ))
         }
         (dependencies(slug, release, closures, setup))
         section #integrity {
@@ -342,27 +427,214 @@ fn artifact_rows(
     }
 }
 
-fn documentation_link(
+fn package_docs_path(slug: &str, package: &str, version: &str, platform: &str) -> String {
+    format!(
+        "/{slug}/-/docs/{}/{}/{}",
+        urlencode(package),
+        urlencode(version),
+        urlencode(platform),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn package_docs_href(
+    slug: &str,
+    package: &str,
+    version: &str,
+    platform: &str,
+    release: Option<&str>,
+    digest: &str,
+    section: Option<&str>,
+    anchor: Option<&str>,
+) -> String {
+    let path = package_docs_path(slug, package, version, platform);
+    let query = query_string(&[
+        ("release", release.filter(|value| !value.is_empty())),
+        ("digest", Some(digest)),
+        ("section", section),
+    ]);
+    let mut href = if query.is_empty() {
+        path
+    } else {
+        format!("{path}?{query}")
+    };
+    if let Some(fragment) = anchor.filter(|value| !value.is_empty()) {
+        href.push('#');
+        href.push_str(fragment);
+    }
+    href
+}
+
+fn count_operations(reference: &ModuleReference) -> usize {
+    reference.abilities.values().map(BTreeMap::len).sum()
+}
+
+fn count_visible_options(reference: &ModuleReference) -> usize {
+    reference
+        .options
+        .iter()
+        .filter(|option| option.visibility != Visibility::Hidden)
+        .count()
+}
+
+fn operation_involves_package(operation: &OperationReference, package: &str) -> bool {
+    operation
+        .sources
+        .input
+        .iter()
+        .chain(&operation.sources.result)
+        .chain(&operation.sources.handler)
+        .chain(&operation.sources.effects)
+        .any(|source| source.owner == package)
+}
+
+fn visibility_rank(visibility: Visibility) -> u8 {
+    match visibility {
+        Visibility::Public => 0,
+        Visibility::Internal => 1,
+        Visibility::Hidden => 2,
+    }
+}
+
+fn documentation_section(
     slug: &str,
     release: Option<&str>,
     documentation: Option<&PackageDocumentationReference>,
+    module_ref: Option<&ModuleReference>,
+    has_inline_options: bool,
     unavailable: bool,
 ) -> Html {
     html! {
-        section.package-docs #configure {
+        section.package-docs.ref-doc-section #configure {
             h2 { "Documentation" }
-            @if let Some(documentation) = documentation {
-                @let path = format!(
-                    "/{slug}/-/docs/{}/{}/{}",
-                    urlencode(&documentation.package),
-                    urlencode(&documentation.version),
-                    urlencode(&documentation.platform),
+            @if let Some(doc) = documentation {
+                @let full_ref_href = package_docs_href(
+                    slug,
+                    &doc.package,
+                    &doc.version,
+                    &doc.platform,
+                    release,
+                    &doc.document_sha256,
+                    None,
+                    None,
                 );
-                @let query = query_string(&[
-                    ("digest", Some(documentation.document_sha256.as_str())),
-                    ("release", release),
+                @let options_ref_href = package_docs_href(
+                    slug,
+                    &doc.package,
+                    &doc.version,
+                    &doc.platform,
+                    release,
+                    &doc.document_sha256,
+                    Some("options"),
+                    Some("options"),
+                );
+                @let browse_options_href = if has_inline_options {
+                    "#options"
+                } else {
+                    options_ref_href.as_str()
+                };
+                @let abilities_query = query_string(&[
+                    ("release", release.filter(|value| !value.is_empty())),
+                    ("platform", Some(doc.platform.as_str())),
+                    ("q", Some(doc.package.as_str())),
                 ]);
-                p { a href=(format!("{path}?{query}")) { "View package documentation →" } }
+                @let abilities_href = format!("/{slug}/-/abilities?{abilities_query}");
+                @let fallback_platform = [(doc.platform.clone(), doc.document_sha256.clone())];
+                @let platforms: &[(String, String)] = if doc.platforms.is_empty() {
+                    &fallback_platform
+                } else {
+                    &doc.platforms
+                };
+
+                div.ref-doc-card {
+                    div.ref-doc-card-head {
+                        (ui::badge(Tone::Good, "Verified reference"))
+                        span.ref-doc-card-digest { (hash(&doc.document_sha256)) }
+                    }
+
+                    nav.ref-platform-pills aria-label="Documented platforms" {
+                        span.ref-meta-label { "Platforms" }
+                        @for (platform, digest) in platforms {
+                            @let plat_href = package_docs_href(
+                                slug,
+                                &doc.package,
+                                &doc.version,
+                                platform,
+                                release,
+                                digest,
+                                None,
+                                None,
+                            );
+                            a.ref-platform-pill
+                                href=(plat_href)
+                                aria-current=[(platform == &doc.platform).then_some("true")] {
+                                (platform)
+                            }
+                        }
+                    }
+
+                    @if let Some(reference) = module_ref {
+                        @let public_count = reference
+                            .options
+                            .iter()
+                            .filter(|option| option.visibility == Visibility::Public)
+                            .count();
+                        @let op_count = count_operations(reference);
+                        @let req_count = reference.module_requirements.len();
+                        @let has_compat = reference.os_release.is_some()
+                            || !reference.os_requirements.is_empty()
+                            || !reference.module_requirements.is_empty();
+
+                        p.ref-doc-card-counts {
+                            strong { (public_count) }
+                            @if public_count == 1 { " public option" } @else { " public options" }
+                            " · "
+                            strong { (op_count) }
+                            @if op_count == 1 { " operation" } @else { " operations" }
+                            " · "
+                            strong { (req_count) }
+                            @if req_count == 1 {
+                                " module requirement"
+                            } @else {
+                                " module requirements"
+                            }
+                        }
+
+                        @if has_compat {
+                            div.ref-doc-card-compat {
+                                @if let Some(os) = &reference.os_release {
+                                    span.ref-badge { "OS " (os.name) " " (os.version) }
+                                }
+                                @for req in reference.os_requirements.iter().take(DOC_CARD_MAX_COMPAT_BADGES) {
+                                    span.ref-badge { "Requires OS " (req.os_version) }
+                                }
+                                @let extra_os = reference
+                                    .os_requirements
+                                    .len()
+                                    .saturating_sub(DOC_CARD_MAX_COMPAT_BADGES);
+                                @if extra_os > 0 {
+                                    span.ref-badge { "+" (extra_os) " more OS reqs" }
+                                }
+                                @for req in reference.module_requirements.iter().take(DOC_CARD_MAX_COMPAT_BADGES) {
+                                    span.ref-badge { (req.package) " " (req.package_version) }
+                                }
+                                @let extra_mod = reference
+                                    .module_requirements
+                                    .len()
+                                    .saturating_sub(DOC_CARD_MAX_COMPAT_BADGES);
+                                @if extra_mod > 0 {
+                                    span.ref-badge { "+" (extra_mod) " more module reqs" }
+                                }
+                            }
+                        }
+                    }
+
+                    div.ref-doc-card-actions {
+                        (ui::button("Open full interactive reference →", &full_ref_href))
+                        (ui::button_secondary("Browse options →", browse_options_href))
+                        (ui::button_secondary("View in Abilities →", &abilities_href))
+                    }
+                }
             } @else if unavailable {
                 (ui::note(Tone::Warn, "Documentation temporarily unavailable", html! {
                     p { "Reload to retry." }
@@ -372,15 +644,315 @@ fn documentation_link(
     }
 }
 
-fn abilities(reference: Option<&RuntimeDocument>, unavailable: bool) -> Html {
+#[allow(clippy::too_many_arguments)]
+fn abilities_section(
+    slug: &str,
+    release: Option<&str>,
+    package_name: &str,
+    page_path: &str,
+    scope_platform: Option<&str>,
+    scope_version: Option<&str>,
+    documentation: Option<&PackageDocumentationReference>,
+    module_ref: Option<&ModuleReference>,
+    unavailable: bool,
+    ref_ctx: &ReferenceContext<'_>,
+) -> Html {
+    let mut all_ops: Vec<(&str, &str, &OperationReference)> = module_ref
+        .map(|reference| {
+            reference
+                .abilities
+                .iter()
+                .flat_map(|(ability, ops)| {
+                    ops.iter()
+                        .map(move |(op_name, op_ref)| (ability.as_str(), op_name.as_str(), op_ref))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    // Package-owned operations lead the inline preview while preserving lexical order.
+    all_ops.sort_by_key(|(ability, op_name, op_ref)| {
+        let tier = u8::from(!operation_involves_package(op_ref, package_name));
+        (tier, *ability, *op_name)
+    });
+
+    let total_ops = all_ops.len();
+    let inline_ops = &all_ops[..total_ops.min(INLINE_ABILITY_LIMIT)];
+
+    let abilities_ref_href = documentation.map(|doc| {
+        package_docs_href(
+            slug,
+            &doc.package,
+            &doc.version,
+            &doc.platform,
+            release,
+            &doc.document_sha256,
+            Some("abilities"),
+            Some("abilities"),
+        )
+    });
+
+    let filter_action = documentation.map_or_else(
+        || page_path.to_owned(),
+        |doc| package_docs_path(slug, &doc.package, &doc.version, &doc.platform),
+    );
+    let mut filter_hidden: Vec<(&str, &str)> = Vec::new();
+    if let Some(rel) = release.filter(|value| !value.is_empty()) {
+        filter_hidden.push(("release", rel));
+    }
+    if let Some(doc) = documentation {
+        filter_hidden.push(("digest", doc.document_sha256.as_str()));
+        filter_hidden.push(("section", "abilities"));
+    }
+
     html! {
-        section #abilities {
-            h2 { "Abilities" }
-            @if let Some(reference) = reference {
-                // The document renderer escapes published text itself.
-                (Html::from_already_escaped(reference.render_html()))
+        section #abilities .ref-doc-section
+            data-ref-scope
+            data-ref-noun="operations"
+            data-ref-total=[module_ref.map(|_| total_ops)]
+            data-ref-slug=(slug)
+            data-ref-release=[release.filter(|value| !value.is_empty())]
+            data-ref-platform=[scope_platform]
+            data-ref-package=(package_name)
+            data-ref-version=[scope_version] {
+            div.ref-section-head {
+                h2 {
+                    "Abilities"
+                    @if module_ref.is_some() {
+                        " "
+                        span.ref-count { "(" (total_ops) ")" }
+                    }
+                }
+            }
+            @if module_ref.is_some() {
+                @if total_ops == 0 {
+                    (ui::empty("Declares no runtime ability operations.", None))
+                } @else {
+                    @if inline_ops.len() > INLINE_ABILITY_FILTER_THRESHOLD {
+                        @let summary = if total_ops > inline_ops.len() {
+                            format!(
+                                "Showing {} of {total_ops} operations (preview).",
+                                inline_ops.len(),
+                            )
+                        } else {
+                            format!(
+                                "Showing {} of {} operations.",
+                                inline_ops.len(),
+                                inline_ops.len(),
+                            )
+                        };
+                        (ReferenceFacetBar {
+                            action: &filter_action,
+                            aria_label: "Filter ability operations",
+                            query_name: "q",
+                            query_value: "",
+                            query_placeholder: "Filter operations by ability, name, owner, or field…",
+                            submit_label: "Filter",
+                            hidden: &filter_hidden,
+                            facets: &[],
+                            active_chips: &[],
+                            result_summary: Some(summary),
+                            clear_href: None,
+                            local_filter: true,
+                            show_toggle_all: true,
+                        }.render())
+                    }
+                    @for (ability, op_name, op_ref) in inline_ops {
+                        (AbilityOperationRow::new(ability, op_name, op_ref, ref_ctx).render())
+                    }
+                    @if total_ops > INLINE_ABILITY_LIMIT {
+                        div.ref-inline-footer {
+                            @let cta_text = format!(
+                                "Showing {} of {total_ops} operations — View all in Package Reference →",
+                                inline_ops.len(),
+                            );
+                            @if let Some(href) = abilities_ref_href.as_deref() {
+                                a.ref-inline-cta href=(href) { (cta_text) }
+                            } @else {
+                                span.dim { (cta_text) }
+                            }
+                        }
+                    }
+                }
             } @else if unavailable {
                 (ui::note(Tone::Warn, "Abilities temporarily unavailable", html! {
+                    p { "Reload to retry." }
+                }))
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn options_section(
+    slug: &str,
+    release: Option<&str>,
+    package_name: &str,
+    page_path: &str,
+    scope_platform: Option<&str>,
+    scope_version: Option<&str>,
+    documentation: Option<&PackageDocumentationReference>,
+    module_ref: Option<&ModuleReference>,
+    unavailable: bool,
+    ref_ctx: &ReferenceContext<'_>,
+) -> Html {
+    let mut package_owned: Vec<&NativeOption> = Vec::new();
+    let mut inherited: Vec<&NativeOption> = Vec::new();
+    if let Some(reference) = module_ref {
+        for option in &reference.options {
+            if option.visibility == Visibility::Hidden {
+                continue;
+            }
+            if option.owner == package_name {
+                package_owned.push(option);
+            } else {
+                inherited.push(option);
+            }
+        }
+    }
+
+    package_owned
+        .sort_by_key(|option| (visibility_rank(option.visibility), option.path.as_slice()));
+    inherited.sort_by_key(|option| {
+        let env_tier = u8::from(option.owner.starts_with('@'));
+        (
+            env_tier,
+            visibility_rank(option.visibility),
+            option.owner.as_str(),
+            option.path.as_slice(),
+        )
+    });
+
+    let total_visible = package_owned.len() + inherited.len();
+    let (inline_options, inherited_extra) = if !package_owned.is_empty() {
+        (
+            &package_owned[..package_owned.len().min(INLINE_OPTION_LIMIT)],
+            inherited.len(),
+        )
+    } else {
+        let shown = inherited.len().min(INLINE_OPTION_LIMIT);
+        (&inherited[..shown], inherited.len().saturating_sub(shown))
+    };
+
+    let options_ref_href = documentation.map(|doc| {
+        package_docs_href(
+            slug,
+            &doc.package,
+            &doc.version,
+            &doc.platform,
+            release,
+            &doc.document_sha256,
+            Some("options"),
+            Some("options"),
+        )
+    });
+
+    let filter_action = documentation.map_or_else(
+        || page_path.to_owned(),
+        |doc| package_docs_path(slug, &doc.package, &doc.version, &doc.platform),
+    );
+    let mut filter_hidden: Vec<(&str, &str)> = Vec::new();
+    if let Some(rel) = release.filter(|value| !value.is_empty()) {
+        filter_hidden.push(("release", rel));
+    }
+    if let Some(doc) = documentation {
+        filter_hidden.push(("digest", doc.document_sha256.as_str()));
+        filter_hidden.push(("section", "options"));
+    }
+
+    html! {
+        section #options .ref-doc-section
+            data-ref-scope
+            data-ref-noun="options"
+            data-ref-total=[module_ref.map(|_| total_visible)]
+            data-ref-slug=(slug)
+            data-ref-release=[release.filter(|value| !value.is_empty())]
+            data-ref-platform=[scope_platform]
+            data-ref-package=(package_name)
+            data-ref-version=[scope_version] {
+            div.ref-section-head {
+                h2 {
+                    "Options"
+                    @if module_ref.is_some() {
+                        " "
+                        span.ref-count { "(" (total_visible) ")" }
+                    }
+                }
+                @if inherited_extra > 0 {
+                    @let pill_text = format!(
+                        "+{inherited_extra} inherited / @base {} in full reference",
+                        if inherited_extra == 1 { "option" } else { "options" },
+                    );
+                    @if let Some(href) = options_ref_href.as_deref() {
+                        a.ref-inherited-pill href=(href) { (pill_text) }
+                    } @else {
+                        span.ref-inherited-pill { (pill_text) }
+                    }
+                } @else if package_owned.is_empty() && !inherited.is_empty() {
+                    @let pill_text = format!(
+                        "{} inherited / @base {}",
+                        inherited.len(),
+                        if inherited.len() == 1 { "option" } else { "options" },
+                    );
+                    span.ref-inherited-pill { (pill_text) }
+                }
+            }
+            @if module_ref.is_some() {
+                @if total_visible == 0 {
+                    (ui::empty("Declares no configurable options.", None))
+                } @else {
+                    @let summary = if total_visible > inline_options.len() {
+                        format!(
+                            "Showing {} of {total_visible} options (preview).",
+                            inline_options.len(),
+                        )
+                    } else {
+                        format!(
+                            "Showing {} of {} options.",
+                            inline_options.len(),
+                            inline_options.len(),
+                        )
+                    };
+                    (ReferenceFacetBar {
+                        action: &filter_action,
+                        aria_label: "Filter configuration options",
+                        query_name: "q",
+                        query_value: "",
+                        query_placeholder: "Filter option path, type, owner, or description…",
+                        submit_label: "Filter",
+                        hidden: &filter_hidden,
+                        facets: &[],
+                        active_chips: &[],
+                        result_summary: Some(summary),
+                        clear_href: None,
+                        local_filter: true,
+                        show_toggle_all: true,
+                    }.render())
+                    @for option in inline_options {
+                        (OptionRow::new(option, ref_ctx).render())
+                    }
+                    @if total_visible > inline_options.len() {
+                        div.ref-inline-footer {
+                            @let cta_text = format!(
+                                "Showing {} of {total_visible} options — Browse all options & configuration tree in Reference →",
+                                inline_options.len(),
+                            );
+                            @if let Some(href) = options_ref_href.as_deref() {
+                                a.ref-inline-cta href=(href) { (cta_text) }
+                            } @else {
+                                span.dim { (cta_text) }
+                            }
+                        }
+                    } @else if let Some(href) = options_ref_href.as_deref() {
+                        div.ref-inline-footer {
+                            a.ref-inline-cta href=(href) {
+                                "Browse all options & configuration tree in Reference →"
+                            }
+                        }
+                    }
+                }
+            } @else if unavailable {
+                (ui::note(Tone::Warn, "Options temporarily unavailable", html! {
                     p { "Reload to retry." }
                 }))
             }
@@ -485,13 +1057,34 @@ mod tests {
     use super::*;
 
     fn documentation_reference() -> PackageDocumentationReference {
+        let x86_digest = format!("sha256:{}", "3".repeat(64));
+        let arm_digest = format!("sha256:{}", "5".repeat(64));
         PackageDocumentationReference {
             package: "nginx".into(),
             version: "1.30.4".into(),
             platform: "x86_64-linux".into(),
             store_path: "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-nginx-docs.json".into(),
-            document_sha256: format!("sha256:{}", "3".repeat(64)),
+            document_sha256: x86_digest.clone(),
             nar_hash: format!("sha256:{}", "4".repeat(64)),
+            platforms: vec![
+                ("aarch64-linux".into(), arm_digest),
+                ("x86_64-linux".into(), x86_digest),
+            ],
+        }
+    }
+
+    fn assert_strict_csp(html: &str) {
+        assert!(
+            !html.contains(" style="),
+            "package page must not emit inline style= attributes"
+        );
+        for chunk in html.split("<script").skip(1) {
+            let tag_end = chunk.find('>').unwrap_or(chunk.len());
+            let attrs = &chunk[..tag_end];
+            assert!(
+                attrs.contains("src=\"/_assets/") || attrs.contains("type=\"application/json\""),
+                "unexpected inline <script{attrs}>"
+            );
         }
     }
 
@@ -804,18 +1397,429 @@ mod tests {
             &anon(),
         );
         assert!(package_html.contains("<h2>Documentation</h2>"));
-        assert!(package_html.contains("&amp;release=1.0.0"));
+        assert!(package_html.contains("class=\"ref-doc-card\""));
+        assert!(package_html.contains("Verified reference"));
+        assert!(package_html.contains("release=1.0.0&amp;digest=sha256%3A"));
         assert!(!package_html.contains("Verified from"));
         assert!(package_html.contains("aria-label=\"Package documentation sections\""));
         assert!(package_html.contains("href=\"#integrity\""));
         assert!(!package_html.contains("HTTP &lt;proxy&gt; service"));
-        assert!(package_html.contains("View package documentation →"));
+        assert!(package_html.contains("Open full interactive reference →"));
+        assert!(package_html.contains("Browse options →"));
+        assert!(package_html.contains("View in Abilities →"));
+        assert!(
+            package_html
+                .contains("/demo/-/abilities?release=1.0.0&amp;platform=x86_64-linux&amp;q=nginx")
+        );
+        assert!(
+            package_html
+                .contains("/-/docs/nginx/1.30.4/aarch64-linux?release=1.0.0&amp;digest=sha256%3A")
+        );
+        assert!(
+            package_html
+                .contains("/-/docs/nginx/1.30.4/x86_64-linux?release=1.0.0&amp;digest=sha256%3A")
+        );
         assert!(
             package_html.find("id=\"versions\"").unwrap()
                 < package_html.find("id=\"configure\"").unwrap()
         );
         assert!(!package_html.contains("HTTP <proxy> service"));
-        assert!(package_html.contains("/-/docs/nginx/1.30.4/x86_64-linux?digest=sha256%3A"));
         assert!(!package_html.contains("/-/api/v1/documentation/sha256:"));
+        assert_strict_csp(&package_html);
+    }
+
+    #[test]
+    fn unified_package_reference_renders_summary_card_abilities_and_options_without_raw_dump() {
+        let registry = registry();
+        let reference = documentation_reference();
+        let doc_json = serde_json::to_vec(&serde_json::json!({
+            "schema": "aos.module.documentation",
+            "scope": ["package", "nginx"],
+            "system": "x86_64-linux",
+            "packages": [
+                {"name": "nginx", "version": "1.30.4"},
+                {"name": "systemd-backend", "version": "256.0.0"}
+            ],
+            "osRelease": {"name": "AOS", "version": "2026.9.0"},
+            "osRequirements": [{"owner": "nginx", "osVersion": ">=2026.8.0"}],
+            "moduleRequirements": [
+                {"owner": "nginx", "package": "systemd-backend", "packageVersion": ">=256.0.0"}
+            ],
+            "options": [
+                {
+                    "path": ["aos", "services", "nginx", "internal_flag"],
+                    "owner": "nginx",
+                    "description": "Internal nginx knob.",
+                    "type": {"kind": "bool"},
+                    "visibility": "internal",
+                    "readOnly": false,
+                    "extensible": false,
+                    "hasDefault": true
+                },
+                {
+                    "path": ["aos", "services", "nginx", "port"],
+                    "owner": "nginx",
+                    "description": "Listening HTTP port for nginx.",
+                    "type": {"kind": "integer", "min": 1, "max": 65535},
+                    "visibility": "public",
+                    "readOnly": false,
+                    "extensible": false,
+                    "hasDefault": true
+                },
+                {
+                    "path": ["aos", "services", "nginx", "secret_key"],
+                    "owner": "nginx",
+                    "description": "Hidden secret option.",
+                    "type": {"kind": "string"},
+                    "visibility": "hidden",
+                    "readOnly": true,
+                    "extensible": false,
+                    "hasDefault": false
+                },
+                {
+                    "path": ["aos", "base", "hostname"],
+                    "owner": "@base",
+                    "description": "Host system name.",
+                    "type": {"kind": "string"},
+                    "visibility": "public",
+                    "readOnly": false,
+                    "extensible": false,
+                    "hasDefault": true
+                }
+            ],
+            "abilities": {
+                "service": {
+                    "ensure": {
+                        "input": {
+                            "unit": {
+                                "description": "Unit name.",
+                                "type": {"kind": "string"}
+                            }
+                        },
+                        "result": {
+                            "active": {
+                                "description": "Active state.",
+                                "type": {"kind": "bool"}
+                            }
+                        },
+                        "inputType": {"kind": "record", "fields": {"unit": {"kind": "string"}}, "optional_fields": []},
+                        "resultType": {"kind": "record", "fields": {"active": {"kind": "bool"}}, "optional_fields": []},
+                        "handlerAvailable": true,
+                        "configuredEffects": ["nginx.service"],
+                        "sources": {
+                            "input": [{"file": "/base.nix", "owner": "@base", "priority": 100, "provenance": "base"}],
+                            "result": [{"file": "/base.nix", "owner": "@base", "priority": 100, "provenance": "base"}],
+                            "handler": [{"file": "/systemd.nix", "owner": "systemd-backend", "priority": 100, "provenance": "package"}],
+                            "effects": [{"file": "/nginx.nix", "owner": "nginx", "priority": 100, "provenance": "package"}]
+                        }
+                    }
+                }
+            }
+        }))
+        .unwrap();
+        let runtime_doc = RuntimeDocument::from_json(&doc_json).unwrap();
+        let detail = PackageDetail {
+            name: "nginx".into(),
+            description: "HTTP server".into(),
+            homepage: None,
+            license: "BSD-2-Clause".into(),
+            maintainer: "aos".into(),
+            sysroot: false,
+            versions: vec![VersionDetail {
+                version: "1.30.4".into(),
+                previous: None,
+                platforms: vec![platform(
+                    "x86_64-linux",
+                    "/nix/store/aaaa-nginx-1.30.4",
+                    &[],
+                )],
+            }],
+        };
+        let setup = setup(&registry, "https://hub.example/demo", &[]);
+        let html = package_page(
+            &registry,
+            None,
+            &detail,
+            &[],
+            &setup,
+            &release_context("1.0.0"),
+            Some(&reference),
+            false,
+            Some(&runtime_doc),
+            false,
+            Instant::now(),
+            &anon(),
+        );
+
+        // Zero raw RuntimeDocument::render_html() leftovers.
+        assert!(!html.contains("Imported configuration document; not live runtime state."));
+        assert!(!html.contains("<h2>Runtime abilities</h2>"));
+        assert!(!html.contains("<summary>Full text reference</summary>"));
+        assert!(!html.contains("{\"kind\":\"integer\""));
+
+        // Nav exposes Documentation, Abilities (N), Options (M).
+        assert!(html.contains("href=\"#configure\">Documentation</a>"));
+        assert!(html.contains("href=\"#abilities\">Abilities (1)</a>"));
+        assert!(html.contains("href=\"#options\">Options (3)</a>"));
+
+        // Documentation summary card with sibling platform pills, counts, compat, and CTAs.
+        assert!(html.contains("class=\"ref-doc-card\""));
+        assert!(html.contains("Verified reference"));
+        assert!(html.contains("aarch64-linux"));
+        assert!(html.contains("x86_64-linux"));
+        assert!(html.contains("<strong>2</strong> public options"));
+        assert!(html.contains("<strong>1</strong> operation"));
+        assert!(html.contains("<strong>1</strong> module requirement"));
+        assert!(html.contains("OS AOS 2026.9.0"));
+        assert!(html.contains("Requires OS &gt;=2026.8.0"));
+        assert!(html.contains("systemd-backend &gt;=256.0.0"));
+        assert!(html.contains("href=\"#options\""));
+        assert!(
+            html.contains("/demo/-/abilities?release=1.0.0&amp;platform=x86_64-linux&amp;q=nginx")
+        );
+
+        // Shared AbilityOperationRow with clickable non-@ owner links and unlinked @base chip.
+        assert_eq!(html.matches("data-ref-kind=\"operation\"").count(), 1);
+        assert!(html.contains("href=\"/demo/-/packages/systemd-backend?release=1.0.0\""));
+        assert!(html.contains("href=\"/demo/-/packages/nginx?release=1.0.0\""));
+        assert!(!html.contains("/packages/@base"));
+        assert!(html.contains("class=\"ref-owner ref-owner-env\""));
+
+        // Dedicated #options section: hidden skipped, package-owned public first, inherited pill.
+        assert_eq!(html.matches("data-ref-kind=\"option\"").count(), 2);
+        assert!(!html.contains("secret_key"));
+        assert!(
+            html.find("data-ref-path=\"aos.services.nginx.port\"")
+                .unwrap()
+                < html
+                    .find("data-ref-path=\"aos.services.nginx.internal_flag\"")
+                    .unwrap()
+        );
+        assert!(html.contains("int [1..65535]"));
+        assert!(html.contains("+1 inherited / @base option in full reference"));
+        assert!(html.contains("Showing 2 of 3 options (preview)."));
+        assert!(html.contains(
+            "Showing 2 of 3 options — Browse all options &amp; configuration tree in Reference →"
+        ));
+
+        // Forward-compatible data-ref-* scope attributes including uncapped totals.
+        assert!(html.contains("data-ref-total=\"1\""));
+        assert!(html.contains("data-ref-total=\"3\""));
+        assert!(html.contains("data-ref-slug=\"demo\""));
+        assert!(html.contains("data-ref-release=\"1.0.0\""));
+        assert!(html.contains("data-ref-platform=\"x86_64-linux\""));
+        assert!(html.contains("data-ref-package=\"nginx\""));
+        assert!(html.contains("data-ref-version=\"1.30.4\""));
+
+        assert_strict_csp(&html);
+    }
+
+    #[test]
+    fn zero_operation_package_renders_quiet_empty_state_without_base_boilerplate() {
+        let registry = registry();
+        let reference = documentation_reference();
+        let doc_json = serde_json::to_vec(&serde_json::json!({
+            "schema": "aos.module.documentation",
+            "scope": ["package", "nginx"],
+            "system": "x86_64-linux",
+            "packages": [{"name": "nginx", "version": "1.30.4"}],
+            "options": [],
+            "abilities": {}
+        }))
+        .unwrap();
+        let runtime_doc = RuntimeDocument::from_json(&doc_json).unwrap();
+        let detail = PackageDetail {
+            name: "nginx".into(),
+            description: "HTTP server".into(),
+            homepage: None,
+            license: "BSD-2-Clause".into(),
+            maintainer: "aos".into(),
+            sysroot: false,
+            versions: Vec::new(),
+        };
+        let setup = setup(&registry, "https://hub.example/demo", &[]);
+        let html = package_page(
+            &registry,
+            None,
+            &detail,
+            &[],
+            &setup,
+            &release_context("1.0.0"),
+            Some(&reference),
+            false,
+            Some(&runtime_doc),
+            false,
+            Instant::now(),
+            &anon(),
+        );
+
+        assert!(html.contains("Declares no runtime ability operations."));
+        assert!(html.contains("Declares no configurable options."));
+        assert!(!html.contains("@base"));
+        assert!(!html.contains("Imported configuration document; not live runtime state."));
+        assert!(!html.contains("Full text reference"));
+        assert_strict_csp(&html);
+    }
+
+    #[test]
+    fn large_synthetic_package_bounds_inline_rows_and_stays_under_150_kib() {
+        let registry = registry();
+        let reference = documentation_reference();
+
+        let mut options = Vec::with_capacity(250);
+        for index in 0..180 {
+            options.push(serde_json::json!({
+                "path": ["aos", "services", "nginx", format!("opt_{index:03}")],
+                "owner": "nginx",
+                "description": format!("Package-owned public option {index}."),
+                "type": {"kind": "integer", "min": 0, "max": 1000},
+                "visibility": "public",
+                "readOnly": false,
+                "extensible": false,
+                "hasDefault": true
+            }));
+        }
+        for index in 0..20 {
+            options.push(serde_json::json!({
+                "path": ["aos", "services", "nginx", format!("internal_{index:02}")],
+                "owner": "nginx",
+                "description": format!("Package-owned internal option {index}."),
+                "type": {"kind": "bool"},
+                "visibility": "internal",
+                "readOnly": true,
+                "extensible": false,
+                "hasDefault": false
+            }));
+        }
+        for index in 0..20 {
+            options.push(serde_json::json!({
+                "path": ["aos", "helper", format!("dep_{index:02}")],
+                "owner": "helper-pkg",
+                "description": format!("Dependency option {index}."),
+                "type": {"kind": "string"},
+                "visibility": "public",
+                "readOnly": false,
+                "extensible": false,
+                "hasDefault": true
+            }));
+        }
+        for index in 0..30 {
+            options.push(serde_json::json!({
+                "path": ["aos", "base", format!("base_{index:02}")],
+                "owner": "@base",
+                "description": format!("Base OS option {index}."),
+                "type": {"kind": "string"},
+                "visibility": "public",
+                "readOnly": false,
+                "extensible": false,
+                "hasDefault": true
+            }));
+        }
+
+        let mut service_ops = serde_json::Map::new();
+        for index in 0..30 {
+            service_ops.insert(
+                format!("op_{index:02}"),
+                serde_json::json!({
+                    "input": {
+                        "target": {"description": "Target name.", "type": {"kind": "string"}}
+                    },
+                    "result": {
+                        "ok": {"description": "Outcome.", "type": {"kind": "bool"}}
+                    },
+                    "inputType": {"kind": "record", "fields": {"target": {"kind": "string"}}, "optional_fields": []},
+                    "resultType": {"kind": "record", "fields": {"ok": {"kind": "bool"}}, "optional_fields": []},
+                    "handlerAvailable": true,
+                    "configuredEffects": ["default"],
+                    "sources": {
+                        "input": [{"file": "/base.nix", "owner": "@base", "priority": 100, "provenance": "base"}],
+                        "result": [{"file": "/base.nix", "owner": "@base", "priority": 100, "provenance": "base"}],
+                        "handler": [{"file": "/systemd.nix", "owner": "systemd-backend", "priority": 100, "provenance": "package"}],
+                        "effects": [{"file": "/nginx.nix", "owner": "nginx", "priority": 100, "provenance": "package"}]
+                    }
+                }),
+            );
+        }
+
+        let doc_json = serde_json::to_vec(&serde_json::json!({
+            "schema": "aos.module.documentation",
+            "scope": ["package", "nginx"],
+            "system": "x86_64-linux",
+            "packages": [{"name": "nginx", "version": "1.30.4"}],
+            "options": options,
+            "abilities": {"service": service_ops}
+        }))
+        .unwrap();
+        let runtime_doc = RuntimeDocument::from_json(&doc_json).unwrap();
+        let detail = PackageDetail {
+            name: "nginx".into(),
+            description: "Large synthetic system package".into(),
+            homepage: None,
+            license: "BSD-2-Clause".into(),
+            maintainer: "aos".into(),
+            sysroot: false,
+            versions: vec![VersionDetail {
+                version: "1.30.4".into(),
+                previous: None,
+                platforms: vec![platform(
+                    "x86_64-linux",
+                    "/nix/store/aaaa-nginx-1.30.4",
+                    &[],
+                )],
+            }],
+        };
+        let setup = setup(&registry, "https://hub.example/demo", &[]);
+        let html = package_page(
+            &registry,
+            None,
+            &detail,
+            &[],
+            &setup,
+            &release_context("1.0.0"),
+            Some(&reference),
+            false,
+            Some(&runtime_doc),
+            false,
+            Instant::now(),
+            &anon(),
+        );
+
+        assert!(
+            html.len() < 150 * 1024,
+            "package page HTML must stay under 150 KiB; got {} bytes",
+            html.len()
+        );
+        assert!(html.contains("Abilities (30)"));
+        assert!(html.contains("Options (250)"));
+
+        // Abilities capped at 10 inline, with instant client-side filter (> 5), preview count, and CTA.
+        assert_eq!(html.matches("data-ref-kind=\"operation\"").count(), 10);
+        assert!(html.contains("data-ref-total=\"30\""));
+        assert!(html.contains("Showing 10 of 30 operations (preview)."));
+        assert!(html.contains("Showing 10 of 30 operations — View all in Package Reference →"));
+        assert!(html.contains("section=abilities#abilities"));
+
+        // Options capped at 20 inline (package-owned public first), inherited pill, preview count, and CTA.
+        assert_eq!(html.matches("data-ref-kind=\"option\"").count(), 20);
+        assert!(html.contains("data-ref-total=\"250\""));
+        assert!(html.contains("Showing 20 of 250 options (preview)."));
+        assert!(html.contains("data-ref-path=\"aos.services.nginx.opt_000\""));
+        assert!(html.contains("data-ref-path=\"aos.services.nginx.opt_019\""));
+        assert!(!html.contains("data-ref-path=\"aos.services.nginx.opt_020\""));
+        assert!(!html.contains("data-ref-path=\"aos.services.nginx.internal_00\""));
+        assert!(html.contains("+50 inherited / @base options in full reference"));
+        assert!(html.contains(
+            "Showing 20 of 250 options — Browse all options &amp; configuration tree in Reference →"
+        ));
+        assert!(html.contains("section=options#options"));
+
+        // Both inline filter bars present.
+        assert_eq!(html.matches("data-ref-local-filter").count(), 2);
+
+        // Zero raw dump leftovers & strict CSP.
+        assert!(!html.contains("Imported configuration document; not live runtime state."));
+        assert!(!html.contains("<h2>Runtime abilities</h2>"));
+        assert!(!html.contains("<summary>Full text reference</summary>"));
+        assert_strict_csp(&html);
     }
 }
