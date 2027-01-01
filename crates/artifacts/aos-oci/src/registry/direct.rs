@@ -227,6 +227,15 @@ async fn allocate(
     // resolves the original logical owner; the client never chooses a new one.
     let (response, token) = authority.post(client, url, cancellation).await?;
     if response.status() == StatusCode::CREATED {
+        if let Some(created_digest) = response.headers().get("docker-content-digest") {
+            let created_digest = created_digest
+                .to_str()
+                .context("direct blob reuse digest header is not ASCII")?;
+            anyhow::ensure!(
+                aos_oci_types::Sha256Digest::parse(created_digest)? == descriptor.digest,
+                "direct blob reuse digest header does not match descriptor"
+            );
+        }
         // Reuse evidence must use the same proved actor as allocation. A denied
         // HEAD fails closed; it cannot substitute a shared cached credential.
         let head = client

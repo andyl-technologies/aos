@@ -1088,3 +1088,74 @@ async fn same_origin_seed_token_authenticates_direct_control_while_scoped_token_
         Some("Bearer hub-seed-jwt")
     );
 }
+
+#[tokio::test]
+async fn direct_blob_allocation_201_skips_reupload_after_exact_head_verification() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let desc = descriptor();
+    let digest = desc.digest.to_string();
+    let size = desc.size.to_string();
+    let caps = capabilities();
+    let server = Server::start(move |_| {
+        vec![
+            // Initial readiness probe.
+            Reply::status(200)
+                .header("Aos-Direct-Upload", "1")
+                .header("Aos-Registry-Id", "registry")
+                .header("Docker-Content-Digest", digest.clone())
+                .header("Content-Length", size.clone()),
+            // OciAuthentication::owned_credentials HEAD probe.
+            Reply::status(200)
+                .header("Aos-Direct-Upload", "1")
+                .header("Aos-Registry-Id", "registry")
+                .header("Docker-Content-Digest", digest.clone())
+                .header("Content-Length", size.clone()),
+            // DirectUploadService/GetCapabilities.
+            Reply::capabilities(&caps),
+            // POST /v2/aos/blobs/uploads/?digest=...&size=...&aos_operation_id=...
+            // returns 201 Created because the verified blob already exists.
+            Reply::status(201)
+                .header("Docker-Content-Digest", digest.clone())
+                .header("Content-Length", "0"),
+            // Post-201 reuse verification HEAD with the exact same proved token.
+            Reply::status(200)
+                .header("Docker-Content-Digest", digest)
+                .header("Content-Length", size),
+        ]
+    })
+    .await;
+
+    let directory = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let (client, reference) = server.client();
+    let client = client.with_direct_upload_options(aos_hub_client::DirectUploadOptions {
+        journal: Some(directory.path().join("direct.sqlite")),
+        ..Default::default()
+    });
+    let options = PushOptions::native(directory.path().to_owned(), directory.path().join("state"));
+
+    let authority = upload_blobs_if_required(&client, &reference, &[desc], SCOPE, &options)
+        .await
+        .expect("already-present direct blob must succeed without re-upload");
+    assert!(authority.is_some());
+
+    let requests = server.requests();
+    assert_eq!(requests.len(), 5);
+    assert_eq!(requests[3].method, "POST");
+    assert!(requests[3].target.starts_with("/v2/aos/blobs/uploads/"));
+    assert_eq!(requests[4].method, "HEAD");
+    assert!(requests[4].target.starts_with("/v2/aos/blobs/sha256:"));
+    assert_eq!(
+        requests[3].header("authorization"),
+        requests[4].header("authorization")
+    );
+    assert!(
+        !requests
+            .iter()
+            .any(|request| request.target.contains("/BeginDirectUpload")
+                || request.target.contains("/CompleteDirectUpload")
+                || request.method == "PATCH"
+                || request.method == "PUT")
+    );
+}

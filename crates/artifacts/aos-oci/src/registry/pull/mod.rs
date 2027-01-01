@@ -8,14 +8,16 @@ use std::io::SeekFrom;
 use anyhow::{Context, Result, bail, ensure};
 use aos_oci_types::limits::MAX_JSON_BYTES;
 use aos_oci_types::{
-    Annotations, Descriptor, ImageIndex, ImageManifest, ManifestReference, MediaType, Platform,
-    Sha256Digest, to_canonical_json,
+    Annotations, Descriptor, ImageConfig, ImageIndex, ImageManifest, ManifestReference, MediaType,
+    Platform, Sha256Digest, to_canonical_json,
 };
 use futures_util::StreamExt as _;
 use reqwest::header::{CONTENT_RANGE, CONTENT_TYPE, HeaderMap, HeaderValue, RANGE};
 use reqwest::{Method, Response, StatusCode};
+use serde::Serialize;
 use serde_json::Value;
 use tokio::io::{AsyncSeekExt as _, AsyncWriteExt as _};
+use tokio_util::sync::CancellationToken;
 
 use self::destination::{PullDestination, verify_regular_file_blocking};
 use super::{
@@ -23,9 +25,174 @@ use super::{
     ensure_not_cancelled, header, repository_path,
 };
 use crate::layout::{MAX_INDEX_DEPTH, selector_platform, verify_layout};
-use crate::reference::RegistryReference;
+use crate::reference::{PlatformSelector, RegistryReference};
 
 const ACCEPT_MANIFESTS: &str = "application/vnd.oci.image.index.v1+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.docker.distribution.manifest.v2+json";
+
+/// Metadata-only verified inspection of a remote OCI image.
+///
+/// Constructed from the remote image index, selected platform manifest, and
+/// image configuration blob without downloading compressed layer blobs.
+#[derive(Clone, Debug, Serialize)]
+pub struct RemoteImageInspection {
+    /// Stable result schema for CLI and tests.
+    pub schema: &'static str,
+    /// Digest of the verified root OCI index JSON bytes.
+    pub index_digest: Sha256Digest,
+    /// Root-index annotations retained in canonical key order.
+    pub index_annotations: Annotations,
+    /// Descriptor selecting the runnable manifest.
+    pub manifest: Descriptor,
+    /// Exact selected target platform.
+    pub platform: Platform,
+    /// Descriptor of the image configuration.
+    pub config: Descriptor,
+    /// Parsed and validated image configuration.
+    pub image_config: ImageConfig,
+    /// Ordered compressed layer descriptors.
+    pub layers: Vec<Descriptor>,
+    /// Total bytes covered by the config and compressed layer descriptors.
+    pub compressed_bytes: u64,
+    /// Exact verified root index JSON bytes (emitted by `--raw`).
+    #[serde(skip_serializing)]
+    pub raw_index_bytes: Vec<u8>,
+}
+
+pub(super) async fn inspect(
+    client: &RegistryClient,
+    reference: &RegistryReference,
+    platform: &PlatformSelector,
+    cancellation: &CancellationToken,
+) -> Result<RemoteImageInspection> {
+    ensure_not_cancelled(cancellation)?;
+    let scope = reference.scope("pull");
+
+    let top_reference = reference.manifest_reference().to_string();
+    let remote = fetch_manifest(client, reference, &top_reference, &scope, cancellation).await?;
+    if let ManifestReference::Digest(expected) = reference.manifest_reference() {
+        ensure!(
+            &remote.digest == expected,
+            "inspected manifest digest does not match the immutable reference"
+        );
+    }
+    let root_is_index = remote.media_type.is_image_index();
+    let root_bytes = remote.bytes.clone();
+    let root_digest = remote.digest;
+
+    let resolved =
+        resolve_remote_manifest(client, reference, remote, &scope, platform, cancellation).await?;
+    let manifest_bytes = resolved.remote.bytes;
+    let manifest_media_type = resolved.remote.media_type;
+    let manifest_digest = resolved.remote.digest;
+    let manifest_platform = resolved.platform;
+
+    let manifest =
+        ImageManifest::from_json(&manifest_bytes).context("validating remote image manifest")?;
+    ensure!(
+        manifest.artifact_type.is_none(),
+        "registry reference selected an artifact, not a runnable image"
+    );
+    let manifest_descriptor = Descriptor {
+        media_type: manifest_media_type,
+        digest: manifest_digest,
+        size: u64::try_from(manifest_bytes.len()).context("manifest size conversion")?,
+        urls: Vec::new(),
+        annotations: manifest.annotations.clone(),
+        data: None,
+        artifact_type: None,
+        platform: Some(manifest_platform.clone()),
+    };
+
+    ensure!(
+        manifest.config.size
+            <= u64::try_from(MAX_JSON_BYTES).context("config size limit conversion")?,
+        "image config descriptor exceeds the JSON limit"
+    );
+    let config_bytes =
+        fetch_small_blob(client, reference, &manifest.config, &scope, cancellation).await?;
+    let config = ImageConfig::from_json(&config_bytes).context("validating remote image config")?;
+    ensure!(
+        config.os == manifest_platform.os
+            && config.architecture == manifest_platform.architecture
+            && config.variant == manifest_platform.variant,
+        "image config platform does not match the selected index descriptor"
+    );
+    ensure!(
+        manifest.layers.len() == config.rootfs.diff_ids.len(),
+        "manifest layer count does not match image-config DiffID count"
+    );
+
+    let mut compressed_bytes = manifest.config.size;
+    for layer in &manifest.layers {
+        compressed_bytes = compressed_bytes
+            .checked_add(layer.size)
+            .context("compressed image byte total overflow")?;
+    }
+
+    let (index_digest, index_annotations, raw_index_bytes) = if root_is_index {
+        let root_index =
+            ImageIndex::from_json(&root_bytes).context("validating root remote OCI index")?;
+        (root_digest, root_index.annotations, root_bytes)
+    } else {
+        let mut annotations = Annotations::new();
+        annotations.insert(
+            "org.opencontainers.image.ref.name".to_string(),
+            reference.to_string(),
+        )?;
+        let output_index = ImageIndex {
+            schema_version: 2,
+            media_type: Some(MediaType::OciImageIndex),
+            artifact_type: None,
+            manifests: vec![manifest_descriptor.clone()],
+            subject: None,
+            annotations: annotations.clone(),
+        };
+        output_index.validate()?;
+        let index_bytes = to_canonical_json(&output_index)?;
+        (Sha256Digest::digest(&index_bytes), annotations, index_bytes)
+    };
+
+    Ok(RemoteImageInspection {
+        schema: "aos.oci.inspect/v1",
+        index_digest,
+        index_annotations,
+        manifest: manifest_descriptor,
+        platform: manifest_platform,
+        config: manifest.config,
+        image_config: config,
+        layers: manifest.layers,
+        compressed_bytes,
+        raw_index_bytes,
+    })
+}
+
+async fn fetch_small_blob(
+    client: &RegistryClient,
+    reference: &RegistryReference,
+    descriptor: &Descriptor,
+    scope: &str,
+    cancellation: &CancellationToken,
+) -> Result<Vec<u8>> {
+    ensure_not_cancelled(cancellation)?;
+    let repository = repository_path(reference);
+    let path = format!("v2/{repository}/blobs/{}", descriptor.digest);
+    let url = client.url(&path)?;
+    let response = client
+        .get_blob(url, scope, &HeaderMap::new(), cancellation)
+        .await?;
+    check_response(&response, &[StatusCode::OK], "image config blob download")?;
+    let bytes = super::read_bounded_body(
+        response,
+        MAX_JSON_BYTES,
+        cancellation,
+        "image config blob response",
+    )
+    .await?;
+    descriptor
+        .verify(&bytes)
+        .context("verifying remote image config descriptor")?;
+    Ok(bytes.to_vec())
+}
 
 pub(super) async fn run(
     client: &RegistryClient,
@@ -52,7 +219,15 @@ pub(super) async fn run(
         );
     }
 
-    let resolved = resolve_remote_manifest(client, reference, remote, &scope, options).await?;
+    let resolved = resolve_remote_manifest(
+        client,
+        reference,
+        remote,
+        &scope,
+        &options.platform,
+        &options.cancellation,
+    )
+    .await?;
     let manifest_bytes = resolved.remote.bytes;
     let manifest_media_type = resolved.remote.media_type;
     let manifest_digest = resolved.remote.digest;
@@ -217,7 +392,8 @@ async fn resolve_remote_manifest(
     reference: &RegistryReference,
     root: RemoteManifest,
     scope: &str,
-    options: &PullOptions,
+    platform: &PlatformSelector,
+    cancellation: &CancellationToken,
 ) -> Result<ResolvedRemoteManifest> {
     let mut pending = VecDeque::from([RemoteCandidate {
         remote: root,
@@ -226,7 +402,7 @@ async fn resolve_remote_manifest(
     }]);
     let mut resolved = Vec::new();
     while let Some(candidate) = pending.pop_front() {
-        ensure_not_cancelled(&options.cancellation)?;
+        ensure_not_cancelled(cancellation)?;
         ensure!(
             candidate.depth <= MAX_INDEX_DEPTH,
             "remote OCI index nesting exceeds {MAX_INDEX_DEPTH}"
@@ -236,7 +412,7 @@ async fn resolve_remote_manifest(
                 remote: candidate.remote,
                 platform: candidate
                     .platform
-                    .unwrap_or_else(|| selector_platform(&options.platform)),
+                    .unwrap_or_else(|| selector_platform(platform)),
             });
             continue;
         }
@@ -254,7 +430,7 @@ async fn resolve_remote_manifest(
             if descriptor
                 .platform
                 .as_ref()
-                .is_some_and(|platform| !options.platform.matches(platform))
+                .is_some_and(|candidate_platform| !platform.matches(candidate_platform))
             {
                 continue;
             }
@@ -263,7 +439,7 @@ async fn resolve_remote_manifest(
                 reference,
                 &descriptor.digest.to_string(),
                 scope,
-                &options.cancellation,
+                cancellation,
             )
             .await?;
             ensure!(
@@ -287,8 +463,7 @@ async fn resolve_remote_manifest(
     }
     ensure!(
         resolved.len() == 1,
-        "remote index does not resolve exactly once to {}",
-        options.platform
+        "remote index does not resolve exactly once to {platform}"
     );
     resolved
         .pop()

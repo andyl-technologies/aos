@@ -1576,12 +1576,75 @@ async fn begin_registry_publication_manifest_resumes_sealed_writing_pointers() {
 
     // Terminal states (`ready`, `retired`) and direct seal in `failed` fail
     // closed even when a sealed manifest session row still exists.
+    // An already-committed `ready` publication with exact matching metadata
+    // replays idempotently through both Begin and Seal, while mismatched
+    // manifest/refs/parent/count fail closed.
+    db.fixture_backend()
+        .execute(
+            "UPDATE registry_publications
+                SET state = 'ready', completed_at = 200, retired_at = NULL
+              WHERE publication_id = ?1",
+            &[aos_hub_db::value::Value::Text(
+                session.publication_id.clone(),
+            )],
+        )
+        .await
+        .unwrap();
+    let ready_begin = service
+        .begin_registry_publication_manifest(Some(&auth), begin_req.clone())
+        .await
+        .expect("exact matching ready publication must replay idempotently");
+    assert_eq!(ready_begin.publication_id, session.publication_id);
+    assert_eq!(ready_begin.state, "sealed");
+    assert!(ready_begin.lease_token.is_empty());
+    let ready_sealed = service
+        .seal_registry_publication_manifest(
+            Some(&auth),
+            pb::SealRegistryPublicationManifestRequest {
+                publication_id: ready_begin.publication_id.clone(),
+                lease_token: ready_begin.lease_token.clone(),
+            },
+        )
+        .await
+        .expect("seal on exact matching ready publication must return ready publication");
+    assert_eq!(ready_sealed.publication_id, session.publication_id);
+    assert_eq!(ready_sealed.state, "ready");
+
+    for mut bad_req in [
+        {
+            let mut r = begin_req.clone();
+            r.manifest_digest = "f".repeat(64);
+            r
+        },
+        {
+            let mut r = begin_req.clone();
+            r.refs_digest = "e".repeat(64);
+            r
+        },
+        {
+            let mut r = begin_req.clone();
+            r.parent_publication_id = "other-parent".into();
+            r
+        },
+        {
+            let mut r = begin_req.clone();
+            r.object_count = 3;
+            r
+        },
+    ] {
+        let _ = &mut bad_req;
+        assert!(
+            matches!(
+                service
+                    .begin_registry_publication_manifest(Some(&auth), bad_req)
+                    .await,
+                Err(RpcError::FailedPrecondition(_))
+            ),
+            "mismatched ready publication replay must fail closed"
+        );
+    }
+
     for (forbidden_state, completed_at, retired_at) in [
-        (
-            "ready",
-            aos_hub_db::value::Value::Int(200),
-            aos_hub_db::value::Value::Null,
-        ),
         (
             "retired",
             aos_hub_db::value::Value::Int(200),

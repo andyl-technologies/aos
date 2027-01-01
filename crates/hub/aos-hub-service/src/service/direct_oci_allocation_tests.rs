@@ -1248,4 +1248,93 @@ async fn head_blob_emits_direct_upload_readiness_only_when_direct_mode_is_requir
     }
 }
 
+#[tokio::test]
+async fn direct_blob_allocation_returns_201_for_already_verified_blob_and_allocates_otherwise() {
+    let fixture = fixture().await;
+    let name = fixture.repository.name.clone();
+    let bytes = b"immutable source";
+    let digest = seed_repository_blob(&fixture, &name, bytes).await;
+    let prefix = "allocation-handler/images";
+
+    // Exact digest and size already verified in the repository returns 201
+    // Created without allocating a new direct upload session, preserving the
+    // route's namespace prefix in Location.
+    let reused = fixture
+        .service
+        .clone()
+        .serve_oci(
+            initial_route_with_prefix(&fixture, &name, Some(prefix)),
+            axum::http::Method::POST,
+            headers_for(&fixture, true, &name),
+            Some(&query('a')),
+            Body::empty(),
+        )
+        .await;
+    assert_eq!(reused.status(), StatusCode::CREATED);
+    assert_eq!(
+        reused
+            .headers()
+            .get(crate::oci::CONTENT_DIGEST_HEADER)
+            .and_then(|value| value.to_str().ok()),
+        Some(digest.to_string().as_str())
+    );
+    assert_eq!(
+        reused
+            .headers()
+            .get(header::LOCATION)
+            .and_then(|value| value.to_str().ok()),
+        Some(format!("/v2/{prefix}/{name}/blobs/{digest}").as_str())
+    );
+    assert_eq!(
+        reused
+            .headers()
+            .get(header::CONTENT_LENGTH)
+            .and_then(|value| value.to_str().ok()),
+        Some("0")
+    );
+    let direct_count = fixture
+        .service
+        .db
+        .fixture_backend()
+        .query_opt("SELECT COUNT(*) FROM direct_oci_allocations", &[])
+        .await
+        .unwrap()
+        .unwrap()
+        .get::<i64>(0)
+        .unwrap();
+    assert_eq!(direct_count, 0);
+
+    // A mismatched size or another repository must still allocate (202 Accepted).
+    let wrong_size_query = format!(
+        "digest={digest}&size=99&aos_operation_id={}",
+        "b".repeat(64)
+    );
+    let wrong_size = fixture
+        .service
+        .clone()
+        .serve_oci(
+            initial_route(&fixture, &name),
+            axum::http::Method::POST,
+            headers_for(&fixture, true, &name),
+            Some(&wrong_size_query),
+            Body::empty(),
+        )
+        .await;
+    assert_eq!(wrong_size.status(), StatusCode::ACCEPTED);
+
+    let other_repo = RepositoryName::parse("team/other-repo").unwrap();
+    let other_response = fixture
+        .service
+        .clone()
+        .serve_oci(
+            initial_route(&fixture, &other_repo),
+            axum::http::Method::POST,
+            headers_for(&fixture, true, &other_repo),
+            Some(&query('c')),
+            Body::empty(),
+        )
+        .await;
+    assert_eq!(other_response.status(), StatusCode::ACCEPTED);
+}
+
 mod held_ensure;

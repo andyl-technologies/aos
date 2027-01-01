@@ -269,6 +269,23 @@ fn captured_finalization(
     Ok(serde_json::from_slice(&bytes)?)
 }
 
+/// Returns the finalized container graph declared by the bundle, if any.
+pub(super) fn optional_container_stage(
+    args: &ReleasePublishArgs,
+    bundle: &VerifiedBundle,
+) -> Result<Option<aos_registry_format::staging::StageContainerGraph>> {
+    let relative = "evidence/registry-finalization.json";
+    if !bundle
+        .captured
+        .files
+        .iter()
+        .any(|file| file.path.as_str() == relative)
+    {
+        return Ok(None);
+    }
+    Ok(captured_finalization(args, bundle)?.container)
+}
+
 /// Copies graph bytes from the already verified projection into OCI digest storage.
 pub(super) fn materialize_container_stage(
     args: &ReleasePublishArgs,
@@ -280,8 +297,18 @@ pub(super) fn materialize_container_stage(
     let Some(graph) = finalized.container else {
         return Ok(());
     };
-    let objects = aos_registry_authoring::registry::container_stage::graph_objects(&graph);
-    graph.validate(&objects, &bundle.plan.version)?;
+    materialize_container_graph(root, projection, &bundle.plan.version, &graph)
+}
+
+/// Copies one verified signed container graph from the projection into OCI digest storage.
+pub(super) fn materialize_container_graph(
+    root: &Path,
+    projection: &SurfaceLayout,
+    release_id: &str,
+    graph: &aos_registry_format::staging::StageContainerGraph,
+) -> Result<()> {
+    let objects = aos_registry_authoring::registry::container_stage::graph_objects(graph);
+    graph.validate(&objects, release_id)?;
     let projected_paths = projection
         .objects
         .iter()

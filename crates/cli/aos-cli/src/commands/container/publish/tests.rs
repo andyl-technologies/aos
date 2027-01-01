@@ -218,11 +218,12 @@ fn publication_topology_session_and_result_enforce_contracts() {
 }
 
 #[test]
-fn publication_registry_token_enforces_same_origin_when_implicit() {
+fn publication_registry_token_trusts_control_or_advertised_oci_origin_and_rejects_third_parties() {
     assert_eq!(
         publication_registry_token(
             "https://oci.other.example",
             "https://hub.example",
+            None,
             Some("explicit-tok"),
             "control-tok",
         )
@@ -234,6 +235,18 @@ fn publication_registry_token_enforces_same_origin_when_implicit() {
             "https://hub.example:443/v2",
             "https://hub.example/",
             None,
+            None,
+            "control-tok",
+        )
+        .unwrap(),
+        "control-tok"
+    );
+    assert_eq!(
+        publication_registry_token(
+            "https://cdn.hub.example:443/",
+            "https://hub.example",
+            Some("https://CDN.HUB.EXAMPLE"),
+            None,
             "control-tok",
         )
         .unwrap(),
@@ -243,6 +256,27 @@ fn publication_registry_token_enforces_same_origin_when_implicit() {
         publication_registry_token(
             "https://oci.other.example",
             "https://hub.example",
+            None,
+            None,
+            "control-tok",
+        )
+        .is_err()
+    );
+    assert!(
+        publication_registry_token(
+            "https://untrusted.example",
+            "https://hub.example",
+            Some("https://cdn.hub.example"),
+            None,
+            "control-tok",
+        )
+        .is_err()
+    );
+    assert!(
+        publication_registry_token(
+            "http://cdn.hub.example",
+            "https://hub.example",
+            Some("https://cdn.hub.example"),
             None,
             "control-tok",
         )

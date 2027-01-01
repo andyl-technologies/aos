@@ -82,9 +82,38 @@ struct ValidatedPublishPlan<'a> {
 }
 
 struct ResolvedPublishAccess {
-    control_access: Option<(String, String)>,
+    control_origin: Option<String>,
+    explicit_hub_token: Option<String>,
     stage_client: Option<aos_registry_authoring::registry::hub_stage::HubStageClient>,
     registry_client: RegistryClient,
+}
+
+#[cfg(unix)]
+struct HubProfileDirectAuth {
+    explicit_token: Option<String>,
+}
+
+#[cfg(unix)]
+impl std::fmt::Debug for HubProfileDirectAuth {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("HubProfileDirectAuth([redacted])")
+    }
+}
+
+#[cfg(unix)]
+#[async_trait::async_trait]
+impl aos_hub_client::DirectHubAuthentication for HubProfileDirectAuth {
+    async fn authenticate(
+        &self,
+        canonical_hub: &str,
+    ) -> Result<HubClient, aos_transfer::direct_upload::DirectClientError> {
+        crate::commands::auth::resolve_hub_client(
+            Some(canonical_hub),
+            self.explicit_token.as_deref(),
+        )
+        .await
+        .map_err(|_| aos_transfer::direct_upload::DirectClientError::Denied)
+    }
 }
 
 pub(super) async fn publish(input: PublishInput<'_>, printer: &Printer) -> Result<()> {
@@ -118,7 +147,8 @@ pub(super) async fn publish(input: PublishInput<'_>, printer: &Printer) -> Resul
         &input,
         plan,
         &graph,
-        access.control_access,
+        access.control_origin.as_deref(),
+        access.explicit_hub_token.as_deref(),
         &cancellation,
         printer,
     )
@@ -308,18 +338,37 @@ async fn resolve_publish_access(
     input: &PublishInput<'_>,
     plan: &ValidatedPublishPlan<'_>,
 ) -> Result<ResolvedPublishAccess> {
-    let control_access =
-        if !input.stage_only || plan.staged.is_some() || input.registry_token.is_none() {
-            crate::commands::auth::prepare_hub_access(input.hub, input.token).await?;
-            let (control_origin, control_token) =
-                crate::commands::auth::resolve_access(input.hub, input.token)?;
-            let control_token = control_token.context(
-                "verified publication requires an authenticated Hub profile or explicit --token",
-            )?;
-            Some((control_origin, control_token))
-        } else {
-            None
-        };
+    let explicit_hub_token = crate::commands::auth::resolve_hub_token(input.token);
+    let explicit_registry_token = input.registry_token.filter(|value| !value.is_empty());
+
+    // Only prepare/refresh Hub profile credentials before OCI upload when we
+    // actually need them up front (staged candidate upsert, or implicit
+    // registry authentication via Hub). When the caller supplied an explicit
+    // `--registry-token` / `AOS_REGISTRY_TOKEN` without a stage upsert, avoid
+    // calling `prepare_hub_access` beforehand so profile refresh cannot rotate
+    // a token out from under an already-captured `AOS_REGISTRY_TOKEN`.
+    let needs_upfront_hub = plan.staged.is_some() || explicit_registry_token.is_none();
+    let control_access = if needs_upfront_hub {
+        crate::commands::auth::prepare_hub_access(input.hub, explicit_hub_token.as_deref()).await?;
+        let (control_origin, control_token) =
+            crate::commands::auth::resolve_access(input.hub, explicit_hub_token.as_deref())?;
+        let control_token = control_token.context(
+            "verified publication requires an authenticated Hub profile or explicit --token",
+        )?;
+        Some((control_origin, control_token))
+    } else {
+        None
+    };
+
+    let control_origin = match &control_access {
+        Some((origin, _)) => Some(origin.clone()),
+        None if !input.stage_only => input.hub.map(str::to_owned).or_else(|| {
+            crate::commands::auth::list_profiles()
+                .ok()
+                .and_then(|inventory| inventory.active_origin)
+        }),
+        None => None,
+    };
 
     let stage_client = if let Some(record) = &plan.staged {
         let (control_origin, control_token) = control_access
@@ -339,32 +388,89 @@ async fn resolve_publish_access(
         None
     };
 
-    let registry_token = match input.registry_token {
-        Some(token) => token.to_string(),
+    let registry_client = match explicit_registry_token {
+        Some(token) => RegistryClient::new(
+            &plan.immutable_reference,
+            Some(&plan.registry_origin),
+            Some(token.to_owned()),
+        )?,
         None => {
             let (control_origin, control_token) = control_access.as_ref().context(
-                "staging requires --registry-token or same-origin authenticated Hub access",
+                "staging requires --registry-token or authenticated Hub access for the registry's OCI origin",
             )?;
-            publication_registry_token(&plan.registry_origin, control_origin, None, control_token)?
+            let advertised_oci_origin = if same_http_origin(&plan.registry_origin, control_origin)?
+            {
+                None
+            } else {
+                let hub_client = HubClient::connect_with_token(control_origin, control_token)?;
+                hub_client
+                    .call_topology(
+                        aos_hub_client::hub_rpc::GetRegistry,
+                        &aos_hub_api::GetRegistryRequest {
+                            slug: input.registry.to_owned(),
+                        },
+                    )
+                    .await
+                    .with_context(|| {
+                        format!(
+                            "querying Hub registry '{}' OCI Distribution origin",
+                            input.registry
+                        )
+                    })?
+                    .registry
+                    .map(|registry| registry.oci_distribution_origin)
+                    .filter(|origin| !origin.is_empty())
+            };
+            let _ = publication_registry_token(
+                &plan.registry_origin,
+                control_origin,
+                advertised_oci_origin.as_deref(),
+                None,
+                control_token,
+            )?;
+            let provider_origin = control_origin.clone();
+            let provider_explicit_token = explicit_hub_token.clone();
+            RegistryClient::with_credential_provider(
+                &plan.immutable_reference,
+                Some(&plan.registry_origin),
+                move || {
+                    let origin = provider_origin.clone();
+                    let explicit = provider_explicit_token.clone();
+                    async move {
+                        crate::commands::auth::prepare_hub_access(
+                            Some(&origin),
+                            explicit.as_deref(),
+                        )
+                        .await?;
+                        let (_, token) = crate::commands::auth::resolve_access(
+                            Some(&origin),
+                            explicit.as_deref(),
+                        )?;
+                        Ok(token)
+                    }
+                },
+            )?
         }
     };
-    let registry_client = RegistryClient::new(
-        &plan.immutable_reference,
-        Some(&plan.registry_origin),
-        Some(registry_token),
-    )?;
+
     #[cfg(unix)]
     let registry_client = {
-        let mut client = registry_client.with_direct_upload_options(input.direct.options());
-        if let Some((control_origin, control_token)) = &control_access {
-            client =
-                client.with_direct_control_origin(control_origin, Some(control_token.clone()))?;
+        let mut direct_options = input.direct.options();
+        if direct_options.authentication.is_none() && control_origin.is_some() {
+            direct_options.authentication = Some(std::sync::Arc::new(HubProfileDirectAuth {
+                explicit_token: explicit_hub_token.clone(),
+            }));
+        }
+        let mut client = registry_client.with_direct_upload_options(direct_options);
+        if let Some(control_origin) = &control_origin {
+            client = client.with_direct_control_origin(control_origin, None)?;
         }
         client
     };
 
     Ok(ResolvedPublishAccess {
-        control_access,
+        control_origin,
+        explicit_hub_token,
         stage_client,
         registry_client,
     })
@@ -507,13 +613,18 @@ async fn finalize_verified_publication(
     input: &PublishInput<'_>,
     plan: ValidatedPublishPlan<'_>,
     graph: &ReleaseGraphPushResult,
-    control_access: Option<(String, String)>,
+    control_origin: Option<&str>,
+    explicit_hub_token: Option<&str>,
     cancellation: &CancellationToken,
     printer: &Printer,
 ) -> Result<()> {
-    let (control_origin, control_token) = control_access
+    let hub_target = control_origin.or(input.hub);
+    crate::commands::auth::prepare_hub_access(hub_target, explicit_hub_token).await?;
+    let (resolved_origin, control_token) =
+        crate::commands::auth::resolve_access(hub_target, explicit_hub_token)?;
+    let control_token = control_token
         .context("verified publication finalization requires authenticated Hub control access")?;
-    let hub_client = HubClient::connect_with_token(&control_origin, &control_token)?;
+    let hub_client = HubClient::connect_with_token(&resolved_origin, &control_token)?;
 
     let target_kind = if plan.target_tag.is_none()
         || plan.target_tag.as_deref() == Some(plan.release.identity.release.as_str())
@@ -573,15 +684,26 @@ async fn finalize_verified_publication(
 pub(super) fn publication_registry_token(
     registry_origin: &str,
     control_origin: &str,
+    advertised_oci_origin: Option<&str>,
     explicit_registry_token: Option<&str>,
     control_token: &str,
 ) -> Result<String> {
-    if let Some(token) = explicit_registry_token {
+    if let Some(token) = explicit_registry_token.filter(|value| !value.is_empty()) {
         return Ok(token.to_string());
     }
+    let trusted_control = same_http_origin(registry_origin, control_origin)?;
+    let trusted_advertised = advertised_oci_origin
+        .filter(|origin| !origin.is_empty())
+        .map(|origin| same_http_origin(registry_origin, origin))
+        .transpose()?
+        .unwrap_or(false);
     ensure!(
-        same_http_origin(registry_origin, control_origin)?,
-        "OCI Distribution origin {registry_origin} differs from Hub control origin {control_origin}; provide a separate --registry-token"
+        trusted_control || trusted_advertised,
+        "OCI Distribution origin {registry_origin} differs from Hub control origin {control_origin}{}; provide a separate --registry-token",
+        advertised_oci_origin
+            .filter(|origin| !origin.is_empty())
+            .map(|origin| format!(" and advertised OCI Distribution origin {origin}"))
+            .unwrap_or_default()
     );
     Ok(control_token.to_string())
 }

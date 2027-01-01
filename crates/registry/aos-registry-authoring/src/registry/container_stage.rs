@@ -247,11 +247,45 @@ pub async fn upload_container_stage_with_client(
     options: &PushOptions,
     mount_sources: &[RepositoryName],
 ) -> Result<ReleaseGraphPushResult> {
-    let reference = container_stage_reference(candidate, origin, namespace)?;
+    candidate.validate()?;
     let graph = candidate
         .container
         .as_ref()
         .context("candidate has no container graph")?;
+    graph.validate(&candidate.inventory, &candidate.release_id)?;
+    upload_container_graph_with_client(
+        graph,
+        &candidate.release_id,
+        object_directory,
+        origin,
+        namespace,
+        client,
+        options,
+        mount_sources,
+    )
+    .await
+}
+
+/// Uploads a verified signed container graph using the caller's configured
+/// Distribution client without requiring a staged-upload candidate revision.
+///
+/// # Errors
+///
+/// Returns an error for corrupt local objects, invalid origins, a client bound
+/// to another authority, incomplete graphs, authentication, cancellation, or
+/// Distribution transfer failures.
+#[allow(clippy::too_many_arguments)]
+pub async fn upload_container_graph_with_client(
+    graph: &StageContainerGraph,
+    release_id: &str,
+    object_directory: &Path,
+    origin: &str,
+    namespace: Option<&str>,
+    client: &RegistryClient,
+    options: &PushOptions,
+    mount_sources: &[RepositoryName],
+) -> Result<ReleaseGraphPushResult> {
+    let reference = container_graph_reference(graph, release_id, origin, namespace)?;
     let layout = retained_container_layout(graph, object_directory)?;
     let mut options = options.clone();
     options.source = layout.path().to_path_buf();
@@ -271,6 +305,23 @@ fn container_stage_reference(
         .as_ref()
         .context("candidate has no container graph")?;
     graph.validate(&candidate.inventory, &candidate.release_id)?;
+    container_graph_reference(graph, &candidate.release_id, origin, namespace)
+}
+
+/// Derives the immutable `@sha256:...` Distribution reference for a signed
+/// container graph on `origin` and optional `namespace`.
+///
+/// # Errors
+///
+/// Returns an error when the graph fails validation, `origin` is not a
+/// root-mounted HTTP(S) URL, or the joined repository reference is invalid.
+pub fn container_graph_reference(
+    graph: &StageContainerGraph,
+    release_id: &str,
+    origin: &str,
+    namespace: Option<&str>,
+) -> Result<RegistryReference> {
+    graph.validate(&graph_objects(graph), release_id)?;
     let origin = url::Url::parse(origin)?;
     ensure!(
         matches!(origin.scheme(), "http" | "https")

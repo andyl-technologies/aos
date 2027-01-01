@@ -22,8 +22,9 @@ use async_trait::async_trait;
 use url::Url;
 
 use super::{
-    ChannelAdvance, ChannelExpectation, PublicationRequest, PublishedSurface, SignedReceipt,
-    StagedSurface, SurfaceClient, SurfaceObject, TimestampPublication, TimestampReceipt,
+    ChannelAdvance, ChannelExpectation, ContainerGraphUpload, PublicationRequest, PublishedSurface,
+    SignedReceipt, StagedSurface, SurfaceClient, SurfaceObject, TimestampPublication,
+    TimestampReceipt,
 };
 use aos_hub_client::DirectUploadOptions;
 use aos_registry_authoring::registry::hub_publication::{
@@ -206,6 +207,99 @@ impl HubSurface {
         }
         Ok(())
     }
+
+    /// Uploads the complete signed OCI container graph to the registry's
+    /// advertised OCI Distribution route before committing the registry surface.
+    async fn upload_container_graph(
+        &self,
+        hub: &HubClient,
+        root: &Path,
+        container: &ContainerGraphUpload<'_>,
+        printer: &Printer,
+    ) -> Result<()> {
+        let topology = hub
+            .call_topology(
+                hub_rpc::GetRegistry,
+                &aos_hub_api::GetRegistryRequest {
+                    slug: self.registry.clone(),
+                },
+            )
+            .await
+            .with_context(|| {
+                format!(
+                    "querying {} Hub registry '{}' OCI route before container upload",
+                    self.planned.role, self.registry
+                )
+            })?;
+        let registry = topology
+            .registry
+            .context("Hub registry topology is absent")?;
+        let origin = registry.oci_distribution_origin;
+        anyhow::ensure!(
+            !origin.is_empty(),
+            "registry '{}' has no acknowledged OCI Distribution route",
+            self.registry
+        );
+        let namespace = Some(registry.oci_repository_namespace.as_str())
+            .filter(|namespace| !namespace.is_empty());
+        let wire_repository =
+            aos_registry_authoring::registry::container_stage::namespaced_repository(
+                namespace,
+                &container.graph.repository,
+            )?;
+        let reference =
+            aos_registry_authoring::registry::container_stage::container_graph_reference(
+                container.graph,
+                container.release_id,
+                &origin,
+                namespace,
+            )?;
+        let state_directory =
+            aos_registry_authoring::registry::container_stage::container_upload_state_directory(
+                &origin,
+                &wire_repository,
+            )?;
+        let control_origin = self.planned.origin.clone();
+        let explicit_token = self.token.clone();
+        let oci_client = aos_oci::RegistryClient::with_credential_provider(
+            &reference,
+            Some(&origin),
+            move || {
+                let control_origin = control_origin.clone();
+                let explicit_token = explicit_token.clone();
+                async move {
+                    crate::hub_client::release_hub_token(&control_origin, explicit_token.as_deref())
+                        .await
+                }
+            },
+        )?;
+        #[cfg(unix)]
+        let oci_client = oci_client
+            .with_direct_upload_options(self.effective_direct_upload_options())
+            .with_direct_control_origin(&self.planned.origin, None)?;
+
+        let object_directory = root.join("oci/blobs/sha256");
+        let options = aos_oci::PushOptions::native(object_directory.clone(), state_directory);
+        printer.info(&format!(
+            "Uploading signed OCI container graph ({} objects) for {} to {} before registry commit...",
+            container.graph.descriptors.len(),
+            wire_repository,
+            origin
+        ));
+        aos_registry_authoring::registry::container_stage::upload_container_graph_with_client(
+            container.graph,
+            container.release_id,
+            &object_directory,
+            &origin,
+            namespace,
+            &oci_client,
+            &options,
+            &[],
+        )
+        .await
+        .context("uploading signed OCI container graph before registry publication commit")?;
+        Ok(())
+    }
 }
 
 #[async_trait(?Send)]
@@ -223,6 +317,7 @@ impl SurfaceClient for HubSurface {
         &self,
         root: &Path,
         base_commit: &str,
+        container: Option<ContainerGraphUpload<'_>>,
         printer: &Printer,
     ) -> Result<PublishedSurface> {
         // Verify before admission/upload that the Hub already serves a ready
@@ -266,6 +361,11 @@ impl SurfaceClient for HubSurface {
                 self.planned.role,
                 current.default_commit
             );
+        }
+
+        if let Some(container) = container {
+            self.upload_container_graph(&hub, root, &container, printer)
+                .await?;
         }
 
         let publication = upload_registry_publication_with_options(
@@ -920,7 +1020,12 @@ mod tests {
             direct_args.options(),
         )?;
         let result = live_surface
-            .publish_surface(root.path(), &base_commit, &Printer::new(0, true, false))
+            .publish_surface(
+                root.path(),
+                &base_commit,
+                None,
+                &Printer::new(0, true, false),
+            )
             .await;
         assert!(result.is_err());
 
@@ -972,7 +1077,12 @@ mod tests {
         let err = format!(
             "{:#}",
             surface
-                .publish_surface(root.path(), &base_commit, &Printer::new(0, true, false))
+                .publish_surface(
+                    root.path(),
+                    &base_commit,
+                    None,
+                    &Printer::new(0, true, false)
+                )
                 .await
                 .expect_err("unbootstrapped Hub must fail preflight before upload")
         );
@@ -1008,7 +1118,12 @@ mod tests {
         let err = format!(
             "{:#}",
             surface
-                .publish_surface(root.path(), &base_commit, &Printer::new(0, true, false))
+                .publish_surface(
+                    root.path(),
+                    &base_commit,
+                    None,
+                    &Printer::new(0, true, false)
+                )
                 .await
                 .expect_err("mismatched base commit must fail preflight before upload")
         );
@@ -1246,6 +1361,336 @@ mod tests {
             failed_requests[0]
                 .target
                 .ends_with("/GetRegistryIndexStatus")
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn publish_surface_uploads_signed_oci_container_graph_before_registry_commit()
+    -> Result<()> {
+        use aos_http::test_server::{TestHttpServer, TestResponse};
+        use aos_hub_api::{GetRegistryResponse, ListRegistryPublicationsResponse, Registry};
+        use aos_oci_types::{
+            Annotations, CONTAINER_RELEASE_SCHEMA_VERSION, ContainerNixProvenance,
+            ContainerOciRelease, ContainerReferrers, ContainerRelease, ContainerReleaseIdentity,
+            Descriptor, ImageConfig, ImageIndex, ImageManifest, MediaType, NixDefinitionIdentity,
+            NixOutputIdentity, Platform, RepositoryName, RootFs, RootFsType,
+            Sha256Digest as OciDigest, to_canonical_json,
+        };
+
+        let root = tempfile::tempdir()?;
+        let blobs_dir = root.path().join("oci/blobs/sha256");
+        std::fs::create_dir_all(&blobs_dir)?;
+        std::fs::create_dir_all(root.path().join("info"))?;
+        let base_commit = "a".repeat(64);
+        std::fs::write(root.path().join("HEAD"), "ref: refs/heads/master\n")?;
+        std::fs::write(
+            root.path().join("info/refs"),
+            format!("{base_commit}\trefs/heads/master\n"),
+        )?;
+
+        let write_blob = |media_type: MediaType,
+                          bytes: &[u8],
+                          platform: Option<Platform>,
+                          artifact_type: Option<MediaType>|
+         -> Result<Descriptor> {
+            let digest = OciDigest::digest(bytes);
+            std::fs::write(blobs_dir.join(digest.encoded()), bytes)?;
+            Ok(Descriptor {
+                media_type,
+                digest,
+                size: u64::try_from(bytes.len())?,
+                urls: Vec::new(),
+                annotations: Annotations::new(),
+                data: None,
+                artifact_type,
+                platform,
+            })
+        };
+
+        let layer_bytes = b"synthetic-layer-tar-bytes";
+        let layer_desc = write_blob(MediaType::OciLayerTar, layer_bytes, None, None)?;
+        let config = ImageConfig {
+            architecture: "amd64".into(),
+            os: "linux".into(),
+            os_version: None,
+            os_features: Vec::new(),
+            variant: None,
+            created: None,
+            author: None,
+            config: Default::default(),
+            rootfs: RootFs {
+                rootfs_type: RootFsType::Layers,
+                diff_ids: vec![OciDigest::digest(layer_bytes)],
+            },
+            history: Vec::new(),
+        };
+        let config_bytes = to_canonical_json(&config)?;
+        let config_desc = write_blob(MediaType::OciImageConfig, &config_bytes, None, None)?;
+        let platform = Platform::linux_amd64();
+        let manifest = ImageManifest {
+            schema_version: 2,
+            media_type: Some(MediaType::OciImageManifest),
+            artifact_type: None,
+            config: config_desc,
+            layers: vec![layer_desc],
+            subject: None,
+            annotations: Annotations::new(),
+        };
+        let manifest_bytes = to_canonical_json(&manifest)?;
+        let manifest_desc = write_blob(
+            MediaType::OciImageManifest,
+            &manifest_bytes,
+            Some(platform),
+            None,
+        )?;
+        let index = ImageIndex {
+            schema_version: 2,
+            media_type: Some(MediaType::OciImageIndex),
+            artifact_type: None,
+            manifests: vec![manifest_desc.clone()],
+            subject: None,
+            annotations: Annotations::new(),
+        };
+        let index_bytes = to_canonical_json(&index)?;
+        let index_desc = write_blob(MediaType::OciImageIndex, &index_bytes, None, None)?;
+
+        let make_evidence = |artifact_type: MediaType, payload: &[u8]| -> Result<Descriptor> {
+            let empty_config = write_blob(MediaType::OciEmptyJson, b"{}", None, None)?;
+            let payload_desc = write_blob(artifact_type, payload, None, None)?;
+            let mut layers = vec![payload_desc];
+            if artifact_type == MediaType::AosSourceClosure {
+                layers.push(write_blob(
+                    MediaType::AosSourceArchive,
+                    b"source-archive-tar-gz",
+                    None,
+                    None,
+                )?);
+            }
+            let doc = ImageManifest {
+                schema_version: 2,
+                media_type: Some(MediaType::OciImageManifest),
+                artifact_type: Some(artifact_type),
+                config: empty_config,
+                layers,
+                subject: Some(index_desc.clone()),
+                annotations: Annotations::new(),
+            };
+            let bytes = to_canonical_json(&doc)?;
+            write_blob(
+                MediaType::OciImageManifest,
+                &bytes,
+                None,
+                Some(artifact_type),
+            )
+        };
+
+        let release = ContainerRelease {
+            schema_version: CONTAINER_RELEASE_SCHEMA_VERSION,
+            media_type: MediaType::AosContainerRelease,
+            identity: ContainerReleaseIdentity {
+                release: "1.0.0".into(),
+                package: "aos".into(),
+                package_version: "0.1.0".into(),
+                image: "aos".into(),
+            },
+            oci: ContainerOciRelease {
+                index: index_desc.clone(),
+                platform_manifests: vec![manifest_desc],
+            },
+            nix: ContainerNixProvenance {
+                definition: NixDefinitionIdentity {
+                    attribute: "containerImages.aos".into(),
+                    derivation_path:
+                        "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-aos-container.drv".into(),
+                },
+                output: NixOutputIdentity {
+                    name: "out".into(),
+                    store_path: "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-aos-container".into(),
+                },
+                closure: make_evidence(MediaType::AosNixClosure, b"{\"closure\":true}")?,
+            },
+            evidence: ContainerReferrers {
+                deployment: None,
+                abilities: Some(make_evidence(
+                    MediaType::AosContainerStaticAbilities,
+                    b"{\"abilities\":true}",
+                )?),
+                sbom: make_evidence(MediaType::SpdxJson, b"{\"sbom\":true}")?,
+                source: make_evidence(MediaType::AosSourceClosure, b"{\"source\":true}")?,
+                license: make_evidence(MediaType::AosLicenseReport, b"{\"license\":true}")?,
+                provenance: make_evidence(MediaType::InTotoJson, b"{\"provenance\":true}")?,
+                signature: make_evidence(MediaType::DsseEnvelope, b"{\"signature\":true}")?,
+            },
+        };
+
+        // Capture the full closed graph descriptors via prepare_container_stage
+        // using a temporary OCI layout built from the same blobs.
+        let layout_dir = tempfile::tempdir()?;
+        std::fs::create_dir_all(layout_dir.path().join("blobs/sha256"))?;
+        for entry in std::fs::read_dir(&blobs_dir)? {
+            let entry = entry?;
+            std::fs::copy(
+                entry.path(),
+                layout_dir
+                    .path()
+                    .join("blobs/sha256")
+                    .join(entry.file_name()),
+            )?;
+        }
+        std::fs::write(
+            layout_dir.path().join("oci-layout"),
+            br#"{"imageLayoutVersion":"1.0.0"}"#,
+        )?;
+        let root_index = ImageIndex {
+            schema_version: 2,
+            media_type: Some(MediaType::OciImageIndex),
+            artifact_type: None,
+            manifests: vec![index_desc.clone()],
+            subject: None,
+            annotations: Annotations::new(),
+        };
+        std::fs::write(
+            layout_dir.path().join("index.json"),
+            to_canonical_json(&root_index)?,
+        )?;
+        let graph = aos_registry_authoring::registry::container_stage::prepare_container_stage(
+            layout_dir.path(),
+            "aos",
+            &release,
+        )?;
+        assert_eq!(graph.repository, RepositoryName::parse("aos")?);
+
+        // Serve a combined mock Hub + OCI Distribution server that records exact
+        // request order: preflight -> GetRegistry -> OCI blob/manifest uploads ->
+        // WhoAmI (registry publication start, which fails deliberately so we
+        // can assert OCI completed strictly before registry publication begins).
+        let recorded = std::sync::Arc::new(std::sync::Mutex::new(Vec::<(String, String)>::new()));
+        let recorded_server = std::sync::Arc::clone(&recorded);
+        let base_commit_server = base_commit.clone();
+        let blobs_dir_server = blobs_dir.clone();
+        let server = TestHttpServer::serve_handler(move |request| {
+            let method = request.method.clone();
+            let target = request.target.clone();
+            recorded_server
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push((method.clone(), target.clone()));
+            if target == "/aos.hub.v1.PublishService/ListRegistryPublications" {
+                return TestResponse::json(
+                    200,
+                    &ListRegistryPublicationsResponse {
+                        publications: vec![RegistryPublication {
+                            publication_id: "pub-base-1".into(),
+                            ordinal: 1,
+                            default_commit: base_commit_server.clone(),
+                            state: "ready".into(),
+                            ..Default::default()
+                        }],
+                        next_page_token: String::new(),
+                    },
+                )
+                .unwrap_or_else(|_| TestResponse::status(500, "err", Vec::new()));
+            }
+            if target == "/aos.hub.v1.RegistryService/GetRegistry" {
+                let host = request.header("host").unwrap_or("127.0.0.1");
+                return TestResponse::json(
+                    200,
+                    &GetRegistryResponse {
+                        registry: Some(Registry {
+                            slug: "andyl/main".into(),
+                            stable_id: "reg-stable-1".into(),
+                            oci_distribution_origin: format!("http://{host}"),
+                            oci_repository_namespace: "andyl/main".into(),
+                            ..Default::default()
+                        }),
+                    },
+                )
+                .unwrap_or_else(|_| TestResponse::status(500, "err", Vec::new()));
+            }
+            if method == "HEAD" && target.starts_with("/v2/andyl/main/aos/blobs/sha256:") {
+                let digest = target.rsplit('/').next().unwrap_or_default().to_owned();
+                let hex = digest.strip_prefix("sha256:").unwrap_or_default();
+                let size = std::fs::metadata(blobs_dir_server.join(hex))
+                    .map(|m| m.len())
+                    .unwrap_or(0);
+                return TestResponse::status(200, "OK", Vec::new())
+                    .with_header("Docker-Content-Digest", digest)
+                    .with_header("Content-Length", size.to_string());
+            }
+            if method == "PUT" && target.starts_with("/v2/andyl/main/aos/manifests/sha256:") {
+                let digest = target.rsplit('/').next().unwrap_or_default().to_owned();
+                return TestResponse::status(201, "Created", Vec::new())
+                    .with_header("Docker-Content-Digest", digest);
+            }
+            if method == "HEAD" && target.starts_with("/v2/andyl/main/aos/manifests/sha256:") {
+                return TestResponse::status(404, "Not Found", Vec::new());
+            }
+            if target == "/aos.hub.v1.IdentityService/WhoAmI" {
+                return TestResponse::status(503, "Stop After OCI", Vec::new());
+            }
+            TestResponse::status(404, "Unexpected", Vec::new())
+        })
+        .await?;
+
+        let surface = HubSurface::new(
+            PlannedSurface {
+                role: SurfaceRole::Production,
+                kind: aos_release_format::plan::SurfaceKind::Hub,
+                origin: server.base_url(),
+                readback_origin: None,
+                identity: "prod-hub-v1".to_owned(),
+            },
+            "andyl/main",
+            Some("fixture-token".to_owned()),
+            DirectUploadOptions::default(),
+        )?;
+        let result = surface
+            .publish_surface(
+                root.path(),
+                &base_commit,
+                Some(ContainerGraphUpload {
+                    graph: &graph,
+                    release_id: "1.0.0",
+                }),
+                &Printer::new(0, true, false),
+            )
+            .await;
+        assert!(
+            result.is_err(),
+            "test server stops cleanly at registry WhoAmI after OCI upload"
+        );
+
+        let seen = recorded.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let preflight_idx = seen
+            .iter()
+            .position(|(_, path)| path == "/aos.hub.v1.PublishService/ListRegistryPublications")
+            .context("missing ListRegistryPublications preflight")?;
+        let get_registry_idx = seen
+            .iter()
+            .position(|(_, path)| path == "/aos.hub.v1.RegistryService/GetRegistry")
+            .context("missing GetRegistry call")?;
+        let first_oci_idx = seen
+            .iter()
+            .position(|(_, path)| path.starts_with("/v2/andyl/main/aos/"))
+            .context("missing OCI upload requests")?;
+        let last_oci_put_idx = seen
+            .iter()
+            .rposition(|(method, path)| {
+                method == "PUT" && path.starts_with("/v2/andyl/main/aos/manifests/sha256:")
+            })
+            .context("missing OCI manifest PUT requests")?;
+        let whoami_idx = seen
+            .iter()
+            .position(|(_, path)| path == "/aos.hub.v1.IdentityService/WhoAmI")
+            .context("missing registry publication WhoAmI after OCI upload")?;
+
+        assert!(preflight_idx < get_registry_idx);
+        assert!(get_registry_idx < first_oci_idx);
+        assert!(first_oci_idx < last_oci_put_idx);
+        assert!(
+            last_oci_put_idx < whoami_idx,
+            "all OCI graph uploads must finish before registry publication admission/commit: {seen:?}"
         );
         Ok(())
     }

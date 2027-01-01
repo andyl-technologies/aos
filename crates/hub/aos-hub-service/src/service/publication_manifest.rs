@@ -177,8 +177,8 @@ impl RpcService {
     /// This metadata-only operation fixes the manifest digest and object count
     /// without placing a multi-megabyte object inventory in one Worker request.
     /// An expired session is reclaimed with a new lease; an exact active
-    /// session in `preparing`, or an exact sealed session in `preparing` or
-    /// `writing_pointers`, returns its durable continuation cursor.
+    /// session in `preparing`, or an exact sealed session in `preparing`,
+    /// `writing_pointers`, or `ready`, returns its durable continuation cursor.
     ///
     /// # Errors
     ///
@@ -375,8 +375,9 @@ impl RpcService {
     ///
     /// Sealing re-derives the canonical digest from durable object declarations
     /// and atomically freezes the required placement set with the session.
-    /// Exact retries on a sealed session in `preparing` or `writing_pointers`
-    /// complete evidence inheritance and return the same result.
+    /// Exact retries on a sealed session in `preparing`, `writing_pointers`, or
+    /// `ready` return the exact publication view (completing evidence
+    /// inheritance while non-ready).
     ///
     /// # Errors
     ///
@@ -389,12 +390,42 @@ impl RpcService {
         req: pb::SealRegistryPublicationManifestRequest,
     ) -> Result<pb::RegistryPublication, RpcError> {
         let claims = self.require_claims(auth)?;
-        let session = self
+        let Some(session) = self
             .db
             .registry_publication_manifest_session(&req.publication_id)
             .await
             .map_err(RpcError::internal)?
-            .ok_or_else(|| RpcError::not_found("registry publication manifest session"))?;
+        else {
+            // A committed `ready` publication admitted without a manifest
+            // session row still supports idempotent read-back replay when the
+            // caller presents the masked (`""`) sealed lease token.
+            let publication = self
+                .db
+                .registry_publication(&req.publication_id)
+                .await
+                .map_err(RpcError::internal)?
+                .ok_or_else(|| RpcError::not_found("registry publication manifest session"))?;
+            let registry = self
+                .db
+                .registry_by_id(publication.registry_id)
+                .await
+                .map_err(RpcError::internal)?
+                .ok_or_else(|| RpcError::not_found("registry"))?;
+            let scope = self.registry_scope(&registry).await?;
+            self.require_permission(&claims, Permission::Publish, &scope)
+                .await?;
+            if publication.state != "ready" {
+                return Err(RpcError::not_found("registry publication manifest session"));
+            }
+            if !req.lease_token.is_empty() {
+                return Err(RpcError::FailedPrecondition(
+                    "publication manifest lease token is stale".into(),
+                ));
+            }
+            return self
+                .registry_publication_response(&req.publication_id, true)
+                .await;
+        };
         let registry = self
             .db
             .registry_by_id(session.registry_id)
@@ -417,6 +448,11 @@ impl RpcService {
                 .await
                 .map_err(RpcError::internal)?
                 .ok_or_else(|| RpcError::not_found("registry publication"))?;
+            if publication.state == "ready" {
+                return self
+                    .registry_publication_response(&req.publication_id, true)
+                    .await;
+            }
             if !matches!(publication.state.as_str(), "preparing" | "writing_pointers") {
                 return Err(RpcError::FailedPrecondition(format!(
                     "sealed publication manifest cannot be resumed in state '{}'",

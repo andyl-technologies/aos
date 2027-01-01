@@ -202,6 +202,50 @@ pub async fn prepare_direct_publication(
             )
             .await?;
         if let Some(current) = existing.publications.first() {
+            if current.generation == header.generation {
+                // Retry after a post-commit failure (e.g., indexing, receipting,
+                // or read-back) against the already-committed head publication.
+                // Fail closed if any identity field differs; never bind the
+                // publication as its own parent.
+                if current.registry != header.registry
+                    || current.state != "ready"
+                    || current.manifest_digest != header.manifest_digest
+                    || current.refs_digest != header.refs_digest
+                    || current.default_commit != header.default_commit
+                {
+                    return Err(DirectClientError::Invalid);
+                }
+                header.parent_publication_id = current.parent_publication_id.clone();
+                journal.retain_publication_header(&header).await?;
+                let ready_publication: RegistryPublication = control
+                    .call(
+                        hub_rpc::GetRegistryPublication,
+                        &GetRegistryPublicationRequest {
+                            publication_id: current.publication_id.clone(),
+                        },
+                        MAX_INVENTORY_REPLY,
+                    )
+                    .await?;
+                validate_ready_publication_replay(&ready_publication, &header, &request.objects)?;
+                let sealed_session = RegistryPublicationManifestSession {
+                    publication_id: ready_publication.publication_id.clone(),
+                    lease_token: String::new(),
+                    manifest_digest: header.manifest_digest.clone(),
+                    object_count: header.object_count,
+                    admitted_object_count: header.object_count,
+                    next_chunk_index: 0,
+                    state: "sealed".into(),
+                    lease_expires_at: 0,
+                };
+                let _ = journal
+                    .retain_publication_admission(&sealed_session)
+                    .await?;
+                return Ok(PreparedDirectPublication {
+                    publication: ready_publication,
+                    deployment_id: control.identity.deployment.clone(),
+                    principal_id: control.identity.principal.clone(),
+                });
+            }
             header.parent_publication_id = current.publication_id.clone();
         }
     }
@@ -313,11 +357,58 @@ pub async fn prepare_direct_publication(
     {
         return Err(DirectClientError::Invalid);
     }
+    if publication.state == "ready" {
+        validate_ready_publication_replay(&publication, &header, &request.objects)?;
+    }
     Ok(PreparedDirectPublication {
         publication,
         deployment_id: control.identity.deployment.clone(),
         principal_id: control.identity.principal.clone(),
     })
+}
+
+/// Validates that an already-`ready` publication returned on retry matches the
+/// exact requested generation, manifest digest, refs digest, default commit,
+/// parent publication, and complete verified object inventory.
+fn validate_ready_publication_replay(
+    publication: &RegistryPublication,
+    header: &DirectPublicationHeader,
+    target_objects: &[RegistryPublicationObjectInput],
+) -> Result<(), DirectClientError> {
+    if publication.state != "ready"
+        || publication.publication_id.is_empty()
+        || !direct_upload::valid_direct_identity(&publication.publication_id)
+        || publication.registry != header.registry
+        || publication.generation != header.generation
+        || publication.manifest_digest != header.manifest_digest
+        || publication.refs_digest != header.refs_digest
+        || publication.default_commit != header.default_commit
+        || publication.parent_publication_id != header.parent_publication_id
+        || publication.objects.len() != target_objects.len()
+    {
+        return Err(DirectClientError::Invalid);
+    }
+    let expected_by_path: std::collections::BTreeMap<&str, &RegistryPublicationObjectInput> =
+        target_objects
+            .iter()
+            .map(|object| (object.path.as_str(), object))
+            .collect();
+    let mut seen_paths = std::collections::BTreeSet::new();
+    for object in &publication.objects {
+        let Some(expected) = expected_by_path.get(object.path.as_str()).copied() else {
+            return Err(DirectClientError::Invalid);
+        };
+        if !seen_paths.insert(object.path.as_str())
+            || !object.verified
+            || object.sha256 != expected.sha256
+            || object.byte_size != expected.byte_size
+            || object.kind != expected.kind
+            || object.media_type != expected.media_type
+        {
+            return Err(DirectClientError::Invalid);
+        }
+    }
+    Ok(())
 }
 
 /// Attempts O(changed-objects) delta publication admission against a committed
@@ -742,5 +833,225 @@ mod tests {
         server.await.unwrap();
         assert_eq!(err, DirectClientError::ControlUnavailable);
         assert_eq!(requests.lock().unwrap().len(), 1 + COMMIT_RETRY_ATTEMPTS);
+    }
+
+    #[tokio::test]
+    async fn prepare_direct_publication_replays_exact_ready_publication_and_rejects_mismatches() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let head_object = RegistryPublicationObjectInput {
+            path: "HEAD".into(),
+            sha256: "55".repeat(32),
+            byte_size: 24,
+            kind: "mutable_pointer".into(),
+            media_type: "text/plain; charset=utf-8".into(),
+        };
+        let manifest_digest =
+            publication_inventory_digest(std::slice::from_ref(&head_object)).unwrap();
+        let request = BeginRegistryPublicationRequest {
+            registry: "andyl/main".into(),
+            generation: "11".repeat(32),
+            refs_digest: "33".repeat(32),
+            default_commit: "44".repeat(32),
+            parent_publication_id: String::new(),
+            objects: vec![head_object.clone()],
+        };
+        let whoami = serde_json::to_vec(&WhoAmIResponse {
+            deployment_id: "deployment".into(),
+            principal_id: "aa".repeat(32),
+            transfer_mode: "direct_required".into(),
+            ..Default::default()
+        })
+        .unwrap();
+        let get_registry = serde_json::to_vec(&GetRegistryResponse {
+            registry: Some(Registry {
+                slug: "andyl/main".into(),
+                stable_id: "reg-stable-1".into(),
+                ..Default::default()
+            }),
+        })
+        .unwrap();
+        let ready_publication = RegistryPublication {
+            publication_id: "pub-123".into(),
+            registry: "andyl/main".into(),
+            generation: request.generation.clone(),
+            manifest_digest: manifest_digest.clone(),
+            refs_digest: request.refs_digest.clone(),
+            default_commit: request.default_commit.clone(),
+            parent_publication_id: "pub-122".into(),
+            state: "ready".into(),
+            completed_at: 1_700_000_000,
+            objects: vec![RegistryPublicationObject {
+                object_id: 1,
+                path: head_object.path.clone(),
+                sha256: head_object.sha256.clone(),
+                byte_size: head_object.byte_size,
+                kind: head_object.kind.clone(),
+                media_type: head_object.media_type.clone(),
+                upload_url: String::new(),
+                verified: true,
+            }],
+            ..Default::default()
+        };
+
+        // Case 1: Fresh journal (no local header) sees the exact matching
+        // `ready` publication at head and replays idempotently via
+        // GetRegistryPublication without calling Begin/Append/Seal.
+        let list_ready = serde_json::to_vec(&ListRegistryPublicationsResponse {
+            publications: vec![RegistryPublication {
+                objects: Vec::new(),
+                ..ready_publication.clone()
+            }],
+            next_page_token: String::new(),
+        })
+        .unwrap();
+        let get_pub = serde_json::to_vec(&ready_publication).unwrap();
+        let (origin, requests, server) = spawn_commit_server(vec![
+            (200, whoami.clone()),
+            (200, whoami.clone()),
+            (200, get_registry.clone()),
+            (200, list_ready),
+            (200, get_pub),
+        ])
+        .await;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let options = DirectUploadOptions {
+            journal: Some(dir.path().join("fresh.sqlite")),
+            ..DirectUploadOptions::default()
+        };
+        let hub = HubClient::connect_with_token(&origin, "token").unwrap();
+        let discovery = super::super::discover_publication_transport(&hub, &options)
+            .await
+            .unwrap();
+        let prepared = prepare_direct_publication(&hub, &request, &options, &discovery)
+            .await
+            .expect("exact matching ready publication must replay idempotently");
+        server.await.unwrap();
+        assert_eq!(prepared.publication.publication_id, "pub-123");
+        assert_eq!(prepared.publication.state, "ready");
+        assert_eq!(prepared.publication.parent_publication_id, "pub-122");
+        let seen = requests.lock().unwrap().clone();
+        assert!(
+            seen.iter()
+                .any(|line| line.contains("/GetRegistryPublication "))
+        );
+        assert!(
+            !seen
+                .iter()
+                .any(|line| line.contains("/AppendRegistryPublicationManifest "))
+        );
+
+        // Case 2: Retained journal with explicit parent replays through
+        // BeginRegistryPublicationManifest -> SealRegistryPublicationManifest
+        // when the server returns a sealed session for an exact `ready` pub.
+        let mut explicit_parent_request = request.clone();
+        explicit_parent_request.parent_publication_id = "pub-122".into();
+        let retired_parent = serde_json::to_vec(&RegistryPublication {
+            publication_id: "pub-122".into(),
+            registry: "andyl/main".into(),
+            state: "retired".into(),
+            ..Default::default()
+        })
+        .unwrap();
+        let sealed_session = serde_json::to_vec(&RegistryPublicationManifestSession {
+            publication_id: "pub-123".into(),
+            lease_token: String::new(),
+            manifest_digest: manifest_digest.clone(),
+            object_count: 1,
+            admitted_object_count: 1,
+            next_chunk_index: 0,
+            state: "sealed".into(),
+            lease_expires_at: 0,
+        })
+        .unwrap();
+        let (origin, requests, server) = spawn_commit_server(vec![
+            (200, whoami.clone()),
+            (200, whoami.clone()),
+            (200, get_registry.clone()),
+            (200, retired_parent),
+            (200, sealed_session),
+            (200, serde_json::to_vec(&ready_publication).unwrap()),
+        ])
+        .await;
+        let options_retained = DirectUploadOptions {
+            journal: Some(dir.path().join("retained.sqlite")),
+            ..DirectUploadOptions::default()
+        };
+        let hub = HubClient::connect_with_token(&origin, "token").unwrap();
+        let discovery = super::super::discover_publication_transport(&hub, &options_retained)
+            .await
+            .unwrap();
+        let prepared = prepare_direct_publication(
+            &hub,
+            &explicit_parent_request,
+            &options_retained,
+            &discovery,
+        )
+        .await
+        .expect("retained parent ready publication must replay without chunk appends");
+        server.await.unwrap();
+        assert_eq!(prepared.publication.publication_id, "pub-123");
+        assert_eq!(prepared.publication.state, "ready");
+        let seen = requests.lock().unwrap().clone();
+        assert!(
+            seen.iter()
+                .any(|line| line.contains("/BeginRegistryPublicationManifest "))
+        );
+        assert!(
+            seen.iter()
+                .any(|line| line.contains("/SealRegistryPublicationManifest "))
+        );
+        assert!(
+            !seen
+                .iter()
+                .any(|line| line.contains("/AppendRegistryPublicationManifest "))
+        );
+
+        // Case 3: Mismatched manifest_digest / refs_digest on a `ready` head
+        // publication fails closed with DirectClientError::Invalid.
+        for (mut bad_pub, label) in [
+            (
+                RegistryPublication {
+                    manifest_digest: "ff".repeat(32),
+                    ..ready_publication.clone()
+                },
+                "manifest_digest",
+            ),
+            (
+                RegistryPublication {
+                    refs_digest: "ee".repeat(32),
+                    ..ready_publication.clone()
+                },
+                "refs_digest",
+            ),
+        ] {
+            bad_pub.objects.clear();
+            let list_bad = serde_json::to_vec(&ListRegistryPublicationsResponse {
+                publications: vec![bad_pub],
+                next_page_token: String::new(),
+            })
+            .unwrap();
+            let (origin, _requests, server) = spawn_commit_server(vec![
+                (200, whoami.clone()),
+                (200, whoami.clone()),
+                (200, get_registry.clone()),
+                (200, list_bad),
+            ])
+            .await;
+            let options_bad = DirectUploadOptions {
+                journal: Some(dir.path().join(format!("bad-{label}.sqlite"))),
+                ..DirectUploadOptions::default()
+            };
+            let hub = HubClient::connect_with_token(&origin, "token").unwrap();
+            let discovery = super::super::discover_publication_transport(&hub, &options_bad)
+                .await
+                .unwrap();
+            let err = prepare_direct_publication(&hub, &request, &options_bad, &discovery)
+                .await
+                .expect_err("mismatched ready publication must fail closed");
+            server.await.unwrap();
+            assert_eq!(err, DirectClientError::Invalid, "mismatch on {label}");
+        }
     }
 }
