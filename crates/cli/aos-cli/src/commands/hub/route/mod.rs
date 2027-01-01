@@ -82,6 +82,7 @@ async fn route_add(printer: &Printer, command: &HubRouteAddCmd) -> Result<()> {
             spec,
         }) => {
             let client = hub_client(&request.access.hub, request.access.token.as_deref()).await?;
+            let idempotency_key = request.resolved_idempotency_key();
             topology_plan(
                 printer,
                 &client,
@@ -89,10 +90,10 @@ async fn route_add(printer: &Printer, command: &HubRouteAddCmd) -> Result<()> {
                 &hub_types::PlanRouteMutationRequest {
                     stable_id: topology_stable_id(stable_id.as_deref(), "delivery-route"),
                     spec: Some(route_spec(Some(surface_ref), spec, true)?),
-                    idempotency_key: request.idempotency_key.clone(),
+                    idempotency_key: idempotency_key.clone(),
                     ..Default::default()
                 },
-                &request.idempotency_key,
+                &idempotency_key,
             )
             .await
         }
@@ -133,6 +134,7 @@ async fn route_update(printer: &Printer, command: &HubRouteUpdateCmd) -> Result<
                 .route
                 .and_then(|route| route.spec)
                 .context("the Hub returned a route without a specification")?;
+            let idempotency_key = request.resolved_idempotency_key();
             topology_plan(
                 printer,
                 &client,
@@ -141,10 +143,10 @@ async fn route_update(printer: &Printer, command: &HubRouteUpdateCmd) -> Result<
                     stable_id: route.clone(),
                     spec: Some(merge_route_spec(current_spec, spec)?),
                     expected_resource_version: if_version.clone().unwrap_or_default(),
-                    idempotency_key: request.idempotency_key.clone(),
+                    idempotency_key: idempotency_key.clone(),
                     update_mask: route_update_mask(spec),
                 },
-                &request.idempotency_key,
+                &idempotency_key,
             )
             .await
         }
@@ -178,6 +180,7 @@ async fn route_replace(printer: &Printer, command: &HubRouteReplaceCmd) -> Resul
                 .context("the Hub returned a predecessor route without a surface")?;
             let mut replacement_spec = route_spec(None, spec, true)?;
             replacement_spec.surface = Some(surface);
+            let idempotency_key = request.resolved_idempotency_key();
             topology_plan(
                 printer,
                 &client,
@@ -187,9 +190,9 @@ async fn route_replace(printer: &Printer, command: &HubRouteReplaceCmd) -> Resul
                     stable_id: topology_stable_id(None, "delivery-route"),
                     spec: Some(replacement_spec),
                     expected_resource_version: if_version.clone().unwrap_or_default(),
-                    idempotency_key: request.idempotency_key.clone(),
+                    idempotency_key: idempotency_key.clone(),
                 },
-                &request.idempotency_key,
+                &idempotency_key,
             )
             .await
         }
@@ -306,6 +309,7 @@ async fn route_canonical(printer: &Printer, command: &HubRouteCanonicalCmd) -> R
             if_version,
         }) => {
             let client = hub_client(&request.access.hub, request.access.token.as_deref()).await?;
+            let idempotency_key = request.resolved_idempotency_key();
             topology_plan(
                 printer,
                 &client,
@@ -315,9 +319,9 @@ async fn route_canonical(printer: &Printer, command: &HubRouteCanonicalCmd) -> R
                     audience: audience.clone(),
                     route_id: route.clone(),
                     expected_resource_version: if_version.clone().unwrap_or_default(),
-                    idempotency_key: request.idempotency_key.clone(),
+                    idempotency_key: idempotency_key.clone(),
                 },
-                &request.idempotency_key,
+                &idempotency_key,
             )
             .await
         }

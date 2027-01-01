@@ -94,7 +94,7 @@ pub(super) async fn storage_authority(
                 &hub_types::ApplyStorageAuthorityDecisionRequest {
                     plan_id: apply.plan_id.clone(),
                     confirmation_hash: apply.confirm_hash.clone(),
-                    idempotency_key: apply.idempotency_key.clone(),
+                    idempotency_key: apply.resolved_idempotency_key(),
                 },
             )
             .await

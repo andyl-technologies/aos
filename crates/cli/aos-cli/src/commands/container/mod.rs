@@ -167,6 +167,9 @@ pub async fn run(command: &ContainerCommand, verbose: u8, printer: &Printer) -> 
                 hub,
                 token,
             } = args.as_ref();
+            let resolved_idempotency_key = idempotency_key
+                .clone()
+                .unwrap_or_else(crate::commands::hub::mutation::new_idempotency_key);
             publish(
                 PublishInput {
                     direct,
@@ -179,7 +182,7 @@ pub async fn run(command: &ContainerCommand, verbose: u8, printer: &Printer) -> 
                     mount_from,
                     expected_tag_resource_version: expected_tag_resource_version.as_deref(),
                     expected_tag_digest: expected_tag_digest.as_deref(),
-                    idempotency_key,
+                    idempotency_key: &resolved_idempotency_key,
                     stage_only: *stage_only,
                     registry_stage: registry_stage.as_deref(),
                     registry_origin: registry_origin.as_deref(),

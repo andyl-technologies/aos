@@ -125,7 +125,56 @@ fn container_parsed_field_contracts_hold() {
                 ref idempotency_key,
                 ..
             }
-        } if (registry.as_str(), run_id.as_str(), if_version.as_str(), idempotency_key.as_str())
-            == ("andyl/main", "gc-1", "1", "cancel-1")
+        } if (
+            registry.as_str(),
+            run_id.as_str(),
+            if_version.as_str(),
+            idempotency_key.as_deref()
+        ) == ("andyl/main", "gc-1", "1", Some("cancel-1"))
+    ));
+
+    let cancel_default = parse_container("gc cancel andyl/main gc-1 --if-version 1")
+        .expect("GC cancel allows omitting --idempotency-key");
+    assert!(matches!(
+        container_cmd(cancel_default),
+        HubContainerCmd::Gc {
+            command: HubContainerGcCmd::Cancel {
+                idempotency_key: None,
+                ..
+            }
+        }
+    ));
+
+    let requeue_default =
+        parse_container("gc requeue andyl/main gc-1 action-1 --if-version 9 --yes")
+            .expect("GC requeue allows omitting --idempotency-key");
+    assert!(matches!(
+        container_cmd(requeue_default),
+        HubContainerCmd::Gc {
+            command: HubContainerGcCmd::Requeue {
+                idempotency_key: None,
+                ..
+            }
+        }
+    ));
+
+    let plan_default = parse_container("gc plan andyl/main --if-version 7")
+        .expect("GC plan allows omitting --idempotency-key");
+    assert!(matches!(
+        container_cmd(plan_default),
+        HubContainerCmd::Gc {
+            command: HubContainerGcCmd::Plan { ref request, .. }
+        } if request.idempotency_key.is_none()
+    ));
+
+    let apply_default = parse_container(
+        "gc apply --plan-id gc-1 --confirm-hash sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa --yes",
+    )
+    .expect("GC apply allows omitting --idempotency-key");
+    assert!(matches!(
+        container_cmd(apply_default),
+        HubContainerCmd::Gc {
+            command: HubContainerGcCmd::Apply(ref args)
+        } if args.apply.idempotency_key.is_none()
     ));
 }

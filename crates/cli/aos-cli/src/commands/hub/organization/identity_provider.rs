@@ -67,7 +67,7 @@ pub(super) async fn identity_provider(
                         enforce_sso: *enforce_sso,
                         default_role: default_role.clone(),
                         expected_resource_version: if_version.clone(),
-                        idempotency_key: request.idempotency_key.clone(),
+                        idempotency_key: request.resolved_idempotency_key(),
                     },
                 )
                 .await
@@ -89,7 +89,7 @@ pub(super) async fn identity_provider(
                     &hub_types::PlanRemoveIdentityProviderRequest {
                         org_slug: org.clone(),
                         expected_resource_version: if_version.clone(),
-                        idempotency_key: request.idempotency_key.clone(),
+                        idempotency_key: request.resolved_idempotency_key(),
                     },
                 )
                 .await

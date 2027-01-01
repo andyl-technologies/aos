@@ -80,6 +80,7 @@ async fn instance_oci_route_add(
                 }
                 None => current_endpoint_generation(&client, endpoint).await?,
             };
+            let idempotency_key = request.resolved_idempotency_key();
             topology_plan(
                 printer,
                 &client,
@@ -94,10 +95,10 @@ async fn instance_oci_route_add(
                         enabled: *enabled,
                     }),
                     bind_existing_reservation: *bind_existing_reservation,
-                    idempotency_key: request.idempotency_key.clone(),
+                    idempotency_key: idempotency_key.clone(),
                     ..Default::default()
                 },
-                &request.idempotency_key,
+                &idempotency_key,
             )
             .await
         }
@@ -154,6 +155,7 @@ async fn instance_oci_route_update(
                 "instance OCI route update requires at least one changed field"
             );
             let client = hub_client(&request.access.hub, request.access.token.as_deref()).await?;
+            let idempotency_key = request.resolved_idempotency_key();
             topology_plan(
                 printer,
                 &client,
@@ -163,10 +165,10 @@ async fn instance_oci_route_update(
                     spec: Some(spec),
                     expected_resource_version: if_version.clone(),
                     update_mask,
-                    idempotency_key: request.idempotency_key.clone(),
+                    idempotency_key: idempotency_key.clone(),
                     bind_existing_reservation: false,
                 },
-                &request.idempotency_key,
+                &idempotency_key,
             )
             .await
         }
@@ -223,6 +225,7 @@ async fn instance_oci_route_convert(
                 "route conversion requires a non-empty --if-version"
             );
             let client = hub_client(&request.access.hub, request.access.token.as_deref()).await?;
+            let idempotency_key = request.resolved_idempotency_key();
             topology_plan(
                 printer,
                 &client,
@@ -231,9 +234,9 @@ async fn instance_oci_route_convert(
                     route_id: route.clone(),
                     expected_resource_version: if_version.clone(),
                     stable_id: stable_id.clone().unwrap_or_default(),
-                    idempotency_key: request.idempotency_key.clone(),
+                    idempotency_key: idempotency_key.clone(),
                 },
-                &request.idempotency_key,
+                &idempotency_key,
             )
             .await
         }

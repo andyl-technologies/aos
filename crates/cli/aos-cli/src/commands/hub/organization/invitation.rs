@@ -66,7 +66,7 @@ pub(super) async fn invitation(printer: &Printer, command: &HubInvitationCmd) ->
                         role: role.clone(),
                         ttl_secs: ttl.unwrap_or_default(),
                         expected_resource_version: String::new(),
-                        idempotency_key: request.idempotency_key.clone(),
+                        idempotency_key: request.resolved_idempotency_key(),
                     },
                 )
                 .await
@@ -90,7 +90,7 @@ pub(super) async fn invitation(printer: &Printer, command: &HubInvitationCmd) ->
                         org_slug: org.clone(),
                         invitation_id: *invitation_id,
                         expected_resource_version: if_version.clone(),
-                        idempotency_key: request.idempotency_key.clone(),
+                        idempotency_key: request.resolved_idempotency_key(),
                     },
                 )
                 .await

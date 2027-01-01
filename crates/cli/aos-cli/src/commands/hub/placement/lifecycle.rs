@@ -31,6 +31,7 @@ pub(super) async fn placement_scan(printer: &Printer, command: &HubPlacementScan
             );
             let surface: HubSurfaceRef = surface.parse()?;
             let client = hub_client(&request.access.hub, request.access.token.as_deref()).await?;
+            let idempotency_key = request.resolved_idempotency_key();
             topology_plan(
                 printer,
                 &client,
@@ -38,10 +39,10 @@ pub(super) async fn placement_scan(printer: &Printer, command: &HubPlacementScan
                 &hub_types::PlanScanPlacementRequest {
                     surface: Some(surface.to_message()),
                     placement_name: name.clone(),
-                    idempotency_key: request.idempotency_key.clone(),
+                    idempotency_key: idempotency_key.clone(),
                     expected_resource_version: if_version.clone(),
                 },
-                &request.idempotency_key,
+                &idempotency_key,
             )
             .await
         }
@@ -72,6 +73,7 @@ pub(super) async fn placement_replicate(
             );
             let surface: HubSurfaceRef = surface.parse()?;
             let client = hub_client(&request.access.hub, request.access.token.as_deref()).await?;
+            let idempotency_key = request.resolved_idempotency_key();
             topology_plan(
                 printer,
                 &client,
@@ -80,10 +82,10 @@ pub(super) async fn placement_replicate(
                     surface: Some(surface.to_message()),
                     source_placement_name: source.clone(),
                     destination_placement_name: destination.clone(),
-                    idempotency_key: request.idempotency_key.clone(),
+                    idempotency_key: idempotency_key.clone(),
                     expected_resource_version: if_version.clone(),
                 },
-                &request.idempotency_key,
+                &idempotency_key,
             )
             .await
         }
@@ -119,6 +121,7 @@ pub(super) async fn placement_repair(
             );
             let surface: HubSurfaceRef = surface.parse()?;
             let client = hub_client(&request.access.hub, request.access.token.as_deref()).await?;
+            let idempotency_key = request.resolved_idempotency_key();
             topology_plan(
                 printer,
                 &client,
@@ -127,10 +130,10 @@ pub(super) async fn placement_repair(
                     surface: Some(surface.to_message()),
                     placement_name: name.clone(),
                     source_placement_name: source.clone().unwrap_or_default(),
-                    idempotency_key: request.idempotency_key.clone(),
+                    idempotency_key: idempotency_key.clone(),
                     expected_resource_version: if_version.clone(),
                 },
-                &request.idempotency_key,
+                &idempotency_key,
             )
             .await
         }
@@ -160,6 +163,7 @@ pub(super) async fn placement_promote(
             );
             let surface: HubSurfaceRef = surface.parse()?;
             let client = hub_client(&request.access.hub, request.access.token.as_deref()).await?;
+            let idempotency_key = request.resolved_idempotency_key();
             topology_plan(
                 printer,
                 &client,
@@ -168,9 +172,9 @@ pub(super) async fn placement_promote(
                     surface: Some(surface.to_message()),
                     placement_name: name.clone(),
                     expected_resource_version: Some(if_version.clone()),
-                    idempotency_key: request.idempotency_key.clone(),
+                    idempotency_key: idempotency_key.clone(),
                 },
-                &request.idempotency_key,
+                &idempotency_key,
             )
             .await
         }
@@ -205,6 +209,7 @@ pub(super) async fn placement_promotion(
             );
             let surface: HubSurfaceRef = surface.parse()?;
             let client = hub_client(&request.access.hub, request.access.token.as_deref()).await?;
+            let idempotency_key = request.resolved_idempotency_key();
             topology_plan(
                 printer,
                 &client,
@@ -212,9 +217,9 @@ pub(super) async fn placement_promotion(
                 &hub_types::SurfaceMutationRequest {
                     surface: Some(surface.to_message()),
                     expected_resource_version: Some(if_version.clone()),
-                    idempotency_key: request.idempotency_key.clone(),
+                    idempotency_key: idempotency_key.clone(),
                 },
-                &request.idempotency_key,
+                &idempotency_key,
             )
             .await
         }
@@ -249,6 +254,7 @@ pub(super) async fn placement_drain(
             );
             let surface: HubSurfaceRef = surface.parse()?;
             let client = hub_client(&request.access.hub, request.access.token.as_deref()).await?;
+            let idempotency_key = request.resolved_idempotency_key();
             topology_plan(
                 printer,
                 &client,
@@ -257,9 +263,9 @@ pub(super) async fn placement_drain(
                     surface: Some(surface.to_message()),
                     placement_name: name.clone(),
                     expected_resource_version: Some(if_version.clone()),
-                    idempotency_key: request.idempotency_key.clone(),
+                    idempotency_key: idempotency_key.clone(),
                 },
-                &request.idempotency_key,
+                &idempotency_key,
             )
             .await
         }
@@ -290,6 +296,7 @@ async fn placement_drain_cancel(
             );
             let surface: HubSurfaceRef = surface.parse()?;
             let client = hub_client(&request.access.hub, request.access.token.as_deref()).await?;
+            let idempotency_key = request.resolved_idempotency_key();
             topology_plan(
                 printer,
                 &client,
@@ -298,9 +305,9 @@ async fn placement_drain_cancel(
                     surface: Some(surface.to_message()),
                     placement_name: name.clone(),
                     expected_resource_version: Some(if_version.clone()),
-                    idempotency_key: request.idempotency_key.clone(),
+                    idempotency_key: idempotency_key.clone(),
                 },
-                &request.idempotency_key,
+                &idempotency_key,
             )
             .await
         }
@@ -335,6 +342,7 @@ pub(super) async fn placement_remove(
             );
             let surface: HubSurfaceRef = surface.parse()?;
             let client = hub_client(&request.access.hub, request.access.token.as_deref()).await?;
+            let idempotency_key = request.resolved_idempotency_key();
             topology_plan(
                 printer,
                 &client,
@@ -343,9 +351,9 @@ pub(super) async fn placement_remove(
                     surface: Some(surface.to_message()),
                     placement_name: name.clone(),
                     expected_resource_version: Some(if_version.clone()),
-                    idempotency_key: request.idempotency_key.clone(),
+                    idempotency_key: idempotency_key.clone(),
                 },
-                &request.idempotency_key,
+                &idempotency_key,
             )
             .await
         }
@@ -394,6 +402,7 @@ pub(super) async fn placement_write_authority(
                 let surface: HubSurfaceRef = surface.parse()?;
                 let client =
                     hub_client(&request.access.hub, request.access.token.as_deref()).await?;
+                let idempotency_key = request.resolved_idempotency_key();
                 topology_plan(
                     printer,
                     &client,
@@ -401,9 +410,9 @@ pub(super) async fn placement_write_authority(
                     &hub_types::SurfaceMutationRequest {
                         surface: Some(surface.to_message()),
                         expected_resource_version: Some(if_version.clone()),
-                        idempotency_key: request.idempotency_key.clone(),
+                        idempotency_key: idempotency_key.clone(),
                     },
-                    &request.idempotency_key,
+                    &idempotency_key,
                 )
                 .await
             }
@@ -443,7 +452,7 @@ pub(super) async fn placement_eviction(
                     surface: Some(surface.to_message()),
                     placement_name: placement.clone(),
                     expected_resource_version: Some(if_version.clone()),
-                    idempotency_key: request.idempotency_key.clone(),
+                    idempotency_key: request.resolved_idempotency_key(),
                 },
             )
             .await

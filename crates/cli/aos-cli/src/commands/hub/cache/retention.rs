@@ -174,7 +174,7 @@ async fn retention_set(printer: &Printer, command: &HubCacheRetentionSetCmd) -> 
                     registry_id: registry.clone(),
                     desired: Some(desired),
                     expected_resource_version: if_version.clone().unwrap_or_default(),
-                    idempotency_key: request.idempotency_key.clone(),
+                    idempotency_key: request.resolved_idempotency_key(),
                 },
             )
             .await
@@ -206,7 +206,7 @@ async fn retention_remove(printer: &Printer, command: &HubCacheRetentionRemoveCm
                     cache_id: cache.clone(),
                     registry_id: registry.clone(),
                     expected_resource_version: if_version.clone().unwrap_or_default(),
-                    idempotency_key: request.idempotency_key.clone(),
+                    idempotency_key: request.resolved_idempotency_key(),
                 },
             )
             .await
@@ -235,6 +235,7 @@ async fn retention_refresh(printer: &Printer, command: &HubCacheRetentionRefresh
                 "retention refresh requires a non-empty --if-version"
             );
             let client = hub_client(&request.access.hub, request.access.token.as_deref()).await?;
+            let idempotency_key = request.resolved_idempotency_key();
             topology_plan(
                 printer,
                 &client,
@@ -243,9 +244,9 @@ async fn retention_refresh(printer: &Printer, command: &HubCacheRetentionRefresh
                     cache_id: cache.clone(),
                     registry_id: registry.clone(),
                     expected_resource_version: if_version.clone(),
-                    idempotency_key: request.idempotency_key.clone(),
+                    idempotency_key: idempotency_key.clone(),
                 },
-                &request.idempotency_key,
+                &idempotency_key,
             )
             .await
         }
@@ -278,6 +279,7 @@ async fn retention_refresh_all(
                 "retention refresh-all requires a non-empty --if-version"
             );
             let client = hub_client(&request.access.hub, request.access.token.as_deref()).await?;
+            let idempotency_key = request.resolved_idempotency_key();
             topology_plan(
                 printer,
                 &client,
@@ -285,9 +287,9 @@ async fn retention_refresh_all(
                 &hub_types::PlanRefreshAllRetentionRequest {
                     cache_id: cache.clone(),
                     expected_resource_version: if_version.clone(),
-                    idempotency_key: request.idempotency_key.clone(),
+                    idempotency_key: idempotency_key.clone(),
                 },
-                &request.idempotency_key,
+                &idempotency_key,
             )
             .await
         }

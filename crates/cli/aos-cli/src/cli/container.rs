@@ -191,9 +191,9 @@ pub struct ContainerPublishArgs {
     /// Expected current mutable-tag digest for compare-and-swap
     #[arg(long)]
     pub expected_tag_digest: Option<String>,
-    /// Stable retry identity shared by begin, commit, and recovery
+    /// Stable retry identity shared by begin, commit, and recovery (auto-generated when omitted)
     #[arg(long)]
-    pub idempotency_key: String,
+    pub idempotency_key: Option<String>,
     /// Upload the immutable graph into an existing unpublished registry candidate
     #[arg(long, requires = "registry_stage")]
     pub stage_only: bool,
@@ -380,7 +380,7 @@ mod tests {
         assert_eq!(release_layout, PathBuf::from("aos.signed.oci.tar"));
         assert_eq!(signature_input, PathBuf::from("signature-input.json"));
         assert_eq!(registry, "core");
-        assert_eq!(idempotency_key, "release-42");
+        assert_eq!(idempotency_key.as_deref(), Some("release-42"));
         assert!(stage_only);
         assert_eq!(registry_stage, Some(PathBuf::from("stage.json")));
         assert_eq!(expected_tag_resource_version.as_deref(), Some("7"));
@@ -469,6 +469,33 @@ mod tests {
         assert_eq!(signer, "release:Ed25519:AAAA");
         assert_eq!(signature, PathBuf::from("/var/tmp/container.pae.sig"));
         assert_eq!(output, PathBuf::from("/var/tmp/final-container"));
+    }
+
+    #[test]
+    fn verified_publish_allows_omitting_idempotency_key() {
+        let cli = Cli::try_parse_from([
+            "aos",
+            "container",
+            "publish",
+            "aos",
+            "registry.example/aos:stable",
+            "--release",
+            "containers-v1-index.json",
+            "--release-layout",
+            "aos.signed.oci.tar",
+            "--signature-input",
+            "signature-input.json",
+            "--registry",
+            "core",
+        ])
+        .expect("verified publish command parses without --idempotency-key");
+        let Commands::Container { command } = cli.command else {
+            panic!("expected container publish command");
+        };
+        let ContainerCommand::Publish(args) = *command else {
+            panic!("expected container publish command");
+        };
+        assert_eq!(args.idempotency_key, None);
     }
 
     #[test]

@@ -266,6 +266,7 @@ async fn binding_create(printer: &Printer, command: &HubBindingCreateCmd) -> Res
                 args.request.access.token.as_deref(),
             )
             .await?;
+            let idempotency_key = args.request.resolved_idempotency_key();
             topology_plan(
                 printer,
                 &client,
@@ -277,11 +278,11 @@ async fn binding_create(printer: &Printer, command: &HubBindingCreateCmd) -> Res
                         name: args.name.clone(),
                         provider: Some(provider),
                     }),
-                    idempotency_key: args.request.idempotency_key.clone(),
+                    idempotency_key: idempotency_key.clone(),
                     expected_resource_version: args.if_version.clone().unwrap_or_default(),
                     ..Default::default()
                 },
-                &args.request.idempotency_key,
+                &idempotency_key,
             )
             .await
         }
@@ -419,6 +420,7 @@ async fn binding_credential_set(
             if_version,
         }) => {
             let client = hub_client(&request.access.hub, request.access.token.as_deref()).await?;
+            let idempotency_key = request.resolved_idempotency_key();
             topology_plan(
                 printer,
                 &client,
@@ -428,11 +430,11 @@ async fn binding_credential_set(
                     purpose: purpose.clone(),
                     secret_version_ref: secret_version_ref.clone(),
                     expected_resource_version: if_version.clone().unwrap_or_default(),
-                    idempotency_key: request.idempotency_key.clone(),
+                    idempotency_key: idempotency_key.clone(),
                     expected_current_generation: 0,
                     credential_fingerprint: credential_fingerprint.clone(),
                 },
-                &request.idempotency_key,
+                &idempotency_key,
             )
             .await
         }
@@ -471,6 +473,7 @@ async fn binding_credential_rotate(
             if_version,
         }) => {
             let client = hub_client(&request.access.hub, request.access.token.as_deref()).await?;
+            let idempotency_key = request.resolved_idempotency_key();
             topology_plan(
                 printer,
                 &client,
@@ -480,11 +483,11 @@ async fn binding_credential_rotate(
                     purpose: purpose.clone(),
                     secret_version_ref: secret_version_ref.clone(),
                     expected_resource_version: if_version.clone().unwrap_or_default(),
-                    idempotency_key: request.idempotency_key.clone(),
+                    idempotency_key: idempotency_key.clone(),
                     expected_current_generation: i64::try_from(*from_generation)?,
                     credential_fingerprint: credential_fingerprint.clone(),
                 },
-                &request.idempotency_key,
+                &idempotency_key,
             )
             .await
         }
@@ -524,6 +527,7 @@ async fn binding_credential_validate(
                 "binding credential validation requires a non-empty --if-version"
             );
             let client = hub_client(&request.access.hub, request.access.token.as_deref()).await?;
+            let idempotency_key = request.resolved_idempotency_key();
             topology_plan(
                 printer,
                 &client,
@@ -533,9 +537,9 @@ async fn binding_credential_validate(
                     purpose: purpose.clone().unwrap_or_default(),
                     generation: 0,
                     expected_resource_version: if_version.clone(),
-                    idempotency_key: request.idempotency_key.clone(),
+                    idempotency_key: idempotency_key.clone(),
                 },
-                &request.idempotency_key,
+                &idempotency_key,
             )
             .await
         }

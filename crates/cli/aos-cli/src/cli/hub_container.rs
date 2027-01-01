@@ -465,8 +465,9 @@ pub enum HubContainerGcCmd {
         /// Resource version of the planned run, from `gc get`
         #[arg(long)]
         if_version: String,
+        /// Stable key reused for retries (auto-generated when omitted)
         #[arg(long)]
-        idempotency_key: String,
+        idempotency_key: Option<String>,
     },
     /// Requeue one failed frozen placement action after exact repair
     Requeue {
@@ -477,8 +478,9 @@ pub enum HubContainerGcCmd {
         action_id: String,
         #[arg(long)]
         if_version: String,
+        /// Stable key reused for retries (auto-generated when omitted)
         #[arg(long)]
-        idempotency_key: String,
+        idempotency_key: Option<String>,
         #[arg(long)]
         yes: bool,
     },

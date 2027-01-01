@@ -50,7 +50,7 @@ pub(super) async fn access_token(printer: &Printer, command: &HubAccessTokenCmd)
                         permissions: permissions.clone(),
                         ttl_secs: ttl_secs.unwrap_or_default(),
                         expected_resource_version: if_version.clone().unwrap_or_default(),
-                        idempotency_key: request.idempotency_key.clone(),
+                        idempotency_key: request.resolved_idempotency_key(),
                         comment: comment.clone().unwrap_or_default(),
                     },
                 )
@@ -73,7 +73,7 @@ pub(super) async fn access_token(printer: &Printer, command: &HubAccessTokenCmd)
                     &hub_types::PlanRetireAccessTokenRequest {
                         token_id: token_id.clone(),
                         expected_resource_version: if_version.clone(),
-                        idempotency_key: request.idempotency_key.clone(),
+                        idempotency_key: request.resolved_idempotency_key(),
                     },
                 )
                 .await

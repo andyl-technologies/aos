@@ -25,12 +25,13 @@ where
     PlanReq: Serialize + DeserializeOwned,
 {
     let client = hub_client(&request.access.hub, request.access.token.as_deref()).await?;
+    let idempotency_key = request.resolved_idempotency_key();
     topology_plan(
         printer,
         &client,
         plan_method,
         plan_request,
-        &request.idempotency_key,
+        &idempotency_key,
     )
     .await
 }

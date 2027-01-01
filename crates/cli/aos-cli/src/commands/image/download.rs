@@ -25,10 +25,12 @@ use aos_transfer::{
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
-use crate::cli::{ImageDownloadArgs, ImageSelectionArgs};
+use crate::cli::ImageDownloadArgs;
 use crate::error::CliError;
 
-use super::discovery::{RETRY_BASE_DELAY, hub_token, resolve_image};
+use super::discovery::{
+    RETRY_BASE_DELAY, ResolvedHubAccess, resolve_hub_access, resolve_image_with_access,
+};
 use super::verify::{
     SecureDestination, SecureImageSink, same_origin, validate_cache_url, validate_download_url,
     validate_filename, validate_sha256,
@@ -36,14 +38,20 @@ use super::verify::{
 use aos_core::fmt::{format_bytes_iec, format_duration_compact};
 
 pub(super) async fn download(args: &ImageDownloadArgs, printer: &Printer) -> Result<()> {
-    let activity = printer.activity(&format!(
-        "Resolving image from {}",
-        args.selection
-            .hub
-            .as_deref()
-            .unwrap_or(&args.selection.registry)
-    ));
-    let mut image = resolve_image(&args.selection, args.retries, &activity, printer).await?;
+    let hub_access = resolve_hub_access(&args.selection).await?;
+    let source_label = hub_access
+        .as_ref()
+        .map(|access| access.origin.as_str())
+        .unwrap_or(&args.selection.registry);
+    let activity = printer.activity(&format!("Resolving image from {source_label}"));
+    let mut image = resolve_image_with_access(
+        &args.selection,
+        hub_access.as_ref(),
+        args.retries,
+        &activity,
+        printer,
+    )
+    .await?;
     if args.metadata_only {
         let info = image
             .image_info
@@ -84,7 +92,8 @@ pub(super) async fn download(args: &ImageDownloadArgs, printer: &Printer) -> Res
     }
 
     if !image.store_path.is_empty() {
-        return download_store_backed_image(args, &image, &output, printer).await;
+        return download_store_backed_image(args, hub_access.as_ref(), &image, &output, printer)
+            .await;
     }
 
     prepare_partial_identity(&output, &image, args.no_resume, printer)?;
@@ -100,7 +109,15 @@ pub(super) async fn download(args: &ImageDownloadArgs, printer: &Printer) -> Res
         if existing < image.byte_size {
             transfer.phase("Downloading image");
             transfer.set_position(existing);
-            download_image_bytes(args, &image, &output, &mut destination, &transfer).await?;
+            download_image_bytes(
+                args,
+                hub_access.as_ref(),
+                &image,
+                &output,
+                &mut destination,
+                &transfer,
+            )
+            .await?;
             destination.sync_all()?;
         }
         transfer.phase("Verifying SHA-256");
@@ -138,23 +155,23 @@ pub(super) async fn download(args: &ImageDownloadArgs, printer: &Printer) -> Res
 }
 
 /// Keeps Hub credentials on their exact origin for narinfo and NAR requests.
-fn image_nar_engine(selection: &ImageSelectionArgs) -> Result<TransferEngine> {
+fn image_nar_engine(hub_access: Option<&ResolvedHubAccess>) -> Result<TransferEngine> {
     let config = TransferEngineConfig {
         // Narinfo may name an absolute URL. Origin matching protects that
         // request; disabling redirects also prevents credential forwarding.
-        follow_http_redirects: selection.hub.is_none(),
+        follow_http_redirects: hub_access.is_none(),
         ..TransferEngineConfig::default()
     };
     let engine = TransferEngine::new(config);
-    if let Some(hub) = &selection.hub {
-        let origin = reqwest::Url::parse(hub)
+    if let Some(access) = hub_access {
+        let origin = reqwest::Url::parse(&access.origin)
             .context("invalid Hub URL")?
             .origin();
-        if let Some(token) = hub_token(selection) {
+        if let Some(token) = &access.token {
             engine.auth().set(
                 &origin.ascii_serialization(),
                 Credential::Bearer {
-                    token,
+                    token: token.clone(),
                     refresh: None,
                 },
             );
@@ -165,6 +182,7 @@ fn image_nar_engine(selection: &ImageSelectionArgs) -> Result<TransferEngine> {
 
 async fn download_store_backed_image(
     args: &ImageDownloadArgs,
+    hub_access: Option<&ResolvedHubAccess>,
     image: &SystemImage,
     output: &Path,
     printer: &Printer,
@@ -177,7 +195,7 @@ async fn download_store_backed_image(
     }
     let mut cache_urls = Vec::with_capacity(image.cache_urls.len());
     for value in &image.cache_urls {
-        if args.selection.hub.is_some() {
+        if hub_access.is_some() {
             let url = validate_cache_url(value)?;
             cache_urls.push(url.as_str().trim_end_matches('/').to_string());
         } else {
@@ -204,7 +222,7 @@ async fn download_store_backed_image(
         mirror_url,
         fallback_mirrors,
     }];
-    let engine = Arc::new(image_nar_engine(&args.selection)?);
+    let engine = Arc::new(image_nar_engine(hub_access)?);
     let resolved = fetch_narinfos(Arc::clone(&engine), &requests, 1, printer).await?;
     let narinfo = &resolved
         .first()
@@ -287,17 +305,15 @@ pub(super) fn nar_cache_path(output: &Path) -> Result<PathBuf> {
 
 async fn download_image_bytes(
     args: &ImageDownloadArgs,
+    hub_access: Option<&ResolvedHubAccess>,
     image: &SystemImage,
     output: &Path,
     destination: &mut SecureDestination,
     transfer: &TransferProgress,
 ) -> Result<()> {
     let download_url = validate_download_url(&image.download_url)?;
-    let hub_url = args
-        .selection
-        .hub
-        .as_deref()
-        .map(reqwest::Url::parse)
+    let hub_url = hub_access
+        .map(|access| reqwest::Url::parse(&access.origin))
         .transpose()
         .context("invalid Hub URL")?;
     let mut config = TransferEngineConfig::default();
@@ -320,7 +336,7 @@ async fn download_image_bytes(
     if hub_url
         .as_ref()
         .is_some_and(|hub| same_origin(hub, &download_url))
-        && let Some(token) = hub_token(&args.selection)
+        && let Some(token) = hub_access.and_then(|access| access.token.as_deref())
     {
         request = request.with_header("Authorization", &format!("Bearer {token}"));
     }
@@ -635,6 +651,7 @@ pub(super) fn absolute_path(path: &Path) -> Result<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cli::ImageSelectionArgs;
 
     fn test_image(payload: &[u8], release: &str) -> SystemImage {
         SystemImage {
@@ -811,7 +828,16 @@ mod tests {
         prepare_partial_identity(&output, &image, true, &printer)?;
         let transfer = printer.transfer("Downloading image", image.byte_size);
         let mut destination = SecureDestination::open(&output, true, Some(&transfer))?;
-        download_image_bytes(&args, &image, &output, &mut destination, &transfer).await?;
+        let hub_access = resolve_hub_access(&args.selection).await?;
+        download_image_bytes(
+            &args,
+            hub_access.as_ref(),
+            &image,
+            &output,
+            &mut destination,
+            &transfer,
+        )
+        .await?;
         destination.sync_all()?;
         assert_eq!(destination.current_len()?, image.byte_size);
         assert_eq!(destination.final_sha256()?, sha256);

@@ -8,6 +8,8 @@ use aos_hub_client::hub_types;
 
 use crate::cli::{HubAccessArgs, HubContainerGcCmd};
 
+use crate::commands::hub::mutation::new_idempotency_key;
+
 use super::super::{
     confirm_destructive, print_or_wait_operation, print_topology_message, topology_read,
 };
@@ -28,7 +30,7 @@ pub(super) async fn run(printer: &Printer, command: &HubContainerGcCmd) -> Resul
                     &hub_types::PlanRunContainerGcRequest {
                         registry: registry.clone(),
                         expected_resource_version: if_version.clone(),
-                        idempotency_key: request.idempotency_key.clone(),
+                        idempotency_key: request.resolved_idempotency_key(),
                         retire_registry: *retire_registry,
                     },
                 )
@@ -49,7 +51,7 @@ pub(super) async fn run(printer: &Printer, command: &HubContainerGcCmd) -> Resul
                     Method::RunContainerGc,
                     &hub_types::ApplyContainerMutationRequest {
                         plan_id: apply.apply.plan_id.clone(),
-                        idempotency_key: apply.apply.idempotency_key.clone(),
+                        idempotency_key: apply.apply.resolved_idempotency_key(),
                         confirmation_hash: apply.apply.confirm_hash.clone(),
                     },
                 )
@@ -71,7 +73,9 @@ pub(super) async fn run(printer: &Printer, command: &HubContainerGcCmd) -> Resul
                         registry: registry.clone(),
                         run_id: run_id.clone(),
                         expected_resource_version: if_version.clone(),
-                        idempotency_key: idempotency_key.clone(),
+                        idempotency_key: idempotency_key
+                            .clone()
+                            .unwrap_or_else(new_idempotency_key),
                     },
                 )
                 .await?;
@@ -99,7 +103,9 @@ pub(super) async fn run(printer: &Printer, command: &HubContainerGcCmd) -> Resul
                         run_id: run_id.clone(),
                         action_id: action_id.clone(),
                         expected_resource_version: if_version.clone(),
-                        idempotency_key: idempotency_key.clone(),
+                        idempotency_key: idempotency_key
+                            .clone()
+                            .unwrap_or_else(new_idempotency_key),
                     },
                 )
                 .await?;

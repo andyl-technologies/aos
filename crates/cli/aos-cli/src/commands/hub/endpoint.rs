@@ -293,6 +293,7 @@ async fn endpoint_add_plan(printer: &Printer, args: &HubEndpointAddPlanArgs) -> 
             .context("the Hub returned no domain while resolving endpoint origin")?
             .stable_id;
     }
+    let idempotency_key = args.request.resolved_idempotency_key();
     topology_plan(
         printer,
         &client,
@@ -314,10 +315,10 @@ async fn endpoint_add_plan(printer: &Printer, args: &HubEndpointAddPlanArgs) -> 
                 tls,
                 probe_configuration_ref,
             }),
-            idempotency_key: args.request.idempotency_key.clone(),
+            idempotency_key: idempotency_key.clone(),
             ..Default::default()
         },
-        &args.request.idempotency_key,
+        &idempotency_key,
     )
     .await
 }
@@ -376,6 +377,7 @@ async fn endpoint_stage_plan(printer: &Printer, args: &HubEndpointStagePlanArgs)
         args.request.access.token.as_deref(),
     )
     .await?;
+    let idempotency_key = args.request.resolved_idempotency_key();
     topology_plan(
         printer,
         &client,
@@ -399,7 +401,7 @@ async fn endpoint_stage_plan(printer: &Printer, args: &HubEndpointStagePlanArgs)
                 probe_configuration_ref: probe_configuration_ref.clone().unwrap_or_default(),
             }),
             expected_resource_version: args.if_version.clone().unwrap_or_default(),
-            idempotency_key: args.request.idempotency_key.clone(),
+            idempotency_key: idempotency_key.clone(),
             update_mask: [
                 args.boundary_revision
                     .as_ref()
@@ -419,7 +421,7 @@ async fn endpoint_stage_plan(printer: &Printer, args: &HubEndpointStagePlanArgs)
             .collect(),
             carry_forward_consumer_scopes: Vec::new(),
         },
-        &args.request.idempotency_key,
+        &idempotency_key,
     )
     .await
 }
@@ -433,6 +435,7 @@ async fn endpoint_activate(printer: &Printer, command: &HubEndpointActivateCmd) 
             if_version,
         }) => {
             let client = hub_client(&request.access.hub, request.access.token.as_deref()).await?;
+            let idempotency_key = request.resolved_idempotency_key();
             topology_plan(
                 printer,
                 &client,
@@ -441,9 +444,9 @@ async fn endpoint_activate(printer: &Printer, command: &HubEndpointActivateCmd) 
                     endpoint_id: endpoint.clone(),
                     generation: *generation,
                     expected_resource_version: if_version.clone().unwrap_or_default(),
-                    idempotency_key: request.idempotency_key.clone(),
+                    idempotency_key: idempotency_key.clone(),
                 },
-                &request.idempotency_key,
+                &idempotency_key,
             )
             .await
         }

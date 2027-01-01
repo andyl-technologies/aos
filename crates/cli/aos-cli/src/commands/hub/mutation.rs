@@ -45,12 +45,13 @@ where
     PlanReq: Serialize + DeserializeOwned,
 {
     let client = hub_client(&request.access.hub, request.access.token.as_deref()).await?;
+    let idempotency_key = request.resolved_idempotency_key();
     topology_plan(
         printer,
         &client,
         plan_method,
         plan_request,
-        &request.idempotency_key,
+        &idempotency_key,
     )
     .await
 }
@@ -262,10 +263,11 @@ where
         printer.info("plan application cancelled");
         return Ok(());
     }
+    let idempotency_key = apply.resolved_idempotency_key();
     let response: Resp = client
         .call_topology(
             apply_method,
-            &build_apply(&apply.plan_id, &apply.idempotency_key, &apply.confirm_hash),
+            &build_apply(&apply.plan_id, &idempotency_key, &apply.confirm_hash),
         )
         .await?;
     if printer.mode() == OutputMode::Json {
@@ -305,7 +307,7 @@ pub(super) async fn topology_operation_apply(
             &hub_types::ApplyTopologyPlanRequest {
                 plan_id: apply.apply.plan_id.clone(),
                 confirmation_hash: apply.apply.confirm_hash.clone(),
-                idempotency_key: apply.apply.idempotency_key.clone(),
+                idempotency_key: apply.apply.resolved_idempotency_key(),
             },
         )
         .await?;
@@ -313,8 +315,22 @@ pub(super) async fn topology_operation_apply(
 }
 
 /// Creates a fresh idempotency key for a hub mutation.
-pub(in crate::commands) fn new_idempotency_key() -> String {
+pub(crate) fn new_idempotency_key() -> String {
     format!("aos-cli-{:032x}", rand::random::<u128>())
+}
+
+/// Derives a deterministic idempotency key for applying a sealed plan when the
+/// operator omits `--idempotency-key`, so retrying the same apply is idempotent.
+pub(crate) fn deterministic_apply_idempotency_key(plan_id: &str, confirm_hash: &str) -> String {
+    use sha2::{Digest as _, Sha256};
+
+    let mut hasher = Sha256::new();
+    hasher.update(b"aos-cli-apply-v1\0");
+    hasher.update(plan_id.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(confirm_hash.as_bytes());
+    let digest = hex::encode(hasher.finalize());
+    format!("aos-cli-apply-{}", &digest[..32])
 }
 
 /// Preserves an explicit identity or generates a typed stable identity.
@@ -378,6 +394,7 @@ pub(super) async fn plan_consumer_scope_mutation(
         plan.request.access.token.as_deref(),
     )
     .await?;
+    let idempotency_key = plan.request.resolved_idempotency_key();
     topology_plan(
         printer,
         &client,
@@ -388,10 +405,10 @@ pub(super) async fn plan_consumer_scope_mutation(
             resource_generation: plan.resource_generation,
             consumer_scope_key: plan.consumer_scope.into(),
             expected_resource_version: plan.if_version.unwrap_or_default().into(),
-            idempotency_key: plan.request.idempotency_key.clone(),
+            idempotency_key: idempotency_key.clone(),
             pin_resolutions: read_pin_resolutions_file(plan.pin_resolution_file)?,
         },
-        &plan.request.idempotency_key,
+        &idempotency_key,
     )
     .await
 }
@@ -444,6 +461,7 @@ pub(super) async fn plan_delete_topology_resource(
         "topology resource deletion requires a non-empty --if-version"
     );
     let client = hub_client(&request.access.hub, request.access.token.as_deref()).await?;
+    let idempotency_key = request.resolved_idempotency_key();
     topology_plan(
         printer,
         &client,
@@ -451,9 +469,9 @@ pub(super) async fn plan_delete_topology_resource(
         &hub_types::PlanDeleteTopologyResourceRequest {
             stable_id: stable_id.into(),
             expected_resource_version: Some(if_version.into()),
-            idempotency_key: request.idempotency_key.clone(),
+            idempotency_key: idempotency_key.clone(),
         },
-        &request.idempotency_key,
+        &idempotency_key,
     )
     .await
 }
@@ -518,6 +536,7 @@ pub(super) async fn plan_boundary_lifecycle_mutation(
         plan.request.access.token.as_deref(),
     )
     .await?;
+    let idempotency_key = plan.request.resolved_idempotency_key();
     topology_plan(
         printer,
         &client,
@@ -528,10 +547,10 @@ pub(super) async fn plan_boundary_lifecycle_mutation(
             activation_mode: plan.activation_mode.into(),
             default_for_new_plans: plan.default_for_new_plans,
             expected_resource_version: plan.if_version.unwrap_or_default().into(),
-            idempotency_key: plan.request.idempotency_key.clone(),
+            idempotency_key: idempotency_key.clone(),
             pin_resolutions: read_pin_resolutions_file(plan.pin_resolution_file)?,
         },
-        &plan.request.idempotency_key,
+        &idempotency_key,
     )
     .await
 }
@@ -586,6 +605,7 @@ pub(super) async fn plan_topology_state_mutation(
         "topology state mutation requires a non-empty --if-version"
     );
     let client = hub_client(&request.access.hub, request.access.token.as_deref()).await?;
+    let idempotency_key = request.resolved_idempotency_key();
     topology_plan(
         printer,
         &client,
@@ -593,9 +613,9 @@ pub(super) async fn plan_topology_state_mutation(
         &hub_types::PlanDeleteTopologyResourceRequest {
             stable_id: stable_id.into(),
             expected_resource_version: Some(if_version.into()),
-            idempotency_key: request.idempotency_key.clone(),
+            idempotency_key: idempotency_key.clone(),
         },
-        &request.idempotency_key,
+        &idempotency_key,
     )
     .await
 }
@@ -647,5 +667,16 @@ mod tests {
             .expect("generated endpoint identity has its resource prefix");
         assert_eq!(suffix.len(), 32);
         assert!(suffix.bytes().all(|byte| byte.is_ascii_hexdigit()));
+    }
+
+    #[test]
+    fn deterministic_apply_idempotency_key_is_stable_for_same_plan_and_distinct_across_plans() {
+        let first = deterministic_apply_idempotency_key("plan-1", "sha256:abc");
+        let retry = deterministic_apply_idempotency_key("plan-1", "sha256:abc");
+        let other = deterministic_apply_idempotency_key("plan-2", "sha256:abc");
+        assert_eq!(first, retry);
+        assert_ne!(first, other);
+        assert!(first.starts_with("aos-cli-apply-"));
+        assert!(first.len() <= 120);
     }
 }

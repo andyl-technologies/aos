@@ -297,6 +297,7 @@ async fn policy_create(printer: &Printer, command: &HubPlacementPolicyMutationCm
                 args.request.access.token.as_deref(),
             )
             .await?;
+            let idempotency_key = args.request.resolved_idempotency_key();
             topology_plan(
                 printer,
                 &client,
@@ -307,9 +308,9 @@ async fn policy_create(printer: &Printer, command: &HubPlacementPolicyMutationCm
                     name: args.policy.clone(),
                     desired: Some(placement_policy_spec(args)?),
                     expected_resource_version: Some(args.if_version.clone()),
-                    idempotency_key: args.request.idempotency_key.clone(),
+                    idempotency_key: idempotency_key.clone(),
                 },
-                &args.request.idempotency_key,
+                &idempotency_key,
             )
             .await
         }
@@ -336,6 +337,7 @@ async fn policy_revise(printer: &Printer, command: &HubPlacementPolicyMutationCm
                 args.request.access.token.as_deref(),
             )
             .await?;
+            let idempotency_key = args.request.resolved_idempotency_key();
             topology_plan(
                 printer,
                 &client,
@@ -346,9 +348,9 @@ async fn policy_revise(printer: &Printer, command: &HubPlacementPolicyMutationCm
                     name: String::new(),
                     desired: Some(placement_policy_spec(args)?),
                     expected_resource_version: Some(args.if_version.clone()),
-                    idempotency_key: args.request.idempotency_key.clone(),
+                    idempotency_key: idempotency_key.clone(),
                 },
-                &args.request.idempotency_key,
+                &idempotency_key,
             )
             .await
         }

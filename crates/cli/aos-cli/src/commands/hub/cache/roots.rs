@@ -72,7 +72,7 @@ pub(super) async fn cache_root(printer: &Printer, command: &HubCacheRootCmd) -> 
                             .as_deref()
                             .map(|value| parse_timestamp(value, "--lease-until"))
                             .transpose()?,
-                        idempotency_key: request.idempotency_key.clone(),
+                        idempotency_key: request.resolved_idempotency_key(),
                         expected_resource_version: if_version.clone().unwrap_or_default(),
                     },
                 )
@@ -102,7 +102,7 @@ pub(super) async fn cache_root(printer: &Printer, command: &HubCacheRootCmd) -> 
                         cache_id: cache.clone(),
                         root_id: root_id.clone(),
                         expected_resource_version: if_version.clone().unwrap_or_default(),
-                        idempotency_key: request.idempotency_key.clone(),
+                        idempotency_key: request.resolved_idempotency_key(),
                     },
                 )
                 .await
@@ -144,7 +144,7 @@ pub(super) async fn cache_lease(printer: &Printer, command: &HubCacheLeaseCmd) -
                         lease_id: String::new(),
                         expires_at: Some(parse_timestamp(expires, "--expires")?),
                         expected_resource_version: if_version.clone().unwrap_or_default(),
-                        idempotency_key: request.idempotency_key.clone(),
+                        idempotency_key: request.resolved_idempotency_key(),
                     },
                 )
                 .await
@@ -173,7 +173,7 @@ pub(super) async fn cache_lease(printer: &Printer, command: &HubCacheLeaseCmd) -
                         cache_id: cache.clone(),
                         lease_id: lease_id.clone(),
                         expected_resource_version: if_version.clone().unwrap_or_default(),
-                        idempotency_key: request.idempotency_key.clone(),
+                        idempotency_key: request.resolved_idempotency_key(),
                     },
                 )
                 .await

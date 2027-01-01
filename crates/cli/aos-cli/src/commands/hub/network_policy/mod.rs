@@ -112,6 +112,7 @@ async fn network_policy_add(printer: &Printer, command: &HubNetworkPolicyAddCmd)
                 args.request.access.token.as_deref(),
             )
             .await?;
+            let idempotency_key = args.request.resolved_idempotency_key();
             topology_plan(
                 printer,
                 &client,
@@ -128,10 +129,10 @@ async fn network_policy_add(printer: &Printer, command: &HubNetworkPolicyAddCmd)
                         &args.protected_transport,
                         &args.probe_location,
                     )),
-                    idempotency_key: args.request.idempotency_key.clone(),
+                    idempotency_key: idempotency_key.clone(),
                     expected_resource_version: args.if_version.clone().unwrap_or_default(),
                 },
-                &args.request.idempotency_key,
+                &idempotency_key,
             )
             .await
         }
@@ -172,7 +173,7 @@ async fn network_policy_revise(
                 &client,
                 HubTopologyMethod::PlanReviseNetworkPolicy,
                 &request,
-                &args.request.idempotency_key,
+                &request.idempotency_key,
             )
             .await
         }

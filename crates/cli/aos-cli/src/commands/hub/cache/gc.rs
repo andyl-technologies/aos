@@ -9,7 +9,8 @@ use crate::commands::hub::cache::mutation::{apply_cache_mutation, plan_cache_mut
 use crate::commands::hub::client::hub_client;
 use crate::commands::hub::input::parse_duration_seconds;
 use crate::commands::hub::mutation::{
-    confirm_destructive, run_plan, run_read, topology_operation_apply, topology_read,
+    confirm_destructive, new_idempotency_key, run_plan, run_read, topology_operation_apply,
+    topology_read,
 };
 use crate::commands::hub::operation::{print_or_wait_operation, watch_hub_operation};
 use anyhow::{Context as _, Result};
@@ -99,7 +100,7 @@ async fn cache_gc_policy(printer: &Printer, command: &HubCacheGcPolicyCmd) -> Re
                         cache_id: cache.clone(),
                         desired: Some(desired),
                         expected_resource_version: if_version.clone().unwrap_or_default(),
-                        idempotency_key: request.idempotency_key.clone(),
+                        idempotency_key: request.resolved_idempotency_key(),
                         update_mask,
                     },
                 )
@@ -145,7 +146,7 @@ async fn cache_gc_first_sweep(printer: &Printer, command: &HubCacheGcFirstSweepC
                     cache_id: cache.clone(),
                     gc_plan_id: gc_plan_id.clone(),
                     expected_resource_version,
-                    idempotency_key: request.idempotency_key.clone(),
+                    idempotency_key: request.resolved_idempotency_key(),
                 },
             )
             .await
@@ -264,7 +265,7 @@ async fn cache_gc_jobs(printer: &Printer, command: &HubCacheGcJobsCmd) -> Result
                         cache_id: cache.clone(),
                         job_id: job_id.clone(),
                         expected_resource_version: if_version.clone(),
-                        idempotency_key: request.idempotency_key.clone(),
+                        idempotency_key: request.resolved_idempotency_key(),
                     },
                 )
                 .await
@@ -297,7 +298,7 @@ async fn cache_gc_jobs(printer: &Printer, command: &HubCacheGcJobsCmd) -> Result
                         cache_id: cache.clone(),
                         job_id: job_id.clone(),
                         expected_resource_version: if_version.clone().unwrap_or_default(),
-                        idempotency_key: request.idempotency_key.clone(),
+                        idempotency_key: request.resolved_idempotency_key(),
                     },
                 )
                 .await
@@ -346,9 +347,7 @@ pub(super) async fn cache_gc(printer: &Printer, command: &HubCacheGcCmd) -> Resu
             }
             None => {
                 let cache = cache.as_deref().context("cache gc plan requires <cache>")?;
-                let idempotency_key = idempotency_key
-                    .as_deref()
-                    .context("cache gc plan requires --idempotency-key")?;
+                let idempotency_key = idempotency_key.clone().unwrap_or_else(new_idempotency_key);
                 let client = hub_client(&access.hub, access.token.as_deref()).await?;
                 let current: hub_types::GetCacheGcPolicyResponse = client
                     .call_topology(
@@ -369,7 +368,7 @@ pub(super) async fn cache_gc(printer: &Printer, command: &HubCacheGcCmd) -> Resu
                     &hub_types::PlanRunCacheGcRequest {
                         cache_id: cache.to_string(),
                         expected_resource_version,
-                        idempotency_key: idempotency_key.to_string(),
+                        idempotency_key,
                     },
                 )
                 .await
@@ -389,7 +388,7 @@ pub(super) async fn cache_gc(printer: &Printer, command: &HubCacheGcCmd) -> Resu
                     &hub_types::ApplyCachePlanRequest {
                         plan_id: apply.apply.plan_id.clone(),
                         confirmation_hash: apply.apply.confirm_hash.clone(),
-                        idempotency_key: apply.apply.idempotency_key.clone(),
+                        idempotency_key: apply.apply.resolved_idempotency_key(),
                     },
                 )
                 .await?;

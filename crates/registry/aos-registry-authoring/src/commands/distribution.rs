@@ -145,16 +145,19 @@ pub enum OriginCommand {
         /// replaces the stored list (file://, s3://, sftp://, http://)
         #[arg(long = "upload-url")]
         upload_urls: Vec<String>,
-        /// AOS provisioning token for AOS cache backends
-        #[arg(long)]
+        /// AOS provisioning token for AOS cache backends (persisted in plaintext; prefer --token-file or AOS_CACHE_TOKEN)
+        #[arg(long, conflicts_with = "token_file")]
         token: Option<String>,
+        /// Read the AOS provisioning token from this file instead of passing --token on the command line
+        #[arg(long, conflicts_with = "token", value_name = "PATH")]
+        token_file: Option<PathBuf>,
         /// AOS cache view
         #[arg(long)]
         view: Option<String>,
         /// Basic auth username for generic HTTP caches
         #[arg(long)]
         http_user: Option<String>,
-        /// Basic auth password for generic HTTP caches
+        /// Basic auth password for generic HTTP caches (persisted in plaintext; prefer AOS_HTTP_PASSWORD)
         #[arg(long)]
         http_password: Option<String>,
         /// Arbitrary HTTP header (repeatable, replaces the stored list)
@@ -172,7 +175,7 @@ pub enum OriginCommand {
         /// Path to SSH private key
         #[arg(long)]
         ssh_key: Option<String>,
-        /// SSH password
+        /// SSH password (persisted in plaintext; prefer --ssh-ask-pass or AOS_SSH_PASSWORD)
         #[arg(long)]
         ssh_password: Option<String>,
         /// Always prompt for the SSH password interactively

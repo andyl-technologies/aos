@@ -119,7 +119,7 @@ async fn plan_membership(
             scope: scope.to_string(),
             role: role.to_string(),
             expected_resource_version: if_version.to_string(),
-            idempotency_key: request.idempotency_key.clone(),
+            idempotency_key: request.resolved_idempotency_key(),
         },
     )
     .await

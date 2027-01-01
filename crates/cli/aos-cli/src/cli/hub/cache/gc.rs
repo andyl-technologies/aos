@@ -20,8 +20,8 @@ pub enum HubCacheGcCmd {
         /// Qualified cache ref (`<org>/<cache>`) or stable id
         #[arg(required = true)]
         cache: Option<String>,
-        /// Stable key reused for every retry of this plan request
-        #[arg(long, value_name = "KEY", required = true)]
+        /// Stable key reused for every retry of this plan request (auto-generated when omitted)
+        #[arg(long, value_name = "KEY")]
         idempotency_key: Option<String>,
         #[command(subcommand)]
         command: Option<HubCacheGcPlanCmd>,

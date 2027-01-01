@@ -63,7 +63,7 @@ pub(super) async fn service_account(
                         org_slug: org.clone(),
                         name: name.clone(),
                         expected_resource_version: if_version.clone().unwrap_or_default(),
-                        idempotency_key: request.idempotency_key.clone(),
+                        idempotency_key: request.resolved_idempotency_key(),
                     },
                 )
                 .await
@@ -89,7 +89,7 @@ pub(super) async fn service_account(
                         name: name.clone(),
                         new_name: new_name.clone(),
                         expected_resource_version: if_version.clone(),
-                        idempotency_key: request.idempotency_key.clone(),
+                        idempotency_key: request.resolved_idempotency_key(),
                     },
                 )
                 .await
@@ -113,7 +113,7 @@ pub(super) async fn service_account(
                         org_slug: org.clone(),
                         name: name.clone(),
                         expected_resource_version: if_version.clone(),
-                        idempotency_key: request.idempotency_key.clone(),
+                        idempotency_key: request.resolved_idempotency_key(),
                     },
                 )
                 .await

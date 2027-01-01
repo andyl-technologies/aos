@@ -58,7 +58,9 @@ pub(in super::super) fn validate_cache_url(value: &str) -> Result<reqwest::Url> 
     Ok(url)
 }
 
-pub(in super::super) fn reject_insecure_bearer(hub: &str, token: Option<&str>) -> Result<()> {
+/// Returns whether `hub` is a valid HTTP(S) origin whose transport permits
+/// sending bearer credentials or refresh tokens (HTTPS or IP-literal loopback).
+pub(in super::super) fn hub_allows_bearer_transport(hub: &str) -> Result<bool> {
     let url = reqwest::Url::parse(hub)
         .map_err(|err| CliError::invalid_argument(format!("invalid Hub URL '{hub}': {err}")))?;
     if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() {
@@ -66,12 +68,15 @@ pub(in super::super) fn reject_insecure_bearer(hub: &str, token: Option<&str>) -
             "invalid Hub URL '{hub}': expected an http(s) URL with a host"
         )));
     }
-    if token.is_some() {
-        aos_http::url::reject_insecure_bearer(&url).map_err(|_| {
-            CliError::invalid_argument(
-                "refusing to send an image bearer token over non-HTTPS, non-loopback Hub transport",
-            )
-        })?;
+    Ok(aos_http::url::reject_insecure_bearer(&url).is_ok())
+}
+
+pub(in super::super) fn reject_insecure_bearer(hub: &str, token: Option<&str>) -> Result<()> {
+    let allows_bearer = hub_allows_bearer_transport(hub)?;
+    if token.is_some() && !allows_bearer {
+        return Err(CliError::invalid_argument(
+            "refusing to send an image bearer token over non-HTTPS, non-loopback Hub transport",
+        ));
     }
     Ok(())
 }

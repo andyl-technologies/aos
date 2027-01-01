@@ -265,7 +265,7 @@ mod tests {
         parse_proc_stat_start_time, read_live_pid, read_process_start_time, write_pid_file,
     };
     use super::qemu::{QemuLaunchSpec, qemu_command};
-    use super::run::resolve_name;
+    use super::run::{extend_raw_disk, resolve_name};
     use super::*;
 
     #[test]
@@ -274,8 +274,59 @@ mod tests {
         let mut args = test_args(image);
         args.name = Some("../escape".into());
         assert!(resolve_name(&args, image).is_err());
+        args.name = Some("aos.2026.9".into());
+        assert!(resolve_name(&args, image).is_err());
         args.name = Some("aos-test_1".into());
         assert_eq!(resolve_name(&args, image).unwrap(), "aos-test_1");
+    }
+
+    #[test]
+    fn omitted_vm_name_sanitizes_semver_and_punctuation_in_image_filename() {
+        let semver = Path::new("/images/aos-server-2026.9.0-x86_64.qcow2");
+        assert_eq!(
+            resolve_name(&test_args(semver), semver).unwrap(),
+            "aos-server-2026-9-0-x86_64"
+        );
+
+        let messy = Path::new("/images/..aos++server  v1.2..img");
+        assert_eq!(
+            resolve_name(&test_args(messy), messy).unwrap(),
+            "aos-server-v1-2"
+        );
+
+        let all_invalid = Path::new("/images/....qcow2");
+        assert_eq!(
+            resolve_name(&test_args(all_invalid), all_invalid).unwrap(),
+            "aos-vm"
+        );
+
+        let long_name = format!("/images/{}.qcow2", "a".repeat(80));
+        let long_path = Path::new(&long_name);
+        let resolved = resolve_name(&test_args(long_path), long_path).unwrap();
+        assert_eq!(resolved.len(), 64);
+        assert!(validate_vm_name(&resolved).is_ok());
+    }
+
+    #[test]
+    fn extend_raw_disk_refuses_to_truncate_larger_image_and_extends_smaller_image() {
+        let dir = tempfile::tempdir().unwrap();
+        let disk = dir.path().join("disk.img");
+        let original = vec![0x5a_u8; 4096];
+        fs::write(&disk, &original).unwrap();
+
+        let err = extend_raw_disk(&disk, 2048).expect_err("must not truncate larger disk");
+        assert!(
+            err.to_string()
+                .contains("exceeds requested --disk-size-gib")
+        );
+        assert_eq!(fs::metadata(&disk).unwrap().len(), 4096);
+        assert_eq!(fs::read(&disk).unwrap(), original);
+
+        extend_raw_disk(&disk, 4096).expect("equal size succeeds as a no-op");
+        assert_eq!(fs::metadata(&disk).unwrap().len(), 4096);
+
+        extend_raw_disk(&disk, 8192).expect("larger target extends disk");
+        assert_eq!(fs::metadata(&disk).unwrap().len(), 8192);
     }
 
     #[test]

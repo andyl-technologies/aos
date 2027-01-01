@@ -140,6 +140,7 @@ async fn gateway_add(printer: &Printer, command: &HubGatewayAddCmd) -> Result<()
                 })
                 .transpose()?
                 .unwrap_or_else(|| (endpoint.clone(), 0));
+            let idempotency_key = request.resolved_idempotency_key();
             topology_plan(
                 printer,
                 &client,
@@ -155,10 +156,10 @@ async fn gateway_add(printer: &Printer, command: &HubGatewayAddCmd) -> Result<()
                         origin_prefix: origin_prefix.clone(),
                         access_policy: build_access_policy(policy, false)?,
                     }),
-                    idempotency_key: request.idempotency_key.clone(),
+                    idempotency_key: idempotency_key.clone(),
                     ..Default::default()
                 },
-                &request.idempotency_key,
+                &idempotency_key,
             )
             .await
         }
@@ -188,6 +189,7 @@ async fn gateway_update(printer: &Printer, command: &HubGatewayUpdateCmd) -> Res
                 anyhow::bail!("gateway update requires at least one changed field");
             }
             let client = hub_client(&request.access.hub, request.access.token.as_deref()).await?;
+            let idempotency_key = request.resolved_idempotency_key();
             topology_plan(
                 printer,
                 &client,
@@ -205,7 +207,7 @@ async fn gateway_update(printer: &Printer, command: &HubGatewayUpdateCmd) -> Res
                         ..Default::default()
                     }),
                     expected_resource_version: if_version.clone().unwrap_or_default(),
-                    idempotency_key: request.idempotency_key.clone(),
+                    idempotency_key: idempotency_key.clone(),
                     update_mask: [
                         endpoint_generation
                             .as_ref()
@@ -222,7 +224,7 @@ async fn gateway_update(printer: &Printer, command: &HubGatewayUpdateCmd) -> Res
                     .collect(),
                     ..Default::default()
                 },
-                &request.idempotency_key,
+                &idempotency_key,
             )
             .await
         }

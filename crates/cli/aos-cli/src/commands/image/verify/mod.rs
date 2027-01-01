@@ -5,8 +5,8 @@ mod fd;
 mod validation;
 
 pub(super) use validation::{
-    reject_insecure_bearer, same_origin, validate_cache_url, validate_download_url,
-    validate_filename, validate_sha256,
+    hub_allows_bearer_transport, reject_insecure_bearer, same_origin, validate_cache_url,
+    validate_download_url, validate_filename, validate_sha256,
 };
 
 use std::ffi::{OsStr, OsString};

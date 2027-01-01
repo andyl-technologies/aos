@@ -11,13 +11,25 @@ use aos_hub_client::hub_types::{ListImagesRequest, ResolveImageRequest, SystemIm
 use crate::cli::ImageSelectionArgs;
 
 use super::registry;
-use super::verify::reject_insecure_bearer;
+use super::verify::{hub_allows_bearer_transport, reject_insecure_bearer};
 
 pub(super) const IMAGE_PAGE_SIZE: u32 = 1_000;
 pub(super) const MAX_IMAGE_RESULTS: usize = 100_000;
 pub(super) const MAX_IMAGE_PAGES: usize = 1_000;
 pub(super) const DEFAULT_DISCOVERY_RETRIES: u32 = 2;
 pub(super) const RETRY_BASE_DELAY: Duration = Duration::from_secs(1);
+
+/// Resolved Hub origin and optional bearer token for an image command.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct ResolvedHubAccess {
+    pub(super) origin: String,
+    pub(super) token: Option<String>,
+}
+
+/// Returns whether `selection` targets a Hub rather than local APM registries.
+pub(super) fn uses_hub(selection: &ImageSelectionArgs) -> bool {
+    selection.hub.is_some() || selection.token.is_some()
+}
 
 pub(super) fn hub_token(selection: &ImageSelectionArgs) -> Option<String> {
     crate::commands::auth::resolve_hub_token(selection.token.as_deref())
@@ -32,6 +44,63 @@ pub(super) fn resolve_hub_token(
     crate::commands::auth::resolve_token_precedence(explicit, hub_env, legacy_env)
 }
 
+/// Resolves Hub origin and bearer credentials once for an `aos image` command.
+///
+/// Returns `Ok(None)` when neither `--hub` nor `--token` was supplied (local
+/// APM registry mode). Never loads or refreshes a stored profile over a
+/// non-HTTPS, non-loopback `http://` origin.
+pub(super) async fn resolve_hub_access(
+    selection: &ImageSelectionArgs,
+) -> Result<Option<ResolvedHubAccess>> {
+    if !uses_hub(selection) {
+        return Ok(None);
+    }
+
+    let explicit_or_env = hub_token(selection);
+    match selection.hub.as_deref() {
+        Some(hub) => {
+            let allows_bearer = hub_allows_bearer_transport(hub)?;
+            if let Some(token) = explicit_or_env {
+                reject_insecure_bearer(hub, Some(&token))?;
+                return Ok(Some(ResolvedHubAccess {
+                    origin: hub.to_string(),
+                    token: Some(token),
+                }));
+            }
+            if !allows_bearer {
+                // Refuse to load or refresh a stored profile over plaintext
+                // non-loopback HTTP; fall back to anonymous access instead.
+                return Ok(Some(ResolvedHubAccess {
+                    origin: hub.to_string(),
+                    token: None,
+                }));
+            }
+            crate::commands::auth::prepare_hub_access(Some(hub), None).await?;
+            let (origin, token) = crate::commands::auth::resolve_access(Some(hub), None)?;
+            reject_insecure_bearer(&origin, token.as_deref())?;
+            Ok(Some(ResolvedHubAccess { origin, token }))
+        }
+        None => {
+            // `--token` was passed without `--hub`: resolve against the active
+            // stored Hub profile's origin without refreshing over insecure HTTP.
+            if explicit_or_env.is_none() {
+                let profile = crate::commands::auth::show_profile(None)?;
+                if !hub_allows_bearer_transport(&profile.origin)? {
+                    return Ok(Some(ResolvedHubAccess {
+                        origin: profile.origin,
+                        token: None,
+                    }));
+                }
+            }
+            crate::commands::auth::prepare_hub_access(None, explicit_or_env.as_deref()).await?;
+            let (origin, token) =
+                crate::commands::auth::resolve_access(None, explicit_or_env.as_deref())?;
+            reject_insecure_bearer(&origin, token.as_deref())?;
+            Ok(Some(ResolvedHubAccess { origin, token }))
+        }
+    }
+}
+
 pub(super) async fn request_images(
     selection: &ImageSelectionArgs,
     resolve: bool,
@@ -39,12 +108,32 @@ pub(super) async fn request_images(
     activity: &ActivityProgress,
     printer: &Printer,
 ) -> Result<Vec<SystemImage>> {
-    if selection.hub.is_none() {
+    let hub_access = resolve_hub_access(selection).await?;
+    request_images_with_access(
+        selection,
+        hub_access.as_ref(),
+        resolve,
+        retries,
+        activity,
+        printer,
+    )
+    .await
+}
+
+pub(super) async fn request_images_with_access(
+    selection: &ImageSelectionArgs,
+    hub_access: Option<&ResolvedHubAccess>,
+    resolve: bool,
+    retries: u32,
+    activity: &ActivityProgress,
+    printer: &Printer,
+) -> Result<Vec<SystemImage>> {
+    let Some(access) = hub_access else {
         return registry::images(selection, resolve, printer).await;
-    }
+    };
     let mut attempt = 0_u32;
     loop {
-        match request_images_once(selection, resolve).await {
+        match request_images_once(selection, access, resolve).await {
             Ok(images) => return Ok(images),
             Err(error) if attempt < retries => {
                 attempt += 1;
@@ -63,20 +152,15 @@ pub(super) async fn request_images(
     }
 }
 
-/// Reads ambient credentials only after the caller selected Hub discovery.
+/// Issues one image discovery or resolution RPC using pre-resolved Hub access.
 pub(super) async fn request_images_once(
     selection: &ImageSelectionArgs,
+    access: &ResolvedHubAccess,
     resolve: bool,
 ) -> Result<Vec<SystemImage>> {
-    let hub = selection
-        .hub
-        .as_deref()
-        .context("Hub image selection requires an origin")?;
-    let token = hub_token(selection);
-    reject_insecure_bearer(hub, token.as_deref())?;
-    let client = match token.as_deref() {
-        Some(token) => HubClient::connect_with_token(hub, token)?,
-        None => HubClient::connect_anonymous(hub)?,
+    let client = match access.token.as_deref() {
+        Some(token) => HubClient::connect_with_token(&access.origin, token)?,
+        None => HubClient::connect_anonymous(&access.origin)?,
     };
     if resolve {
         let response = client
@@ -172,9 +256,20 @@ pub(super) async fn resolve_image(
     activity: &ActivityProgress,
     printer: &Printer,
 ) -> Result<SystemImage> {
-    let mut images = request_images(selection, true, retries, activity, printer).await?;
+    let hub_access = resolve_hub_access(selection).await?;
+    resolve_image_with_access(selection, hub_access.as_ref(), retries, activity, printer).await
+}
+
+pub(super) async fn resolve_image_with_access(
+    selection: &ImageSelectionArgs,
+    hub_access: Option<&ResolvedHubAccess>,
+    retries: u32,
+    activity: &ActivityProgress,
+    printer: &Printer,
+) -> Result<SystemImage> {
+    let mut images =
+        request_images_with_access(selection, hub_access, true, retries, activity, printer).await?;
     images
         .pop()
         .context("no image matches the selected registry and filters")
 }
-

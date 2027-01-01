@@ -136,11 +136,19 @@ fn is_read_only_classifies_registry_authoring_commands() {
         &["verify"][..],
         &["branch", "list"][..],
         &["cache", "gc", "--dry-run"][..],
+        &["origin", "config"][..],
         &["stage", "list"][..],
         &["stage", "show", "candidate-1"][..],
     ] {
         assert!(is_read_only(&parse(arguments)));
     }
+
+    assert!(!is_read_only(&parse(&[
+        "origin",
+        "config",
+        "--token-file",
+        "/tmp/token.txt",
+    ])));
 
     assert!(!is_read_only(&parse(&[
         "stage",

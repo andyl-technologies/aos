@@ -379,6 +379,7 @@ async fn documentation_reporter(
                 let effective_enabled = if *disabled { false } else { *enabled };
                 let client =
                     hub_client(&request.access.hub, request.access.token.as_deref()).await?;
+                let idempotency_key = request.resolved_idempotency_key();
                 topology_plan(
                     printer,
                     &client,
@@ -390,9 +391,9 @@ async fn documentation_reporter(
                         principal_ref: principal.clone(),
                         enabled: effective_enabled,
                         expected_resource_version,
-                        idempotency_key: request.idempotency_key.clone(),
+                        idempotency_key: idempotency_key.clone(),
                     },
-                    &request.idempotency_key,
+                    &idempotency_key,
                 )
                 .await
             }

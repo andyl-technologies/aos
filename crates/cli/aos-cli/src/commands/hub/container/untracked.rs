@@ -41,6 +41,7 @@ pub(super) async fn run(printer: &Printer, command: &HubContainerGcUntrackedCmd)
                 if_version,
             } => {
                 let client = client(&request.access).await?;
+                let idempotency_key = request.resolved_idempotency_key();
                 topology_plan(
                     printer,
                     &client,
@@ -51,9 +52,9 @@ pub(super) async fn run(printer: &Printer, command: &HubContainerGcUntrackedCmd)
                         inventory_generation_id: inventory_generation_id.clone(),
                         object_key: object_key.clone(),
                         expected_resource_version: if_version.clone(),
-                        idempotency_key: request.idempotency_key.clone(),
+                        idempotency_key: idempotency_key.clone(),
                     },
-                    &request.idempotency_key,
+                    &idempotency_key,
                 )
                 .await
             }

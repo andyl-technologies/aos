@@ -202,10 +202,7 @@ pub(crate) async fn run(command: &DocumentationCommand, printer: &Printer) -> Op
             system,
         } => serve::serve(*system, listen, *once, printer).await,
         DocumentationCommand::Cache { command } => cache(command, printer).await,
-        DocumentationCommand::Schema {
-            hub: None,
-            token: None,
-        } => (|| {
+        DocumentationCommand::Schema { hub: None, .. } => (|| {
             super::write_bytes(
                 &aos_module_docs::runtime::module_documentation_json_schema()?,
                 None,

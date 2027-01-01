@@ -362,6 +362,51 @@ fn hub_parsed_field_and_alias_contracts_hold() {
         )
     ));
 
+    let cli = parse_str("hub cache gc plan andyl/nix").unwrap();
+    assert!(matches!(
+        hub_cmd(cli),
+        HubCmd::Cache { command } if matches!(
+            *command,
+            HubCacheCmd::Gc {
+                command: HubCacheGcCmd::Plan {
+                    cache: Some(ref c),
+                    idempotency_key: None,
+                    command: None,
+                    ..
+                }
+            } if c == "andyl/nix"
+        )
+    ));
+
+    let cli = parse_str(
+        "hub placement remove plan --hub https://aos.example cache:andyl/nix cold --if-version 7",
+    )
+    .unwrap();
+    assert!(matches!(
+        hub_cmd(cli),
+        HubCmd::Placement { command } if matches!(
+            *command,
+            HubPlacementCmd::Remove {
+                command: crate::cli::HubPlacementRemoveCmd::Plan(ref args)
+            } if args.request.idempotency_key.is_none()
+        )
+    ));
+
+    let cli = parse_str(
+        "hub placement remove apply --hub https://aos.example --plan-id plan-1 --confirm-hash sha256:abc --yes",
+    )
+    .unwrap();
+    assert!(matches!(
+        hub_cmd(cli),
+        HubCmd::Placement { command } if matches!(
+            *command,
+            HubPlacementCmd::Remove {
+                command: crate::cli::HubPlacementRemoveCmd::Apply(ref args)
+            } if args.idempotency_key.is_none()
+                && args.resolved_idempotency_key() == args.resolved_idempotency_key()
+        )
+    ));
+
     let cli = parse_str("hub cache gc plan show andyl/nix plan-42").unwrap();
     assert!(matches!(
         hub_cmd(cli),

@@ -63,6 +63,7 @@ pub(super) async fn run(printer: &Printer, command: &HubContainerRepositoryCmd) 
                 if_version,
             } => {
                 let client = client(&request.access).await?;
+                let idempotency_key = request.resolved_idempotency_key();
                 topology_plan(
                     printer,
                     &client,
@@ -72,9 +73,9 @@ pub(super) async fn run(printer: &Printer, command: &HubContainerRepositoryCmd) 
                         repository: repository.clone(),
                         description: description.clone().unwrap_or_default(),
                         expected_resource_version: if_version.clone().unwrap_or_default(),
-                        idempotency_key: request.idempotency_key.clone(),
+                        idempotency_key: idempotency_key.clone(),
                     },
-                    &request.idempotency_key,
+                    &idempotency_key,
                 )
                 .await
             }
@@ -104,6 +105,7 @@ pub(super) async fn run(printer: &Printer, command: &HubContainerRepositoryCmd) 
                     "repository update requires --description or --clear-description"
                 );
                 let client = client(&request.access).await?;
+                let idempotency_key = request.resolved_idempotency_key();
                 topology_plan(
                     printer,
                     &client,
@@ -114,9 +116,9 @@ pub(super) async fn run(printer: &Printer, command: &HubContainerRepositoryCmd) 
                         description: description.clone().unwrap_or_default(),
                         update_mask: vec!["description".into()],
                         expected_resource_version: if_version.clone().unwrap_or_default(),
-                        idempotency_key: request.idempotency_key.clone(),
+                        idempotency_key: idempotency_key.clone(),
                     },
-                    &request.idempotency_key,
+                    &idempotency_key,
                 )
                 .await
             }
@@ -140,6 +142,7 @@ pub(super) async fn run(printer: &Printer, command: &HubContainerRepositoryCmd) 
                 if_version,
             } => {
                 let client = client(&request.access).await?;
+                let idempotency_key = request.resolved_idempotency_key();
                 topology_plan(
                     printer,
                     &client,
@@ -148,9 +151,9 @@ pub(super) async fn run(printer: &Printer, command: &HubContainerRepositoryCmd) 
                         registry: registry.clone(),
                         repository: repository.clone(),
                         expected_resource_version: if_version.clone().unwrap_or_default(),
-                        idempotency_key: request.idempotency_key.clone(),
+                        idempotency_key: idempotency_key.clone(),
                     },
-                    &request.idempotency_key,
+                    &idempotency_key,
                 )
                 .await
             }

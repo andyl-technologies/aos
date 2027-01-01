@@ -30,13 +30,13 @@ pub async fn run(command: &ImageCommand, printer: &Printer) -> Result<()> {
     match command {
         ImageCommand::List(args) => {
             validate_selection(&args.selection)?;
-            let activity = printer.activity(&format!(
-                "Resolving images from {}",
-                args.selection
-                    .hub
-                    .as_deref()
-                    .unwrap_or(&args.selection.registry)
-            ));
+            let source_label = args
+                .selection
+                .hub
+                .as_deref()
+                .or(args.selection.token.as_ref().map(|_| "active Hub profile"))
+                .unwrap_or(&args.selection.registry);
+            let activity = printer.activity(&format!("Resolving images from {source_label}"));
             let images = request_images(
                 &args.selection,
                 false,
@@ -54,13 +54,13 @@ pub async fn run(command: &ImageCommand, printer: &Printer) -> Result<()> {
         }
         ImageCommand::Show(args) => {
             validate_selection(&args.selection)?;
-            let activity = printer.activity(&format!(
-                "Resolving image from {}",
-                args.selection
-                    .hub
-                    .as_deref()
-                    .unwrap_or(&args.selection.registry)
-            ));
+            let source_label = args
+                .selection
+                .hub
+                .as_deref()
+                .or(args.selection.token.as_ref().map(|_| "active Hub profile"))
+                .unwrap_or(&args.selection.registry);
+            let activity = printer.activity(&format!("Resolving image from {source_label}"));
             let image = resolve_image(
                 &args.selection,
                 DEFAULT_DISCOVERY_RETRIES,
@@ -439,5 +439,191 @@ mod tests {
             Some("legacy-tok".to_string())
         );
         assert_eq!(resolve_hub_token(Some(""), Some(""), Some("")), None);
+    }
+
+    #[test]
+    fn image_cli_accepts_token_without_hub_and_documents_env_precedence() {
+        use clap::{CommandFactory as _, Parser as _};
+
+        let parsed = crate::cli::Cli::try_parse_from([
+            "aos",
+            "image",
+            "list",
+            "--registry",
+            "core",
+            "--token",
+            "explicit-tok",
+        ])
+        .expect("--token must not require --hub");
+        let crate::cli::Commands::Image { command } = parsed.command else {
+            panic!("expected image command");
+        };
+        let ImageCommand::List(list) = *command else {
+            panic!("expected image list command");
+        };
+        assert_eq!(list.selection.hub, None);
+        assert_eq!(list.selection.token.as_deref(), Some("explicit-tok"));
+
+        let mut cmd = crate::cli::Cli::command();
+        let image_cmd = cmd
+            .find_subcommand_mut("image")
+            .expect("image subcommand exists");
+        let list_cmd = image_cmd
+            .find_subcommand_mut("list")
+            .expect("image list subcommand exists");
+        let help = list_cmd.render_long_help().to_string();
+        assert!(
+            help.contains("AOS_HUB_TOKEN"),
+            "help missing AOS_HUB_TOKEN: {help}"
+        );
+        assert!(help.contains("AOS_TOKEN"), "help missing AOS_TOKEN: {help}");
+    }
+
+    #[tokio::test]
+    async fn resolve_hub_access_handles_local_active_profile_and_insecure_http_safely() {
+        use std::ffi::OsString;
+
+        static PROFILE_ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+        struct EnvGuard {
+            key: &'static str,
+            prev: Option<OsString>,
+        }
+        impl EnvGuard {
+            fn set(key: &'static str, value: &OsStr) -> Self {
+                let prev = std::env::var_os(key);
+                // SAFETY: serialized via `PROFILE_ENV_LOCK` for tests touching `AOS_CONFIG_HOME`.
+                unsafe { std::env::set_var(key, value) };
+                Self { key, prev }
+            }
+            fn remove(key: &'static str) -> Self {
+                let prev = std::env::var_os(key);
+                // SAFETY: serialized via `PROFILE_ENV_LOCK` for tests touching auth env vars.
+                unsafe { std::env::remove_var(key) };
+                Self { key, prev }
+            }
+        }
+        impl Drop for EnvGuard {
+            fn drop(&mut self) {
+                // SAFETY: paired with `EnvGuard::{set, remove}` under `PROFILE_ENV_LOCK`.
+                unsafe {
+                    match self.prev.take() {
+                        Some(v) => std::env::set_var(self.key, v),
+                        None => std::env::remove_var(self.key),
+                    }
+                }
+            }
+        }
+
+        let _lock = PROFILE_ENV_LOCK.lock().await;
+        let config_dir = tempfile::tempdir().unwrap();
+        let _cfg_guard = EnvGuard::set("AOS_CONFIG_HOME", config_dir.path().as_os_str());
+        let _hub_tok_guard = EnvGuard::remove("AOS_HUB_TOKEN");
+        let _tok_guard = EnvGuard::remove("AOS_TOKEN");
+
+        let base_selection = ImageSelectionArgs {
+            hub: None,
+            token: None,
+            registry: "acme/main".into(),
+            system: false,
+            package: None,
+            release: None,
+            channel: None,
+            architecture: None,
+            format: None,
+            target: None,
+        };
+
+        // Both --hub and --token omitted => local APM registry mode (Ok(None)).
+        assert_eq!(
+            discovery::resolve_hub_access(&base_selection)
+                .await
+                .unwrap(),
+            None
+        );
+
+        // Seed a stored profile store with:
+        // 1. An active HTTPS profile
+        // 2. An expired non-loopback HTTP profile (which MUST NOT trigger a plaintext refresh!)
+        let profiles_json = serde_json::json!({
+            "schema_version": "aos.hub.profiles/v1",
+            "active_origin": "https://active.hub.example",
+            "profiles": {
+                "https://active.hub.example": {
+                    "access_token": "stored-https-access",
+                    "access_expires_at": i64::MAX / 2,
+                    "refresh_token": "stored-https-refresh",
+                    "refresh_expires_at": i64::MAX / 2
+                },
+                "http://insecure.hub.example": {
+                    "access_token": "expired-insecure-access",
+                    "access_expires_at": 1,
+                    "refresh_token": "must-never-refresh-over-http",
+                    "refresh_expires_at": i64::MAX / 2
+                }
+            }
+        });
+        let profiles_path = config_dir.path().join("hub-profiles.json");
+        fs::write(&profiles_path, serde_json::to_vec(&profiles_json).unwrap()).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            fs::set_permissions(&profiles_path, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+
+        // --token without --hub resolves against the active stored Hub profile origin.
+        let token_only = ImageSelectionArgs {
+            hub: None,
+            token: Some("explicit-bearer".into()),
+            ..base_selection.clone()
+        };
+        assert_eq!(
+            discovery::resolve_hub_access(&token_only).await.unwrap(),
+            Some(discovery::ResolvedHubAccess {
+                origin: "https://active.hub.example".into(),
+                token: Some("explicit-bearer".into()),
+            })
+        );
+
+        // --hub matching a stored HTTPS profile uses the stored profile token.
+        let https_profile = ImageSelectionArgs {
+            hub: Some("https://active.hub.example".into()),
+            token: None,
+            ..base_selection.clone()
+        };
+        assert_eq!(
+            discovery::resolve_hub_access(&https_profile).await.unwrap(),
+            Some(discovery::ResolvedHubAccess {
+                origin: "https://active.hub.example".into(),
+                token: Some("stored-https-access".into()),
+            })
+        );
+
+        // Non-loopback http:// Hub URL with no explicit token does NOT refresh or
+        // send the stored profile's refresh_token over plaintext HTTP; it stays anonymous.
+        let insecure_http = ImageSelectionArgs {
+            hub: Some("http://insecure.hub.example".into()),
+            token: None,
+            ..base_selection.clone()
+        };
+        assert_eq!(
+            discovery::resolve_hub_access(&insecure_http).await.unwrap(),
+            Some(discovery::ResolvedHubAccess {
+                origin: "http://insecure.hub.example".into(),
+                token: None,
+            })
+        );
+
+        // Non-loopback http:// Hub URL with an explicit token fails closed.
+        let insecure_with_token = ImageSelectionArgs {
+            hub: Some("http://insecure.hub.example".into()),
+            token: Some("explicit-bearer".into()),
+            ..base_selection
+        };
+        assert!(
+            discovery::resolve_hub_access(&insecure_with_token)
+                .await
+                .is_err()
+        );
     }
 }
