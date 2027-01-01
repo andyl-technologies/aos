@@ -30,9 +30,10 @@ use self::transfer::{ContainerPullRequest, ContainerPushRequest, pull, push};
 
 pub(super) const OUTPUT_SCHEMA: &str = "aos.container.cli/v1";
 
-/// Resolves an explicit or domain-specific token with legacy `AOS_TOKEN` fallback.
+/// Resolves an explicit or `AOS_OCI_TOKEN` value with `AOS_REGISTRY_TOKEN` and
+/// legacy `AOS_TOKEN` fallbacks.
 fn resolve_token_with_legacy_fallback(token: Option<&str>) -> Option<String> {
-    crate::commands::auth::resolve_env_token(token, None)
+    crate::commands::auth::resolve_env_token(token, Some("AOS_REGISTRY_TOKEN"))
 }
 
 /// Dispatches an `aos container` subcommand.
@@ -455,8 +456,12 @@ mod tests {
                 .expect("different host")
         );
         assert!(
-            !same_http_origin("https://hub.example", "http://hub.example")
-                .expect("different scheme")
+            !same_http_origin("http://127.0.0.1:8080", "https://127.0.0.1:8080")
+                .expect("different scheme on loopback")
+        );
+        assert!(
+            same_http_origin("https://hub.example", "http://hub.example").is_err(),
+            "plaintext non-loopback HTTP must be rejected"
         );
         assert!(
             !same_http_origin("https://hub.example:8443", "https://hub.example")
@@ -466,6 +471,7 @@ mod tests {
             publication_registry_token(
                 "https://hub.example",
                 "https://hub.example/",
+                None,
                 None,
                 "hub-secret",
             )
@@ -477,6 +483,7 @@ mod tests {
                 "https://oci.example",
                 "https://hub.example",
                 None,
+                None,
                 "hub-secret",
             )
             .is_err()
@@ -485,6 +492,18 @@ mod tests {
             publication_registry_token(
                 "https://oci.example",
                 "https://hub.example",
+                Some("https://oci.example/"),
+                None,
+                "hub-secret",
+            )
+            .expect("advertised OCI origin credential"),
+            "hub-secret"
+        );
+        assert_eq!(
+            publication_registry_token(
+                "https://oci.example",
+                "https://hub.example",
+                None,
                 Some("registry-secret"),
                 "hub-secret",
             )

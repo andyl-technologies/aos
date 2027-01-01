@@ -14,9 +14,9 @@ use aos_release_format::receipt::{ChannelReceipt, PUBLICATION_RECEIPT, Publicati
 use async_trait::async_trait;
 
 use super::super::{
-    ChannelAdvance, ChannelExpectation, PublicationRequest, PublishedSurface, SignedReceipt,
-    StagedSurface, SurfaceClient, SurfaceObject, TimestampPublication, TimestampReceipt,
-    receipt_payload,
+    ChannelAdvance, ChannelExpectation, ContainerGraphUpload, PublicationRequest, PublishedSurface,
+    SignedReceipt, StagedSurface, SurfaceClient, SurfaceObject, TimestampPublication,
+    TimestampReceipt, receipt_payload,
 };
 use super::{
     MAX_POINTER_BYTES, MAX_REFS_BYTES, StaticSurface, TIMESTAMP_PATH, now_utc, published,
@@ -37,6 +37,7 @@ impl SurfaceClient for StaticSurface {
         &self,
         root: &Path,
         base_commit: &str,
+        container: Option<ContainerGraphUpload<'_>>,
         printer: &Printer,
     ) -> Result<PublishedSurface> {
         // Compare-and-swap on the registry base: another publication since
@@ -47,6 +48,38 @@ impl SurfaceClient for StaticSurface {
                 "static surface default commit {commit} differs from the planned base {base_commit}"
             ),
             None => bail!("static surface has no registry base; run step bootstrap first"),
+        }
+        if let Some(container) = container {
+            let objects_dir = root.join("oci/blobs/sha256");
+            aos_registry_authoring::registry::container_stage::verify_container_stage_objects(
+                container.graph,
+                &objects_dir,
+            )?;
+            let uploads = aos_registry_authoring::registry::container_stage::graph_objects(
+                container.graph,
+            )
+            .into_iter()
+            .map(|object| {
+                let sha256 = object
+                    .sha256
+                    .strip_prefix("sha256:")
+                    .context("container graph object has no SHA-256")?
+                    .to_owned();
+                Ok(aos_registry_authoring::registry::transport::ImmutableUpload {
+                    source: root.join(&object.path),
+                    path: object.path,
+                    sha256,
+                    byte_size: object.byte_size,
+                    phase: aos_registry_authoring::registry::transport::ImmutableUploadPhase::Catalog,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+            aos_registry_authoring::registry::transport::upload_immutable_inventory(
+                &uploads,
+                &[(&self.planned.origin, self.backend.as_ref())],
+                printer,
+            )
+            .await?;
         }
         let pinned = publication_from_root(root, &self.registry)?;
         if pinned.request.default_commit != base_commit {

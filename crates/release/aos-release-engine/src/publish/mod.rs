@@ -40,13 +40,14 @@ use self::continuity::{ProductionContinuity, production_continuity};
 use self::overlay::verify_overlay;
 pub(super) use self::stage::inspect_staged_upload;
 use self::stage::{
-    candidate_revision, materialize_container_stage, persist_stage_file, persist_stage_record,
+    candidate_revision, materialize_container_graph, materialize_container_stage,
+    optional_container_stage, persist_stage_file, persist_stage_record,
 };
 use super::access::{self, SignerNeed};
 use super::capture;
 use super::journal::{self, Journal, Transition};
 use super::surface::{
-    Promotion, PublicationRequest, SignedReceipt, SurfaceClient, key_map,
+    ContainerGraphUpload, Promotion, PublicationRequest, SignedReceipt, SurfaceClient, key_map,
     verify_publication_receipt,
 };
 use super::verify::{VerifiedBundle, verified_bundle};
@@ -110,6 +111,23 @@ pub(super) async fn run(args: &ReleasePublishArgs, printer: &Printer) -> Result<
         client.as_ref(),
     )
     .await?;
+    // When publishing directly without a prior staged upload, still materialize
+    // any signed OCI container graph so HubSurface::publish_surface can upload
+    // it before committing and indexing the registry surface.
+    let container = if reused || stage.is_some() {
+        None
+    } else {
+        let graph = optional_container_stage(args, &bundle)?;
+        if let Some(graph) = &graph {
+            materialize_container_graph(
+                projected.root(),
+                &projection,
+                &bundle.plan.version,
+                graph,
+            )?;
+        }
+        graph
+    };
 
     if args.stage_only {
         let revision = stage.as_ref().context("candidate revision is absent")?;
@@ -133,6 +151,7 @@ pub(super) async fn run(args: &ReleasePublishArgs, printer: &Printer) -> Result<
         destination,
         continuity: continuity.as_ref(),
         stage: stage.as_ref(),
+        container: container.as_ref(),
         reused,
         printer,
     })
@@ -218,6 +237,7 @@ struct PublicationExecution<'a> {
     destination: &'a PlannedDestination,
     continuity: Option<&'a ProductionContinuity>,
     stage: Option<&'a StageRevision>,
+    container: Option<&'a aos_registry_format::staging::StageContainerGraph>,
     reused: bool,
     printer: &'a Printer,
 }
@@ -231,6 +251,7 @@ async fn execute_publication(exec: PublicationExecution<'_>) -> Result<SignedRec
         destination,
         continuity,
         stage,
+        container,
         reused,
         printer,
     } = exec;
@@ -257,6 +278,7 @@ async fn execute_publication(exec: PublicationExecution<'_>) -> Result<SignedRec
             destination,
             continuity,
             stage,
+            container,
             policy,
             printer,
         )
@@ -434,6 +456,7 @@ async fn publish_new(
     destination: &PlannedDestination,
     continuity: Option<&ProductionContinuity>,
     stage: Option<&StageRevision>,
+    container: Option<&aos_registry_format::staging::StageContainerGraph>,
     policy: ReadBackPolicy,
     printer: &Printer,
 ) -> Result<SignedReceipt> {
@@ -451,7 +474,15 @@ async fn publish_new(
         }
         None => {
             client
-                .publish_surface(projected.root(), &plan.registry_base_commit, printer)
+                .publish_surface(
+                    projected.root(),
+                    &plan.registry_base_commit,
+                    container.map(|graph| ContainerGraphUpload {
+                        graph,
+                        release_id: &plan.version,
+                    }),
+                    printer,
+                )
                 .await?
         }
     };

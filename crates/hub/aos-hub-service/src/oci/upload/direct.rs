@@ -175,8 +175,26 @@ impl RpcService {
             now: current_time,
             expires_at: current_time + UPLOAD_SESSION_SECONDS,
         };
-        let allocation = match self.db.begin_direct_oci_upload(&input).await {
-            Ok(upload) => upload,
+        let required_placement_ids = required_reuse_placement_ids(
+            self.effective_surface_writer(SurfaceTarget::Registry(registry.id))
+                .await
+                .map(|writer| writer.id),
+            self.db
+                .registry_publication_write_placements(registry.id)
+                .await
+                .map(|placements| {
+                    placements
+                        .into_iter()
+                        .map(|placement| placement.id)
+                        .collect()
+                }),
+        );
+        let outcome = match self
+            .db
+            .begin_direct_oci_upload_or_reuse(&input, &required_placement_ids)
+            .await
+        {
+            Ok(outcome) => outcome,
             Err(_) => {
                 return upload_error(
                     StatusCode::CONFLICT,
@@ -200,13 +218,24 @@ impl RpcService {
         {
             return response;
         }
-        upload_progress_response(
-            StatusCode::ACCEPTED,
-            repository,
-            &allocation.id,
-            allocation.uploaded_size,
-            false,
-        )
+        match outcome {
+            aos_hub_db::db::DirectOciAllocationOutcome::AlreadyPresent { digest, .. } => {
+                let mut response = completed_upload_response(repository, digest);
+                response
+                    .headers_mut()
+                    .insert(header::CONTENT_LENGTH, HeaderValue::from_static("0"));
+                response
+            }
+            aos_hub_db::db::DirectOciAllocationOutcome::Allocated(allocation) => {
+                upload_progress_response(
+                    StatusCode::ACCEPTED,
+                    repository,
+                    &allocation.id,
+                    allocation.uploaded_size,
+                    false,
+                )
+            }
+        }
     }
 
     #[allow(clippy::result_large_err)]
@@ -333,4 +362,48 @@ fn direct_invalid_control() -> Response {
         DistributionErrorCode::BlobUploadInvalid,
         "direct OCI allocation requires canonical operation, digest, size and an empty body",
     )
+}
+
+/// Combines the effective surface writer and configured write placements for
+/// direct-OCI blob reuse checks.
+///
+/// Fails closed (returns an empty slice so reuse is disabled and a normal
+/// `202 Accepted` upload session is allocated) if either lookup fails, ensuring
+/// a transient failure reading `registry_publication_write_placements` never
+/// relaxes reuse to check only the primary writer.
+fn required_reuse_placement_ids<E1, E2>(
+    writer_id: Result<i64, E1>,
+    write_placement_ids: Result<Vec<i64>, E2>,
+) -> Vec<i64> {
+    match (writer_id, write_placement_ids) {
+        (Ok(writer_id), Ok(write_placement_ids)) => {
+            let mut ids = Vec::with_capacity(write_placement_ids.len() + 1);
+            ids.push(writer_id);
+            ids.extend(write_placement_ids);
+            ids
+        }
+        _ => Vec::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::required_reuse_placement_ids;
+
+    #[test]
+    fn required_reuse_placements_fail_closed_unless_both_queries_succeed() {
+        assert_eq!(
+            required_reuse_placement_ids::<(), ()>(Ok(10), Ok(vec![20, 30])),
+            vec![10, 20, 30]
+        );
+        assert_eq!(
+            required_reuse_placement_ids::<(), ()>(Ok(10), Ok(Vec::new())),
+            vec![10]
+        );
+        assert!(required_reuse_placement_ids::<(), &str>(Ok(10), Err("db error")).is_empty());
+        assert!(
+            required_reuse_placement_ids::<&str, ()>(Err("no writer"), Ok(vec![20])).is_empty()
+        );
+        assert!(required_reuse_placement_ids::<&str, &str>(Err("no writer"), Err("db")).is_empty());
+    }
 }

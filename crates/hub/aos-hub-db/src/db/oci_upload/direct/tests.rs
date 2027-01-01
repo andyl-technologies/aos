@@ -249,10 +249,11 @@ async fn direct_source_reservation_is_exact_and_quota_failure_preserves_stream_s
     )
     .await
     .unwrap();
-    assert!(db
-        .reserve_direct_oci_source(&upload, input.now)
-        .await
-        .is_err());
+    assert!(
+        db.reserve_direct_oci_source(&upload, input.now)
+            .await
+            .is_err()
+    );
     let reservation = db
         .backend
         .query_opt(
@@ -310,9 +311,225 @@ async fn cold_oci_read_refuses_invented_authenticated_source_without_final_recei
     drop(db);
 
     let db = Database::open(&path).await.unwrap();
-    assert!(db
-        .oci_upload(&upload.id, &upload.writer_id, &upload.token_id, input.now)
-        .await
-        .is_err());
+    assert!(
+        db.oci_upload(&upload.id, &upload.writer_id, &upload.token_id, input.now)
+            .await
+            .is_err()
+    );
     assert!(db.begin_direct_oci_upload(&input).await.is_err());
+}
+
+#[tokio::test]
+async fn direct_oci_upload_reuses_exact_verified_blob_and_fails_closed_otherwise() {
+    use crate::db::{
+        AppendOciUploadChunk, BeginOciUpload, ClaimOciUpload, CompleteOciUpload, GrantResource,
+        NewSurfacePlacementSpec, OciSha256State, OciUploadChunkRecord, SurfaceTarget,
+    };
+
+    let (db, input) = fixture().await;
+    let registry = db.registry_by_id(input.registry_id).await.unwrap().unwrap();
+    let binding = db
+        .ensure_instance_default_binding(
+            "deployment_r2",
+            None,
+            Some(aos_hub_model::binding::DEPLOYMENT_R2_ATTACHMENT),
+        )
+        .await
+        .unwrap();
+    db.grant_consumer_scope(
+        GrantResource::Binding {
+            id: binding.id,
+            stable_id: &binding.stable_id,
+        },
+        &registry.owner_scope_key,
+        "instance_default",
+        "system:test",
+        "request:direct-reuse-test",
+    )
+    .await
+    .unwrap();
+    let placement = db
+        .create_surface_placement(&NewSurfacePlacementSpec {
+            surface: SurfaceTarget::Registry(registry.id),
+            name: "primary".into(),
+            binding_id: binding.id,
+            prefix: "allocation/images".into(),
+            kind: "complete".into(),
+            desired_state: "active".into(),
+            hash_range: None,
+            desired_read_enabled: true,
+            read_order: 0,
+            requires_conditional_writes: false,
+        })
+        .await
+        .unwrap();
+    let placement = db
+        .observe_surface_placement(placement.id, "ready", "complete", 1)
+        .await
+        .unwrap();
+    let revision = db
+        .binding_write_state(binding.id)
+        .await
+        .unwrap()
+        .unwrap()
+        .current_write_revision
+        .unwrap();
+    db.bind_surface_placement_write_capability(placement.id, revision)
+        .await
+        .unwrap();
+
+    // Seed the exact blob into the repository with verified placement evidence.
+    let bytes = b"immutable source";
+    let digest = Sha256Digest::digest(bytes);
+    let owner = format!("token:{}", input.authorization_token_id);
+    let seed = db
+        .begin_oci_upload(&BeginOciUpload {
+            registry_id: registry.id,
+            repository_id: input.repository_id,
+            publication_id: None,
+            writer_id: owner.clone(),
+            token_id: owner.clone(),
+            idempotency_key: "seed-reuse".into(),
+            expected_digest: Some(digest),
+            expected_size: Some(bytes.len() as u64),
+            maximum_size: 1024,
+            now: input.now,
+            expires_at: input.now + 600,
+        })
+        .await
+        .unwrap();
+    let mut sha = OciSha256State::initial();
+    sha.update(bytes).unwrap();
+    let seed = db
+        .append_oci_upload_chunk(&AppendOciUploadChunk {
+            upload_id: seed.id.clone(),
+            writer_id: owner.clone(),
+            token_id: owner.clone(),
+            expected_resource_version: seed.resource_version,
+            staging_placement_id: placement.id,
+            staging_placement_resource_version: placement.resource_version,
+            staging_binding_id: binding.id,
+            staging_binding_write_revision: revision,
+            chunk: OciUploadChunkRecord {
+                ordinal: 0,
+                byte_offset: 0,
+                byte_size: bytes.len() as u64,
+                digest,
+                staging_object_key: format!("oci/uploads/{}/chunk-0", seed.id),
+                created_at: input.now,
+            },
+            next_sha256: sha,
+            now: input.now,
+        })
+        .await
+        .unwrap();
+    let evidence = db
+        .record_oci_uploaded_object(
+            registry.id,
+            placement.id,
+            digest,
+            bytes.len() as u64,
+            "\"seed-etag\"",
+            input.now,
+        )
+        .await
+        .unwrap();
+    db.claim_oci_upload(&ClaimOciUpload {
+        upload_id: seed.id.clone(),
+        writer_id: owner.clone(),
+        token_id: owner.clone(),
+        expected_resource_version: seed.resource_version,
+        materialization_placement_id: placement.id,
+        materialization_placement_resource_version: placement.resource_version,
+        materialization_binding_id: binding.id,
+        materialization_binding_write_revision: revision,
+        digest,
+        now: input.now,
+        lease_expires_at: input.now + 60,
+    })
+    .await
+    .unwrap();
+    let claimed = db
+        .oci_upload(&seed.id, &owner, &owner, input.now)
+        .await
+        .unwrap()
+        .unwrap();
+    db.complete_oci_upload(&CompleteOciUpload {
+        upload_id: seed.id,
+        writer_id: owner.clone(),
+        token_id: owner,
+        expected_resource_version: claimed.resource_version,
+        digest,
+        byte_size: bytes.len() as u64,
+        surface_object_id: evidence.surface_object_id,
+        placement_id: evidence.placement_id,
+        now: input.now,
+    })
+    .await
+    .unwrap();
+
+    // Exact match reuses without creating any direct allocation or upload row.
+    let outcome = db
+        .begin_direct_oci_upload_or_reuse(&input, &[placement.id])
+        .await
+        .unwrap();
+    assert_eq!(
+        outcome,
+        DirectOciAllocationOutcome::AlreadyPresent {
+            digest,
+            byte_size: bytes.len() as u64,
+        }
+    );
+    assert_eq!(count(&db, "direct_oci_allocations").await, 0);
+
+    // Empty required placements fail closed and allocate instead of reusing.
+    let mut empty_placements_input = input.clone();
+    empty_placements_input.client_operation_id = "2".repeat(64);
+    assert!(matches!(
+        db.begin_direct_oci_upload_or_reuse(&empty_placements_input, &[])
+            .await
+            .unwrap(),
+        DirectOciAllocationOutcome::Allocated(_)
+    ));
+
+    // Reusing the same client_operation_id with a different digest still fails
+    // closed even when the newly requested digest already exists.
+    let mut conflict = empty_placements_input.clone();
+    conflict.expected_size += 1;
+    assert!(
+        db.begin_direct_oci_upload_or_reuse(&conflict, &[placement.id])
+            .await
+            .is_err()
+    );
+
+    // Size mismatch does not reuse.
+    let mut wrong_size = input.clone();
+    wrong_size.client_operation_id = "3".repeat(64);
+    wrong_size.expected_size = bytes.len() as u64 + 1;
+    assert!(matches!(
+        db.begin_direct_oci_upload_or_reuse(&wrong_size, &[placement.id])
+            .await
+            .unwrap(),
+        DirectOciAllocationOutcome::Allocated(_)
+    ));
+
+    // Another repository in the same registry does not reuse the blob.
+    let other_repo = db
+        .ensure_oci_repository(
+            registry.id,
+            &RepositoryName::parse("team/other").unwrap(),
+            input.now,
+        )
+        .await
+        .unwrap();
+    let mut other_repo_input = input.clone();
+    other_repo_input.client_operation_id = "4".repeat(64);
+    other_repo_input.repository_id = other_repo.id;
+    other_repo_input.repository_name = other_repo.name.to_string();
+    assert!(matches!(
+        db.begin_direct_oci_upload_or_reuse(&other_repo_input, &[placement.id])
+            .await
+            .unwrap(),
+        DirectOciAllocationOutcome::Allocated(_)
+    ));
 }

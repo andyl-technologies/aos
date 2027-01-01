@@ -77,6 +77,14 @@ pub(super) struct StagedSurface {
     pub(super) record: aos_registry_format::staging::StageRecord,
 }
 
+/// Signed OCI container graph to upload before committing a surface publication.
+pub(super) struct ContainerGraphUpload<'a> {
+    /// Complete validated container graph from the finalized release bundle.
+    pub(super) graph: &'a aos_registry_format::staging::StageContainerGraph,
+    /// Release version bound by the signed container release sidecar.
+    pub(super) release_id: &'a str,
+}
+
 /// Exact signed receipt bytes and their digest.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) struct SignedReceipt {
@@ -242,10 +250,14 @@ pub(super) trait SurfaceClient {
     async fn verify_identity(&self) -> Result<()>;
 
     /// Uploads and commits a surface tree whose registry base is `base_commit`.
+    ///
+    /// When `container` is `Some`, the complete signed OCI container graph is
+    /// uploaded before committing and indexing the registry surface.
     async fn publish_surface(
         &self,
         root: &Path,
         base_commit: &str,
+        container: Option<ContainerGraphUpload<'_>>,
         printer: &Printer,
     ) -> Result<PublishedSurface>;
 

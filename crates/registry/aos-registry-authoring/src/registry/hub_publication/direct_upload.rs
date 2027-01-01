@@ -35,6 +35,32 @@ pub(super) async fn upload_if_required(
     objects: &[&hub_types::RegistryPublicationObject],
     immutable_only: bool,
 ) -> Result<bool> {
+    if prepared.publication.state == "ready" && objects.iter().all(|object| object.verified) {
+        let declared: std::collections::BTreeMap<_, _> = declared
+            .iter()
+            .map(|input| (input.path.as_str(), input))
+            .collect();
+        anyhow::ensure!(
+            declared.len() == objects.len(),
+            "publication direct inventory count differs"
+        );
+        let mut seen_paths = std::collections::BTreeSet::new();
+        for object in objects {
+            let input = declared
+                .get(object.path.as_str())
+                .copied()
+                .context("publication direct response introduced a path")?;
+            anyhow::ensure!(
+                seen_paths.insert(object.path.as_str())
+                    && input.sha256 == object.sha256
+                    && input.byte_size == object.byte_size
+                    && input.kind == object.kind
+                    && input.media_type == object.media_type,
+                "publication direct response changed the exact declared object set"
+            );
+        }
+        return Ok(true);
+    }
     let coordinator = prepared.open_coordinator(hub, options).await?;
     upload_with_coordinator(
         coordinator,

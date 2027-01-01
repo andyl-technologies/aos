@@ -15,6 +15,21 @@ use aos_oci_types::RepositoryName;
 #[path = "direct/tests.rs"]
 mod tests;
 
+/// Outcome of a direct OCI blob allocation request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DirectOciAllocationOutcome {
+    /// A new or replayed logical upload session was allocated (`202 Accepted`).
+    Allocated(OciUploadRecord),
+    /// The exact verified blob already exists in the repository on every
+    /// required placement (`201 Created`).
+    AlreadyPresent {
+        /// Exact verified blob digest.
+        digest: Sha256Digest,
+        /// Exact verified blob byte length.
+        byte_size: u64,
+    },
+}
+
 /// Exact authenticated inputs for an initial bodyless direct OCI allocation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BeginDirectOciUpload {
@@ -173,6 +188,146 @@ impl Database {
             .await?;
         self.validate_direct_oci_token(input).await?;
         Ok(result)
+    }
+
+    /// Allocates or returns the original metadata-only OCI logical session, or
+    /// reports that the exact verified blob already exists in the repository on
+    /// every placement in `required_placement_ids`.
+    ///
+    /// Existing `direct_oci_allocations` replay validation always runs first so a
+    /// conflicting `client_operation_id` still fails closed even if the newly
+    /// requested digest already exists. When `required_placement_ids` is empty,
+    /// reuse fails closed and a normal upload session is allocated.
+    ///
+    /// # Errors
+    /// Returns an error for invalid inputs, stale token/owner authority, changed
+    /// original intent, missing retained upload, quota denial, or database failure.
+    pub async fn begin_direct_oci_upload_or_reuse(
+        &self,
+        input: &BeginDirectOciUpload,
+        required_placement_ids: &[i64],
+    ) -> Result<DirectOciAllocationOutcome> {
+        let upload = input.retained_upload_input()?;
+        self.validate_direct_oci_token(input).await?;
+        if let Some(existing) = self.direct_oci_allocation_replay(input).await? {
+            if existing.state == "complete"
+                && self
+                    .oci_repository_blob_verified_on_placements(
+                        input.registry_id,
+                        input.repository_id,
+                        input.expected_digest,
+                        input.expected_size,
+                        required_placement_ids,
+                    )
+                    .await?
+            {
+                self.validate_direct_oci_token(input).await?;
+                return Ok(DirectOciAllocationOutcome::AlreadyPresent {
+                    digest: input.expected_digest,
+                    byte_size: input.expected_size,
+                });
+            }
+            return Ok(DirectOciAllocationOutcome::Allocated(existing));
+        }
+
+        if self
+            .oci_repository_blob_verified_on_placements(
+                input.registry_id,
+                input.repository_id,
+                input.expected_digest,
+                input.expected_size,
+                required_placement_ids,
+            )
+            .await?
+        {
+            self.validate_direct_oci_token(input).await?;
+            return Ok(DirectOciAllocationOutcome::AlreadyPresent {
+                digest: input.expected_digest,
+                byte_size: input.expected_size,
+            });
+        }
+
+        let result = self
+            .begin_oci_upload_retained(&upload, Some(input), Vec::new())
+            .await?;
+        self.validate_direct_oci_token(input).await?;
+        Ok(DirectOciAllocationOutcome::Allocated(result))
+    }
+
+    /// Returns whether `digest` and `byte_size` are linked to `repository_id`
+    /// and retain exact active placement evidence on every placement in
+    /// `required_placement_ids`.
+    ///
+    /// Returns `Ok(false)` when `required_placement_ids` is empty.
+    ///
+    /// # Errors
+    /// Returns an error when `byte_size` overflows SQLite integers or a query fails.
+    pub async fn oci_repository_blob_verified_on_placements(
+        &self,
+        registry_id: i64,
+        repository_id: i64,
+        digest: Sha256Digest,
+        byte_size: u64,
+        required_placement_ids: &[i64],
+    ) -> Result<bool> {
+        let placement_ids: std::collections::BTreeSet<i64> =
+            required_placement_ids.iter().copied().collect();
+        if placement_ids.is_empty() || placement_ids.iter().any(|id| *id <= 0) {
+            return Ok(false);
+        }
+        let checked_size = checked_u64(byte_size, "direct OCI blob size")?;
+        let digest_str = digest.to_string();
+        let digest_hex = digest.encoded();
+        let object_key = oci_blob_object_key(digest);
+
+        for placement_id in placement_ids {
+            let present = self
+                .backend
+                .query_opt(
+                    "SELECT 1
+                     FROM oci_repository_objects link
+                     JOIN oci_blobs stored_blob
+                       ON stored_blob.registry_id = link.registry_id
+                      AND stored_blob.digest = link.digest
+                     JOIN surface_objects object
+                       ON object.id = stored_blob.surface_object_id
+                      AND object.registry_id = stored_blob.registry_id
+                     JOIN object_placements presence
+                       ON presence.surface_object_id = object.id
+                      AND presence.registry_id = object.registry_id
+                     WHERE link.repository_id = ?1
+                       AND link.registry_id = ?2
+                       AND link.digest = ?3
+                       AND presence.placement_id = ?4
+                       AND stored_blob.byte_size = ?5
+                       AND stored_blob.lifecycle_state = 'active'
+                       AND object.lifecycle_state = 'active'
+                       AND object.object_key = ?6
+                       AND object.content_hash = ?7
+                       AND object.size = ?5
+                       AND presence.cache_id IS NULL
+                       AND presence.state = 'present'
+                       AND presence.observed_hash = ?7
+                       AND presence.observed_size = ?5
+                       AND presence.etag IS NOT NULL
+                       AND presence.catalog_object_resource_version = object.resource_version",
+                    &vals![
+                        repository_id,
+                        registry_id,
+                        digest_str.as_str(),
+                        placement_id,
+                        checked_size,
+                        object_key.as_str(),
+                        digest_hex.as_str()
+                    ],
+                )
+                .await?
+                .is_some();
+            if !present {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     async fn validate_direct_oci_token(&self, input: &BeginDirectOciUpload) -> Result<()> {

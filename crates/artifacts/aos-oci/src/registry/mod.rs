@@ -49,6 +49,7 @@ pub use publication::{
     VerifiedPublicationCommit, VerifiedPublicationHook, VerifiedPublicationRequest,
     VerifiedPublicationResult, VerifiedPublicationSession,
 };
+pub use pull::RemoteImageInspection;
 
 const TOKEN_RESPONSE_LIMIT: usize = 1024 * 1024;
 
@@ -288,6 +289,27 @@ impl RegistryClient {
     ) -> Result<VerifiedImage> {
         self.ensure_reference(reference)?;
         pull::run(self, reference, options).await
+    }
+
+    /// Inspects one selected platform's remote metadata without downloading
+    /// compressed layer blobs.
+    ///
+    /// Fetches and verifies only the remote image index, selected platform
+    /// manifest, and image configuration blob.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for authentication or HTTP failure, cancellation,
+    /// malformed registry content, descriptor mismatch, ambiguous or missing
+    /// platform selection, or config/platform disagreement.
+    pub async fn inspect(
+        &self,
+        reference: &RegistryReference,
+        platform: &PlatformSelector,
+        cancellation: &CancellationToken,
+    ) -> Result<RemoteImageInspection> {
+        self.ensure_reference(reference)?;
+        pull::inspect(self, reference, platform, cancellation).await
     }
 
     /// Verifies and pushes one selected platform, updating the tag last.

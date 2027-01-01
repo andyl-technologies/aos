@@ -79,7 +79,7 @@ pub enum ContainerCommand {
             env = "AOS_REGISTRY_ORIGIN"
         )]
         hub: Option<String>,
-        /// Use this registry access token (AOS_OCI_TOKEN or AOS_TOKEN env)
+        /// Use this registry access token (AOS_OCI_TOKEN, AOS_REGISTRY_TOKEN, or AOS_TOKEN env)
         #[arg(long, env = "AOS_OCI_TOKEN", hide_env_values = true)]
         token: Option<String>,
     },
@@ -106,7 +106,7 @@ pub enum ContainerCommand {
             env = "AOS_REGISTRY_ORIGIN"
         )]
         hub: Option<String>,
-        /// Use this registry access token (AOS_OCI_TOKEN or AOS_TOKEN env)
+        /// Use this registry access token (AOS_OCI_TOKEN, AOS_REGISTRY_TOKEN, or AOS_TOKEN env)
         #[arg(long, env = "AOS_OCI_TOKEN", hide_env_values = true)]
         token: Option<String>,
     },
@@ -131,7 +131,7 @@ pub enum ContainerCommand {
             env = "AOS_REGISTRY_ORIGIN"
         )]
         hub: Option<String>,
-        /// Use this registry access token (AOS_OCI_TOKEN or AOS_TOKEN env)
+        /// Use this registry access token (AOS_OCI_TOKEN, AOS_REGISTRY_TOKEN, or AOS_TOKEN env)
         #[arg(long, env = "AOS_OCI_TOKEN", hide_env_values = true)]
         token: Option<String>,
     },
@@ -241,12 +241,13 @@ mod tests {
             panic!("expected container build command");
         };
         let ContainerCommand::Build {
-                    name,
-                    platform,
-                    format,
-                    remote,
-                    ..
-                } = *command else {
+            name,
+            platform,
+            format,
+            remote,
+            ..
+        } = *command
+        else {
             panic!("expected container build command");
         };
         assert_eq!(name, "aos");
@@ -277,13 +278,14 @@ mod tests {
                 panic!("expected container pull command");
             };
             let ContainerCommand::Pull {
-                        reference,
-                        hub,
-                        token,
-                        format,
-                        output,
-                        ..
-                    } = *command else {
+                reference,
+                hub,
+                token,
+                format,
+                output,
+                ..
+            } = *command
+            else {
                 panic!("expected container pull command");
             };
             assert_eq!(reference, "registry.example/aos:latest");
@@ -433,7 +435,10 @@ mod tests {
         let Commands::Container { command } = prepare.command else {
             panic!("expected container prepare-signature command");
         };
-        assert!(matches!(*command, ContainerCommand::PrepareSignature { .. }));
+        assert!(matches!(
+            *command,
+            ContainerCommand::PrepareSignature { .. }
+        ));
 
         let finalize = Cli::try_parse_from([
             "aos",
@@ -452,11 +457,12 @@ mod tests {
             panic!("expected container finalize-signature command");
         };
         let ContainerCommand::FinalizeSignature {
-                    inputs,
-                    signer,
-                    signature,
-                    output,
-                } = *command else {
+            inputs,
+            signer,
+            signature,
+            output,
+        } = *command
+        else {
             panic!("expected container finalize-signature command");
         };
         assert_eq!(inputs, PathBuf::from("/nix/store/publication-inputs"));

@@ -24,3 +24,16 @@ pub(crate) async fn release_hub_client(origin: &str, token: Option<&str>) -> Res
     let resolved = resolve_hub_token(token);
     aos_registry_client::hub_auth::authenticated_hub_client(origin, resolved.as_deref()).await
 }
+
+/// Resolves a fresh bearer token for a pinned release destination origin.
+///
+/// # Errors
+///
+/// Returns an error when credential refresh or Hub profile resolution fails.
+pub(crate) async fn release_hub_token(origin: &str, token: Option<&str>) -> Result<Option<String>> {
+    let resolved = resolve_hub_token(token);
+    aos_registry_client::hub_auth::prepare_hub_access(Some(origin), resolved.as_deref()).await?;
+    let (_, access_token) =
+        aos_registry_client::hub_auth::resolve_access(Some(origin), resolved.as_deref())?;
+    Ok(access_token)
+}

@@ -19,7 +19,7 @@ mod terminal_cleanup;
 
 pub use terminal_cleanup::OciTerminalChunkCleanupClaim;
 
-pub use direct::BeginDirectOciUpload;
+pub use direct::{BeginDirectOciUpload, DirectOciAllocationOutcome};
 #[path = "oci_upload/model.rs"]
 mod model;
 #[path = "oci_upload/native_direct_completion.rs"]

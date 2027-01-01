@@ -130,9 +130,12 @@ impl Database {
     /// the same caller scope (preserving idempotent retries after a lost
     /// `begin` reply without disclosing tokens to competing callers). Resuming
     /// an already-sealed manifest session with exact matching metadata is
-    /// permitted while the publication is in `preparing` or `writing_pointers`,
-    /// and returns its continuation cursor with `lease_token` cleared so
-    /// persisted tokens are never disclosed after sealing.
+    /// permitted while the publication is in `preparing`, `writing_pointers`,
+    /// or `ready`, and returns its continuation cursor with `lease_token`
+    /// cleared so persisted tokens are never disclosed after sealing. A
+    /// committed `ready` publication with no session row is admitted read-only
+    /// only after verifying exact persisted object count and canonical SHA-256
+    /// `manifest_digest`.
     ///
     /// When no session row exists in `preparing` — for example after a failed
     /// sealed publication is retried back into `preparing` — the method inspects
@@ -147,10 +150,11 @@ impl Database {
     ///
     /// Returns an error for malformed identity or counts, incompatible session
     /// metadata, an active lease owned by another caller, an unsealed session
-    /// outside `preparing`, a sealed session outside `preparing` or
-    /// `writing_pointers`, a partial/unplaced/divergent persisted inventory
-    /// when restoring a dropped session, post-restore quarantine, or
-    /// persistence failure.
+    /// outside `preparing`, a sealed session outside `preparing`,
+    /// `writing_pointers`, or exact-matching `ready`, a partial/unplaced/
+    /// divergent persisted inventory when restoring a dropped session or
+    /// replaying a `ready` publication without a session row, post-restore
+    /// quarantine, or persistence failure.
     pub async fn begin_registry_publication_manifest_session(
         &self,
         publication_id: &str,
@@ -195,8 +199,11 @@ impl Database {
                 .await?;
             let batch_result = match existing {
                 Some(session) if session.state == "sealed" => {
-                    if !matches!(pub_state.as_str(), "preparing" | "writing_pointers") {
-                        bail!("publication is no longer preparing or writing pointers");
+                    if !matches!(
+                        pub_state.as_str(),
+                        "preparing" | "writing_pointers" | "ready"
+                    ) {
+                        bail!("publication is no longer preparing, writing pointers, or ready");
                     }
                     if session.registry_id != registry_id
                         || session.manifest_digest != manifest_digest
@@ -209,7 +216,7 @@ impl Database {
                             CheckedStatement::row_lock(
                                 "registry_publications",
                                 "state",
-                                "publication_id = ?1 AND registry_id = ?2 AND manifest_digest = ?3 AND state IN ('preparing', 'writing_pointers')",
+                                "publication_id = ?1 AND registry_id = ?2 AND manifest_digest = ?3 AND state IN ('preparing', 'writing_pointers', 'ready')",
                                 vals![publication_id, registry_id, manifest_digest],
                                 1,
                             ),
@@ -229,6 +236,35 @@ impl Database {
                             ),
                         ])
                         .await
+                }
+                None if pub_state == "ready" => {
+                    let objects = self
+                        .registry_publication_upload_objects(publication_id)
+                        .await?;
+                    if i64::try_from(objects.len())? != expected_object_count {
+                        bail!(
+                            "committed publication object count does not match declared manifest count"
+                        );
+                    }
+                    let computed_digest =
+                        super::publication_delta::canonical_upload_objects_digest(&objects)?;
+                    if computed_digest != manifest_digest {
+                        bail!(
+                            "committed publication inventory digest does not match declared manifest digest"
+                        );
+                    }
+                    return Ok(RegistryPublicationManifestSessionRecord {
+                        publication_id: publication_id.to_owned(),
+                        registry_id,
+                        lease_token: String::new(),
+                        manifest_digest: manifest_digest.to_owned(),
+                        expected_object_count,
+                        admitted_object_count: expected_object_count,
+                        next_chunk_index: 0,
+                        state: "sealed".into(),
+                        lease_expires_at: None,
+                        resource_version: 1,
+                    });
                 }
                 other => {
                     if pub_state != "preparing" {
@@ -1537,8 +1573,60 @@ mod tests {
 
         // Terminal or failed states must fail closed even if a sealed session
         // row is still present.
+        // Exact replay against an already-committed `ready` sealed publication
+        // succeeds idempotently with lease_token masked, while mismatched
+        // digest/count and `retired`/`failed` states fail closed.
+        db.backend
+            .execute(
+                "UPDATE registry_publications
+                    SET state = 'ready', completed_at = 200, retired_at = NULL
+                  WHERE publication_id = ?1",
+                &vals![pub_sealed],
+            )
+            .await
+            .unwrap();
+        let ready_replay = db
+            .begin_registry_publication_manifest_session(
+                pub_sealed,
+                registry_id,
+                &manifest_digest,
+                1,
+                "caller-two",
+                106,
+            )
+            .await
+            .unwrap();
+        assert_eq!(ready_replay.state, "sealed");
+        assert!(ready_replay.lease_token.is_empty());
+        assert_eq!(ready_replay.admitted_object_count, 1);
+        assert!(
+            db.begin_registry_publication_manifest_session(
+                pub_sealed,
+                registry_id,
+                &"f".repeat(64),
+                1,
+                "caller-two",
+                106,
+            )
+            .await
+            .is_err(),
+            "mismatched manifest digest in ready state must fail closed"
+        );
+        assert!(
+            db.begin_registry_publication_manifest_session(
+                pub_sealed,
+                registry_id,
+                &manifest_digest,
+                2,
+                "caller-two",
+                106,
+            )
+            .await
+            .is_err(),
+            "mismatched object count in ready state must fail closed"
+        );
+
         for (forbidden_state, completed_at, retired_at) in [
-            ("ready", Some(200_i64), None::<i64>),
             ("retired", Some(200_i64), Some(201_i64)),
             ("failed", Some(200_i64), None::<i64>),
         ] {
