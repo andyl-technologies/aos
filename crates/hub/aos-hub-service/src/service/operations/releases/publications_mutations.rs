@@ -180,7 +180,12 @@ impl RpcService {
         if let Some(default_key) = default_platform_key.as_ref()
             && let Some(cached) = self.native_doc_caches.release_graphs.get(&resolved_key)
         {
-            let estimated_bytes = cached.canonical_json.len().saturating_mul(2).max(1);
+            let estimated_bytes = cached
+                .canonical_json
+                .len()
+                .saturating_mul(2)
+                .saturating_add(cached.summary.estimated_bytes())
+                .max(1);
             self.native_doc_caches.release_graphs.insert(
                 default_key.clone(),
                 Arc::clone(&cached),
@@ -190,7 +195,10 @@ impl RpcService {
         }
 
         let platform = batch.platform;
-        let mut references: Vec<ReleasedReference> = futures_util::stream::iter(batch.locators)
+        let mut fetched: Vec<(
+            ReleasedReference,
+            Arc<native_doc_cache::CachedNativeDocumentation>,
+        )> = futures_util::stream::iter(batch.locators)
             .map(|locator| {
                 let platform = platform.clone();
                 async move {
@@ -208,26 +216,41 @@ impl RpcService {
                     let document_sha256 =
                         aos_core::Sha256Digest::parse(&locator.artifact.document_sha256)
                             .map_err(RpcError::internal)?;
-                    Ok::<ReleasedReference, RpcError>(ReleasedReference {
-                        identity: NativePackageIdentity {
-                            registry_commit: locator.commit,
-                            package: locator.package,
-                            version: locator.version,
-                            platform,
-                            document_sha256,
+                    Ok::<_, RpcError>((
+                        ReleasedReference {
+                            identity: NativePackageIdentity {
+                                registry_commit: locator.commit,
+                                package: locator.package,
+                                version: locator.version,
+                                platform,
+                                document_sha256,
+                            },
+                            reference_json,
                         },
-                        reference_json,
-                    })
+                        cached,
+                    ))
                 }
             })
             .buffer_unordered(NATIVE_DOCUMENTATION_FETCH_CONCURRENCY)
             .try_collect()
             .await?;
 
-        references.sort_by(|left, right| {
+        fetched.sort_by(|(left, _), (right, _)| {
             (&left.identity.package, &left.identity.version)
                 .cmp(&(&right.identity.package, &right.identity.version))
         });
+
+        let summary = Arc::new(native_doc_cache::AbilityIndexSummary::from_checked_refs(
+            fetched
+                .iter()
+                .enumerate()
+                .map(|(index, (reference, cached))| (index, reference, &cached.document)),
+            fetched.len(),
+        ));
+        let references: Vec<ReleasedReference> = fetched
+            .into_iter()
+            .map(|(reference, _)| reference)
+            .collect();
 
         let graph = NativeReleaseGraph {
             schema: "aos.module.release-graph".into(),
@@ -238,9 +261,14 @@ impl RpcService {
         };
         let canonical_json = graph.canonical_bytes().map_err(RpcError::internal)?;
         let etag = aos_core::Sha256Digest::of_bytes(&canonical_json).to_string();
-        let estimated_bytes = canonical_json.len().saturating_mul(2).max(1);
+        let estimated_bytes = canonical_json
+            .len()
+            .saturating_mul(2)
+            .saturating_add(summary.estimated_bytes())
+            .max(1);
         let bundle = Arc::new(native_doc_cache::CachedNativeReleaseGraph {
             graph,
+            summary,
             platforms: batch.platforms,
             canonical_json,
             etag,

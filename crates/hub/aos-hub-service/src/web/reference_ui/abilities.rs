@@ -38,6 +38,12 @@ pub struct AbilityOperationRow<'a> {
     /// the same `ability.operation`. Direct links into the package's reference
     /// page always use the canonical `op-…` anchor.
     pub dom_id: Option<&'a str>,
+    /// Whether to display the owning package link inline on the collapsed
+    /// summary row (useful in cross-package operation listings).
+    pub show_package: bool,
+    /// Marks this operation as having multiple distinct handler providers
+    /// across the release (in addition to multi-handler sources on this row).
+    pub multi_provider: bool,
     /// Whether the disclosure starts expanded.
     pub open: bool,
 }
@@ -58,6 +64,8 @@ impl<'a> AbilityOperationRow<'a> {
             context,
             focus_owner: None,
             dom_id: None,
+            show_package: false,
+            multi_provider: false,
             open: false,
         }
     }
@@ -74,6 +82,20 @@ impl<'a> AbilityOperationRow<'a> {
     #[must_use]
     pub fn dom_id(mut self, dom_id: Option<&'a str>) -> Self {
         self.dom_id = dom_id;
+        self
+    }
+
+    /// Displays the coordinate package owner chip on the collapsed summary row.
+    #[must_use]
+    pub fn show_package(mut self, show_package: bool) -> Self {
+        self.show_package = show_package;
+        self
+    }
+
+    /// Marks the operation as multi-provider across the release.
+    #[must_use]
+    pub fn multi_provider(mut self, multi_provider: bool) -> Self {
+        self.multi_provider = multi_provider;
         self
     }
 
@@ -102,6 +124,22 @@ impl<'a> AbilityOperationRow<'a> {
         let handles = role_present(self.focus_owner, self.operation.sources.handler.iter());
         let consumes = role_present(self.focus_owner, self.operation.sources.effects.iter());
 
+        let distinct_handlers: BTreeSet<&str> = self
+            .operation
+            .sources
+            .handler
+            .iter()
+            .map(|source| source.owner.as_str())
+            .collect();
+        let is_multi = self.multi_provider || distinct_handlers.len() > 1;
+        let handler_state = if !self.operation.handler_available {
+            "unselected"
+        } else if is_multi {
+            "multi"
+        } else {
+            "selected"
+        };
+
         let instance_count = self.operation.configured_effects.len();
         let input_count = self.operation.input.len();
         let result_count = self.operation.result.len();
@@ -119,27 +157,34 @@ impl<'a> AbilityOperationRow<'a> {
                 data-ref-item
                 data-ref-kind="operation"
                 data-ref-path=(qualified)
-                data-ref-ability=(self.ability) {
+                data-ref-ability=(self.ability)
+                data-ref-operation=(self.name)
+                data-ref-package=[self.context.package]
+                data-ref-handler-state=(handler_state) {
                 summary.ref-op-summary {
                     div.ref-op-head {
                         code.ref-op-name {
                             span.ref-path-prefix { (self.ability) "." }
                             strong.ref-path-leaf { (self.name) }
                         }
+                        @if self.show_package {
+                            @if let Some(pkg) = self.context.package {
+                                span.ref-op-pkg { (self.context.owner_chip(pkg)) }
+                            }
+                        }
                         span.ref-badges {
-                            @if declares { (ui::badge(ui::Tone::Busy, "declares")) }
-                            @if handles { (ui::badge(ui::Tone::Good, "handles")) }
-                            @if consumes { (ui::badge(ui::Tone::Quiet, "consumes")) }
+                            @if declares { span.ref-badge.ref-badge-default { "declares" } }
+                            @if handles { span.ref-badge.ref-badge-good { "handles" } }
+                            @if consumes { span.ref-badge { "consumes" } }
                             (handler_pill)
+                            @if is_multi {
+                                span.ref-badge.ref-badge-default { "multi-provider" }
+                            }
                         }
                         span.ref-op-stats {
-                            span.ref-op-stat {
-                                (instance_count)
-                                @if instance_count == 1 { " instance" } @else { " instances" }
-                            }
-                            span.ref-op-stat {
-                                (input_count) " in · " (result_count) " out"
-                            }
+                            (instance_count)
+                            @if instance_count == 1 { " instance" } @else { " instances" }
+                            " · " (input_count) " in · " (result_count) " out"
                         }
                     }
                 }
@@ -188,21 +233,46 @@ impl OperationDrawer<'_> {
             .filter_map(|path| path.first().map(String::as_str))
             .collect();
 
-        let input_json = serde_json::to_string_pretty(&self.operation.input_type)
+        let input_owners: BTreeSet<&str> = self
+            .operation
+            .sources
+            .input
+            .iter()
+            .map(|source| source.owner.as_str())
+            .collect();
+        let result_owners: BTreeSet<&str> = self
+            .operation
+            .sources
+            .result
+            .iter()
+            .map(|source| source.owner.as_str())
+            .collect();
+        let same_declarers = input_owners == result_owners;
+
+        let input_json = serde_json::to_string(&self.operation.input_type)
             .unwrap_or_else(|_| format_inline_type(&self.operation.input_type));
-        let result_json = serde_json::to_string_pretty(&self.operation.result_type)
+        let result_json = serde_json::to_string(&self.operation.result_type)
             .unwrap_or_else(|_| format_inline_type(&self.operation.result_type));
+        let input_code_id = format!("{}-in", self.permalink_anchor);
+        let result_code_id = format!("{}-out", self.permalink_anchor);
 
         html! {
             div.ref-drawer.ref-op-body {
                 dl.ref-owner-matrix {
-                    div {
-                        dt { "Input declared by" }
-                        dd { (render_owners(self.context, &self.operation.sources.input)) }
-                    }
-                    div {
-                        dt { "Result declared by" }
-                        dd { (render_owners(self.context, &self.operation.sources.result)) }
+                    @if same_declarers {
+                        div {
+                            dt { "Declared by" }
+                            dd { (render_owner_set(self.context, &input_owners)) }
+                        }
+                    } @else {
+                        div {
+                            dt { "Input declared by" }
+                            dd { (render_owner_set(self.context, &input_owners)) }
+                        }
+                        div {
+                            dt { "Result declared by" }
+                            dd { (render_owner_set(self.context, &result_owners)) }
+                        }
                     }
                     div {
                         dt { "Handled by" }
@@ -250,30 +320,28 @@ impl OperationDrawer<'_> {
                 details.ref-raw-contract {
                     summary { "Raw JSON contracts" }
                     div.ref-raw-contract-body {
-                        div.ref-drawer-section {
-                            div.ref-raw-head {
-                                span.ref-meta-label { "Complete input contract" }
-                                button.copy
-                                    type="button"
-                                    data-copy=(input_json)
-                                    aria-label=(format!("Copy input contract JSON for {qualified}")) {
-                                    "Copy"
-                                }
+                        div.ref-raw-head {
+                            span.ref-meta-label { "Input" }
+                            button.copy
+                                type="button"
+                                data-copy-target=(input_code_id)
+                                hidden
+                                aria-label="Copy input JSON" {
+                                "Copy"
                             }
-                            pre.ref-code-block tabindex="0" { code { (input_json) } }
                         }
-                        div.ref-drawer-section {
-                            div.ref-raw-head {
-                                span.ref-meta-label { "Complete result contract" }
-                                button.copy
-                                    type="button"
-                                    data-copy=(result_json)
-                                    aria-label=(format!("Copy result contract JSON for {qualified}")) {
-                                    "Copy"
-                                }
+                        pre.ref-code-block id=(input_code_id) { code { (escape_code_text(&input_json)) } }
+                        div.ref-raw-head {
+                            span.ref-meta-label { "Result" }
+                            button.copy
+                                type="button"
+                                data-copy-target=(result_code_id)
+                                hidden
+                                aria-label="Copy result JSON" {
+                                "Copy"
                             }
-                            pre.ref-code-block tabindex="0" { code { (result_json) } }
                         }
+                        pre.ref-code-block id=(result_code_id) { code { (escape_code_text(&result_json)) } }
                     }
                 }
 
@@ -286,11 +354,11 @@ impl OperationDrawer<'_> {
                     span.ref-drawer-actions {
                         a.ref-anchor-link
                             href=(format!("#{}", self.permalink_anchor))
-                            title="Direct link to operation" { "#" }
+                            title="Direct link" { "#" }
                         button.copy.ref-permalink-btn
                             type="button"
                             data-copy-anchor=(self.permalink_anchor)
-                            aria-label=(format!("Copy permalink to {qualified}")) {
+                            aria-label="Copy permalink" {
                             "Copy link"
                         }
                     }
@@ -312,33 +380,69 @@ fn role_present<'a>(
 
 fn render_owners(context: &ReferenceContext<'_>, sources: &[DefinitionSource]) -> Html {
     let unique: BTreeSet<&str> = sources.iter().map(|source| source.owner.as_str()).collect();
-    if unique.is_empty() {
-        return html! { span.dim { "—" } };
+    render_owner_set(context, &unique)
+}
+
+fn render_owner_set(context: &ReferenceContext<'_>, unique: &BTreeSet<&str>) -> Html {
+    match unique.len() {
+        0 => html! { span.dim { "—" } },
+        1 => {
+            if let Some(owner) = unique.iter().next() {
+                context.owner_chip(owner)
+            } else {
+                html! { span.dim { "—" } }
+            }
+        }
+        _ => html! {
+            span.ref-chips {
+                @for owner in unique {
+                    (context.owner_chip(owner))
+                }
+            }
+        },
     }
-    html! {
-        span.ref-chips {
-            @for owner in unique {
-                (context.owner_chip(owner))
+}
+
+/// Escapes HTML text-node characters (`&`, `<`, `>`) without expanding quotes
+/// inside `<code>` JSON blocks, keeping raw JSON contracts compact and XSS-safe.
+fn escape_code_text(text: &str) -> Html {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            other => out.push(other),
+        }
+    }
+    Html::from_already_escaped(out)
+}
+
+fn render_instance_chips(instances: &[String]) -> Html {
+    match instances {
+        [] => html! { p.dim { "No configured instances." } },
+        [single] => html! { code.ref-chip { (single) } },
+        _ => {
+            let extra = instances.len().saturating_sub(MAX_INSTANCE_CHIPS);
+            html! {
+                span.ref-chips {
+                    @for instance in instances.iter().take(MAX_INSTANCE_CHIPS) {
+                        code.ref-chip { (instance) }
+                    }
+                    @if extra > 0 {
+                        span.ref-chip.ref-chip-more { "+" (extra) " more" }
+                    }
+                }
             }
         }
     }
 }
 
-fn render_instance_chips(instances: &[String]) -> Html {
-    if instances.is_empty() {
-        return html! { p.dim { "No configured instances." } };
-    }
-    let extra = instances.len().saturating_sub(MAX_INSTANCE_CHIPS);
-    html! {
-        ul.ref-chips {
-            @for instance in instances.iter().take(MAX_INSTANCE_CHIPS) {
-                li { code.ref-chip { (instance) } }
-            }
-            @if extra > 0 {
-                li { span.ref-chip.ref-chip-more { "+" (extra) " more" } }
-            }
-        }
-    }
+fn is_plain_single_line(text: &str) -> bool {
+    !text.contains('\n')
+        && !text.contains('`')
+        && !text.starts_with("- ")
+        && !text.starts_with("* ")
 }
 
 fn render_field_table(
@@ -350,7 +454,7 @@ fn render_field_table(
         return html! { p.dim { "None declared." } };
     }
     html! {
-        div.table-scroll role="region" aria-label=(caption) tabindex="0" {
+        div.table-scroll {
             table.ref-io-table {
                 caption.sr-only { (caption) }
                 thead {
@@ -363,6 +467,7 @@ fn render_field_table(
                 tbody {
                     @for (name, field) in fields {
                         @let has_default = defaults.is_some_and(|set| set.contains(name.as_str()));
+                        @let desc = field.description.trim();
                         tr {
                             th scope="row" {
                                 code { (name) }
@@ -379,10 +484,12 @@ fn render_field_table(
                                 }
                             }
                             td {
-                                @if field.description.trim().is_empty() {
+                                @if desc.is_empty() {
                                     span.dim { "—" }
+                                } @else if is_plain_single_line(desc) {
+                                    (desc)
                                 } @else {
-                                    (render_prose(&field.description))
+                                    (render_prose(desc))
                                 }
                             }
                         }
@@ -467,12 +574,18 @@ mod tests {
 
         let op = sample_operation(true, 20);
         let html = AbilityOperationRow::new("service", "ensure", &op, &ctx)
+            .show_package(true)
             .render()
             .into_string();
 
         let anchor = operation_anchor("service", "ensure");
         assert!(html.contains(&format!("id=\"{anchor}\"")));
         assert!(html.contains("class=\"ref-op\""));
+        assert!(html.contains("data-ref-ability=\"service\""));
+        assert!(html.contains("data-ref-operation=\"ensure\""));
+        assert!(html.contains("data-ref-package=\"nginx\""));
+        assert!(html.contains("data-ref-handler-state=\"selected\""));
+        assert!(html.contains("class=\"ref-op-pkg\""));
         assert!(html.contains("declares"));
         assert!(html.contains("handles"));
         assert!(html.contains("consumes"));
@@ -517,9 +630,18 @@ mod tests {
             .into_string();
 
         assert!(html.contains("unselected"));
-        assert!(html.contains("1 instance<"));
+        assert!(html.contains("data-ref-handler-state=\"unselected\""));
+        assert!(html.contains("1 instance ·"));
         assert!(html.contains("consumes"));
         assert!(!html.contains("declares"));
         assert!(!html.contains("handles"));
+
+        let multi_op = sample_operation(true, 1);
+        let multi_html = AbilityOperationRow::new("service", "ensure", &multi_op, &ctx)
+            .multi_provider(true)
+            .render()
+            .into_string();
+        assert!(multi_html.contains("data-ref-handler-state=\"multi\""));
+        assert!(multi_html.contains("multi-provider"));
     }
 }
