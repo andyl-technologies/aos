@@ -59,6 +59,7 @@ pub(super) async fn domain(printer: &Printer, command: &HubDomainCmd) -> Result<
             }) => {
                 let client =
                     hub_client(&request.access.hub, request.access.token.as_deref()).await?;
+                let idempotency_key = request.resolved_idempotency_key();
                 topology_plan(
                     printer,
                     &client,
@@ -66,10 +67,10 @@ pub(super) async fn domain(printer: &Printer, command: &HubDomainCmd) -> Result<
                     &hub_types::PlanDomainMutationRequest {
                         owner_scope_key: organization_scope_key(&client, org.as_deref()).await?,
                         hostname: hostname.clone(),
-                        idempotency_key: request.idempotency_key.clone(),
+                        idempotency_key: idempotency_key.clone(),
                         expected_resource_version: if_version.clone().unwrap_or_default(),
                     },
-                    &request.idempotency_key,
+                    &idempotency_key,
                 )
                 .await
             }
@@ -96,7 +97,7 @@ pub(super) async fn domain(printer: &Printer, command: &HubDomainCmd) -> Result<
                     &hub_types::PlanVerifyDomainRequest {
                         stable_id: hostname.clone(),
                         expected_resource_version: if_version.clone(),
-                        idempotency_key: request.idempotency_key.clone(),
+                        idempotency_key: request.resolved_idempotency_key(),
                     },
                 )
                 .await
@@ -117,7 +118,7 @@ pub(super) async fn domain(printer: &Printer, command: &HubDomainCmd) -> Result<
                         hub_types::PlanDeleteTopologyResourceRequest {
                             stable_id: args.hostname.clone(),
                             expected_resource_version: Some(args.if_version.clone()),
-                            idempotency_key: args.request.idempotency_key.clone(),
+                            idempotency_key: args.request.resolved_idempotency_key(),
                         },
                     ))
                 },
@@ -186,6 +187,7 @@ async fn domain_dns(printer: &Printer, command: &HubDomainDnsCmd) -> Result<()> 
             };
             let client = hub_client(&request.access.hub, request.access.token.as_deref()).await?;
             let domain_id = domain_stable_id(&client, hostname).await?;
+            let idempotency_key = request.resolved_idempotency_key();
             topology_plan(
                 printer,
                 &client,
@@ -196,9 +198,9 @@ async fn domain_dns(printer: &Printer, command: &HubDomainDnsCmd) -> Result<()> 
                         configuration: Some(configuration),
                     }),
                     expected_resource_version: if_version.clone().unwrap_or_default(),
-                    idempotency_key: request.idempotency_key.clone(),
+                    idempotency_key: idempotency_key.clone(),
                 },
-                &request.idempotency_key,
+                &idempotency_key,
             )
             .await
         }
@@ -238,6 +240,7 @@ async fn domain_certificate(printer: &Printer, command: &HubDomainCertificateCmd
             };
             let client = hub_client(&request.access.hub, request.access.token.as_deref()).await?;
             let domain_id = domain_stable_id(&client, hostname).await?;
+            let idempotency_key = request.resolved_idempotency_key();
             topology_plan(
                 printer,
                 &client,
@@ -248,9 +251,9 @@ async fn domain_certificate(printer: &Printer, command: &HubDomainCertificateCmd
                         configuration: Some(configuration),
                     }),
                     expected_resource_version: if_version.clone().unwrap_or_default(),
-                    idempotency_key: request.idempotency_key.clone(),
+                    idempotency_key: idempotency_key.clone(),
                 },
-                &request.idempotency_key,
+                &idempotency_key,
             )
             .await
         }

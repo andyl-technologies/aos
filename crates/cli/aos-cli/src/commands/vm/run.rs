@@ -17,9 +17,7 @@ use super::firmware::{
     prepare_firmware_vars, resolve_firmware_code, resolve_firmware_vars_template,
 };
 use super::pid::write_pid_file;
-use super::qemu::{
-    QemuLaunchSpec, VmPlanSpec, print_plan, qemu_command, resolve_acceleration,
-};
+use super::qemu::{QemuLaunchSpec, VmPlanSpec, print_plan, qemu_command, resolve_acceleration};
 use super::{
     COPY_BUFFER_SIZE, GIB, PID_FILE_NAME, VmArchitecture, VmStateManifest, canonical_regular_file,
     display_status, resolve_named_state_dir, set_private_directory_permissions,
@@ -108,12 +106,7 @@ pub(super) fn run_image(args: &VmRunArgs, printer: &Printer) -> Result<()> {
                 .arg(&partial_disk),
             "converting the downloaded image",
         )?;
-        fs::OpenOptions::new()
-            .write(true)
-            .open(&partial_disk)
-            .with_context(|| format!("opening {}", partial_disk.display()))?
-            .set_len(disk_bytes)
-            .with_context(|| format!("extending {}", partial_disk.display()))?;
+        extend_raw_disk(&partial_disk, disk_bytes)?;
         run_checked(
             Command::new(&sgdisk).arg("-e").arg(&partial_disk),
             "relocating the backup GPT",
@@ -198,15 +191,70 @@ fn validate_args(args: &VmRunArgs) -> Result<()> {
     Ok(())
 }
 
+pub(super) fn extend_raw_disk(path: &Path, target_bytes: u64) -> Result<()> {
+    let file = fs::OpenOptions::new()
+        .write(true)
+        .open(path)
+        .with_context(|| format!("opening {}", path.display()))?;
+    let current_len = file
+        .metadata()
+        .with_context(|| format!("inspecting {}", path.display()))?
+        .len();
+    if current_len > target_bytes {
+        let min_gib = current_len.div_ceil(GIB);
+        bail!(
+            "converted disk image {} is {} bytes, which exceeds requested --disk-size-gib ({} bytes); pass --disk-size-gib {} or larger to avoid truncating the image",
+            path.display(),
+            current_len,
+            target_bytes,
+            min_gib
+        );
+    }
+    if current_len < target_bytes {
+        file.set_len(target_bytes)
+            .with_context(|| format!("extending {}", path.display()))?;
+    }
+    Ok(())
+}
+
 pub(super) fn resolve_name(args: &VmRunArgs, image: &Path) -> Result<String> {
-    let candidate = args.name.as_deref().unwrap_or_else(|| {
-        image
-            .file_stem()
-            .and_then(OsStr::to_str)
-            .unwrap_or("aos-vm")
-    });
-    validate_vm_name(candidate)?;
-    Ok(candidate.to_string())
+    if let Some(explicit) = args.name.as_deref() {
+        validate_vm_name(explicit)?;
+        return Ok(explicit.to_string());
+    }
+    let stem = image
+        .file_stem()
+        .and_then(OsStr::to_str)
+        .unwrap_or("aos-vm");
+    let sanitized = sanitize_vm_name(stem);
+    validate_vm_name(&sanitized)?;
+    Ok(sanitized)
+}
+
+/// Normalizes a filename stem into a valid VM name without weakening explicit `--name` validation.
+fn sanitize_vm_name(raw: &str) -> String {
+    let mut sanitized = String::with_capacity(raw.len().min(64));
+    let mut prev_dash = false;
+    for byte in raw.bytes() {
+        if sanitized.len() == 64 {
+            break;
+        }
+        if byte.is_ascii_alphanumeric() || byte == b'_' {
+            sanitized.push(byte as char);
+            prev_dash = false;
+        } else if !prev_dash && !sanitized.is_empty() {
+            sanitized.push('-');
+            prev_dash = true;
+        }
+    }
+    while sanitized.ends_with('-') {
+        sanitized.pop();
+    }
+    if sanitized.is_empty() {
+        "aos-vm".to_string()
+    } else {
+        sanitized
+    }
 }
 
 fn resolve_state_dir(args: &VmRunArgs, name: &str) -> Result<PathBuf> {

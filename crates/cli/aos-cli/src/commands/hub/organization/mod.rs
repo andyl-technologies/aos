@@ -86,7 +86,7 @@ pub(in crate::commands::hub) async fn org(printer: &Printer, command: &HubOrgCmd
                     &hub_types::PlanCreateOrganizationRequest {
                         slug: slug.clone(),
                         display_name: display_name.clone(),
-                        idempotency_key: request.idempotency_key.clone(),
+                        idempotency_key: request.resolved_idempotency_key(),
                         expected_resource_version: if_version.clone().unwrap_or_default(),
                     },
                 )
@@ -115,7 +115,7 @@ pub(in crate::commands::hub) async fn org(printer: &Printer, command: &HubOrgCmd
                         slug: org.clone(),
                         display_name: display_name.clone(),
                         expected_resource_version: if_version.clone(),
-                        idempotency_key: request.idempotency_key.clone(),
+                        idempotency_key: request.resolved_idempotency_key(),
                     },
                 )
                 .await
@@ -141,7 +141,7 @@ pub(in crate::commands::hub) async fn org(printer: &Printer, command: &HubOrgCmd
                     &hub_types::PlanDeleteOrganizationRequest {
                         slug: org.clone(),
                         expected_resource_version: if_version.clone(),
-                        idempotency_key: request.idempotency_key.clone(),
+                        idempotency_key: request.resolved_idempotency_key(),
                     },
                 )
                 .await

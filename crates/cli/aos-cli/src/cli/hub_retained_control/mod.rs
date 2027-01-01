@@ -54,12 +54,26 @@ pub struct HubReviewedApplyArgs {
     /// Confirm the exact reviewed effect manifest.
     #[arg(long, value_name = "HASH")]
     pub confirm_hash: String,
-    /// Stable key reused for every retry of this apply.
+    /// Stable key reused for every retry of this apply (auto-generated when omitted).
     #[arg(long, value_name = "KEY")]
-    pub idempotency_key: String,
+    pub idempotency_key: Option<String>,
     /// Confirm non-interactive application.
     #[arg(long)]
     pub yes: bool,
+}
+
+impl HubReviewedApplyArgs {
+    /// Returns the explicit `--idempotency-key` or derives a deterministic key
+    /// from the sealed `(plan_id, confirm_hash)` pair.
+    #[must_use]
+    pub fn resolved_idempotency_key(&self) -> String {
+        self.idempotency_key.clone().unwrap_or_else(|| {
+            crate::commands::hub::mutation::deterministic_apply_idempotency_key(
+                &self.plan_id,
+                &self.confirm_hash,
+            )
+        })
+    }
 }
 
 /// Arguments shared by reviewed apply commands that start a Hub operation.
@@ -79,9 +93,19 @@ pub struct HubReviewedPlanArgs {
     /// Hub connection and authentication.
     #[command(flatten)]
     pub access: HubAccessArgs,
-    /// Stable key reused for every retry of this plan request.
+    /// Stable key reused for every retry of this plan request (auto-generated when omitted).
     #[arg(long, value_name = "KEY")]
-    pub idempotency_key: String,
+    pub idempotency_key: Option<String>,
+}
+
+impl HubReviewedPlanArgs {
+    /// Returns the explicit `--idempotency-key` or generates a fresh random key.
+    #[must_use]
+    pub fn resolved_idempotency_key(&self) -> String {
+        self.idempotency_key
+            .clone()
+            .unwrap_or_else(crate::commands::hub::mutation::new_idempotency_key)
+    }
 }
 
 /// Explicit plan/apply flow for deployment-wide instance settings.

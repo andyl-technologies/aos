@@ -46,7 +46,7 @@ pub(super) async fn run(printer: &Printer, command: &HubDeliveryCmd) -> Result<(
                 hub_rpc::PlanDeliveryDestination,
                 &pb::PlanDeliveryDestinationRequest {
                     intent: Some(intent),
-                    idempotency_key: request.idempotency_key.clone(),
+                    idempotency_key: request.resolved_idempotency_key(),
                     expected_resource_version: String::new(),
                 },
             )
@@ -94,7 +94,7 @@ pub(super) async fn run(printer: &Printer, command: &HubDeliveryCmd) -> Result<(
                 &pb::ResumeDeliveryDestinationRequest {
                     workflow_id: workflow.clone(),
                     expected_resource_version: if_version.clone(),
-                    idempotency_key: request.idempotency_key.clone(),
+                    idempotency_key: request.resolved_idempotency_key(),
                 },
             )
             .await
@@ -114,7 +114,7 @@ pub(super) async fn run(printer: &Printer, command: &HubDeliveryCmd) -> Result<(
                     &pb::PlanActivateDeliveryDestinationRequest {
                         workflow_id: workflow.clone(),
                         expected_resource_version: if_version.clone(),
-                        idempotency_key: request.idempotency_key.clone(),
+                        idempotency_key: request.resolved_idempotency_key(),
                     },
                 )
                 .await
@@ -139,7 +139,7 @@ async fn apply_reviewed(
     let request = pb::ApplyDeliveryDestinationRequest {
         plan_id: apply.plan_id.clone(),
         confirmation_hash: apply.confirm_hash.clone(),
-        idempotency_key: apply.idempotency_key.clone(),
+        idempotency_key: apply.resolved_idempotency_key(),
     };
     match stage {
         ReviewedStage::Activation => {

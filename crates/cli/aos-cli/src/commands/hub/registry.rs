@@ -112,6 +112,7 @@ async fn registry_create(printer: &Printer, command: &HubRegistryCreateCmd) -> R
             if_version,
         }) => {
             let client = hub_client(&request.access.hub, request.access.token.as_deref()).await?;
+            let idempotency_key = request.resolved_idempotency_key();
             topology_plan(
                 printer,
                 &client,
@@ -122,10 +123,10 @@ async fn registry_create(printer: &Printer, command: &HubRegistryCreateCmd) -> R
                     name: name.clone(),
                     visibility: visibility.clone().unwrap_or_else(|| "private".into()),
                     trust_keys: trust_keys.clone(),
-                    idempotency_key: request.idempotency_key.clone(),
+                    idempotency_key: idempotency_key.clone(),
                     expected_resource_version: if_version.clone().unwrap_or_default(),
                 },
-                &request.idempotency_key,
+                &idempotency_key,
             )
             .await
         }
@@ -167,6 +168,7 @@ async fn registry_update(printer: &Printer, command: &HubRegistryUpdateCmd) -> R
                 anyhow::bail!("registry update requires at least one changed field");
             }
             let client = hub_client(&request.access.hub, request.access.token.as_deref()).await?;
+            let idempotency_key = request.resolved_idempotency_key();
             topology_plan(
                 printer,
                 &client,
@@ -183,9 +185,9 @@ async fn registry_update(printer: &Printer, command: &HubRegistryUpdateCmd) -> R
                     },
                     update_mask,
                     expected_resource_version: if_version.clone().unwrap_or_default(),
-                    idempotency_key: request.idempotency_key.clone(),
+                    idempotency_key: idempotency_key.clone(),
                 },
-                &request.idempotency_key,
+                &idempotency_key,
             )
             .await
         }
@@ -251,6 +253,7 @@ async fn registry_metadata(printer: &Printer, command: &HubRegistryMetadataCmd) 
                 }
                 let client =
                     hub_client(&request.access.hub, request.access.token.as_deref()).await?;
+                let idempotency_key = request.resolved_idempotency_key();
                 topology_plan(
                     printer,
                     &client,
@@ -266,9 +269,9 @@ async fn registry_metadata(printer: &Printer, command: &HubRegistryMetadataCmd) 
                         }),
                         update_mask,
                         expected_resource_version: if_version.clone(),
-                        idempotency_key: request.idempotency_key.clone(),
+                        idempotency_key: idempotency_key.clone(),
                     },
-                    &request.idempotency_key,
+                    &idempotency_key,
                 )
                 .await
             }
@@ -322,6 +325,7 @@ async fn registry_mirror_set(printer: &Printer, command: &HubRegistryMirrorSetCm
                 anyhow::bail!("--source must use HTTPS");
             }
             let client = hub_client(&request.access.hub, request.access.token.as_deref()).await?;
+            let idempotency_key = request.resolved_idempotency_key();
             topology_plan(
                 printer,
                 &client,
@@ -348,9 +352,9 @@ async fn registry_mirror_set(printer: &Printer, command: &HubRegistryMirrorSetCm
                     }),
                     expected_resource_version: if_version.clone(),
                     update_mask: vec!["desired".into()],
-                    idempotency_key: request.idempotency_key.clone(),
+                    idempotency_key: idempotency_key.clone(),
                 },
-                &request.idempotency_key,
+                &idempotency_key,
             )
             .await
         }
@@ -403,6 +407,7 @@ async fn registry_mirror_sync(printer: &Printer, command: &HubRegistryMirrorSync
                 "registry mirror synchronization requires a non-empty --if-version"
             );
             let client = hub_client(&request.access.hub, request.access.token.as_deref()).await?;
+            let idempotency_key = request.resolved_idempotency_key();
             topology_plan(
                 printer,
                 &client,
@@ -410,9 +415,9 @@ async fn registry_mirror_sync(printer: &Printer, command: &HubRegistryMirrorSync
                 &hub_types::PlanSyncRegistryMirrorRequest {
                     registry_id: registry.clone(),
                     expected_resource_version: if_version.clone(),
-                    idempotency_key: request.idempotency_key.clone(),
+                    idempotency_key: idempotency_key.clone(),
                 },
-                &request.idempotency_key,
+                &idempotency_key,
             )
             .await
         }

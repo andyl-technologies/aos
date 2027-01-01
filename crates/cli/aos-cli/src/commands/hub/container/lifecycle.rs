@@ -71,6 +71,7 @@ async fn namespace_mutation(
                         .resource_version
                 }
             };
+            let idempotency_key = request.resolved_idempotency_key();
             topology_plan(
                 printer,
                 &client,
@@ -79,9 +80,9 @@ async fn namespace_mutation(
                     registry: registry.clone(),
                     enabled,
                     expected_resource_version,
-                    idempotency_key: request.idempotency_key.clone(),
+                    idempotency_key: idempotency_key.clone(),
                 },
-                &request.idempotency_key,
+                &idempotency_key,
             )
             .await
         }
@@ -225,6 +226,7 @@ pub(super) async fn retention(printer: &Printer, command: &HubContainerRetention
                 if let Some(value) = retain_referrers {
                     desired.retain_referrers = value == "enabled";
                 }
+                let idempotency_key = request.resolved_idempotency_key();
                 topology_plan(
                     printer,
                     &client,
@@ -235,9 +237,9 @@ pub(super) async fn retention(printer: &Printer, command: &HubContainerRetention
                             .clone()
                             .unwrap_or_else(|| desired.resource_version.clone()),
                         policy: Some(desired),
-                        idempotency_key: request.idempotency_key.clone(),
+                        idempotency_key: idempotency_key.clone(),
                     },
-                    &request.idempotency_key,
+                    &idempotency_key,
                 )
                 .await
             }

@@ -104,7 +104,7 @@ async fn instance_settings_section(
                         values,
                         clear: clear.clone(),
                         expected_resource_version: if_version.clone(),
-                        idempotency_key: request.idempotency_key.clone(),
+                        idempotency_key: request.resolved_idempotency_key(),
                     },
                 )
                 .await

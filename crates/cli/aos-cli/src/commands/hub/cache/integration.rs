@@ -174,6 +174,7 @@ async fn plan_registry_cache_stack_mutation(
     if_version: Option<&str>,
 ) -> Result<()> {
     let client = hub_client(&request.access.hub, request.access.token.as_deref()).await?;
+    let idempotency_key = request.resolved_idempotency_key();
     topology_plan(
         printer,
         &client,
@@ -182,9 +183,9 @@ async fn plan_registry_cache_stack_mutation(
             registry_id: registry.into(),
             change: Some(change),
             expected_resource_version: if_version.unwrap_or_default().into(),
-            idempotency_key: request.idempotency_key.clone(),
+            idempotency_key: idempotency_key.clone(),
         },
-        &request.idempotency_key,
+        &idempotency_key,
     )
     .await
 }

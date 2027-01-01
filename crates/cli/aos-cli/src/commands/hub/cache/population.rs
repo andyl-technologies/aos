@@ -70,7 +70,7 @@ pub(super) async fn cache_population(
                                 .unwrap_or_else(|| "integrity".into()),
                         }),
                         expected_resource_version: if_version.clone().unwrap_or_default(),
-                        idempotency_key: request.idempotency_key.clone(),
+                        idempotency_key: request.resolved_idempotency_key(),
                     },
                 )
                 .await
@@ -104,7 +104,7 @@ pub(super) async fn cache_population(
                         cache_id: cache.clone(),
                         registry_id: registry.clone(),
                         release_tag: release.clone(),
-                        idempotency_key: request.idempotency_key.clone(),
+                        idempotency_key: request.resolved_idempotency_key(),
                         expected_resource_version: if_version.clone(),
                     },
                 )
@@ -133,7 +133,7 @@ pub(super) async fn cache_population(
                         cache_id: cache.clone(),
                         registry_id: registry.clone(),
                         expected_resource_version: if_version.clone().unwrap_or_default(),
-                        idempotency_key: request.idempotency_key.clone(),
+                        idempotency_key: request.resolved_idempotency_key(),
                     },
                 )
                 .await
@@ -225,7 +225,7 @@ async fn run_coverage_operation(
                     cache_id: cache.clone(),
                     registry_id: registry.clone().unwrap_or_default(),
                     expected_resource_version: if_version.clone(),
-                    idempotency_key: request.idempotency_key.clone(),
+                    idempotency_key: request.resolved_idempotency_key(),
                 },
             )
             .await

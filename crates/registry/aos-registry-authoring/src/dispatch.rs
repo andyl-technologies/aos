@@ -57,6 +57,7 @@ pub fn is_read_only(command: &RegistryCommand) -> bool {
                 OriginCommand::Config {
                     upload_urls,
                     token,
+                    token_file,
                     view,
                     http_user,
                     http_password,
@@ -73,6 +74,7 @@ pub fn is_read_only(command: &RegistryCommand) -> bool {
         } => {
             upload_urls.is_empty()
                 && token.is_none()
+                && token_file.is_none()
                 && view.is_none()
                 && http_user.is_none()
                 && http_password.is_none()

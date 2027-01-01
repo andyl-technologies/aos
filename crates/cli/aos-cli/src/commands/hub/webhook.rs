@@ -48,7 +48,7 @@ pub(super) async fn webhook(printer: &Printer, command: &HubWebhookCmd) -> Resul
                         org_slug: org.clone(),
                         url: url.clone(),
                         events: events.clone(),
-                        idempotency_key: request.idempotency_key.clone(),
+                        idempotency_key: request.resolved_idempotency_key(),
                         secret_version_ref: secret_version_ref.clone(),
                         credential_fingerprint: credential_fingerprint.clone(),
                         expected_resource_version: if_version.clone().unwrap_or_default(),
@@ -73,7 +73,7 @@ pub(super) async fn webhook(printer: &Printer, command: &HubWebhookCmd) -> Resul
                     &hub_types::PlanDeleteWebhookRequest {
                         id: *id,
                         expected_resource_version: if_version.clone().unwrap_or_default(),
-                        idempotency_key: request.idempotency_key.clone(),
+                        idempotency_key: request.resolved_idempotency_key(),
                     },
                 )
                 .await

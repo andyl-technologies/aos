@@ -3,7 +3,7 @@
 use crate::cli::HubProfileCmd;
 use crate::commands::hub::output::print_hub_json;
 use anyhow::Result;
-use aos_cli_ui::output::{Printer, format_table};
+use aos_cli_ui::output::{OutputMode, Printer, format_table};
 
 /// Handles `aos hub login` through device authorization or explicit bootstrap.
 ///
@@ -31,7 +31,7 @@ pub(super) async fn login(
             return Ok(());
         }
         printer.info(&format!(
-            "access token issued ({}, expires in {}s):",
+            "access token issued ({}, expires in {}s; not saved to local profiles):",
             grant.token_type, grant.expires_in
         ));
         println!("{}", grant.access_token);
@@ -39,9 +39,15 @@ pub(super) async fn login(
     }
 
     let authorization = aos_hub_client::start_device_authorization(hub, scope, &[]).await?;
-    printer.info("Approve this AOS CLI in your browser:");
-    printer.plain(&format!("  {}", authorization.verification_uri_complete));
-    printer.plain(&format!("  code: {}", authorization.user_code));
+    {
+        let mut stderr = std::io::stderr().lock();
+        emit_device_authorization_prompt(
+            printer,
+            &authorization.verification_uri_complete,
+            &authorization.user_code,
+            &mut stderr,
+        )?;
+    }
     let started = std::time::Instant::now();
     let mut interval = authorization.interval.max(1) as u64;
     let grant = loop {
@@ -161,6 +167,61 @@ pub(super) fn profile(printer: &Printer, command: &HubProfileCmd) -> Result<()> 
                 printer.info(&format!("active Hub profile is now {active}"));
             }
             Ok(())
+        }
+    }
+}
+
+/// Emits the browser approval URL and device code before polling begins.
+///
+/// In `--json` and `--quiet` modes [`Printer::info`] and [`Printer::plain`] are
+/// suppressed, so writing directly to `stderr` keeps stdout clean for JSON
+/// while ensuring the operator can still see the code required to finish login.
+fn emit_device_authorization_prompt(
+    printer: &Printer,
+    verification_uri_complete: &str,
+    user_code: &str,
+    stderr: &mut impl std::io::Write,
+) -> Result<()> {
+    match printer.mode() {
+        OutputMode::Json | OutputMode::Quiet => {
+            writeln!(stderr, "Approve this AOS CLI in your browser:")?;
+            writeln!(stderr, "  {verification_uri_complete}")?;
+            writeln!(stderr, "  code: {user_code}")?;
+            stderr.flush()?;
+        }
+        OutputMode::Normal | OutputMode::Verbose => {
+            printer.info("Approve this AOS CLI in your browser:");
+            printer.plain(&format!("  {verification_uri_complete}"));
+            printer.plain(&format!("  code: {user_code}"));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn device_prompt_is_visible_on_stderr_in_json_and_quiet_modes() {
+        for printer in [Printer::new(0, false, true), Printer::new(0, true, false)] {
+            let mut stderr = Vec::new();
+            emit_device_authorization_prompt(
+                &printer,
+                "https://hub.example/activate?user_code=ABCD-EFGH",
+                "ABCD-EFGH",
+                &mut stderr,
+            )
+            .expect("writing device prompt succeeds");
+            let rendered = String::from_utf8(stderr).expect("UTF-8 stderr");
+            assert!(
+                rendered.contains("https://hub.example/activate?user_code=ABCD-EFGH"),
+                "missing verification URL in {rendered:?}"
+            );
+            assert!(
+                rendered.contains("code: ABCD-EFGH"),
+                "missing user code in {rendered:?}"
+            );
         }
     }
 }

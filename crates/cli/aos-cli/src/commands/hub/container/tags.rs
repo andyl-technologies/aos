@@ -142,6 +142,7 @@ async fn set_tag(printer: &Printer, command: &HubContainerTagSetCmd) -> Result<(
             if_version,
         } => {
             let client = client(&request.access).await?;
+            let idempotency_key = request.resolved_idempotency_key();
             topology_plan(
                 printer,
                 &client,
@@ -153,9 +154,9 @@ async fn set_tag(printer: &Printer, command: &HubContainerTagSetCmd) -> Result<(
                     target_digest: digest.clone(),
                     expected_resource_version: if_version.clone(),
                     expected_digest: if_digest.clone(),
-                    idempotency_key: request.idempotency_key.clone(),
+                    idempotency_key: idempotency_key.clone(),
                 },
-                &request.idempotency_key,
+                &idempotency_key,
             )
             .await
         }
@@ -184,20 +185,21 @@ async fn unset_tag(printer: &Printer, command: &HubContainerTagUnsetCmd) -> Resu
             if_version,
         } => {
             let client = client(&request.access).await?;
+            let idempotency_key = request.resolved_idempotency_key();
             let plan_request = plan_unset_container_tag_request(
                 registry.clone(),
                 repository.clone(),
                 tag.clone(),
                 if_version.clone().unwrap_or_default(),
                 if_digest.clone(),
-                request.idempotency_key.clone(),
+                idempotency_key.clone(),
             );
             topology_plan(
                 printer,
                 &client,
                 Method::PlanUnsetContainerTag,
                 &plan_request,
-                &request.idempotency_key,
+                &idempotency_key,
             )
             .await
         }

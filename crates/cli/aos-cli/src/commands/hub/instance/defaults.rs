@@ -43,7 +43,7 @@ struct TopologyDefaultsPatch<'a> {
     clear_endpoint: bool,
     clear_gateway: bool,
     if_version: Option<&'a str>,
-    idempotency_key: &'a str,
+    idempotency_key: String,
 }
 
 async fn plan_topology_defaults(
@@ -95,9 +95,9 @@ async fn plan_topology_defaults(
         &hub_types::PlanSetTopologyDefaultsRequest {
             defaults: Some(defaults),
             expected_resource_version: patch.if_version.unwrap_or_default().into(),
-            idempotency_key: patch.idempotency_key.into(),
+            idempotency_key: patch.idempotency_key.clone(),
         },
-        patch.idempotency_key,
+        &patch.idempotency_key,
     )
     .await
 }
@@ -181,7 +181,7 @@ pub(in crate::commands::hub) async fn organization_topology_defaults(
                         endpoint: endpoint.as_ref(),
                         gateway: gateway.as_ref(),
                         if_version: if_version.as_deref(),
-                        idempotency_key: &request.idempotency_key,
+                        idempotency_key: request.resolved_idempotency_key(),
                         ..Default::default()
                     },
                     HubTopologyMethod::PlanSetOrganizationTopologyDefaults,
@@ -232,7 +232,7 @@ pub(in crate::commands::hub) async fn organization_topology_defaults(
                         clear_endpoint: *endpoint,
                         clear_gateway: *gateway,
                         if_version: if_version.as_deref(),
-                        idempotency_key: &request.idempotency_key,
+                        idempotency_key: request.resolved_idempotency_key(),
                         ..Default::default()
                     },
                     HubTopologyMethod::PlanSetOrganizationTopologyDefaults,
@@ -296,7 +296,7 @@ pub(super) async fn instance_topology_defaults(
                         endpoint: endpoint.as_ref(),
                         gateway: gateway.as_ref(),
                         if_version: if_version.as_deref(),
-                        idempotency_key: &request.idempotency_key,
+                        idempotency_key: request.resolved_idempotency_key(),
                         ..Default::default()
                     },
                     HubTopologyMethod::PlanSetInstanceTopologyDefaults,
@@ -342,7 +342,7 @@ pub(super) async fn instance_topology_defaults(
                         clear_endpoint: *endpoint,
                         clear_gateway: *gateway,
                         if_version: if_version.as_deref(),
-                        idempotency_key: &request.idempotency_key,
+                        idempotency_key: request.resolved_idempotency_key(),
                         ..Default::default()
                     },
                     HubTopologyMethod::PlanSetInstanceTopologyDefaults,

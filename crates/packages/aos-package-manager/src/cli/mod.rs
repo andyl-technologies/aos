@@ -255,8 +255,8 @@ pub enum PackageCommand {
         /// Exact package platform
         #[arg(long)]
         platform: Option<String>,
-        /// Hub access token
-        #[arg(long, env = "AOS_TOKEN", hide_env_values = true, requires = "hub")]
+        /// Hub access token (used only with --hub)
+        #[arg(long, env = "AOS_TOKEN", hide_env_values = true)]
         token: Option<String>,
         /// Read the system package profile instead of the user profile
         #[arg(long)]

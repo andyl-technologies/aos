@@ -143,7 +143,7 @@ fn every_retained_mutation_exposes_only_plan_and_apply() {
 }
 
 #[test]
-fn planning_requires_a_caller_supplied_idempotency_key() {
+fn planning_accepts_explicit_and_omitted_idempotency_key() {
     let valid = [
         "aos",
         "hub",
@@ -172,11 +172,11 @@ fn planning_requires_a_caller_supplied_idempotency_key() {
         .into_iter()
         .filter(|argument| !matches!(*argument, "--idempotency-key" | "membership-plan-1"))
         .collect::<Vec<_>>();
-    assert!(parse_cli(without_key).is_err());
+    parse_cli(without_key).expect("plan must allow omitting --idempotency-key");
 }
 
 #[test]
-fn apply_is_sealed_and_requires_plan_confirmation_and_idempotency() {
+fn apply_is_sealed_and_requires_plan_confirmation_with_optional_idempotency() {
     let valid = [
         "aos",
         "hub",
@@ -195,7 +195,7 @@ fn apply_is_sealed_and_requires_plan_confirmation_and_idempotency() {
     ];
     parse_cli(valid).unwrap();
 
-    for missing in ["--plan-id", "--confirm-hash", "--idempotency-key"] {
+    for missing in ["--plan-id", "--confirm-hash"] {
         let index = valid
             .iter()
             .position(|argument| *argument == missing)
@@ -207,6 +207,12 @@ fn apply_is_sealed_and_requires_plan_confirmation_and_idempotency() {
             "apply accepted missing {missing}"
         );
     }
+
+    let without_key = valid
+        .into_iter()
+        .filter(|argument| !matches!(*argument, "--idempotency-key" | "token-apply-1"))
+        .collect::<Vec<_>>();
+    parse_cli(without_key).expect("apply must allow omitting --idempotency-key");
 
     for mutable in ["--owner", "--permission", "--if-version"] {
         let mut invalid = valid.to_vec();
@@ -405,8 +411,8 @@ fn assert_sealed_plan_and_apply(root: &Command, path: &[&str]) {
         .find(|arg| arg.get_long() == Some("idempotency-key"))
         .expect("plan idempotency-key");
     assert!(
-        plan_key.is_required_set(),
-        "`plan` at {} must require --idempotency-key",
+        !plan_key.is_required_set(),
+        "`plan` at {} must allow omitting --idempotency-key",
         path.join(" ")
     );
     for forbidden in ["plan", "plan-id", "confirm-hash", "yes"] {
@@ -421,7 +427,7 @@ fn assert_sealed_plan_and_apply(root: &Command, path: &[&str]) {
         .get_arguments()
         .filter_map(clap::Arg::get_long)
         .collect::<Vec<_>>();
-    for required in ["plan-id", "confirm-hash", "idempotency-key"] {
+    for required in ["plan-id", "confirm-hash"] {
         let arg = apply
             .get_arguments()
             .find(|candidate| candidate.get_long() == Some(required))
@@ -432,6 +438,20 @@ fn assert_sealed_plan_and_apply(root: &Command, path: &[&str]) {
             path.join(" ")
         );
     }
+    let apply_key = apply
+        .get_arguments()
+        .find(|candidate| candidate.get_long() == Some("idempotency-key"))
+        .unwrap_or_else(|| {
+            panic!(
+                "`apply` at {} must expose --idempotency-key",
+                path.join(" ")
+            )
+        });
+    assert!(
+        !apply_key.is_required_set(),
+        "`apply` at {} must allow omitting --idempotency-key",
+        path.join(" ")
+    );
     assert!(
         apply_longs.contains(&"yes"),
         "`apply` at {} must expose --yes",

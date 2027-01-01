@@ -61,7 +61,7 @@ mod gateway;
 mod input;
 mod instance;
 mod maintain;
-mod mutation;
+pub(crate) mod mutation;
 mod network_policy;
 mod operation;
 mod organization;

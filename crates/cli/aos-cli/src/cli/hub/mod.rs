@@ -147,7 +147,7 @@ pub enum HubCmd {
         /// Hub base URL (http:// or https://)
         #[arg(long, env = "AOS_HUB")]
         hub: String,
-        /// Bootstrap with an administrator-issued provisioning secret
+        /// Exchange a provisioning secret for a short-lived access token printed to stdout (not saved as a local profile)
         #[arg(long)]
         provisioning_token: Option<String>,
         /// Request authority at this canonical stable scope

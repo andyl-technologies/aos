@@ -49,7 +49,7 @@ pub(in crate::commands::hub) async fn project(
                         org_slug: org.clone(),
                         path: path.clone(),
                         name: name.clone(),
-                        idempotency_key: request.idempotency_key.clone(),
+                        idempotency_key: request.resolved_idempotency_key(),
                         expected_resource_version: if_version.clone().unwrap_or_default(),
                     },
                 )
@@ -86,7 +86,7 @@ pub(in crate::commands::hub) async fn project(
                         org_slug: org.clone(),
                         path: path.clone(),
                         expected_resource_version: if_version.clone().unwrap_or_default(),
-                        idempotency_key: request.idempotency_key.clone(),
+                        idempotency_key: request.resolved_idempotency_key(),
                     },
                 )
                 .await

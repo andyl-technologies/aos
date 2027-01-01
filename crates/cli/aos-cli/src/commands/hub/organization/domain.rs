@@ -67,7 +67,7 @@ pub(super) async fn organization_domain(
                         org_slug: org.clone(),
                         domain: domain.clone(),
                         expected_resource_version: if_version.clone(),
-                        idempotency_key: request.idempotency_key.clone(),
+                        idempotency_key: request.resolved_idempotency_key(),
                     },
                 )
                 .await
@@ -91,7 +91,7 @@ pub(super) async fn organization_domain(
                         org_slug: org.clone(),
                         domain: domain.clone(),
                         expected_resource_version: if_version.clone(),
-                        idempotency_key: request.idempotency_key.clone(),
+                        idempotency_key: request.resolved_idempotency_key(),
                     },
                 )
                 .await
@@ -115,7 +115,7 @@ pub(super) async fn organization_domain(
                         org_slug: org.clone(),
                         domain: domain.clone(),
                         expected_resource_version: if_version.clone(),
-                        idempotency_key: request.idempotency_key.clone(),
+                        idempotency_key: request.resolved_idempotency_key(),
                     },
                 )
                 .await

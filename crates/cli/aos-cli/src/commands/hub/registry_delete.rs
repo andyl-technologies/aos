@@ -62,7 +62,7 @@ async fn apply_registry_deletion(
             HubTopologyMethod::DeleteRegistry,
             &hub_types::ApplyDeleteTopologyResourceRequest {
                 plan_id: apply.apply.plan_id.clone(),
-                idempotency_key: apply.apply.idempotency_key.clone(),
+                idempotency_key: apply.apply.resolved_idempotency_key(),
                 confirmation_hash: apply.apply.confirm_hash.clone(),
             },
         )
@@ -105,7 +105,7 @@ async fn plan_registry_deletion(
             &hub_types::PlanDeleteTopologyResourceRequest {
                 stable_id: registry.into(),
                 expected_resource_version: if_version.map(str::to_string),
-                idempotency_key: request.idempotency_key.clone(),
+                idempotency_key: request.resolved_idempotency_key(),
             },
         )
         .await?;

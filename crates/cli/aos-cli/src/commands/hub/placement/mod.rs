@@ -316,6 +316,7 @@ async fn placement_add(printer: &Printer, command: &HubPlacementAddCmd) -> Resul
                 anyhow::bail!("archive placements cannot enable reads");
             }
             let client = hub_client(&request.access.hub, request.access.token.as_deref()).await?;
+            let idempotency_key = request.resolved_idempotency_key();
             topology_plan(
                 printer,
                 &client,
@@ -335,10 +336,10 @@ async fn placement_add(printer: &Printer, command: &HubPlacementAddCmd) -> Resul
                     read_order: Some(*read_order),
                     hash_range,
                     requires_conditional_writes: false,
-                    idempotency_key: request.idempotency_key.clone(),
+                    idempotency_key: idempotency_key.clone(),
                     expected_resource_version: if_version.clone().unwrap_or_default(),
                 },
-                &request.idempotency_key,
+                &idempotency_key,
             )
             .await
         }
@@ -383,6 +384,7 @@ async fn placement_update(printer: &Printer, command: &HubPlacementUpdateCmd) ->
                 anyhow::bail!("placement update requires at least one changed field");
             }
             let client = hub_client(&request.access.hub, request.access.token.as_deref()).await?;
+            let idempotency_key = request.resolved_idempotency_key();
             topology_plan(
                 printer,
                 &client,
@@ -395,9 +397,9 @@ async fn placement_update(printer: &Printer, command: &HubPlacementUpdateCmd) ->
                     desired_read_enabled: read.as_deref().map(|value| value == "enabled"),
                     read_order: *read_order,
                     update_mask,
-                    idempotency_key: request.idempotency_key.clone(),
+                    idempotency_key: idempotency_key.clone(),
                 },
-                &request.idempotency_key,
+                &idempotency_key,
             )
             .await
         }

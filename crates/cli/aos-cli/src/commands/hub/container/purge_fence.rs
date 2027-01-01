@@ -33,7 +33,7 @@ pub(super) async fn run(printer: &Printer, command: &HubContainerGcPurgeFenceCmd
                     registry: registry.clone(),
                     action,
                     expected_resource_version: if_version.clone(),
-                    idempotency_key: request.idempotency_key.clone(),
+                    idempotency_key: request.resolved_idempotency_key(),
                 },
             )
             .await
@@ -50,7 +50,7 @@ pub(super) async fn run(printer: &Printer, command: &HubContainerGcPurgeFenceCmd
                 Method::ApplyContainerRegistryPurgeFence,
                 &hub_types::ApplyContainerRegistryPurgeFenceRequest {
                     plan_id: apply.plan_id.clone(),
-                    idempotency_key: apply.idempotency_key.clone(),
+                    idempotency_key: apply.resolved_idempotency_key(),
                     confirmation_hash: apply.confirm_hash.clone(),
                     expected_resource_version: if_version.clone(),
                 },

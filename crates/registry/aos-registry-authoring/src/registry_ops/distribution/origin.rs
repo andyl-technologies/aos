@@ -16,6 +16,7 @@ use clap::ValueEnum as _;
 use std::path::Path;
 
 const MAX_CONFIG_FILE_BYTES: usize = 4 * 1024 * 1024;
+const MAX_SECRET_FILE_BYTES: usize = 64 * 1024;
 
 /// `apr origin` subcommands for the static dumb-HTTP git origin.
 ///
@@ -62,6 +63,7 @@ pub async fn run_origin(
         OriginCommand::Config {
             upload_urls,
             token,
+            token_file,
             view,
             http_user,
             http_password,
@@ -75,9 +77,13 @@ pub async fn run_origin(
             unset,
             registry,
         } => {
+            let token_from_file = token_file.as_deref().map(read_secret_file).transpose()?;
+            let effective_token = token.as_deref().or(token_from_file.as_deref());
             let updates = UploadConfigUpdates {
                 upload_urls,
-                token: token.as_deref(),
+                token: effective_token,
+                token_from_cli: token.is_some(),
+                token_file: token_file.as_deref(),
                 view: view.as_deref(),
                 http_user: http_user.as_deref(),
                 http_password: http_password.as_deref(),
@@ -194,6 +200,8 @@ struct UploadConfigUpdates<'a> {
     /// Replacement default destinations; empty means "not given".
     upload_urls: &'a [String],
     token: Option<&'a str>,
+    token_from_cli: bool,
+    token_file: Option<&'a Path>,
     view: Option<&'a str>,
     http_user: Option<&'a str>,
     http_password: Option<&'a str>,
@@ -209,6 +217,20 @@ struct UploadConfigUpdates<'a> {
 }
 
 impl UploadConfigUpdates<'_> {
+    /// Returns the CLI flags that supplied plaintext secrets directly in argv.
+    fn plaintext_cli_secret_flags(&self) -> Vec<&'static str> {
+        let mut flags = Vec::new();
+        if self.token_from_cli {
+            flags.push("--token");
+        }
+        if self.http_password.is_some() {
+            flags.push("--http-password");
+        }
+        if self.ssh_password.is_some() {
+            flags.push("--ssh-password");
+        }
+        flags
+    }
     /// Whether any setter flag was given at all.
     fn is_empty(&self) -> bool {
         self.upload_urls.is_empty()
@@ -383,11 +405,49 @@ fn origin_config(
     }
 
     state::save_upload_auth(&config_path, &upload)?;
+    warn_plaintext_secret_persistence(updates, &config_path, printer);
     printer.success(&format!(
         "Updated upload defaults for registry '{registry_name}'.",
     ));
     print_upload_config(&registry_name, &config_path, &upload, printer);
     Ok(())
+}
+
+/// Reads a secret from a regular file, trimming trailing line endings.
+fn read_secret_file(path: &Path) -> Result<String> {
+    let raw = aos_fs::read_regular_to_string(
+        path,
+        aos_fs::RegularReadOptions::follow(MAX_SECRET_FILE_BYTES),
+    )
+    .with_context(|| format!("reading secret file {}", path.display()))?;
+    let trimmed = raw.trim_end_matches(['\r', '\n']);
+    if trimmed.is_empty() {
+        bail!("secret file {} is empty", path.display());
+    }
+    Ok(trimmed.to_string())
+}
+
+/// Warns on stderr whenever plaintext credentials are persisted to `registries.d`.
+fn warn_plaintext_secret_persistence(
+    updates: &UploadConfigUpdates<'_>,
+    config_path: &Path,
+    printer: &Printer,
+) {
+    let cli_flags = updates.plaintext_cli_secret_flags();
+    if !cli_flags.is_empty() {
+        printer.warning(&format!(
+            "persisting plaintext secret(s) passed via {} into {} (mode 0600); avoid passing secrets on the command line (prefer --token-file or AOS_CACHE_TOKEN / AOS_HTTP_PASSWORD / AOS_SSH_PASSWORD)",
+            cli_flags.join(", "),
+            config_path.display()
+        ));
+    }
+    if let Some(token_file) = updates.token_file {
+        printer.warning(&format!(
+            "persisting token loaded from {} in plaintext into {} (mode 0600); prefer AOS_CACHE_TOKEN at upload time to avoid storing credentials on disk",
+            token_file.display(),
+            config_path.display()
+        ));
+    }
 }
 
 /// Print the persisted upload defaults, as key/value lines or JSON.
@@ -443,5 +503,101 @@ fn print_upload_config(
     }
     if upload.ssh_ask_pass {
         printer.kv("SSH ask pass", "true");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+    use tempfile::TempDir;
+
+    #[test]
+    fn read_secret_file_trims_trailing_newlines_and_rejects_empty_files() {
+        let dir = TempDir::new().unwrap();
+        let token_path = dir.path().join("token.txt");
+        std::fs::write(&token_path, "prov-secret-value\r\n").unwrap();
+        assert_eq!(read_secret_file(&token_path).unwrap(), "prov-secret-value");
+
+        let empty_path = dir.path().join("empty.txt");
+        std::fs::write(&empty_path, "\n").unwrap();
+        assert!(read_secret_file(&empty_path).is_err());
+    }
+
+    #[test]
+    fn plaintext_cli_secret_flags_reports_every_secret_passed_on_argv() {
+        let updates = UploadConfigUpdates {
+            upload_urls: &[],
+            token: Some("tok"),
+            token_from_cli: true,
+            token_file: None,
+            view: None,
+            http_user: None,
+            http_password: Some("http-pw"),
+            headers: &[],
+            s3_region: None,
+            s3_profile: None,
+            s3_endpoint: None,
+            ssh_key: None,
+            ssh_password: Some("ssh-pw"),
+            ssh_ask_pass: false,
+        };
+        assert_eq!(
+            updates.plaintext_cli_secret_flags(),
+            vec!["--token", "--http-password", "--ssh-password"]
+        );
+
+        let from_file = UploadConfigUpdates {
+            upload_urls: &[],
+            token: Some("tok"),
+            token_from_cli: false,
+            token_file: Some(Path::new("/run/secrets/token")),
+            view: None,
+            http_user: None,
+            http_password: None,
+            headers: &[],
+            s3_region: None,
+            s3_profile: None,
+            s3_endpoint: None,
+            ssh_key: None,
+            ssh_password: None,
+            ssh_ask_pass: false,
+        };
+        assert!(from_file.plaintext_cli_secret_flags().is_empty());
+    }
+
+    #[test]
+    fn origin_config_cli_accepts_token_file_and_conflicts_with_inline_token() {
+        #[derive(Parser)]
+        struct TestOriginCli {
+            #[command(subcommand)]
+            command: OriginCommand,
+        }
+
+        let parsed = TestOriginCli::try_parse_from([
+            "origin",
+            "config",
+            "--token-file",
+            "/tmp/secret.token",
+        ])
+        .expect("--token-file parses");
+        assert!(matches!(
+            parsed.command,
+            OriginCommand::Config {
+                token: None,
+                token_file: Some(ref path),
+                ..
+            } if path == Path::new("/tmp/secret.token")
+        ));
+
+        let conflict = TestOriginCli::try_parse_from([
+            "origin",
+            "config",
+            "--token",
+            "inline",
+            "--token-file",
+            "/tmp/secret.token",
+        ]);
+        assert!(conflict.is_err());
     }
 }

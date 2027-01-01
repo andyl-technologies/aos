@@ -35,12 +35,13 @@ use anyhow::{Context as _, Result};
 use aos_cli_ui::output::Printer;
 use aos_hub_client::{HubClient, HubSurfaceRef, hub_rpc as HubTopologyMethod, hub_types};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest as _, Sha256};
 
 use crate::cli::HubSetupCmd;
 use crate::commands::hub::client::hub_client;
+use crate::commands::hub::input::camel_case_json;
 use crate::commands::hub::mutation::{
-    apply_registry_plan, apply_topology_plan, confirm_destructive, new_idempotency_key,
-    topology_stable_id,
+    apply_registry_plan, apply_topology_plan, confirm_destructive,
 };
 use crate::commands::hub::organization::organization_scope_key;
 use crate::commands::hub::output::print_hub_json;
@@ -48,7 +49,7 @@ use crate::commands::input::read_bounded_file;
 
 const MAX_SETUP_SPEC_BYTES: u64 = 512 * 1024;
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct HubSetupSpec {
     #[serde(default)]
@@ -61,7 +62,7 @@ struct HubSetupSpec {
     delivery: Option<SetupDeliverySpec>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct SetupBindingSpec {
     name: String,
@@ -86,7 +87,7 @@ struct SetupBindingSpec {
     bucket_binding: Option<String>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct SetupRegistrySpec {
     org: String,
@@ -103,7 +104,7 @@ fn default_visibility() -> String {
     "public".to_string()
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct SetupPlacementSpec {
     #[serde(default)]
@@ -130,7 +131,7 @@ fn default_desired_state() -> String {
     "active".to_string()
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct SetupDeliverySpec {
     intent_file: PathBuf,
@@ -166,15 +167,27 @@ pub(super) async fn setup(printer: &Printer, command: &HubSetupCmd) -> Result<()
     let client = hub_client(&access.hub, access.token.as_deref()).await?;
     let base_dir = file.parent().unwrap_or_else(|| Path::new("."));
     let mut steps = Vec::new();
+    let mut binding_stable_id: Option<String> = None;
 
     if let Some(binding_spec) = &spec.binding {
-        steps.push(run_binding_step(&client, binding_spec, apply).await?);
+        let (outcome, stable_id) = run_binding_step(&client, binding_spec, apply).await?;
+        binding_stable_id = Some(stable_id);
+        steps.push(outcome);
     }
     if let Some(registry_spec) = &spec.registry {
         steps.push(run_registry_step(&client, registry_spec, apply).await?);
     }
     if let Some(placement_spec) = &spec.placement {
-        steps.push(run_placement_step(&client, &spec, placement_spec, apply).await?);
+        steps.push(
+            run_placement_step(
+                &client,
+                &spec,
+                placement_spec,
+                binding_stable_id.as_deref(),
+                apply,
+            )
+            .await?,
+        );
     }
     if let Some(delivery_spec) = &spec.delivery {
         steps.push(run_delivery_step(&client, base_dir, delivery_spec, apply).await?);
@@ -260,10 +273,7 @@ fn build_binding_provider(spec: &SetupBindingSpec) -> Result<hub_types::binding_
                 .region
                 .clone()
                 .context("[binding] kind=s3/r2 requires `region`")?;
-            let access_mode = spec
-                .access
-                .clone()
-                .unwrap_or_else(|| "private".to_string());
+            let access_mode = spec.access.clone().unwrap_or_else(|| "private".to_string());
             let parsed = url::Url::parse(endpoint_url).context("parsing [binding].endpoint")?;
             let host_text = parsed
                 .host_str()
@@ -314,24 +324,155 @@ fn build_binding_provider(spec: &SetupBindingSpec) -> Result<hub_types::binding_
     }
 }
 
+/// Derives a deterministic idempotency key from the canonical step payload so
+/// retrying `aos hub setup apply` after a partial failure replays already-applied steps.
+fn deterministic_setup_key(step: &str, phase: &str, payload: &impl Serialize) -> Result<String> {
+    let encoded = serde_json::to_vec(payload)?;
+    let mut hasher = Sha256::new();
+    hasher.update(b"aos-hub-setup-v1\0");
+    hasher.update(step.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(phase.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(&encoded);
+    let digest = hex::encode(hasher.finalize());
+    Ok(format!("aos-setup-{step}-{phase}-{}", &digest[..32]))
+}
+
+/// Preserves an explicit `[binding].stable_id` or derives a deterministic
+/// `storage-binding:<hex>` identity from the canonical binding specification.
+fn resolve_binding_stable_id(spec: &SetupBindingSpec) -> Result<String> {
+    if let Some(explicit) = spec.stable_id.as_deref() {
+        return Ok(explicit.to_string());
+    }
+    let encoded = serde_json::to_vec(spec)?;
+    let mut hasher = Sha256::new();
+    hasher.update(b"aos-hub-setup-binding-v1\0");
+    hasher.update(&encoded);
+    let digest = hex::encode(hasher.finalize());
+    Ok(format!("storage-binding:{}", &digest[..32]))
+}
+
+fn registry_slug(spec: &SetupRegistrySpec) -> String {
+    if spec.project.is_empty() {
+        format!("{}/{}", spec.org, spec.name)
+    } else {
+        format!("{}/{}/{}", spec.org, spec.project, spec.name)
+    }
+}
+
+fn resolve_placement_surface(root: &HubSetupSpec, spec: &SetupPlacementSpec) -> Result<String> {
+    match &spec.surface {
+        Some(explicit) => Ok(explicit.clone()),
+        None => {
+            let registry = root
+                .registry
+                .as_ref()
+                .context("[placement] requires `surface` when [registry] is omitted")?;
+            Ok(format!("registry:{}", registry_slug(registry)))
+        }
+    }
+}
+
+/// Resolves the binding ID for `[placement]`, preferring the created/planned
+/// `[binding]` `stable_id` whenever `[placement].binding` is omitted or refers
+/// to `[binding].name`.
+fn resolve_placement_binding_id(
+    root: &HubSetupSpec,
+    spec: &SetupPlacementSpec,
+    binding_stable_id: Option<&str>,
+) -> Result<String> {
+    match (&spec.binding, &root.binding, binding_stable_id) {
+        (None, _, Some(stable_id)) => Ok(stable_id.to_string()),
+        (Some(explicit), Some(root_binding), Some(stable_id)) if explicit == &root_binding.name => {
+            Ok(stable_id.to_string())
+        }
+        (Some(explicit), Some(root_binding), None) if explicit == &root_binding.name => {
+            resolve_binding_stable_id(root_binding)
+        }
+        (Some(explicit), _, _) => Ok(explicit.clone()),
+        (None, Some(root_binding), None) => resolve_binding_stable_id(root_binding),
+        (None, None, None) => anyhow::bail!("[placement] requires `binding`"),
+    }
+}
+
+/// Renders a local preview for `[placement]` during `setup plan` when the
+/// placement depends on a `[binding]` or `[registry]` declared in the same
+/// manifest that does not exist on the Hub yet.
+fn planned_placement_preview(
+    root: &HubSetupSpec,
+    spec: &SetupPlacementSpec,
+    surface_text: &str,
+    binding_id: &str,
+    manifest_binding_stable_id: Option<&str>,
+) -> Result<Option<SetupStepOutcome>> {
+    let mut missing_prereqs = Vec::new();
+    if let Some(root_binding) = &root.binding {
+        let manifest_stable_id = match manifest_binding_stable_id {
+            Some(id) => id.to_string(),
+            None => resolve_binding_stable_id(root_binding)?,
+        };
+        let targets_manifest_binding = spec.binding.is_none()
+            || spec.binding.as_deref() == Some(root_binding.name.as_str())
+            || spec.binding.as_deref() == Some(manifest_stable_id.as_str());
+        if targets_manifest_binding {
+            missing_prereqs.push(format!("binding '{}'", root_binding.name));
+        }
+    }
+    if let Some(root_registry) = &root.registry {
+        let manifest_surface = format!("registry:{}", registry_slug(root_registry));
+        let targets_manifest_registry = spec.surface.is_none() || surface_text == manifest_surface;
+        if targets_manifest_registry {
+            missing_prereqs.push(format!("registry '{}'", registry_slug(root_registry)));
+        }
+    }
+    if missing_prereqs.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(SetupStepOutcome {
+        step: format!("placement:{surface_text}/{}", spec.name),
+        status: "planned".to_string(),
+        plan_id: None,
+        confirmation_hash: None,
+        detail: format!(
+            "binding={binding_id} prefix={} kind={} (deferred until prerequisite {} created on apply)",
+            spec.prefix,
+            spec.kind,
+            missing_prereqs.join(" and ")
+        ),
+    }))
+}
+
+/// Parses a `DeliveryDestinationIntent` JSON payload, normalizing `snake_case`
+/// keys to ProtoJSON `lowerCamelCase` just like `aos hub delivery plan`.
+fn parse_delivery_intent_bytes(bytes: &[u8]) -> Result<hub_types::DeliveryDestinationIntent> {
+    let raw: serde_json::Value = serde_json::from_slice(bytes)?;
+    let normalized = camel_case_json(raw)?;
+    Ok(serde_json::from_value(normalized)?)
+}
+
 async fn run_binding_step(
     client: &HubClient,
     spec: &SetupBindingSpec,
     apply: bool,
-) -> Result<SetupStepOutcome> {
+) -> Result<(SetupStepOutcome, String)> {
     let owner_scope_key = organization_scope_key(client, spec.org.as_deref()).await?;
     let provider = build_binding_provider(spec)?;
+    let requested_stable_id = resolve_binding_stable_id(spec)?;
+    let key_input = (owner_scope_key.as_str(), requested_stable_id.as_str(), spec);
+    let plan_key = deterministic_setup_key("binding", "plan", &key_input)?;
+    let apply_key = deterministic_setup_key("binding", "apply", &key_input)?;
     let plan_response: hub_types::TopologyPlanResponse = client
         .call_topology(
             HubTopologyMethod::PlanCreateBinding,
             &hub_types::PlanBindingMutationRequest {
-                stable_id: topology_stable_id(spec.stable_id.as_deref(), "storage-binding"),
+                stable_id: requested_stable_id.clone(),
                 owner_scope_key,
                 spec: Some(hub_types::BindingSpec {
                     name: spec.name.clone(),
                     provider: Some(provider),
                 }),
-                idempotency_key: new_idempotency_key(),
+                idempotency_key: plan_key,
                 ..Default::default()
             },
         )
@@ -340,20 +481,26 @@ async fn run_binding_step(
         .plan
         .context("Hub returned binding plan without payload")?;
     if !apply {
-        return Ok(SetupStepOutcome {
-            step: format!("binding:{}", spec.name),
-            status: "planned".to_string(),
-            plan_id: Some(plan.plan_id),
-            confirmation_hash: Some(plan.confirmation_hash),
-            detail: format!("kind={} ready to apply", spec.kind),
-        });
+        return Ok((
+            SetupStepOutcome {
+                step: format!("binding:{}", spec.name),
+                status: "planned".to_string(),
+                plan_id: Some(plan.plan_id),
+                confirmation_hash: Some(plan.confirmation_hash),
+                detail: format!(
+                    "stable_id={requested_stable_id} kind={} ready to apply",
+                    spec.kind
+                ),
+            },
+            requested_stable_id,
+        ));
     }
     let created: hub_types::BindingResponse = client
         .call_topology(
             HubTopologyMethod::CreateBinding,
             &hub_types::ApplyBindingMutationRequest {
                 plan_id: plan.plan_id.clone(),
-                idempotency_key: new_idempotency_key(),
+                idempotency_key: apply_key,
                 confirmation_hash: plan.confirmation_hash.clone(),
             },
         )
@@ -361,14 +508,18 @@ async fn run_binding_step(
     let stable = created
         .binding
         .map(|b| b.stable_id)
-        .unwrap_or_else(|| spec.name.clone());
-    Ok(SetupStepOutcome {
-        step: format!("binding:{}", spec.name),
-        status: "applied".to_string(),
-        plan_id: Some(plan.plan_id),
-        confirmation_hash: Some(plan.confirmation_hash),
-        detail: format!("created binding {stable}"),
-    })
+        .filter(|value| !value.is_empty())
+        .unwrap_or(requested_stable_id);
+    Ok((
+        SetupStepOutcome {
+            step: format!("binding:{}", spec.name),
+            status: "applied".to_string(),
+            plan_id: Some(plan.plan_id),
+            confirmation_hash: Some(plan.confirmation_hash),
+            detail: format!("created binding {stable}"),
+        },
+        stable,
+    ))
 }
 
 async fn run_registry_step(
@@ -376,11 +527,8 @@ async fn run_registry_step(
     spec: &SetupRegistrySpec,
     apply: bool,
 ) -> Result<SetupStepOutcome> {
-    let slug = if spec.project.is_empty() {
-        format!("{}/{}", spec.org, spec.name)
-    } else {
-        format!("{}/{}/{}", spec.org, spec.project, spec.name)
-    };
+    let slug = registry_slug(spec);
+    let plan_key = deterministic_setup_key("registry", "plan", spec)?;
     let plan_response: hub_types::TopologyPlanResponse = client
         .call_topology(
             HubTopologyMethod::PlanCreateRegistry,
@@ -391,7 +539,7 @@ async fn run_registry_step(
                 visibility: spec.visibility.clone(),
                 trust_keys: spec.trust_keys.clone(),
                 expected_resource_version: String::new(),
-                idempotency_key: new_idempotency_key(),
+                idempotency_key: plan_key,
             },
         )
         .await?;
@@ -407,10 +555,11 @@ async fn run_registry_step(
             detail: format!("visibility={} ready to apply", spec.visibility),
         });
     }
+    let apply_key = deterministic_setup_key("registry", "apply", spec)?;
     let _created: hub_types::RegistryResponse = client
         .call_topology(
             HubTopologyMethod::CreateRegistry,
-            &apply_registry_plan(&plan.plan_id, &new_idempotency_key(), &plan.confirmation_hash),
+            &apply_registry_plan(&plan.plan_id, &apply_key, &plan.confirmation_hash),
         )
         .await?;
     Ok(SetupStepOutcome {
@@ -426,41 +575,35 @@ async fn run_placement_step(
     client: &HubClient,
     root: &HubSetupSpec,
     spec: &SetupPlacementSpec,
+    created_binding_stable_id: Option<&str>,
     apply: bool,
 ) -> Result<SetupStepOutcome> {
-    let surface_text = match &spec.surface {
-        Some(explicit) => explicit.clone(),
-        None => {
-            let registry = root
-                .registry
-                .as_ref()
-                .context("[placement] requires `surface` when [registry] is omitted")?;
-            if registry.project.is_empty() {
-                format!("registry:{}/{}", registry.org, registry.name)
-            } else {
-                format!(
-                    "registry:{}/{}/{}",
-                    registry.org, registry.project, registry.name
-                )
-            }
-        }
-    };
-    let binding_name = spec
-        .binding
-        .clone()
-        .or_else(|| root.binding.as_ref().map(|b| b.name.clone()))
-        .context("[placement] requires `binding`")?;
+    let surface_text = resolve_placement_surface(root, spec)?;
+    let binding_id = resolve_placement_binding_id(root, spec, created_binding_stable_id)?;
     let surface: HubSurfaceRef = surface_text.parse()?;
-    let read_enabled = spec
-        .read_enabled
-        .unwrap_or_else(|| spec.kind != "archive");
+
+    if !apply
+        && let Some(preview) = planned_placement_preview(
+            root,
+            spec,
+            &surface_text,
+            &binding_id,
+            created_binding_stable_id,
+        )?
+    {
+        return Ok(preview);
+    }
+
+    let read_enabled = spec.read_enabled.unwrap_or_else(|| spec.kind != "archive");
+    let key_input = (surface_text.as_str(), binding_id.as_str(), spec);
+    let plan_key = deterministic_setup_key("placement", "plan", &key_input)?;
     let plan_response: hub_types::TopologyPlanResponse = client
         .call_topology(
             HubTopologyMethod::PlanCreatePlacement,
             &hub_types::PlanCreatePlacementRequest {
                 surface: Some(surface.to_message()),
                 name: spec.name.clone(),
-                binding_id: binding_name.clone(),
+                binding_id: binding_id.clone(),
                 prefix: spec.prefix.clone(),
                 kind: spec.kind.clone(),
                 desired_state: spec.desired_state.clone(),
@@ -469,7 +612,7 @@ async fn run_placement_step(
                 hash_range: None,
                 requires_conditional_writes: false,
                 expected_resource_version: String::new(),
-                idempotency_key: new_idempotency_key(),
+                idempotency_key: plan_key,
             },
         )
         .await?;
@@ -482,13 +625,14 @@ async fn run_placement_step(
             status: "planned".to_string(),
             plan_id: Some(plan.plan_id),
             confirmation_hash: Some(plan.confirmation_hash),
-            detail: format!("binding={binding_name} prefix={} ready to apply", spec.prefix),
+            detail: format!("binding={binding_id} prefix={} ready to apply", spec.prefix),
         });
     }
+    let apply_key = deterministic_setup_key("placement", "apply", &key_input)?;
     let _created: hub_types::PlacementResponse = client
         .call_topology(
             HubTopologyMethod::CreatePlacement,
-            &apply_topology_plan(&plan.plan_id, &new_idempotency_key(), &plan.confirmation_hash),
+            &apply_topology_plan(&plan.plan_id, &apply_key, &plan.confirmation_hash),
         )
         .await?;
     Ok(SetupStepOutcome {
@@ -512,19 +656,19 @@ async fn run_delivery_step(
         base_dir.join(&spec.intent_file)
     };
     let bytes = read_bounded_file(&intent_path, MAX_SETUP_SPEC_BYTES, "delivery intent")?;
-    let intent: hub_types::DeliveryDestinationIntent =
-        serde_json::from_slice(&bytes).with_context(|| {
-            format!(
-                "decoding DeliveryDestinationIntent from {}",
-                intent_path.display()
-            )
-        })?;
+    let intent = parse_delivery_intent_bytes(&bytes).with_context(|| {
+        format!(
+            "decoding DeliveryDestinationIntent from {}",
+            intent_path.display()
+        )
+    })?;
+    let plan_key = deterministic_setup_key("delivery", "plan", &intent)?;
     let plan_response: hub_types::TopologyPlanResponse = client
         .call_topology(
             HubTopologyMethod::PlanDeliveryDestination,
             &hub_types::PlanDeliveryDestinationRequest {
-                intent: Some(intent),
-                idempotency_key: new_idempotency_key(),
+                intent: Some(intent.clone()),
+                idempotency_key: plan_key,
                 expected_resource_version: String::new(),
             },
         )
@@ -541,13 +685,14 @@ async fn run_delivery_step(
             detail: format!("intent={} ready to apply", intent_path.display()),
         });
     }
+    let apply_key = deterministic_setup_key("delivery", "apply", &intent)?;
     let workflow: hub_types::DeliveryWorkflowResponse = client
         .call_topology(
             HubTopologyMethod::ApplyDeliveryDestination,
             &hub_types::ApplyDeliveryDestinationRequest {
                 plan_id: plan.plan_id.clone(),
                 confirmation_hash: plan.confirmation_hash.clone(),
-                idempotency_key: new_idempotency_key(),
+                idempotency_key: apply_key,
             },
         )
         .await?;
@@ -597,5 +742,239 @@ prefix = "acme/main"
     fn empty_setup_spec_is_rejected() {
         let spec: HubSetupSpec = toml::from_str("").unwrap();
         assert!(validate_setup_spec(&spec).is_err());
+    }
+
+    #[test]
+    fn placement_resolves_created_binding_stable_id_instead_of_binding_name() {
+        let spec: HubSetupSpec = toml::from_str(
+            r#"
+[binding]
+name = "primary"
+org = "acme"
+kind = "deployment-r2"
+bucket_binding = "REGISTRY_BUCKET"
+
+[registry]
+org = "acme"
+name = "main"
+
+[placement]
+name = "primary"
+binding = "primary"
+prefix = "acme/main"
+"#,
+        )
+        .unwrap();
+        let placement = spec.placement.as_ref().unwrap();
+
+        // Explicit `binding = "primary"` matches `[binding].name`, so it resolves to the created stable_id.
+        let resolved = resolve_placement_binding_id(
+            &spec,
+            placement,
+            Some("storage-binding:0123456789abcdef0123456789abcdef"),
+        )
+        .unwrap();
+        assert_eq!(resolved, "storage-binding:0123456789abcdef0123456789abcdef");
+
+        // Omitting `[placement].binding` also resolves to the created stable_id.
+        let mut omitted_binding = placement.clone();
+        omitted_binding.binding = None;
+        let resolved_omitted = resolve_placement_binding_id(
+            &spec,
+            &omitted_binding,
+            Some("storage-binding:fedcba9876543210fedcba9876543210"),
+        )
+        .unwrap();
+        assert_eq!(
+            resolved_omitted,
+            "storage-binding:fedcba9876543210fedcba9876543210"
+        );
+
+        // Referencing an unrelated existing binding preserves that explicit ID.
+        let mut external_binding = placement.clone();
+        external_binding.binding = Some("storage-binding:external-existing".to_string());
+        let resolved_external = resolve_placement_binding_id(
+            &spec,
+            &external_binding,
+            Some("storage-binding:0123456789abcdef0123456789abcdef"),
+        )
+        .unwrap();
+        assert_eq!(resolved_external, "storage-binding:external-existing");
+
+        // When binding_stable_id is None and placement references `[binding].name`,
+        // it still resolves to the deterministic binding stable_id rather than the name.
+        let resolved_deterministic = resolve_placement_binding_id(&spec, placement, None).unwrap();
+        assert_eq!(
+            resolved_deterministic,
+            resolve_binding_stable_id(spec.binding.as_ref().unwrap()).unwrap()
+        );
+    }
+
+    #[test]
+    fn setup_delivery_intent_accepts_snake_case_and_camel_case_keys() {
+        let snake = br#"{
+          "surface": { "cache_slug": "acme/builds" },
+          "owner_scope_key": "org:0123456789abcdef0123456789abcdef",
+          "existing_endpoint": {
+            "endpoint_id": "delivery-endpoint:builds-cdn",
+            "generation": "1"
+          },
+          "placement_name": "primary",
+          "client_base_path": "/",
+          "access_policy": { "public": true },
+          "capabilities": { "serves_cache": true },
+          "audiences": ["nix_cache"]
+        }"#;
+        let parsed = parse_delivery_intent_bytes(snake).unwrap();
+        assert_eq!(
+            parsed.owner_scope_key,
+            "org:0123456789abcdef0123456789abcdef"
+        );
+        assert_eq!(parsed.placement_name, "primary");
+
+        let camel = br#"{
+          "surface": { "cacheSlug": "acme/builds" },
+          "ownerScopeKey": "org:0123456789abcdef0123456789abcdef",
+          "existingEndpoint": {
+            "endpointId": "delivery-endpoint:builds-cdn",
+            "generation": "1"
+          },
+          "placementName": "primary",
+          "clientBasePath": "/",
+          "accessPolicy": { "public": true },
+          "capabilities": { "servesCache": true },
+          "audiences": ["nix_cache"]
+        }"#;
+        let parsed_camel = parse_delivery_intent_bytes(camel).unwrap();
+        assert_eq!(parsed, parsed_camel);
+    }
+
+    #[test]
+    fn setup_idempotency_keys_and_binding_ids_are_deterministic_across_retries() {
+        let spec: HubSetupSpec = toml::from_str(
+            r#"
+[binding]
+name = "primary"
+org = "acme"
+kind = "local-fs"
+root = "/var/lib/aos-hub/storage"
+
+[registry]
+org = "acme"
+name = "main"
+visibility = "public"
+"#,
+        )
+        .unwrap();
+        let binding = spec.binding.as_ref().unwrap();
+        let registry = spec.registry.as_ref().unwrap();
+
+        let id_a = resolve_binding_stable_id(binding).unwrap();
+        let id_b = resolve_binding_stable_id(binding).unwrap();
+        assert_eq!(id_a, id_b);
+        assert!(id_a.starts_with("storage-binding:"));
+
+        let reg_plan_a = deterministic_setup_key("registry", "plan", registry).unwrap();
+        let reg_plan_b = deterministic_setup_key("registry", "plan", registry).unwrap();
+        let reg_apply = deterministic_setup_key("registry", "apply", registry).unwrap();
+        assert_eq!(reg_plan_a, reg_plan_b);
+        assert_ne!(reg_plan_a, reg_apply);
+        assert!(reg_plan_a.len() <= 120);
+
+        let mut modified_registry = registry.clone();
+        modified_registry.visibility = "private".to_string();
+        let reg_plan_modified =
+            deterministic_setup_key("registry", "plan", &modified_registry).unwrap();
+        assert_ne!(reg_plan_a, reg_plan_modified);
+    }
+
+    #[test]
+    fn setup_plan_previews_placement_when_prerequisites_are_declared_in_same_manifest() {
+        let spec: HubSetupSpec = toml::from_str(
+            r#"
+[binding]
+name = "primary"
+org = "acme"
+kind = "deployment-r2"
+bucket_binding = "REGISTRY_BUCKET"
+
+[registry]
+org = "acme"
+name = "main"
+
+[placement]
+name = "primary"
+binding = "primary"
+prefix = "acme/main"
+"#,
+        )
+        .unwrap();
+        let placement = spec.placement.as_ref().unwrap();
+        let surface_text = resolve_placement_surface(&spec, placement).unwrap();
+        let binding_id = resolve_placement_binding_id(&spec, placement, None).unwrap();
+
+        let preview = planned_placement_preview(&spec, placement, &surface_text, &binding_id, None)
+            .unwrap()
+            .expect("multi-section setup plan must preview placement instead of failing");
+        assert_eq!(preview.status, "planned");
+        assert!(preview.plan_id.is_none());
+        assert!(preview.detail.contains("binding 'primary'"));
+        assert!(preview.detail.contains("registry 'acme/main'"));
+
+        // Standalone placement targeting pre-existing resources does not trigger local preview.
+        let standalone: HubSetupSpec = toml::from_str(
+            r#"
+[placement]
+surface = "registry:acme/existing"
+name = "primary"
+binding = "storage-binding:existing"
+prefix = "acme/existing"
+"#,
+        )
+        .unwrap();
+        let standalone_placement = standalone.placement.as_ref().unwrap();
+        assert!(
+            planned_placement_preview(
+                &standalone,
+                standalone_placement,
+                "registry:acme/existing",
+                "storage-binding:existing",
+                None,
+            )
+            .unwrap()
+            .is_none()
+        );
+
+        // Declaring `[binding]` in the same manifest must NOT falsely defer a placement
+        // that targets an unrelated pre-existing external binding and existing surface.
+        let mixed: HubSetupSpec = toml::from_str(
+            r#"
+[binding]
+name = "new-binding"
+org = "acme"
+kind = "deployment-r2"
+bucket_binding = "NEW_BUCKET"
+
+[placement]
+surface = "registry:acme/existing"
+name = "primary"
+binding = "storage-binding:external-existing"
+prefix = "acme/existing"
+"#,
+        )
+        .unwrap();
+        let mixed_placement = mixed.placement.as_ref().unwrap();
+        let new_binding_id = resolve_binding_stable_id(mixed.binding.as_ref().unwrap()).unwrap();
+        assert!(
+            planned_placement_preview(
+                &mixed,
+                mixed_placement,
+                "registry:acme/existing",
+                "storage-binding:external-existing",
+                Some(&new_binding_id),
+            )
+            .unwrap()
+            .is_none()
+        );
     }
 }

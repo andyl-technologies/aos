@@ -19,8 +19,8 @@ pub struct ImageSelectionArgs {
     /// Use a Hub origin instead of a configured Git/HTTP registry.
     #[arg(long, env = "AOS_HUB")]
     pub hub: Option<String>,
-    /// Bearer token for private Hub registries (or AOS_TOKEN in Hub mode).
-    #[arg(long, requires = "hub")]
+    /// Bearer token for private Hub registries (falls back to AOS_HUB_TOKEN, AOS_TOKEN, or a stored Hub profile).
+    #[arg(long)]
     pub token: Option<String>,
     /// Configured APM registry name, or registry slug with --hub.
     #[arg(long)]

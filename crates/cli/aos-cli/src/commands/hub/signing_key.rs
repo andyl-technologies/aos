@@ -92,7 +92,7 @@ async fn signing_key_enroll(printer: &Printer, command: &HubSigningKeyEnrollCmd)
                     public_key_fingerprint: public_key_fingerprint.clone(),
                     custody: custody.clone(),
                     expected_resource_version: String::new(),
-                    idempotency_key: request.idempotency_key.clone(),
+                    idempotency_key: request.resolved_idempotency_key(),
                 },
             )
             .await
@@ -135,7 +135,7 @@ async fn signing_key_rotate(printer: &Printer, command: &HubSigningKeyRotateCmd)
                     public_key_fingerprint: public_key_fingerprint.clone(),
                     custody: custody.clone(),
                     expected_resource_version: if_version.clone(),
-                    idempotency_key: request.idempotency_key.clone(),
+                    idempotency_key: request.resolved_idempotency_key(),
                 },
             )
             .await
@@ -171,7 +171,7 @@ async fn signing_key_retire(printer: &Printer, command: &HubSigningKeyRetireCmd)
                     scope_key: scope.clone(),
                     name: name.clone(),
                     expected_resource_version: if_version.clone(),
-                    idempotency_key: request.idempotency_key.clone(),
+                    idempotency_key: request.resolved_idempotency_key(),
                 },
             )
             .await
@@ -229,7 +229,7 @@ async fn signing_key_usage(printer: &Printer, command: &HubSigningKeyUsageCmd) -
                     signing_key_generation: generation.get(),
                     state: state.clone(),
                     expected_resource_version: if_version.clone(),
-                    idempotency_key: request.idempotency_key.clone(),
+                    idempotency_key: request.resolved_idempotency_key(),
                 },
             )
             .await

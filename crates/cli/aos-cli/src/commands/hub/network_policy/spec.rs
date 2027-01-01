@@ -268,7 +268,7 @@ pub(super) fn build_revision_plan_request(
             },
         }),
         expected_resource_version: args.if_version.clone().unwrap_or_default(),
-        idempotency_key: args.request.idempotency_key.clone(),
+        idempotency_key: args.request.resolved_idempotency_key(),
         update_mask: network_policy_revision_update_mask(
             args.protected_transport.is_some(),
             updates_trusted_ingress,

@@ -136,6 +136,7 @@ async fn cache_create(printer: &Printer, command: &HubCacheCreateCmd) -> Result<
             let owner = qualified_cache_owner(cache)?;
             let client = hub_client(&request.access.hub, request.access.token.as_deref()).await?;
             let owner_scope_key = organization_scope_key(&client, Some(owner)).await?;
+            let idempotency_key = request.resolved_idempotency_key();
             topology_plan(
                 printer,
                 &client,
@@ -161,9 +162,9 @@ async fn cache_create(printer: &Printer, command: &HubCacheCreateCmd) -> Result<
                         "want_mass_query".into(),
                     ],
                     expected_resource_version: if_version.clone().unwrap_or_default(),
-                    idempotency_key: request.idempotency_key.clone(),
+                    idempotency_key: idempotency_key.clone(),
                 },
-                &request.idempotency_key,
+                &idempotency_key,
             )
             .await
         }
@@ -226,6 +227,7 @@ async fn cache_update(printer: &Printer, command: &HubCacheUpdateCmd) -> Result<
                 update_mask.push("want_mass_query".into());
             }
             let client = hub_client(&request.access.hub, request.access.token.as_deref()).await?;
+            let idempotency_key = request.resolved_idempotency_key();
             topology_plan(
                 printer,
                 &client,
@@ -243,9 +245,9 @@ async fn cache_update(printer: &Printer, command: &HubCacheUpdateCmd) -> Result<
                     }),
                     update_mask,
                     expected_resource_version: if_version.clone().unwrap_or_default(),
-                    idempotency_key: request.idempotency_key.clone(),
+                    idempotency_key: idempotency_key.clone(),
                 },
-                &request.idempotency_key,
+                &idempotency_key,
             )
             .await
         }
