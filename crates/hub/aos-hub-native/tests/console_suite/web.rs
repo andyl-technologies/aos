@@ -238,6 +238,8 @@ async fn static_assets_are_served_by_the_shared_router() {
         ("/_assets/style.css", "text/css; charset=utf-8"),
         ("/_assets/app.js", "text/javascript; charset=utf-8"),
         ("/_assets/ref-composer.js", "text/javascript; charset=utf-8"),
+        ("/_assets/ref-tray.js", "text/javascript; charset=utf-8"),
+        ("/_assets/ref-snapshot.js", "text/javascript; charset=utf-8"),
         ("/_assets/theme.js", "text/javascript; charset=utf-8"),
         ("/_assets/passkey.js", "text/javascript; charset=utf-8"),
         ("/_assets/upload.js", "text/javascript; charset=utf-8"),

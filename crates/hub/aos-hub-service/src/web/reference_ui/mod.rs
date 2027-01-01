@@ -378,5 +378,25 @@ mod tests {
         assert!(!composer_js.contains("eval("));
         assert!(!composer_js.contains("new Function"));
         assert!(!composer_js.contains(".innerHTML"));
+
+        let tray_js = crate::web::assets::REF_TRAY_JS;
+        assert!(tray_js.contains("aos-hub:system-tray:v1:"));
+        assert!(tray_js.contains("aos-hub:snapshot-overlay:v1"));
+        assert!(tray_js.contains("URL.createObjectURL"));
+        assert!(tray_js.contains("aos vm run"));
+        assert!(tray_js.contains("aos container pull"));
+        assert!(!tray_js.contains("eval("));
+        assert!(!tray_js.contains("new Function"));
+        assert!(!tray_js.contains(".innerHTML"));
+
+        let snapshot_js = crate::web::assets::REF_SNAPSHOT_JS;
+        assert!(snapshot_js.contains("Local only · Never uploaded"));
+        assert!(snapshot_js.contains("aos.module.documentation"));
+        assert!(snapshot_js.contains("aos.package.transaction"));
+        assert!(snapshot_js.contains("NativeDeploymentReport"));
+        assert!(snapshot_js.contains("aos-hub:snapshot-overlay:v1"));
+        assert!(!snapshot_js.contains("eval("));
+        assert!(!snapshot_js.contains("new Function"));
+        assert!(!snapshot_js.contains(".innerHTML"));
     }
 }

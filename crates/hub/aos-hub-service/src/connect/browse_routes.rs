@@ -473,12 +473,18 @@ pub(super) async fn browse_dispatch(
             "containers/tag" => browse::container_tag(&svc, &headers, &slug, &q).await,
             "containers/manifest" => browse::container_manifest(&svc, &headers, &slug, &q).await,
             "channels" => browse::channels(&svc, &headers, &slug, &q).await,
-            "releases" => browse::releases(&svc, &headers, &slug, &q).await,
+            "releases" | "releases/compare" => browse::releases(&svc, &headers, &slug, &q).await,
             // Diagnostics moved to settings, which checks permissions itself.
             "health" => Rendered::Redirect(format!("/{slug}/-/settings")),
             other => {
                 if let Some(name) = other.strip_prefix("packages/").filter(|n| !n.is_empty()) {
                     browse::package(&svc, &headers, &slug, name, &q).await
+                } else if let Some(package) = other
+                    .strip_prefix("docs/")
+                    .and_then(|rest| rest.strip_suffix("/compare"))
+                    .filter(|package| !package.is_empty() && !package.contains('/'))
+                {
+                    browse::documentation_compare(&svc, &headers, &slug, package, &q).await
                 } else if let Some(selection) = documentation_selection(other, "docs/") {
                     browse::documentation(
                         &svc,
@@ -573,6 +579,8 @@ pub(super) fn mount_browse_routes(mut r: Router<SharedState>) -> Router<SharedSt
         .route("/_assets/style.css", get(assets::stylesheet))
         .route("/_assets/app.js", get(assets::app_js))
         .route("/_assets/ref-composer.js", get(assets::ref_composer_js))
+        .route("/_assets/ref-tray.js", get(assets::ref_tray_js))
+        .route("/_assets/ref-snapshot.js", get(assets::ref_snapshot_js))
         .route("/_assets/theme.js", get(assets::theme_js))
         .route("/_assets/hub.css", get(assets::hub_css))
         .route("/_assets/hub.js", get(assets::hub_js))

@@ -61,6 +61,7 @@ impl Document<'_> {
                     link rel="stylesheet" href=(format!("/_assets/hub.css?v={version}"));
                     script src=(format!("/_assets/app.js?v={version}")) defer {}
                     script src=(format!("/_assets/hub.js?v={version}")) defer {}
+                    script src=(format!("/_assets/ref-tray.js?v={version}")) defer {}
                 }
                 body.managed[managed] {
                     a.skip-link href="#main-content" { "Skip to content" }
@@ -95,6 +96,10 @@ impl Document<'_> {
                     }
                     (breadcrumb(self.crumbs))
                     div.hub-tools {
+                        button.hub-tray-btn type="button" data-ref-tray-toggle hidden {
+                            "My System "
+                            span.ref-tray-badge data-ref-tray-badge { "0 pkgs · 0 opts" }
+                        }
                         button.hub-search type="button" data-palette-open hidden {
                             span.search-icon aria-hidden="true" {} span.search-label { "Search" } kbd { "/" }
                         }

@@ -20,7 +20,7 @@ use std::collections::BTreeMap;
 
 use aos_hub_db::db::Database;
 
-pub(crate) use compare::{PackageChanges, compare_page};
+pub(crate) use compare::{ContractSurfaceChip, PackageChanges, compare_page};
 pub(crate) use detail::release_page;
 pub(crate) use directory::releases_page;
 pub(crate) use rollout::{

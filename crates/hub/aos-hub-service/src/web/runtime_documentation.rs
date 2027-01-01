@@ -33,14 +33,16 @@ document.querySelector('#runtime-file')?.addEventListener('change', async (event
 
 /// Renders the import form, followed by the outcome of the last submission.
 fn page(outcome: Markup) -> String {
+    let version = super::assets::asset_version();
     let body = html! {
         h1 { "Runtime abilities" }
+        div #ref-snapshot-workspace .ref-snapshot-workspace hidden {}
         (outcome)
         form.document-form method="post" action="/-/runtime-abilities" {
             h2 { "Inspect JSON document" }
             p.dim {
-                "Accepts " code { "options.json" } " or "
-                code { "aos.package.transaction" } " JSON. Not stored."
+                "Accepts " code { "options.json" } " (" code { "aos.module.documentation" } ") or "
+                code { "transaction.json" } " (" code { "aos.package.transaction" } "). Not stored."
             }
             label for="runtime-file" { "JSON file" }
             input #runtime-file type="file" accept="application/json,.json";
@@ -50,6 +52,7 @@ fn page(outcome: Markup) -> String {
             button type="submit" { "Inspect document" }
         }
         script src="/_assets/runtime-documentation.js" defer {}
+        script src=(format!("/_assets/ref-snapshot.js?v={version}")) defer {}
     };
     document_page(
         "Runtime abilities",
