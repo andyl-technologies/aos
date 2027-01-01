@@ -749,3 +749,30 @@ async fn abilities_browse_paginates_filters_and_stays_compact_on_large_release()
     assert!(filtered.contains("data-ref-package=\"pkg-42\""));
     assert!(!filtered.contains("data-ref-package=\"pkg-00\""));
 }
+
+#[tokio::test]
+async fn package_detail_loads_sibling_documented_platforms_and_unified_reference_sections() {
+    let fixture = seed_documented_release("pkg-unified", 3, &[1], Duration::ZERO).await;
+    let headers = HeaderMap::new();
+    let query = BrowseQuery {
+        release: Some("1.0.0".into()),
+        ..BrowseQuery::default()
+    };
+
+    let Rendered::Html(html) =
+        browse::package(&fixture.service, &headers, &fixture.slug, "pkg-01", &query).await
+    else {
+        panic!("expected HTML package detail page");
+    };
+
+    assert!(html.contains("class=\"ref-doc-card\""));
+    assert!(html.contains("Verified reference"));
+    assert!(html.contains("Open full interactive reference →"));
+    assert!(html.contains("class=\"ref-platform-pill\""));
+    assert!(html.contains("x86_64-linux"));
+    assert!(html.contains("href=\"#abilities\">Abilities (1)</a>"));
+    assert!(html.contains("href=\"#options\">Options (0)</a>"));
+    assert_eq!(html.matches("data-ref-kind=\"operation\"").count(), 1);
+    assert!(!html.contains("Imported configuration document; not live runtime state."));
+    assert!(!html.contains("Full text reference"));
+}

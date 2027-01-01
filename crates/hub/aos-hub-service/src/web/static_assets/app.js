@@ -756,6 +756,10 @@ document.addEventListener("keydown", function (event) {
     );
     var treeNodes = toArray(scope.querySelectorAll("[data-ref-tree-node]"));
     var total = items.length;
+    var declaredTotalAttr = scope.getAttribute("data-ref-total");
+    var parsedTotal = declaredTotalAttr ? parseInt(declaredTotalAttr, 10) : NaN;
+    var declaredTotal = !isNaN(parsedTotal) && parsedTotal > total ? parsedTotal : total;
+    var isCapped = declaredTotal > total;
     var noun = scope.getAttribute("data-ref-noun") || "items";
     var activePrefix = "";
 
@@ -805,7 +809,36 @@ document.addEventListener("keydown", function (event) {
       });
 
       if (countEl && total > 0) {
-        if (tokens.length === 0 && !activePrefix) {
+        if (isCapped) {
+          if (tokens.length === 0 && !activePrefix) {
+            countEl.textContent =
+              "Showing " + total + " of " + declaredTotal + " " + noun + " (preview).";
+          } else if (activePrefix && tokens.length === 0) {
+            countEl.textContent =
+              "Showing " +
+              shown +
+              " of " +
+              total +
+              " shown (" +
+              declaredTotal +
+              " total) " +
+              noun +
+              " in " +
+              activePrefix +
+              ".";
+          } else {
+            countEl.textContent =
+              "Showing " +
+              shown +
+              " of " +
+              total +
+              " shown (" +
+              declaredTotal +
+              " total) matching " +
+              noun +
+              ".";
+          }
+        } else if (tokens.length === 0 && !activePrefix) {
           countEl.textContent = "Showing " + total + " of " + total + " " + noun + ".";
         } else if (activePrefix && tokens.length === 0) {
           countEl.textContent =
@@ -855,7 +888,14 @@ document.addEventListener("keydown", function (event) {
         });
         applyFilter();
       });
-      if (form && items.length > 0 && !hasOtherFacets && !hasPager && !hasInitialQuery) {
+      if (
+        form &&
+        items.length > 0 &&
+        !isCapped &&
+        !hasOtherFacets &&
+        !hasPager &&
+        !hasInitialQuery
+      ) {
         form.addEventListener("submit", function (event) {
           event.preventDefault();
           applyFilter();
@@ -1015,7 +1055,42 @@ document.addEventListener("keydown", function (event) {
       .catch(function () {});
   });
 
+  function pickLocalFilter() {
+    var visible = toArray(document.querySelectorAll("[data-ref-local-filter]")).filter(
+      function (el) {
+        return !el.hidden && el.offsetParent !== null;
+      }
+    );
+    if (!visible.length) return null;
+    if (visible.length === 1) return visible[0];
+
+    var viewportHeight =
+      window.innerHeight || document.documentElement.clientHeight || 0;
+    var bestInView = null;
+    var bestInViewDist = Infinity;
+    var bestFallback = visible[0];
+    var bestFallbackDist = Infinity;
+
+    visible.forEach(function (el) {
+      var rect = el.getBoundingClientRect();
+      var inView = rect.bottom > 0 && rect.top < viewportHeight;
+      var dist = Math.abs(rect.top);
+      if (inView && dist < bestInViewDist) {
+        bestInView = el;
+        bestInViewDist = dist;
+      }
+      if (dist < bestFallbackDist) {
+        bestFallback = el;
+        bestFallbackDist = dist;
+      }
+    });
+
+    return bestInView || bestFallback;
+  }
+
   // `/` focuses `[data-ref-local-filter]` when present and not typing in a field.
+  // Prefers an input intersecting (or closest to the top of) the viewport so
+  // multi-scope pages like `/-/packages/<pkg>` focus the active section's filter.
   // Registered in `app.js` (loaded before `hub.js`) so the page-local reference
   // filter takes precedence over the global command palette when present.
   document.addEventListener("keydown", function (event) {
@@ -1024,8 +1099,8 @@ document.addEventListener("keydown", function (event) {
       event.target instanceof Element &&
       event.target.closest("input, textarea, select, [contenteditable]");
     if (typing) return;
-    var localFilter = document.querySelector("[data-ref-local-filter]");
-    if (!localFilter || localFilter.hidden || localFilter.offsetParent === null) return;
+    var localFilter = pickLocalFilter();
+    if (!localFilter) return;
     event.preventDefault();
     event.stopImmediatePropagation();
     localFilter.focus();

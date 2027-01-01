@@ -283,7 +283,8 @@ pub async fn package(
     Rendered::Html(body)
 }
 
-/// Loads the exact native package reference selected by the completed release.
+/// Loads the exact native package reference selected by the completed release,
+/// along with every documented sibling platform for that package version.
 async fn native_package_reference_projection(
     svc: &RpcService,
     registry_id: i64,
@@ -298,32 +299,52 @@ async fn native_package_reference_projection(
     let Some(version) = detail.versions.first() else {
         return Ok(None);
     };
-    let Some(platform) = version.platforms.first() else {
+    if version.platforms.is_empty() {
         return Ok(None);
-    };
+    }
     let Some(locator) = svc
         .db
         .native_documentation_locator(
             registry_id,
             &detail.name,
             &version.version,
-            &platform.platform,
+            "",
             Some(release),
         )
         .await?
     else {
         return Ok(None);
     };
-    let cached = svc
-        .fetch_native_documentation_content_cached(
+    let (cached, mut platforms) = futures_util::future::try_join(
+        async {
+            svc.fetch_native_documentation_content_cached(
+                registry_id,
+                &locator.package,
+                &locator.version,
+                &locator.platform,
+                &locator.artifact,
+            )
+            .await
+            .map_err(|error| anyhow::anyhow!("fetch native package reference: {error:?}"))
+        },
+        svc.db.native_documentation_platforms_for_package(
             registry_id,
             &locator.package,
             &locator.version,
-            &locator.platform,
-            &locator.artifact,
-        )
-        .await
-        .map_err(|error| anyhow::anyhow!("fetch native package reference: {error:?}"))?;
+            release,
+        ),
+    )
+    .await?;
+    if !platforms
+        .iter()
+        .any(|(platform, _)| platform == &locator.platform)
+    {
+        platforms.push((
+            locator.platform.clone(),
+            locator.artifact.document_sha256.clone(),
+        ));
+        platforms.sort_by(|left, right| left.0.cmp(&right.0));
+    }
     Ok(Some((
         pages::PackageDocumentationReference {
             package: locator.package,
@@ -332,6 +353,7 @@ async fn native_package_reference_projection(
             store_path: locator.artifact.store_path,
             document_sha256: locator.artifact.document_sha256,
             nar_hash: locator.artifact.nar_hash,
+            platforms,
         },
         cached.document.clone(),
     )))
