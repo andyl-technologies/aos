@@ -717,3 +717,316 @@ document.addEventListener("keydown", function (event) {
   menu.open = false;
   menu.querySelector("summary").focus();
 });
+
+// --- Native reference UI progressive enhancement -------------------------
+// Enhances `[data-ref-scope]` containers with instant client-side filtering,
+// namespace prefix-tree filtering, TOC scroll-spy, expand/collapse-all, copy
+// permalink, deep-link auto-open, and `/` shortcut focus. Zero inline styles,
+// zero eval, zero untrusted innerHTML — strictly compatible with
+// `default-src 'self'; frame-ancestors 'none'`.
+(function () {
+  "use strict";
+
+  function toArray(list) {
+    return Array.prototype.slice.call(list);
+  }
+
+  function matchesPrefix(item, prefix) {
+    if (!prefix) return true;
+    var path = item.getAttribute("data-ref-path") || "";
+    var itemPrefix = item.getAttribute("data-ref-prefix") || "";
+    return (
+      path === prefix ||
+      path.indexOf(prefix + ".") === 0 ||
+      itemPrefix === prefix ||
+      itemPrefix.indexOf(prefix + ".") === 0
+    );
+  }
+
+  function initReferenceScope(scope) {
+    var filterInput = scope.querySelector("[data-ref-local-filter]");
+    var filterForm = filterInput && filterInput.closest("form[data-ref-local-form]");
+    var countEl = scope.querySelector("[data-ref-count]");
+    var toggleBtn = scope.querySelector("[data-ref-toggle-all]");
+    var treeFilter = scope.querySelector("[data-ref-tree-filter]");
+    var items = toArray(scope.querySelectorAll("[data-ref-item]"));
+    var groups = toArray(scope.querySelectorAll("[data-ref-group]"));
+    var prefixControls = toArray(
+      scope.querySelectorAll(".ref-tree-btn[data-ref-select-prefix]")
+    );
+    var treeNodes = toArray(scope.querySelectorAll("[data-ref-tree-node]"));
+    var total = items.length;
+    var noun = scope.getAttribute("data-ref-noun") || "items";
+    var activePrefix = "";
+
+    prefixControls.forEach(function (control) {
+      if (control.getAttribute("aria-current") === "location") {
+        activePrefix = control.getAttribute("data-ref-select-prefix") || "";
+      }
+    });
+
+    if (window.matchMedia && window.matchMedia("(max-width: 60rem)").matches) {
+      toArray(scope.querySelectorAll("[data-ref-tree-shell]")).forEach(function (shell) {
+        shell.open = false;
+      });
+    }
+
+    function applyFilter() {
+      var raw = filterInput ? filterInput.value.trim() : "";
+      var tokens = raw ? raw.toLowerCase().split(/\s+/).filter(Boolean) : [];
+      var shown = 0;
+
+      items.forEach(function (item) {
+        var prefixOk = matchesPrefix(item, activePrefix);
+        var textOk = true;
+        if (prefixOk && tokens.length > 0) {
+          var haystack = (
+            (item.getAttribute("data-ref-path") || "") +
+            " " +
+            (item.getAttribute("data-ref-owner") || "") +
+            " " +
+            (item.textContent || "")
+          ).toLowerCase();
+          textOk = tokens.every(function (token) {
+            return haystack.indexOf(token) !== -1;
+          });
+        }
+        var visible = prefixOk && textOk;
+        item.hidden = !visible;
+        if (visible) shown += 1;
+      });
+
+      groups.forEach(function (group) {
+        var groupItems = toArray(group.querySelectorAll("[data-ref-item]"));
+        if (!groupItems.length) return;
+        group.hidden = groupItems.every(function (item) {
+          return item.hidden;
+        });
+      });
+
+      if (countEl && total > 0) {
+        if (tokens.length === 0 && !activePrefix) {
+          countEl.textContent = "Showing " + total + " of " + total + " " + noun + ".";
+        } else if (activePrefix && tokens.length === 0) {
+          countEl.textContent =
+            "Showing " + shown + " of " + total + " " + noun + " in " + activePrefix + ".";
+        } else {
+          countEl.textContent =
+            "Showing " + shown + " of " + total + " matching " + noun + ".";
+        }
+      }
+      syncToggleLabel();
+    }
+
+    function syncToggleLabel() {
+      if (!toggleBtn) return;
+      var visibleDetails = items.filter(function (item) {
+        return item.tagName === "DETAILS" && !item.hidden;
+      });
+      var anyClosed = visibleDetails.some(function (item) {
+        return !item.open;
+      });
+      if (anyClosed || visibleDetails.length === 0) {
+        toggleBtn.setAttribute("data-ref-toggle-all", "expand");
+        toggleBtn.setAttribute("aria-expanded", "false");
+        toggleBtn.textContent = "Expand all";
+      } else {
+        toggleBtn.setAttribute("data-ref-toggle-all", "collapse");
+        toggleBtn.setAttribute("aria-expanded", "true");
+        toggleBtn.textContent = "Collapse all";
+      }
+    }
+
+    var hasOtherFacets = Boolean(
+      filterForm &&
+        filterForm.querySelector(
+          'select, input:not([type="hidden"]):not([data-ref-local-filter])'
+        )
+    );
+    var hasPager = Boolean(document.querySelector(".pager"));
+    var hasInitialQuery = Boolean(filterInput && filterInput.value.trim() !== "");
+
+    if (filterInput) {
+      filterInput.addEventListener("input", applyFilter);
+      if (filterForm && !hasOtherFacets && !hasPager && !hasInitialQuery) {
+        filterForm.addEventListener("submit", function (event) {
+          event.preventDefault();
+          applyFilter();
+        });
+      }
+    }
+
+    prefixControls.forEach(function (control) {
+      if (control.tagName !== "BUTTON") return;
+      control.addEventListener("click", function () {
+        activePrefix = control.getAttribute("data-ref-select-prefix") || "";
+        prefixControls.forEach(function (other) {
+          if (other === control) other.setAttribute("aria-current", "location");
+          else other.removeAttribute("aria-current");
+        });
+        applyFilter();
+      });
+    });
+
+    if (treeFilter && treeNodes.length > 0) {
+      var treeSearchBox = treeFilter.closest(".ref-tree-search");
+      if (treeSearchBox) treeSearchBox.hidden = false;
+
+      treeFilter.addEventListener("input", function () {
+        var term = treeFilter.value.trim().toLowerCase();
+        // Walk bottom-up so parent visibility reflects matching descendants.
+        for (var idx = treeNodes.length - 1; idx >= 0; idx -= 1) {
+          var node = treeNodes[idx];
+          var prefix = (node.getAttribute("data-ref-tree-node") || "").toLowerCase();
+          var selfMatch = !term || prefix.indexOf(term) !== -1;
+          var childNodes = toArray(node.querySelectorAll("[data-ref-tree-node]"));
+          var childMatch = childNodes.some(function (child) {
+            return !child.hidden;
+          });
+          node.hidden = !(selfMatch || childMatch);
+          if (term && childMatch) {
+            var branch = node.querySelector(":scope > details");
+            if (branch) branch.open = true;
+          }
+        }
+      });
+    }
+
+    if (toggleBtn && items.length > 0) {
+      toggleBtn.hidden = false;
+      syncToggleLabel();
+      toggleBtn.addEventListener("click", function () {
+        var expand = toggleBtn.getAttribute("data-ref-toggle-all") !== "collapse";
+        items.forEach(function (item) {
+          if (item.tagName === "DETAILS" && !item.hidden) {
+            item.open = expand;
+          }
+        });
+        syncToggleLabel();
+      });
+      // `toggle` on `<details>` does not bubble, so listen in capture phase to
+      // keep the Expand/Collapse All label in sync with manual row toggles.
+      scope.addEventListener(
+        "toggle",
+        function (event) {
+          if (
+            event.target &&
+            event.target.hasAttribute &&
+            event.target.hasAttribute("data-ref-item")
+          ) {
+            syncToggleLabel();
+          }
+        },
+        true
+      );
+    }
+  }
+
+  function initScrollSpy(toc) {
+    if (typeof IntersectionObserver === "undefined") return;
+    var links = toArray(toc.querySelectorAll('a[href^="#"]'));
+    var targets = [];
+    links.forEach(function (link) {
+      var id = link.getAttribute("href").slice(1);
+      var section = id ? document.getElementById(id) : null;
+      if (section) targets.push({ id: id, link: link, section: section });
+    });
+    if (targets.length < 2) return;
+
+    function setActive(activeId) {
+      targets.forEach(function (entry) {
+        if (entry.id === activeId) entry.link.setAttribute("aria-current", "location");
+        else entry.link.removeAttribute("aria-current");
+      });
+    }
+
+    var observer = new IntersectionObserver(
+      function (entries) {
+        if (!toc.isConnected) {
+          observer.disconnect();
+          return;
+        }
+        for (var i = 0; i < entries.length; i += 1) {
+          if (entries[i].isIntersecting) {
+            setActive(entries[i].target.id);
+            break;
+          }
+        }
+      },
+      { rootMargin: "-10% 0px -70% 0px", threshold: 0 }
+    );
+    targets.forEach(function (entry) {
+      observer.observe(entry.section);
+    });
+  }
+
+  function openHashTarget() {
+    var hash = window.location.hash;
+    if (!hash || hash.length < 2) return;
+    var id = hash.slice(1);
+    try {
+      id = decodeURIComponent(id);
+    } catch (_) {
+      /* fall back to raw fragment */
+    }
+    var target = document.getElementById(id);
+    if (!target) return;
+    var current = target;
+    while (current && current !== document.body) {
+      if (current.tagName === "DETAILS") current.open = true;
+      current = current.parentElement;
+    }
+  }
+
+  // Copy permalink for `[data-copy-anchor]` buttons.
+  document.addEventListener("click", function (event) {
+    var button =
+      event.target instanceof Element && event.target.closest("[data-copy-anchor]");
+    if (!button || !navigator.clipboard) return;
+    var anchor = button.getAttribute("data-copy-anchor");
+    if (!anchor) return;
+    var url =
+      window.location.origin +
+      window.location.pathname +
+      window.location.search +
+      "#" +
+      anchor;
+    if (!button.hasAttribute("data-orig-label")) {
+      button.setAttribute("data-orig-label", button.textContent);
+    }
+    var origLabel = button.getAttribute("data-orig-label");
+    navigator.clipboard
+      .writeText(url)
+      .then(function () {
+        if (button._refCopyTimer) clearTimeout(button._refCopyTimer);
+        button.textContent = "Copied";
+        button._refCopyTimer = setTimeout(function () {
+          button.textContent = origLabel;
+          button._refCopyTimer = null;
+        }, 1400);
+      })
+      .catch(function () {});
+  });
+
+  // `/` focuses `[data-ref-local-filter]` when present and not typing in a field.
+  // Registered in `app.js` (loaded before `hub.js`) so the page-local reference
+  // filter takes precedence over the global command palette when present.
+  document.addEventListener("keydown", function (event) {
+    if (event.key !== "/" || event.metaKey || event.ctrlKey || event.altKey) return;
+    var typing =
+      event.target instanceof Element &&
+      event.target.closest("input, textarea, select, [contenteditable]");
+    if (typing) return;
+    var localFilter = document.querySelector("[data-ref-local-filter]");
+    if (!localFilter || localFilter.hidden || localFilter.offsetParent === null) return;
+    event.preventDefault();
+    event.stopImmediatePropagation();
+    localFilter.focus();
+    localFilter.select();
+  });
+
+  toArray(document.querySelectorAll("[data-ref-scope]")).forEach(initReferenceScope);
+  toArray(document.querySelectorAll("[data-ref-toc]")).forEach(initScrollSpy);
+  openHashTarget();
+  window.addEventListener("hashchange", openHashTarget);
+})();
