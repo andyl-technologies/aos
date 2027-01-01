@@ -406,8 +406,8 @@ fn is_canonical_page_number(value: &str) -> bool {
 ///
 /// - `/?page=<N>`
 /// - `/{slug}/-/abilities?release=<R>[&platform=<P>][&page=<N>]`
-/// - `/{slug}/-/docs?release=<R>[&kind=<package|option|operation>][&page=<N>]`
-/// - `/{slug}/-/docs/{pkg}/{ver}/{plat}?release=<R>&digest=sha256:<hex>` (or either pin)
+/// - `/{slug}/-/docs?release=<R>[&kind=<package|option|operation>][&platform=<P>][&page=<N>]`
+/// - `/{slug}/-/docs/{pkg}/{ver}/{plat}?release=<R>&digest=sha256:<hex>[&section=<overview|abilities|options|packages>][&page=<N>]` (or either pin)
 /// - `/{slug}/-/packages?release=<R>[&page=<N>]`, `/{slug}/-/packages/{name}?release=<R>`
 /// - `/{slug}/-/images?release=<R>[&page=<N>]`, `/{slug}/-/containers?release=<R>[&page=<N>]`
 /// - `/{slug}/-/releases[?page=<N>]`, `/{slug}/-/channels[?page=<N>]`
@@ -453,16 +453,22 @@ pub(crate) fn canonical_browse_url(url: &url::Url) -> Option<url::Url> {
         } else if tail == "docs" {
             params.contains_key("release")
                 && params.iter().all(|(key, value)| match key.as_str() {
-                    "release" => is_safe_browse_token(value),
+                    "release" | "platform" => is_safe_browse_token(value),
                     "kind" => matches!(value.as_str(), "package" | "option" | "operation"),
                     "page" => is_canonical_page_number(value),
                     _ => false,
                 })
         } else if let Some(doc_coords) = tail.strip_prefix("docs/") {
             has_exact_path_segments(doc_coords, 3)
+                && (params.contains_key("release") || params.contains_key("digest"))
                 && params.iter().all(|(key, value)| match key.as_str() {
                     "release" => is_safe_browse_token(value),
                     "digest" => is_canonical_sha256_token(value),
+                    "section" => matches!(
+                        value.as_str(),
+                        "overview" | "abilities" | "options" | "packages"
+                    ),
+                    "page" => is_canonical_page_number(value),
                     _ => false,
                 })
         } else if tail == "packages" || tail == "images" || tail == "containers" {

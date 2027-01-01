@@ -33,8 +33,8 @@ mod setup;
 pub use caches::{cache_closure, cache_home, cache_object, cache_objects};
 pub use channels::{channel_page, channels_index};
 pub(crate) use chrome::{
-    catalog_select, clear_link, crumb, document, hash, hidden_inputs, pager_nav, query_string,
-    registry_crumbs, registry_nav_at_release, state_line,
+    catalog_select, clear_link, command, crumb, document, hash, hidden_inputs, pager_nav,
+    query_string, registry_crumbs, registry_nav_at_release, state_line,
 };
 pub use home::instance_home;
 pub use images::{ImageBrowse, images_page};

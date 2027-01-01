@@ -37,8 +37,9 @@ impl TypeSignature<'_> {
     #[must_use]
     pub fn render(&self) -> Html {
         let label = format_inline_type(self.0);
+        let tooltip = (label.len() > 24).then_some(label.as_str());
         html! {
-            code.ref-type title=(label) { (label) }
+            code.ref-type title=[tooltip] { (label) }
         }
     }
 }

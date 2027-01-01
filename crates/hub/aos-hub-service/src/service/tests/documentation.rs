@@ -665,7 +665,7 @@ async fn documentation_browser_caches_immutable_references_and_release_index() {
         else {
             panic!("expected HTML docs index");
         };
-        assert_eq!(html.matches("<code>operation</code>").count(), 2);
+        assert_eq!(html.matches("data-ref-kind=\"operation\"").count(), 2);
         assert!(html.contains("pkg-01"));
         assert!(html.contains("pkg-05"));
     }

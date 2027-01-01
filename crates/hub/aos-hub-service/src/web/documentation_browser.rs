@@ -1,32 +1,131 @@
 //! Authenticated native release reference browsing and indexed search.
 //!
 //! A completed signed release catalog supplies every document coordinate.
-//! Detail reads reverify the immutable directory and use the shared runtime
-//! reader; generated search projections never replace signed artifact bytes.
+//! Detail reads reverify the immutable directory and render the shared
+//! [`reference_ui`](super::reference_ui) components directly from the checked
+//! [`aos_module_docs::runtime::ModuleReference`] declarations; generated search
+//! projections never replace signed artifact bytes.
+//!
+//! - [`index`] — release-wide documentation search & directory (`/-/docs`).
+//! - [`reference`] — two-pane package reference workspace (`/-/docs/<pkg>/<ver>/<platform>`).
 
-use aos_hub_db::db::{IndexStatus, NativeDocumentationIndex, NativeDocumentationLocator};
+use aos_hub_db::db::{IndexStatus, NativeDocumentationLocator};
 use aos_hub_model::clock::Instant;
+use aos_module_docs::Visibility;
 use axum::http::HeaderMap;
-use maud::{Html, html};
 
 use super::browse::{BrowseQuery, Rendered, browse_rate_limited, load_visible, session_indicator};
-use super::browse_pages::{
-    crumb, document, pager_nav, query_string, registry_crumbs, registry_nav_at_release, state_line,
-};
-use super::console::manage::ui;
-use super::console_render::{Pager, SessionIndicator, urlencode};
+use super::browse_pages::query_string;
+use super::console_render::urlencode;
 use super::release_browse::{ReleaseContext, unavailable_page};
 use crate::service::RpcService;
+
+mod index;
+mod reference;
+
+use index::native_index_page;
+use reference::render_package_reference_page;
 
 /// Entries listed per page of `/-/docs`.
 const ENTRIES_PER_PAGE: usize = 100;
 
-/// The kinds of entry a search can be limited to, as `(token, label)`.
-const ENTRY_KINDS: [(&str, &str); 3] = [
-    ("package", "Package"),
-    ("option", "Option"),
-    ("operation", "Operation"),
-];
+/// Options rendered per page on `/-/docs/<pkg>/<ver>/<platform>` so large
+/// package references stay comfortably under the 250 KiB HTML budget.
+const OPTIONS_PER_PAGE: usize = 150;
+
+/// Maximum summary excerpt length shown on `/-/docs` index rows.
+const INDEX_SUMMARY_MAX_CHARS: usize = 180;
+
+/// Maximum number of example options shown in the Overview Nix skeleton.
+const NIX_SKELETON_MAX_OPTIONS: usize = 6;
+
+/// Maximum distinct inherited owners listed individually in the Owner filter.
+const MAX_OWNER_FILTER_CHOICES: usize = 16;
+
+/// Supported entry kinds on `/-/docs`.
+const ENTRY_KINDS: [&str; 3] = ["package", "option", "operation"];
+
+/// Active section view on `/-/docs/<pkg>/<ver>/<platform>`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum DocSection {
+    All,
+    Overview,
+    Abilities,
+    Options,
+    Packages,
+}
+
+impl DocSection {
+    fn from_query(value: Option<&str>) -> Self {
+        match value.map(str::trim) {
+            Some("overview") => Self::Overview,
+            Some("abilities") => Self::Abilities,
+            Some("options") => Self::Options,
+            Some("packages") => Self::Packages,
+            _ => Self::All,
+        }
+    }
+
+    fn query_token(self) -> Option<&'static str> {
+        match self {
+            Self::All => None,
+            Self::Overview => Some("overview"),
+            Self::Abilities => Some("abilities"),
+            Self::Options => Some("options"),
+            Self::Packages => Some("packages"),
+        }
+    }
+
+    fn includes_overview(self) -> bool {
+        matches!(self, Self::All | Self::Overview)
+    }
+
+    fn includes_abilities(self) -> bool {
+        matches!(self, Self::All | Self::Abilities)
+    }
+
+    fn includes_options(self) -> bool {
+        matches!(self, Self::All | Self::Options)
+    }
+
+    fn includes_packages(self) -> bool {
+        matches!(self, Self::All | Self::Packages)
+    }
+}
+
+/// Active option visibility filter on `/-/docs/<pkg>/<ver>/<platform>`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum VisibilityFilter {
+    All,
+    Public,
+    Internal,
+}
+
+impl VisibilityFilter {
+    fn from_query(value: Option<&str>) -> Self {
+        match value.map(str::trim) {
+            Some("public") => Self::Public,
+            Some("internal") => Self::Internal,
+            _ => Self::All,
+        }
+    }
+
+    fn query_token(self) -> Option<&'static str> {
+        match self {
+            Self::All => None,
+            Self::Public => Some("public"),
+            Self::Internal => Some("internal"),
+        }
+    }
+
+    fn matches(self, visibility: Visibility) -> bool {
+        match self {
+            Self::All => visibility != Visibility::Hidden,
+            Self::Public => visibility == Visibility::Public,
+            Self::Internal => visibility == Visibility::Internal,
+        }
+    }
+}
 
 /// Renders native indexed reference entries for the authorized release.
 pub(crate) async fn browse(
@@ -100,18 +199,31 @@ pub(crate) async fn package_reference(
     if let Some(limited) = browse_rate_limited(svc, headers).await {
         return limited;
     }
-    let Some((registry, _)) = load_visible(svc, headers, slug).await else {
+    let started = Instant::now();
+    let Some((registry, status)) = load_visible(svc, headers, slug).await else {
         return Rendered::NotFound;
     };
+    let requested_release = query
+        .release
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let preloaded_context = match requested_release {
+        Some(raw) => match ReleaseContext::load(&svc.db, registry.id, Some(raw), false).await {
+            Ok(context) => Some(context),
+            Err(error) => return error,
+        },
+        None => None,
+    };
+    let resolved_release = preloaded_context
+        .as_ref()
+        .and_then(ReleaseContext::selected);
+    if requested_release.is_some() && resolved_release.is_none() {
+        return Rendered::NotFound;
+    }
     let locator = match svc
         .db
-        .native_documentation_locator(
-            registry.id,
-            package,
-            version,
-            platform,
-            query.release.as_deref(),
-        )
+        .native_documentation_locator(registry.id, package, version, platform, resolved_release)
         .await
     {
         Ok(Some(locator)) => locator,
@@ -123,11 +235,14 @@ pub(crate) async fn package_reference(
         registry.id,
         slug,
         &locator,
+        preloaded_context,
         package,
         version,
         platform,
         query,
         headers,
+        status.as_ref(),
+        started,
     )
     .await
     {
@@ -143,11 +258,14 @@ async fn native_package_reference(
     registry_id: i64,
     slug: &str,
     locator: &NativeDocumentationLocator,
+    preloaded_context: Option<ReleaseContext>,
     package: &str,
     version: &str,
     platform: &str,
     query: &BrowseQuery,
     headers: &HeaderMap,
+    status: Option<&IndexStatus>,
+    started: Instant,
 ) -> Result<Rendered, Rendered> {
     let release = &locator.release;
     let artifact = &locator.artifact;
@@ -161,50 +279,90 @@ async fn native_package_reference(
     if query.release.as_deref() != Some(release.as_str())
         || query.digest.as_deref() != Some(artifact.document_sha256.as_str())
     {
+        let section = DocSection::from_query(query.section.as_deref()).query_token();
+        let visibility = VisibilityFilter::from_query(query.visibility.as_deref()).query_token();
+        let page_str = query.page.filter(|p| *p > 1).map(|p| p.to_string());
+        let extensible = query.extensible.filter(|v| *v).map(|_| "true");
+        let writable = query.writable.filter(|v| *v).map(|_| "true");
+        let owner = query
+            .owner
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty());
+        let prefix = query
+            .prefix
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty());
         return Ok(Rendered::TemporaryRedirect(format!(
             "{}?{}",
             reference_path(slug, package, version, platform),
             query_string(&[
                 ("release", Some(release.as_str())),
                 ("digest", Some(artifact.document_sha256.as_str())),
+                ("section", section),
+                ("q", query.query()),
+                ("visibility", visibility),
+                ("owner", owner),
+                ("prefix", prefix),
+                ("extensible", extensible),
+                ("writable", writable),
+                ("page", page_str.as_deref()),
             ]),
         )));
     }
-    let (cached, session) = futures_util::future::join(
-        svc.fetch_native_documentation_content_cached(
-            registry_id,
-            package,
-            version,
-            platform,
-            artifact,
-        ),
-        session_indicator(svc, headers),
-    )
-    .await;
-    let cached = cached.map_err(|_| Rendered::ServiceUnavailable)?;
-    let package_href = format!(
-        "/{slug}/-/packages/{}?release={}",
-        urlencode(package),
-        urlencode(release)
+
+    let cached_fut = svc.fetch_native_documentation_content_cached(
+        registry_id,
+        package,
+        version,
+        platform,
+        artifact,
     );
-    let body = html! {
-        (registry_nav_at_release(slug, "docs", Some(release)))
-        h1 { (package) " reference" }
-        p.dim {
-            "Release " code { (release) } " · version " code { (version) } " · platform " code { (platform) }
+    let siblings_fut =
+        svc.db
+            .native_documentation_platforms_for_package(registry_id, package, version, release);
+    let session_fut = session_indicator(svc, headers);
+    let (cached, siblings, context, session) = match preloaded_context {
+        Some(context) if context.selected() == Some(release.as_str()) => {
+            let (cached, siblings, session) =
+                futures_util::future::join3(cached_fut, siblings_fut, session_fut).await;
+            (cached, siblings, Ok(context), session)
         }
-        p { a href=(package_href) { "Install " (package) " →" } }
-        // The document renderer escapes published text itself.
-        (Html::from_already_escaped(cached.document.render_html()))
+        _ => {
+            futures_util::future::join4(
+                cached_fut,
+                siblings_fut,
+                ReleaseContext::load(&svc.db, registry_id, Some(release), false),
+                session_fut,
+            )
+            .await
+        }
     };
-    let docs_href = format!("/{slug}/-/docs?release={}", urlencode(release));
-    Ok(Rendered::Html(super::browse_pages::document(
-        &format!("{package} reference"),
-        &registry_crumbs(slug, &[(docs_href, "Docs".into()), crumb(package)]),
-        body,
-        &state_line(None, Instant::now()),
+
+    let cached = cached.map_err(|_| Rendered::ServiceUnavailable)?;
+    let reference = cached.document.reference().ok_or(Rendered::NotFound)?;
+    let mut sibling_platforms = siblings.map_err(|_| Rendered::ServiceUnavailable)?;
+    if sibling_platforms.is_empty() {
+        sibling_platforms.push((platform.to_owned(), artifact.document_sha256.clone()));
+    }
+    let context = context?;
+
+    Ok(render_package_reference_page(
+        slug,
+        &context,
+        release,
+        package,
+        version,
+        platform,
+        &artifact.document_sha256,
+        &sibling_platforms,
+        reference,
+        query,
+        status,
+        started,
         &session,
-    )))
+    ))
 }
 
 /// Builds the path of one package version's reference.
@@ -217,182 +375,20 @@ fn reference_path(slug: &str, package: &str, version: &str, platform: &str) -> S
     )
 }
 
-/// Renders the searchable list of documented packages, options, and operations.
-#[allow(clippy::too_many_arguments)]
-fn native_index_page(
-    slug: &str,
-    context: &ReleaseContext,
-    release: &str,
-    query: &BrowseQuery,
-    documents: &[NativeDocumentationIndex],
-    status: Option<&IndexStatus>,
-    started: Instant,
-    session: &SessionIndicator,
-) -> Rendered {
-    let term = query.q.as_deref().unwrap_or_default();
-    let selected_kind = query
-        .kind
-        .as_deref()
-        .map(str::trim)
-        .filter(|kind| !kind.is_empty());
-    if selected_kind.is_some_and(|kind| !ENTRY_KINDS.iter().any(|(token, _)| *token == kind)) {
-        return Rendered::BadRequest(
-            "native documentation kind must be package, option, or operation",
-        );
-    }
-
-    let terms = aos_module_docs::tokenize(term);
-    let is_unfiltered = selected_kind.is_none() && terms.is_empty();
-    let total_matches: usize = if is_unfiltered {
-        documents.iter().map(|doc| doc.search.len()).sum()
-    } else {
-        documents
-            .iter()
-            .flat_map(|doc| doc.search.iter())
-            .filter(|entry| {
-                selected_kind.is_none_or(|kind| kind == entry.kind)
-                    && terms.iter().all(|term| entry.terms.contains_key(term))
-            })
-            .count()
-    };
-
-    let pager = Pager::new(query.page_number(), ENTRIES_PER_PAGE, total_matches);
-    let (start, end) = pager.range();
-
-    // Extract only the current page's window (`start..end`) and compute each
-    // matching document's reference href once instead of re-encoding it per
-    // option entry. Unfiltered reads skip whole documents before `start` in
-    // O(1) per document.
-    let mut entries = Vec::with_capacity(end.saturating_sub(start));
-    let mut doc_hrefs: Vec<String> = Vec::new();
-    let mut matched_index = 0usize;
-    'outer: for document in documents {
-        if is_unfiltered {
-            let doc_len = document.search.len();
-            if matched_index.saturating_add(doc_len) <= start {
-                matched_index = matched_index.saturating_add(doc_len);
-                continue;
-            }
-        }
-        let mut doc_href_index: Option<usize> = None;
-        for entry in &document.search {
-            if !is_unfiltered
-                && (!selected_kind.is_none_or(|kind| kind == entry.kind)
-                    || !terms.iter().all(|term| entry.terms.contains_key(term)))
-            {
-                continue;
-            }
-            if matched_index >= end {
-                break 'outer;
-            }
-            if matched_index >= start {
-                let href_index = match doc_href_index {
-                    Some(index) => index,
-                    None => {
-                        let href = format!(
-                            "{}?{}",
-                            reference_path(
-                                slug,
-                                &document.package,
-                                &document.version,
-                                &document.platform
-                            ),
-                            query_string(&[
-                                ("release", Some(release)),
-                                ("digest", Some(&document.document_sha256)),
-                            ]),
-                        );
-                        let index = doc_hrefs.len();
-                        doc_hrefs.push(href);
-                        doc_href_index = Some(index);
-                        index
-                    }
-                };
-                entries.push((document, entry, href_index));
-            }
-            matched_index += 1;
-        }
-    }
-
-    let path = format!("/{slug}/-/docs");
-    let non_empty_term = Some(term).filter(|term| !term.is_empty());
-    let kept: Vec<(&str, &str)> = [("q", non_empty_term), ("kind", selected_kind)]
-        .into_iter()
-        .filter_map(|(name, value)| Some((name, value?)))
-        .collect();
-    let pager_query = query_string(&[
-        ("release", Some(release)),
-        ("q", non_empty_term),
-        ("kind", selected_kind),
-    ]);
-    let navigation = pager_nav(pager, &path, &pager_query);
-
-    let body = html! {
-        (context.bar(slug, "docs", &path, &kept))
-        h1 { "Docs" }
-        form.catalog-filters method="get" role="search" aria-label="Search documentation" {
-            input type="hidden" name="release" value=(release);
-            div.catalog-search {
-                label { "Search" input type="search" name="q" value=(term) placeholder="Option, operation, or package"; }
-                label {
-                    "Kind"
-                    select name="kind" {
-                        option value="" { "All" }
-                        @for (token, label) in ENTRY_KINDS {
-                            option value=(token) selected[selected_kind == Some(token)] { (label) }
-                        }
-                    }
-                }
-                button type="submit" { "Search" }
-            }
-        }
-        @if entries.is_empty() {
-            (no_entries(&path, release, kept.is_empty()))
-        } @else {
-            p.dim {
-                @if pager.pages() > 1 {
-                    "Showing " (start + 1) "–" (end) " of " (total_matches) " entries."
-                } @else if total_matches == 1 {
-                    "1 entry."
-                } @else {
-                    (total_matches) " entries."
-                }
-            }
-            (navigation)
-            ul.doc-entries { @for (document, entry, href_index) in entries { li {
-                a href=(&doc_hrefs[href_index]) { (entry.title) }
-                " " code { (entry.kind) }
-                @if !entry.summary.is_empty() { p { (entry.summary) } }
-                p.dim { (document.package) " " (document.version) " (" (document.platform) ")" }
-            } } }
-            (navigation)
-        }
-    };
-    Rendered::Html(document(
-        &format!("{slug} docs"),
-        &registry_crumbs(slug, &[crumb("Docs")]),
-        body,
-        &state_line(status, started),
-        session,
-    ))
-}
-
-fn no_entries(path: &str, release: &str, is_unfiltered: bool) -> Html {
-    if is_unfiltered {
-        return ui::empty("No documentation in this release", None);
-    }
-    let href = format!("{path}?release={}", urlencode(release));
-    ui::empty(
-        "No matching entries",
-        Some(html! { a href=(href) { "Show all" } }),
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::web::console_render::SessionIndicator;
+    use crate::web::reference_ui::{operation_anchor, option_anchor};
+    use aos_hub_db::db::NativeDocumentationIndex;
     use aos_hub_db::db::ReleaseRow;
     use aos_module_docs::SearchDocument;
+    use aos_module_docs::runtime::{
+        DefinitionSource, ModuleRequirement, OperationField, OperationSources, OsRelease,
+        OsRequirement, PackageIdentity,
+    };
+    use aos_module_docs::runtime::{ModuleReference, NativeOption, OperationReference};
+    use aos_module_format::OptionType;
     use std::collections::BTreeMap;
 
     fn sample_context() -> ReleaseContext {
@@ -400,46 +396,220 @@ mod tests {
             semver: "2026.9.0".to_string(),
             commit_oid: "1".repeat(64),
             tag_oid: "2".repeat(64),
-            signer: None,
+            signer: Some("release-key".to_string()),
             tagged_at: Some(1_700_000_000),
             pack_present: true,
         };
         ReleaseContext::select(vec![release_row], None, Some("2026.9.0"), false).unwrap()
     }
 
+    fn assert_strict_csp(html: &str) {
+        assert!(!html.contains(" style="), "must emit zero inline style=");
+        for chunk in html.split("<script").skip(1) {
+            let tag = chunk.split('>').next().unwrap_or("");
+            assert!(
+                tag.contains("src=\"/_assets/") || tag.contains("type=\"application/json\""),
+                "unexpected inline script tag: <script{tag}>"
+            );
+        }
+    }
+
     fn sample_documents() -> Vec<NativeDocumentationIndex> {
-        let entry = |title: &str, token: &str| {
+        let entry = |kind: &str, key: &str, title: &str, token: &str| {
             let mut terms = BTreeMap::new();
             terms.insert(token.to_string(), 100);
             SearchDocument {
-                key: title.to_string(),
+                key: key.to_string(),
                 title: title.to_string(),
-                kind: "option".to_string(),
-                summary: "summary".to_string(),
+                kind: kind.to_string(),
+                summary: "Network configuration entry".to_string(),
                 terms,
             }
         };
-        let doc = |pkg: &str, count: usize| NativeDocumentationIndex {
-            package: pkg.to_string(),
-            version: "1.0.0".to_string(),
-            platform: "x86_64-linux".to_string(),
-            document_sha256:
-                "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-                    .to_string(),
-            store_path: format!("/var/lib/store/{pkg}-1.0.0"),
-            search: (0..count)
-                .map(|i| entry(&format!("{pkg}-{i:04}"), "network"))
-                .collect(),
+        let doc = |pkg: &str, platform: &str, count: usize| {
+            let mut search = vec![
+                entry("package", pkg, pkg, "network"),
+                entry("operation", "7:serviceensure", "service.ensure", "network"),
+            ];
+            search.extend((0..count).map(|i| {
+                let path = format!("aos.{pkg}.opt_{i:04}");
+                entry("option", &path, &path, "network")
+            }));
+            NativeDocumentationIndex {
+                package: pkg.to_string(),
+                version: "1.0.0".to_string(),
+                platform: platform.to_string(),
+                document_sha256:
+                    "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                        .to_string(),
+                store_path: format!("/var/lib/store/{pkg}-1.0.0"),
+                search,
+            }
         };
-        vec![doc("alpha", 600), doc("beta", 650)]
+        vec![
+            doc("alpha", "x86_64-linux", 600),
+            doc("beta", "aarch64-linux", 650),
+        ]
+    }
+
+    fn sample_module_reference(option_count: usize) -> ModuleReference {
+        let mut options = Vec::with_capacity(option_count + 3);
+        // Deliberately insert @base options BEFORE package-owned options to verify sorting.
+        options.push(NativeOption {
+            path: vec!["aos".into(), "base".into(), "hostname".into()],
+            owner: "@base".into(),
+            description: "System hostname provided by `@base`.".into(),
+            option_type: OptionType::String {
+                pattern: None,
+                max_length: Some(64),
+            },
+            visibility: Visibility::Public,
+            read_only: false,
+            extensible: false,
+            has_default: true,
+        });
+        options.push(NativeOption {
+            path: vec!["aos".into(), "nginx".into(), "internal_socket".into()],
+            owner: "nginx".into(),
+            description: "Internal socket path.".into(),
+            option_type: OptionType::Path,
+            visibility: Visibility::Internal,
+            read_only: true,
+            extensible: false,
+            has_default: false,
+        });
+        options.push(NativeOption {
+            path: vec!["aos".into(), "nginx".into(), "hidden_secret".into()],
+            owner: "nginx".into(),
+            description: "Must never appear.".into(),
+            option_type: OptionType::Bool,
+            visibility: Visibility::Hidden,
+            read_only: true,
+            extensible: false,
+            has_default: false,
+        });
+        for i in 0..option_count {
+            options.push(NativeOption {
+                path: vec![
+                    "aos".into(),
+                    "nginx".into(),
+                    if i % 2 == 0 { "http" } else { "tls" }.into(),
+                    format!("setting_{i:03}"),
+                ],
+                owner: "nginx".into(),
+                description: format!("Configures nginx setting {i:03}."),
+                option_type: OptionType::Integer {
+                    min: Some(0),
+                    max: Some(65535),
+                },
+                visibility: Visibility::Public,
+                read_only: false,
+                extensible: i % 3 == 0,
+                has_default: true,
+            });
+        }
+
+        let src = |owner: &str| DefinitionSource {
+            file: "/module.nix".into(),
+            owner: owner.into(),
+            priority: 100,
+            provenance: "package".into(),
+        };
+        let mut abilities = BTreeMap::new();
+        abilities.insert(
+            "service".into(),
+            BTreeMap::from([(
+                "ensure".into(),
+                OperationReference {
+                    input: BTreeMap::from([(
+                        "unit".into(),
+                        OperationField {
+                            description: "Systemd unit name.".into(),
+                            option_type: OptionType::String {
+                                pattern: None,
+                                max_length: None,
+                            },
+                        },
+                    )]),
+                    result: BTreeMap::from([(
+                        "active".into(),
+                        OperationField {
+                            description: "Active flag.".into(),
+                            option_type: OptionType::Bool,
+                        },
+                    )]),
+                    input_type: OptionType::Submodule {
+                        fields: BTreeMap::from([(
+                            "unit".into(),
+                            OptionType::String {
+                                pattern: None,
+                                max_length: None,
+                            },
+                        )]),
+                        open: false,
+                    },
+                    input_defaults: vec![vec!["unit".into()]],
+                    result_type: OptionType::Submodule {
+                        fields: BTreeMap::from([("active".into(), OptionType::Bool)]),
+                        open: false,
+                    },
+                    handler_available: true,
+                    configured_effects: vec!["nginx.service".into()],
+                    sources: OperationSources {
+                        input: vec![src("@base")],
+                        result: vec![src("@base")],
+                        handler: vec![src("systemd-backend")],
+                        effects: vec![src("nginx")],
+                    },
+                },
+            )]),
+        );
+
+        ModuleReference {
+            schema: aos_module_docs::runtime::MODULE_DOCUMENTATION_SCHEMA.into(),
+            scope: vec!["package".into(), "nginx".into()],
+            system: "x86_64-linux".into(),
+            packages: vec![
+                PackageIdentity {
+                    name: "nginx".into(),
+                    version: "1.27.0".into(),
+                    version_requirement: Some("^1.27.0".into()),
+                },
+                PackageIdentity {
+                    name: "systemd-backend".into(),
+                    version: "256.0.0".into(),
+                    version_requirement: None,
+                },
+                PackageIdentity {
+                    name: "@base".into(),
+                    version: "2026.9.0".into(),
+                    version_requirement: None,
+                },
+            ],
+            options,
+            abilities,
+            module_requirements: vec![ModuleRequirement {
+                owner: "nginx".into(),
+                package: "systemd-backend".into(),
+                package_version: "^256".into(),
+            }],
+            os_requirements: vec![OsRequirement {
+                owner: "nginx".into(),
+                os_version: "^2026.9".into(),
+            }],
+            os_release: Some(OsRelease {
+                name: "aos".into(),
+                version: "2026.9.0".into(),
+            }),
+        }
     }
 
     #[test]
-    fn native_index_page_paginates_past_1000_entries_and_preserves_filters() {
+    fn native_index_page_paginates_past_1000_entries_filters_platform_and_deep_links_anchors() {
         let documents = sample_documents();
         let context = sample_context();
 
-        // Page 1 shows entries 1..=100 of 1,250 and keeps release + kind + q on pager links.
+        // Page 1 shows options 1..=100 of 1,250 with live kind counts and deep-link #opt- anchors.
         let query_p1 = BrowseQuery {
             q: Some("network".to_string()),
             kind: Some("option".to_string()),
@@ -459,26 +629,63 @@ mod tests {
             panic!("expected HTML");
         };
         assert_eq!(
-            html_p1.matches("<code>option</code>").count(),
+            html_p1.matches("data-ref-kind=\"option\"").count(),
             ENTRIES_PER_PAGE
         );
-        assert!(html_p1.contains("Showing 1–100 of 1250 entries."));
+        assert!(html_p1.contains("Showing 1–100 of 1250 matching entries (1254 total)."));
         assert!(html_p1.contains("page 1 of 13"));
-        assert!(html_p1.contains("alpha-0000"));
-        assert!(html_p1.contains("alpha-0099"));
-        assert!(!html_p1.contains("alpha-0100"));
+        assert!(html_p1.contains("opt_0000"));
+        assert!(html_p1.contains("opt_0099"));
+        assert!(!html_p1.contains("opt_0100"));
+        // Segmented Kind tabs display live counts across All / Packages / Options / Operations.
+        assert!(html_p1.contains("data-ref-tab-id=\"all\""));
+        assert!(html_p1.contains("data-ref-tab-id=\"package\""));
+        assert!(html_p1.contains("data-ref-tab-id=\"option\" aria-current=\"location\""));
+        assert!(html_p1.contains("data-ref-tab-id=\"operation\""));
+        // Exact #opt-... deep link on option entry.
+        let opt0_anchor = option_anchor(&["aos".into(), "alpha".into(), "opt_0000".into()]);
+        assert!(html_p1.contains(&format!(
+            "/acme/main/-/docs/alpha/1.0.0/x86_64-linux?release=2026.9.0&amp;digest=sha256%3Aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa#{opt0_anchor}"
+        )));
         assert!(html_p1.contains(
             "href=\"/acme/main/-/docs?release=2026.9.0&amp;q=network&amp;kind=option&amp;page=2\""
         ));
-        assert!(html_p1.contains("<option value=\"option\" selected>Option</option>"));
-        assert!(html_p1.contains("class=\"local-nav\""));
         assert!(
             html_p1.len() < 150 * 1024,
             "docs page 1 HTML ({} bytes) must stay bounded under 150 KiB",
             html_p1.len()
         );
+        assert_strict_csp(&html_p1);
 
-        // Page 11 reaches entries 1001..=1100 (beta-0400..=beta-0499), past the old 1000 cap.
+        // Operation filter deep-links to exact #op-... anchor and filters by ?platform=.
+        let query_ops = BrowseQuery {
+            kind: Some("operation".to_string()),
+            platform: Some("aarch64-linux".to_string()),
+            ..BrowseQuery::default()
+        };
+        let Rendered::Html(html_ops) = native_index_page(
+            "acme/main",
+            &context,
+            "2026.9.0",
+            &query_ops,
+            &documents,
+            None,
+            Instant::now(),
+            &SessionIndicator::default(),
+        ) else {
+            panic!("expected HTML");
+        };
+        assert_eq!(html_ops.matches("data-ref-kind=\"operation\"").count(), 1);
+        let op_anchor = operation_anchor("service", "ensure");
+        assert!(html_ops.contains(&format!(
+            "/acme/main/-/docs/beta/1.0.0/aarch64-linux?release=2026.9.0&amp;digest=sha256%3Aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa#{op_anchor}"
+        )));
+        assert!(!html_ops.contains("/acme/main/-/docs/alpha/"));
+        assert!(
+            html_ops.contains("<option value=\"aarch64-linux\" selected>aarch64-linux</option>")
+        );
+
+        // Page 11 reaches entries 1001..=1100 past the old 1000 cap.
         let query_p11 = BrowseQuery {
             q: Some("network".to_string()),
             kind: Some("option".to_string()),
@@ -498,42 +705,525 @@ mod tests {
             panic!("expected HTML");
         };
         assert_eq!(
-            html_p11.matches("<code>option</code>").count(),
+            html_p11.matches("data-ref-kind=\"option\"").count(),
             ENTRIES_PER_PAGE
         );
-        assert!(html_p11.contains("Showing 1001–1100 of 1250 entries."));
-        assert!(html_p11.contains("page 11 of 13"));
-        assert!(html_p11.contains("beta-0400"));
-        assert!(html_p11.contains("beta-0499"));
-        assert!(!html_p11.contains("beta-0399"));
-        assert!(html_p11.contains(
-            "href=\"/acme/main/-/docs?release=2026.9.0&amp;q=network&amp;kind=option&amp;page=10\""
-        ));
-        assert!(html_p11.contains(
-            "href=\"/acme/main/-/docs?release=2026.9.0&amp;q=network&amp;kind=option&amp;page=12\""
-        ));
+        assert!(html_p11.contains("Showing 1001–1100 of 1250 matching entries (1254 total)."));
+        assert!(html_p11.contains("opt_0400"));
+        assert!(html_p11.contains("opt_0499"));
+        assert!(!html_p11.contains("opt_0399"));
+    }
 
-        // Out-of-range page clamps cleanly to the final partial page (50 entries).
-        let query_last = BrowseQuery {
-            page: Some(999),
-            ..BrowseQuery::default()
-        };
-        let Rendered::Html(html_last) = native_index_page(
-            "acme/main",
+    #[test]
+    fn package_reference_renders_two_pane_workspace_platform_switcher_and_zero_raw_json() {
+        let context = sample_context();
+        let reference = sample_module_reference(6);
+        let digest_x86 = format!("sha256:{}", "a".repeat(64));
+        let digest_arm = format!("sha256:{}", "b".repeat(64));
+        let siblings = vec![
+            ("aarch64-linux".to_string(), digest_arm.clone()),
+            ("x86_64-linux".to_string(), digest_x86.clone()),
+        ];
+
+        let Rendered::Html(html) = render_package_reference_page(
+            "andyl/aos",
             &context,
             "2026.9.0",
-            &query_last,
-            &documents,
+            "nginx",
+            "1.27.0",
+            "x86_64-linux",
+            &digest_x86,
+            &siblings,
+            &reference,
+            &BrowseQuery::default(),
             None,
             Instant::now(),
             &SessionIndicator::default(),
         ) else {
             panic!("expected HTML");
         };
-        assert_eq!(html_last.matches("<code>option</code>").count(), 50);
-        assert!(html_last.contains("Showing 1201–1250 of 1250 entries."));
-        assert!(html_last.contains("page 13 of 13"));
-        assert!(html_last.contains("beta-0649"));
-        assert!(html_last.contains("href=\"/acme/main/-/docs?release=2026.9.0&amp;page=12\""));
+
+        // ReleaseContext::bar with release picker.
+        assert!(html.contains("class=\"registry-bar\""));
+        assert!(html.contains("data-release-picker"));
+
+        // CoordinateHeader with sibling platform switcher, verified digest chip, and quick actions.
+        assert!(html.contains("nginx reference"));
+        assert!(html.contains("class=\"ref-platform-pills\""));
+        assert!(html.contains("aria-current=\"true\">x86_64-linux</a>"));
+        assert!(html.contains("aarch64-linux?release=2026.9.0&amp;digest=sha256%3Abbbb"));
+        assert!(html.contains("Package page →"));
+        assert!(html.contains("View in Abilities →"));
+        assert!(html.contains(
+            "/andyl/aos/-/abilities?release=2026.9.0&amp;platform=x86_64-linux&amp;q=nginx"
+        ));
+
+        // Copyable install command (rendered once, not duplicated), Nix skeleton, and summary metrics strip.
+        assert_eq!(html.matches("aria-label=\"install command\"").count(), 1);
+        assert!(html.contains("apm install nginx"));
+        assert!(html.contains("aos.nginx.http.setting_000 = /* int [0..65535] */;"));
+        assert!(html.contains("class=\"ref-metrics\""));
+        assert!(html.contains("<strong>1</strong> ability (1 op)"));
+        assert!(html.contains("<strong>1</strong> module dep"));
+
+        // Two-pane workspace: .ref-layout with [data-ref-scope], .ref-rail, .ref-main, OptionPrefixTree.
+        assert!(html.contains("class=\"ref-layout\" data-ref-scope"));
+        assert!(html.contains("class=\"ref-rail\""));
+        assert!(html.contains("data-ref-local-filter"));
+        assert!(html.contains("data-ref-toc"));
+        assert!(html.contains("data-ref-tree-filter"));
+        assert!(html.contains("class=\"ref-main\""));
+        assert!(html.contains("data-ref-toggle-all=\"expand\""));
+
+        // Overview OS compatibility & clickable module requirements.
+        assert!(html.contains("aos 2026.9.0"));
+        assert!(html.contains("^2026.9"));
+        assert!(html.contains("^256"));
+        assert!(html.contains("/andyl/aos/-/packages/systemd-backend?release=2026.9.0"));
+
+        // Abilities grouped by family using AbilityOperationRow with canonical #op- anchor.
+        let op_anchor = operation_anchor("service", "ensure");
+        assert!(html.contains(&format!("id=\"{op_anchor}\"")));
+        assert!(html.contains(&format!("data-copy-anchor=\"{op_anchor}\"")));
+
+        // Options sorted package-owned first, hidden option excluded.
+        let nginx_pos = html.find("setting_000").unwrap();
+        let base_pos = html.find("hostname").unwrap();
+        assert!(
+            nginx_pos < base_pos,
+            "package-owned options must render before @base inherited options"
+        );
+        assert!(!html.contains("hidden_secret"));
+
+        // Participating packages table links non-@ packages and keeps @base unlinked.
+        assert!(html.contains("this package"));
+        assert!(!html.contains("/packages/@base"));
+
+        // Zero raw RuntimeDocument::render_html() leftovers.
+        assert!(!html.contains("Imported configuration document; not live runtime state."));
+        assert!(!html.contains("Full text reference"));
+        assert!(!html.contains("{\"kind\":\"integer\""));
+
+        assert_strict_csp(&html);
+    }
+
+    #[test]
+    fn package_reference_filters_options_and_paginates_at_150_under_250_kib() {
+        let context = sample_context();
+        let reference = sample_module_reference(220);
+        let digest = format!("sha256:{}", "c".repeat(64));
+        let siblings = vec![("x86_64-linux".to_string(), digest.clone())];
+
+        // Page 1 of 222 visible options renders exactly 150 options and stays < 250 KiB.
+        let Rendered::Html(p1) = render_package_reference_page(
+            "acme/main",
+            &context,
+            "2026.9.0",
+            "nginx",
+            "1.27.0",
+            "x86_64-linux",
+            &digest,
+            &siblings,
+            &reference,
+            &BrowseQuery {
+                section: Some("options".into()),
+                ..BrowseQuery::default()
+            },
+            None,
+            Instant::now(),
+            &SessionIndicator::default(),
+        ) else {
+            panic!("expected HTML");
+        };
+        assert_eq!(p1.matches("class=\"ref-option\"").count(), OPTIONS_PER_PAGE);
+        assert!(p1.contains("Showing 1–150 of 222 options."));
+        assert!(p1.contains("page 1 of 2"));
+        assert!(!p1.contains("<section id=\"overview\""));
+        assert!(!p1.contains("<section id=\"abilities\""));
+        assert!(
+            p1.len() < 250 * 1024,
+            "paginated package reference page 1 ({} bytes) must stay under 250 KiB",
+            p1.len()
+        );
+        assert_strict_csp(&p1);
+
+        // Page 2 renders the remaining 72 options.
+        let Rendered::Html(p2) = render_package_reference_page(
+            "acme/main",
+            &context,
+            "2026.9.0",
+            "nginx",
+            "1.27.0",
+            "x86_64-linux",
+            &digest,
+            &siblings,
+            &reference,
+            &BrowseQuery {
+                section: Some("options".into()),
+                page: Some(2),
+                ..BrowseQuery::default()
+            },
+            None,
+            Instant::now(),
+            &SessionIndicator::default(),
+        ) else {
+            panic!("expected HTML");
+        };
+        assert_eq!(p2.matches("class=\"ref-option\"").count(), 72);
+        assert!(p2.contains("Showing 151–222 of 222 options."));
+        assert!(p2.len() < 250 * 1024);
+
+        // Visibility=internal narrows strictly to internal options.
+        let Rendered::Html(internal_only) = render_package_reference_page(
+            "acme/main",
+            &context,
+            "2026.9.0",
+            "nginx",
+            "1.27.0",
+            "x86_64-linux",
+            &digest,
+            &siblings,
+            &reference,
+            &BrowseQuery {
+                section: Some("options".into()),
+                visibility: Some("internal".into()),
+                ..BrowseQuery::default()
+            },
+            None,
+            Instant::now(),
+            &SessionIndicator::default(),
+        ) else {
+            panic!("expected HTML");
+        };
+        assert_eq!(internal_only.matches("class=\"ref-option\"").count(), 1);
+        assert!(internal_only.contains("internal_socket"));
+
+        // Owner=@base narrows strictly to inherited @base options.
+        let Rendered::Html(base_only) = render_package_reference_page(
+            "acme/main",
+            &context,
+            "2026.9.0",
+            "nginx",
+            "1.27.0",
+            "x86_64-linux",
+            &digest,
+            &siblings,
+            &reference,
+            &BrowseQuery {
+                section: Some("options".into()),
+                owner: Some("@base".into()),
+                ..BrowseQuery::default()
+            },
+            None,
+            Instant::now(),
+            &SessionIndicator::default(),
+        ) else {
+            panic!("expected HTML");
+        };
+        assert_eq!(base_only.matches("class=\"ref-option\"").count(), 1);
+        assert!(base_only.contains("hostname"));
+
+        // Prefix + extensible + writable filters compose accurately.
+        let Rendered::Html(filtered) = render_package_reference_page(
+            "acme/main",
+            &context,
+            "2026.9.0",
+            "nginx",
+            "1.27.0",
+            "x86_64-linux",
+            &digest,
+            &siblings,
+            &reference,
+            &BrowseQuery {
+                section: Some("options".into()),
+                prefix: Some("aos.nginx.http".into()),
+                extensible: Some(true),
+                writable: Some(true),
+                ..BrowseQuery::default()
+            },
+            None,
+            Instant::now(),
+            &SessionIndicator::default(),
+        ) else {
+            panic!("expected HTML");
+        };
+        // Even indices in 0..220 divisible by 3 => 0, 6, 12, ..., 216 => 37 options.
+        assert_eq!(filtered.matches("class=\"ref-option\"").count(), 37);
+        assert!(!filtered.contains("internal_socket"));
+    }
+
+    #[test]
+    fn left_rail_quick_filter_jumps_out_of_non_filterable_sections_and_stays_local_otherwise() {
+        let context = sample_context();
+        let reference = sample_module_reference(4);
+        let digest = format!("sha256:{}", "d".repeat(64));
+        let siblings = vec![("x86_64-linux".to_string(), digest.clone())];
+
+        // On ?section=overview and ?section=packages, the left-rail Quick filter must
+        // omit the hidden `section` input and avoid local-filter JS interception so
+        // submitting navigates cleanly to `All` with `?q=...`.
+        for non_filterable in ["overview", "packages"] {
+            let Rendered::Html(html) = render_package_reference_page(
+                "acme/main",
+                &context,
+                "2026.9.0",
+                "nginx",
+                "1.27.0",
+                "x86_64-linux",
+                &digest,
+                &siblings,
+                &reference,
+                &BrowseQuery {
+                    section: Some(non_filterable.into()),
+                    ..BrowseQuery::default()
+                },
+                None,
+                Instant::now(),
+                &SessionIndicator::default(),
+            ) else {
+                panic!("expected HTML for section={non_filterable}");
+            };
+            let rail_start = html.find("<form class=\"ref-rail-filter\"").unwrap();
+            let rail_end = html[rail_start..].find("</form>").unwrap() + rail_start;
+            let rail_form = &html[rail_start..rail_end];
+            assert!(
+                !rail_form.contains("name=\"section\""),
+                "rail form on section={non_filterable} must omit hidden section input"
+            );
+            assert!(
+                !rail_form.contains("data-ref-local-form"),
+                "rail form on section={non_filterable} must not attach data-ref-local-form"
+            );
+            assert!(
+                !rail_form.contains("data-ref-local-filter"),
+                "rail form on section={non_filterable} must not attach data-ref-local-filter"
+            );
+            assert_strict_csp(&html);
+        }
+
+        // On ?section=options and ?section=abilities, the rail preserves `section`
+        // and enables local filtering.
+        for filterable in ["options", "abilities"] {
+            let Rendered::Html(html) = render_package_reference_page(
+                "acme/main",
+                &context,
+                "2026.9.0",
+                "nginx",
+                "1.27.0",
+                "x86_64-linux",
+                &digest,
+                &siblings,
+                &reference,
+                &BrowseQuery {
+                    section: Some(filterable.into()),
+                    ..BrowseQuery::default()
+                },
+                None,
+                Instant::now(),
+                &SessionIndicator::default(),
+            ) else {
+                panic!("expected HTML for section={filterable}");
+            };
+            let rail_start = html.find("<form class=\"ref-rail-filter\"").unwrap();
+            let rail_end = html[rail_start..].find("</form>").unwrap() + rail_start;
+            let rail_form = &html[rail_start..rail_end];
+            assert!(
+                rail_form.contains(&format!(
+                    "<input type=\"hidden\" name=\"section\" value=\"{filterable}\">"
+                )),
+                "rail form on section={filterable} must preserve section"
+            );
+            assert!(rail_form.contains("data-ref-local-form"));
+            assert!(rail_form.contains("data-ref-local-filter"));
+            assert_strict_csp(&html);
+        }
+    }
+
+    #[tokio::test]
+    async fn package_reference_resolves_channel_and_commit_release_aliases() {
+        use aos_hub_db::db::{
+            ChannelSummary, IndexSnapshot, ReleaseArtifactSnapshot, ReleaseSnapshotArtifact,
+        };
+        use sha2::{Digest as _, Sha256};
+
+        let (svc, db) = crate::service::cache_upload_tests::delivery_test_service().await;
+        let registry_id = db
+            .register_registry("alias-docs", &[], false)
+            .await
+            .unwrap();
+        let slug = db.registry_by_id(registry_id).await.unwrap().unwrap().slug;
+
+        let commit = "f".repeat(40);
+        let tag_oid = "e".repeat(40);
+        let store_hash = "1".repeat(32);
+        let store_path = format!("/nix/store/{store_hash}-nginx-doc");
+        let doc_digest = format!("sha256:{}", "a".repeat(64));
+
+        let mut pkg: aos_registry_format::manifest::PackageToml = toml::from_str(
+            r#"
+[package]
+name = "nginx"
+description = "HTTP server"
+license = "BSD-2-Clause"
+maintainer = "maintainer"
+[[versions]]
+version = "1.27.0"
+[versions.platforms.x86_64-linux]
+store_path = "/nix/store/11111111111111111111111111111111-nginx"
+nar_hash = "sha256:aa"
+nar_size = 10
+closure_size = 10
+source_drv = ""
+source_nar_hash = ""
+"#,
+        )
+        .unwrap();
+        pkg.versions[0]
+            .platforms
+            .get_mut("x86_64-linux")
+            .unwrap()
+            .module_documentation = Some(aos_registry_format::manifest::NativeArtifactMeta {
+            store_path: store_path.clone(),
+            nar_hash: format!("sha256:{}", "0".repeat(64)),
+            nar_size: 256,
+            references: Vec::new(),
+            document_sha256: doc_digest.clone(),
+            document_size: 64,
+        });
+
+        let artifacts = vec![ReleaseSnapshotArtifact {
+            package_name: "nginx".into(),
+            package_version: "1.27.0".into(),
+            platform: "x86_64-linux".into(),
+            artifact_kind: "output".into(),
+            store_path: store_path.clone(),
+            store_hash,
+        }];
+        let manifest_digest = hex::encode(Sha256::digest(serde_json::to_vec(&artifacts).unwrap()));
+
+        db.retain_release_browse_catalog(registry_id, &commit, &[pkg], Some("2026.9.0"))
+            .await
+            .unwrap();
+        db.retain_native_documentation(
+            registry_id,
+            &commit,
+            &[NativeDocumentationIndex {
+                package: "nginx".into(),
+                version: "1.27.0".into(),
+                platform: "x86_64-linux".into(),
+                document_sha256: doc_digest.clone(),
+                store_path,
+                search: Vec::new(),
+            }],
+        )
+        .await
+        .unwrap();
+        db.apply_snapshot(
+            registry_id,
+            &IndexSnapshot {
+                commit: commit.clone(),
+                name: "Alias docs".into(),
+                releases: vec![ReleaseRow {
+                    semver: "2026.9.0".into(),
+                    tag_oid: tag_oid.clone(),
+                    commit_oid: commit.clone(),
+                    signer: Some("release-key".into()),
+                    tagged_at: Some(1_700_000_000),
+                    pack_present: true,
+                }],
+                channels: vec![ChannelSummary {
+                    name: "stable".into(),
+                    frontier: Some("release-2026.9.0".into()),
+                    partitions: vec![Some("release-2026.9.0".into()); 256],
+                }],
+                release_artifact_snapshots: vec![ReleaseArtifactSnapshot {
+                    release_tag: "2026.9.0".into(),
+                    source_commit: commit.clone(),
+                    verified_tag_oid: tag_oid,
+                    manifest_digest,
+                    artifacts,
+                    container_release: None,
+                }],
+                ..IndexSnapshot::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        let headers = HeaderMap::new();
+        let expected_redirect = format!(
+            "/{slug}/-/docs/nginx/1.27.0/x86_64-linux?release=2026.9.0&digest={}",
+            urlencode(&doc_digest)
+        );
+
+        // Channel alias resolves and redirects to canonical semver + digest.
+        let Rendered::TemporaryRedirect(by_channel) = package_reference(
+            &svc,
+            &headers,
+            &slug,
+            "nginx",
+            "1.27.0",
+            "x86_64-linux",
+            &BrowseQuery {
+                release: Some("stable".into()),
+                ..BrowseQuery::default()
+            },
+        )
+        .await
+        else {
+            panic!("expected redirect for channel release alias");
+        };
+        assert_eq!(by_channel, expected_redirect);
+
+        // Commit OID alias resolves and redirects to canonical semver + digest.
+        let Rendered::TemporaryRedirect(by_commit) = package_reference(
+            &svc,
+            &headers,
+            &slug,
+            "nginx",
+            "1.27.0",
+            "x86_64-linux",
+            &BrowseQuery {
+                release: Some(commit),
+                ..BrowseQuery::default()
+            },
+        )
+        .await
+        else {
+            panic!("expected redirect for commit release alias");
+        };
+        assert_eq!(by_commit, expected_redirect);
+
+        // Omitted ?release= still resolves across completed releases.
+        let Rendered::TemporaryRedirect(unpinned) = package_reference(
+            &svc,
+            &headers,
+            &slug,
+            "nginx",
+            "1.27.0",
+            "x86_64-linux",
+            &BrowseQuery::default(),
+        )
+        .await
+        else {
+            panic!("expected redirect for unpinned coordinate");
+        };
+        assert_eq!(unpinned, expected_redirect);
+
+        // Unknown release alias fails closed with 404.
+        let missing = package_reference(
+            &svc,
+            &headers,
+            &slug,
+            "nginx",
+            "1.27.0",
+            "x86_64-linux",
+            &BrowseQuery {
+                release: Some("unknown-channel".into()),
+                ..BrowseQuery::default()
+            },
+        )
+        .await;
+        assert!(matches!(missing, Rendered::NotFound));
     }
 }

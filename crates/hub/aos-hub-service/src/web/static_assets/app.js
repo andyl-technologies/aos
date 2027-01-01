@@ -744,8 +744,8 @@ document.addEventListener("keydown", function (event) {
   }
 
   function initReferenceScope(scope) {
-    var filterInput = scope.querySelector("[data-ref-local-filter]");
-    var filterForm = filterInput && filterInput.closest("form[data-ref-local-form]");
+    var filterInputs = toArray(scope.querySelectorAll("[data-ref-local-filter]"));
+    var primaryFilter = filterInputs[0] || null;
     var countEl = scope.querySelector("[data-ref-count]");
     var toggleBtn = scope.querySelector("[data-ref-toggle-all]");
     var treeFilter = scope.querySelector("[data-ref-tree-filter]");
@@ -772,7 +772,7 @@ document.addEventListener("keydown", function (event) {
     }
 
     function applyFilter() {
-      var raw = filterInput ? filterInput.value.trim() : "";
+      var raw = primaryFilter ? primaryFilter.value.trim() : "";
       var tokens = raw ? raw.toLowerCase().split(/\s+/).filter(Boolean) : [];
       var shown = 0;
 
@@ -837,24 +837,31 @@ document.addEventListener("keydown", function (event) {
       }
     }
 
-    var hasOtherFacets = Boolean(
-      filterForm &&
-        filterForm.querySelector(
-          'select, input:not([type="hidden"]):not([data-ref-local-filter])'
-        )
-    );
     var hasPager = Boolean(document.querySelector(".pager"));
-    var hasInitialQuery = Boolean(filterInput && filterInput.value.trim() !== "");
 
-    if (filterInput) {
-      filterInput.addEventListener("input", applyFilter);
-      if (filterForm && !hasOtherFacets && !hasPager && !hasInitialQuery) {
-        filterForm.addEventListener("submit", function (event) {
+    filterInputs.forEach(function (input) {
+      var form = input.closest("form[data-ref-local-form]");
+      var hasOtherFacets = Boolean(
+        form &&
+          form.querySelector(
+            'select, input:not([type="hidden"]):not([data-ref-local-filter])'
+          )
+      );
+      var hasInitialQuery = Boolean(input.value.trim() !== "");
+
+      input.addEventListener("input", function () {
+        filterInputs.forEach(function (other) {
+          if (other !== input) other.value = input.value;
+        });
+        applyFilter();
+      });
+      if (form && items.length > 0 && !hasOtherFacets && !hasPager && !hasInitialQuery) {
+        form.addEventListener("submit", function (event) {
           event.preventDefault();
           applyFilter();
         });
       }
-    }
+    });
 
     prefixControls.forEach(function (control) {
       if (control.tagName !== "BUTTON") return;

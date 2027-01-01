@@ -69,6 +69,12 @@ pub struct BrowseQuery {
     pub option_type: Option<String>,
     /// Filters options that other packages may extend.
     pub extensible: Option<bool>,
+    /// Filters options that are writable (not read-only).
+    pub writable: Option<bool>,
+    /// Documentation section tab (`all`, `overview`, `abilities`, `options`, or `packages`).
+    pub section: Option<String>,
+    /// Documentation option visibility filter (`public`, `internal`, or `all`).
+    pub visibility: Option<String>,
     /// Source package version for a documentation comparison.
     pub from: Option<String>,
     /// Destination package version for a documentation comparison.
@@ -152,6 +158,22 @@ impl BrowseQuery {
                 "owner" => out.owner = Some(value.into_owned()),
                 "type" => out.option_type = Some(value.into_owned()),
                 "extensible" => out.extensible = value.parse().ok(),
+                "writable" => out.writable = value.parse().ok(),
+                "section" => {
+                    let normalized = value.trim().to_ascii_lowercase();
+                    if matches!(
+                        normalized.as_str(),
+                        "all" | "overview" | "abilities" | "options" | "packages"
+                    ) {
+                        out.section = Some(normalized);
+                    }
+                }
+                "visibility" => {
+                    let normalized = value.trim().to_ascii_lowercase();
+                    if matches!(normalized.as_str(), "public" | "internal" | "all") {
+                        out.visibility = Some(normalized);
+                    }
+                }
                 "from" => out.from = Some(value.into_owned()),
                 "to" => out.to = Some(value.into_owned()),
                 "platform" => out.platform = Some(value.into_owned()),
@@ -193,5 +215,34 @@ impl BrowseQuery {
     /// The requested 1-based page, clamped to at least 1.
     pub(crate) fn page_number(&self) -> usize {
         self.page.unwrap_or(1).max(1)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_bounds_section_visibility_and_boolean_doc_filters() {
+        let valid = BrowseQuery::parse(Some(
+            "release=2026.9.0&section=Options&visibility=INTERNAL&extensible=true&writable=true&owner=@base&prefix=aos.net&q=dns&page=2",
+        ));
+        assert_eq!(valid.release.as_deref(), Some("2026.9.0"));
+        assert_eq!(valid.section.as_deref(), Some("options"));
+        assert_eq!(valid.visibility.as_deref(), Some("internal"));
+        assert_eq!(valid.extensible, Some(true));
+        assert_eq!(valid.writable, Some(true));
+        assert_eq!(valid.owner.as_deref(), Some("@base"));
+        assert_eq!(valid.prefix.as_deref(), Some("aos.net"));
+        assert_eq!(valid.q.as_deref(), Some("dns"));
+        assert_eq!(valid.page, Some(2));
+
+        let invalid = BrowseQuery::parse(Some(
+            "section=unknown&visibility=hidden&extensible=maybe&writable=nope",
+        ));
+        assert!(invalid.section.is_none());
+        assert!(invalid.visibility.is_none());
+        assert!(invalid.extensible.is_none());
+        assert!(invalid.writable.is_none());
     }
 }

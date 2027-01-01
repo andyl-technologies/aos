@@ -780,6 +780,85 @@ impl Database {
             .await?
             .1)
     }
+
+    /// Lists sorted `(platform, document_sha256)` pairs for one package version
+    /// authenticated by an exact completed release snapshot.
+    ///
+    /// Returns an empty list when the release has no complete catalog or the
+    /// package version has no authenticated native documentation on any
+    /// platform in that release.
+    ///
+    /// # Errors
+    /// Returns an error for damaged catalogs, mismatched projection identities,
+    /// or database failures.
+    pub async fn native_documentation_platforms_for_package(
+        &self,
+        registry_id: i64,
+        package: &str,
+        version: &str,
+        release: &str,
+    ) -> Result<Vec<(String, String)>> {
+        let Some((catalog_identity, catalog)) = self
+            .release_catalog_with_identity(registry_id, release)
+            .await?
+        else {
+            return Ok(Vec::new());
+        };
+        let rows = self
+            .backend
+            .query(
+                "SELECT docs.platform, docs.document_sha256, docs.store_path
+                 FROM releases rel
+                 JOIN release_native_documentation docs
+                   ON docs.registry_id = rel.registry_id AND docs.source_commit = rel.commit_oid
+                 JOIN release_artifact_snapshot_heads head
+                   ON head.registry_id = rel.registry_id AND head.release_id = rel.id
+                 JOIN release_artifact_snapshots snapshot
+                   ON snapshot.snapshot_id = head.complete_artifact_snapshot_id
+                  AND snapshot.source_commit = rel.commit_oid AND snapshot.verified_tag_oid = rel.tag_oid
+                  AND snapshot.state = 'complete'
+                 JOIN release_artifacts artifact
+                   ON artifact.snapshot_id = snapshot.snapshot_id
+                  AND artifact.package_name = docs.package_name
+                  AND artifact.package_version = docs.package_version
+                  AND artifact.platform = docs.platform
+                  AND artifact.artifact_kind = 'output' AND artifact.store_path = docs.store_path
+                 WHERE rel.registry_id = ?1
+                   AND rel.semver = ?2
+                   AND rel.commit_oid = ?3
+                   AND rel.tag_oid = ?4
+                   AND snapshot.snapshot_id = ?5
+                   AND docs.package_name = ?6
+                   AND docs.package_version = ?7
+                 ORDER BY docs.platform ASC",
+                &vals![
+                    registry_id,
+                    release,
+                    catalog_identity.commit,
+                    catalog_identity.tag_oid,
+                    catalog_identity.snapshot_id,
+                    package,
+                    version
+                ],
+            )
+            .await?;
+
+        let mut platforms = Vec::with_capacity(rows.len());
+        for row in rows {
+            let platform: String = row.get(0)?;
+            let document_sha256: String = row.get(1)?;
+            let store_path: String = row.get(2)?;
+            let artifact = native_documentation_artifact(&catalog, package, version, &platform)
+                .context("native documentation platform has no authenticated catalog locator")?;
+            ensure!(
+                artifact.document_sha256 == document_sha256 && artifact.store_path == store_path,
+                "native documentation platform identity differs"
+            );
+            platforms.push((platform, document_sha256));
+        }
+
+        Ok(platforms)
+    }
 }
 
 fn index_native_documentation_artifacts<'a>(
@@ -1433,6 +1512,357 @@ source_nar_hash = ""
             !db.release_browse_projection_complete(registry)
                 .await
                 .unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn native_documentation_platforms_for_package_returns_sorted_siblings_scoped_to_release()
+    {
+        let db = Database::open_in_memory().await.unwrap();
+        let registry = db
+            .register_registry("sibling-platforms", &[], false)
+            .await
+            .unwrap();
+
+        let mk_meta = |hash_ch: char, digest_ch: char| {
+            let store_hash = hash_ch.to_string().repeat(32);
+            let store_path = format!("/nix/store/{store_hash}-nginx-doc");
+            let document_sha256 = format!("sha256:{}", digest_ch.to_string().repeat(64));
+            let meta = aos_registry_format::manifest::NativeArtifactMeta {
+                store_path: store_path.clone(),
+                nar_hash: format!("sha256:{}", "0".repeat(64)),
+                nar_size: 256,
+                references: Vec::new(),
+                document_sha256: document_sha256.clone(),
+                document_size: 64,
+            };
+            (store_hash, store_path, document_sha256, meta)
+        };
+
+        // Release 1.0.0: nginx 1.27.0 on x86_64-linux and aarch64-linux (inserted out of lexical order),
+        // plus nginx 1.26.0 on riscv64-linux and curl 1.27.0 on x86_64-linux.
+        let (x86_hash, x86_path, x86_digest, x86_meta) = mk_meta('1', 'a');
+        let (arm_hash, arm_path, arm_digest, arm_meta) = mk_meta('2', 'b');
+        let (rv_hash, rv_path, rv_digest, rv_meta) = mk_meta('3', 'c');
+        let (curl_hash, curl_path, curl_digest, curl_meta) = mk_meta('4', 'd');
+
+        let mut nginx_v1: aos_registry_format::manifest::PackageToml = toml::from_str(
+            r#"
+[package]
+name = "nginx"
+description = "HTTP server"
+license = "BSD-2-Clause"
+maintainer = "maintainer"
+[[versions]]
+version = "1.27.0"
+[versions.platforms.x86_64-linux]
+store_path = "/nix/store/11111111111111111111111111111111-nginx"
+nar_hash = "sha256:aa"
+nar_size = 10
+closure_size = 10
+source_drv = ""
+source_nar_hash = ""
+[versions.platforms.aarch64-linux]
+store_path = "/nix/store/22222222222222222222222222222222-nginx"
+nar_hash = "sha256:aa"
+nar_size = 10
+closure_size = 10
+source_drv = ""
+source_nar_hash = ""
+[[versions]]
+version = "1.26.0"
+[versions.platforms.riscv64-linux]
+store_path = "/nix/store/33333333333333333333333333333333-nginx"
+nar_hash = "sha256:aa"
+nar_size = 10
+closure_size = 10
+source_drv = ""
+source_nar_hash = ""
+"#,
+        )
+        .unwrap();
+        nginx_v1.versions[0]
+            .platforms
+            .get_mut("x86_64-linux")
+            .unwrap()
+            .module_documentation = Some(x86_meta);
+        nginx_v1.versions[0]
+            .platforms
+            .get_mut("aarch64-linux")
+            .unwrap()
+            .module_documentation = Some(arm_meta);
+        nginx_v1.versions[1]
+            .platforms
+            .get_mut("riscv64-linux")
+            .unwrap()
+            .module_documentation = Some(rv_meta);
+
+        let mut curl_v1: aos_registry_format::manifest::PackageToml = toml::from_str(
+            r#"
+[package]
+name = "curl"
+description = "URL transfer tool"
+license = "MIT"
+maintainer = "maintainer"
+[[versions]]
+version = "1.27.0"
+[versions.platforms.x86_64-linux]
+store_path = "/nix/store/44444444444444444444444444444444-curl"
+nar_hash = "sha256:aa"
+nar_size = 10
+closure_size = 10
+source_drv = ""
+source_nar_hash = ""
+"#,
+        )
+        .unwrap();
+        curl_v1.versions[0]
+            .platforms
+            .get_mut("x86_64-linux")
+            .unwrap()
+            .module_documentation = Some(curl_meta);
+
+        let docs_v1 = vec![
+            NativeDocumentationIndex {
+                package: "nginx".into(),
+                version: "1.27.0".into(),
+                platform: "x86_64-linux".into(),
+                document_sha256: x86_digest.clone(),
+                store_path: x86_path.clone(),
+                search: Vec::new(),
+            },
+            NativeDocumentationIndex {
+                package: "nginx".into(),
+                version: "1.27.0".into(),
+                platform: "aarch64-linux".into(),
+                document_sha256: arm_digest.clone(),
+                store_path: arm_path.clone(),
+                search: Vec::new(),
+            },
+            NativeDocumentationIndex {
+                package: "nginx".into(),
+                version: "1.26.0".into(),
+                platform: "riscv64-linux".into(),
+                document_sha256: rv_digest,
+                store_path: rv_path.clone(),
+                search: Vec::new(),
+            },
+            NativeDocumentationIndex {
+                package: "curl".into(),
+                version: "1.27.0".into(),
+                platform: "x86_64-linux".into(),
+                document_sha256: curl_digest,
+                store_path: curl_path.clone(),
+                search: Vec::new(),
+            },
+        ];
+        let mut artifacts_v1 = vec![
+            crate::db::ReleaseSnapshotArtifact {
+                package_name: "nginx".into(),
+                package_version: "1.27.0".into(),
+                platform: "x86_64-linux".into(),
+                artifact_kind: "output".into(),
+                store_path: x86_path,
+                store_hash: x86_hash,
+            },
+            crate::db::ReleaseSnapshotArtifact {
+                package_name: "nginx".into(),
+                package_version: "1.27.0".into(),
+                platform: "aarch64-linux".into(),
+                artifact_kind: "output".into(),
+                store_path: arm_path,
+                store_hash: arm_hash,
+            },
+            crate::db::ReleaseSnapshotArtifact {
+                package_name: "nginx".into(),
+                package_version: "1.26.0".into(),
+                platform: "riscv64-linux".into(),
+                artifact_kind: "output".into(),
+                store_path: rv_path,
+                store_hash: rv_hash,
+            },
+            crate::db::ReleaseSnapshotArtifact {
+                package_name: "curl".into(),
+                package_version: "1.27.0".into(),
+                platform: "x86_64-linux".into(),
+                artifact_kind: "output".into(),
+                store_path: curl_path,
+                store_hash: curl_hash,
+            },
+        ];
+        artifacts_v1.sort_by(|l, r| {
+            (
+                &l.package_name,
+                &l.package_version,
+                &l.platform,
+                &l.artifact_kind,
+                &l.store_path,
+                &l.store_hash,
+            )
+                .cmp(&(
+                    &r.package_name,
+                    &r.package_version,
+                    &r.platform,
+                    &r.artifact_kind,
+                    &r.store_path,
+                    &r.store_hash,
+                ))
+        });
+
+        // Release 2.0.0: nginx 1.27.0 only on x86_64-linux with a different digest.
+        let (v2_hash, v2_path, v2_digest, v2_meta) = mk_meta('5', 'e');
+        let mut nginx_v2: aos_registry_format::manifest::PackageToml = toml::from_str(
+            r#"
+[package]
+name = "nginx"
+description = "HTTP server"
+license = "BSD-2-Clause"
+maintainer = "maintainer"
+[[versions]]
+version = "1.27.0"
+[versions.platforms.x86_64-linux]
+store_path = "/nix/store/55555555555555555555555555555555-nginx"
+nar_hash = "sha256:aa"
+nar_size = 10
+closure_size = 10
+source_drv = ""
+source_nar_hash = ""
+"#,
+        )
+        .unwrap();
+        nginx_v2.versions[0]
+            .platforms
+            .get_mut("x86_64-linux")
+            .unwrap()
+            .module_documentation = Some(v2_meta);
+        let docs_v2 = vec![NativeDocumentationIndex {
+            package: "nginx".into(),
+            version: "1.27.0".into(),
+            platform: "x86_64-linux".into(),
+            document_sha256: v2_digest.clone(),
+            store_path: v2_path.clone(),
+            search: Vec::new(),
+        }];
+        let artifacts_v2 = vec![crate::db::ReleaseSnapshotArtifact {
+            package_name: "nginx".into(),
+            package_version: "1.27.0".into(),
+            platform: "x86_64-linux".into(),
+            artifact_kind: "output".into(),
+            store_path: v2_path,
+            store_hash: v2_hash,
+        }];
+
+        let commit_v1 = "1".repeat(40);
+        let commit_v2 = "2".repeat(40);
+        db.retain_release_browse_catalog(registry, &commit_v1, &[nginx_v1, curl_v1], Some("1.0.0"))
+            .await
+            .unwrap();
+        db.retain_native_documentation(registry, &commit_v1, &docs_v1)
+            .await
+            .unwrap();
+        db.retain_release_browse_catalog(registry, &commit_v2, &[nginx_v2], Some("2.0.0"))
+            .await
+            .unwrap();
+        db.retain_native_documentation(registry, &commit_v2, &docs_v2)
+            .await
+            .unwrap();
+
+        let manifest_v1 = hex::encode(Sha256::digest(serde_json::to_vec(&artifacts_v1).unwrap()));
+        let manifest_v2 = hex::encode(Sha256::digest(serde_json::to_vec(&artifacts_v2).unwrap()));
+        db.apply_snapshot(
+            registry,
+            &IndexSnapshot {
+                commit: commit_v2.clone(),
+                name: "Sibling platforms".into(),
+                releases: vec![
+                    ReleaseRow {
+                        semver: "1.0.0".into(),
+                        tag_oid: "a".repeat(40),
+                        commit_oid: commit_v1.clone(),
+                        signer: Some("maintainer".into()),
+                        tagged_at: Some(1),
+                        pack_present: true,
+                    },
+                    ReleaseRow {
+                        semver: "2.0.0".into(),
+                        tag_oid: "b".repeat(40),
+                        commit_oid: commit_v2.clone(),
+                        signer: Some("maintainer".into()),
+                        tagged_at: Some(2),
+                        pack_present: true,
+                    },
+                ],
+                release_artifact_snapshots: vec![
+                    ReleaseArtifactSnapshot {
+                        release_tag: "1.0.0".into(),
+                        source_commit: commit_v1,
+                        verified_tag_oid: "a".repeat(40),
+                        manifest_digest: manifest_v1,
+                        artifacts: artifacts_v1,
+                        container_release: None,
+                    },
+                    ReleaseArtifactSnapshot {
+                        release_tag: "2.0.0".into(),
+                        source_commit: commit_v2,
+                        verified_tag_oid: "b".repeat(40),
+                        manifest_digest: manifest_v2,
+                        artifacts: artifacts_v2,
+                        container_release: None,
+                    },
+                ],
+                ..IndexSnapshot::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        let (db, queries) = count_queries(db);
+        let siblings_v1 = db
+            .native_documentation_platforms_for_package(registry, "nginx", "1.27.0", "1.0.0")
+            .await
+            .unwrap();
+        assert_eq!(queries.load(Ordering::Relaxed), 2);
+        assert_eq!(
+            siblings_v1,
+            vec![
+                ("aarch64-linux".to_string(), arm_digest),
+                ("x86_64-linux".to_string(), x86_digest),
+            ]
+        );
+
+        let siblings_v2 = db
+            .native_documentation_platforms_for_package(registry, "nginx", "1.27.0", "2.0.0")
+            .await
+            .unwrap();
+        assert_eq!(siblings_v2, vec![("x86_64-linux".to_string(), v2_digest)]);
+
+        assert!(
+            db.native_documentation_platforms_for_package(registry, "nginx", "1.27.0", "9.9.9")
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            db.native_documentation_platforms_for_package(registry, "missing", "1.27.0", "1.0.0")
+                .await
+                .unwrap()
+                .is_empty()
+        );
+
+        // Tampering with a stored digest fails closed.
+        db.backend
+            .execute(
+                "UPDATE release_native_documentation
+                 SET document_sha256 = 'sha256:tampered'
+                 WHERE registry_id = ?1 AND package_name = 'nginx' AND platform = 'aarch64-linux'",
+                &vals![registry],
+            )
+            .await
+            .unwrap();
+        assert!(
+            db.native_documentation_platforms_for_package(registry, "nginx", "1.27.0", "1.0.0")
+                .await
+                .is_err()
         );
     }
 }
