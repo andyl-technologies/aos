@@ -61,6 +61,7 @@ pub mod container_browse_pages;
 pub mod csrf;
 pub mod host_delivery;
 pub mod listing;
+pub mod reference_ui;
 pub mod release_browse;
 pub mod release_pages;
 pub mod render;
