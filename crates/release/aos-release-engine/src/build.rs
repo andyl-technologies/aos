@@ -21,7 +21,7 @@ use aos_release_format::build::{
 };
 use aos_release_format::canonical;
 use aos_release_format::digest::Sha256Digest;
-use aos_release_format::plan::{ImagePlan, PackagePlan, ReleasePlan};
+use aos_release_format::plan::{ContainerPlan, ImagePlan, PackagePlan, ReleasePlan};
 use aos_release_format::platform::{MatrixCell, Platform};
 use aos_release_format::registry::RegistryTier;
 use aos_release_format::sbom::SpdxDocument;
@@ -63,8 +63,11 @@ pub(super) fn run(args: &ReleaseBuildArgs, nix: &NixRunner, printer: &Printer) -
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect::<Vec<_>>();
+    let image_assemblies = planned_image_assemblies(&plan.images);
+    let all_planned_derivations =
+        collect_all_planned_derivations(&derivations, &image_assemblies, &plan.containers);
 
-    instantiate_planned_roots(nix, &plan, &derivations, printer)?;
+    instantiate_planned_roots(nix, &plan, &all_planned_derivations, printer)?;
 
     let (repeat_build, reused_check_count, checked_count) = if tier.requires_repeat_build_check() {
         printer.info(&format!(
@@ -162,6 +165,11 @@ pub(super) fn run(args: &ReleaseBuildArgs, nix: &NixRunner, printer: &Printer) -
         RepeatBuild::Checked(unreproduced) => unreproduced.clone(),
         RepeatBuild::Skipped => BTreeMap::new(),
     };
+
+    // Always ensure every planned `logical-disk` unsigned image assembly is
+    // realized before entering `[sign]`, even when every package output was
+    // already valid in the Nix store or reused from a predecessor delta build.
+    realize_planned_image_assemblies(nix, &image_assemblies, printer)?;
 
     if !plan.containers.is_empty() {
         let container_derivations: Vec<PathBuf> = plan
@@ -640,18 +648,142 @@ fn is_store_derivation_present(path: &Path) -> bool {
     fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_file())
 }
 
-/// Platforms and image cells whose planned derivations are missing from the store.
+/// Planned `logical-disk` unsigned image assembly derivation and output path.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct PlannedImageAssembly<'a> {
+    derivation: &'a str,
+    store_path: &'a str,
+}
+
+/// Collects every planned Linux image cell's `logical-disk` unsigned assembly
+/// derivation and output store path.
+fn planned_image_assemblies(images: &[ImagePlan]) -> Vec<PlannedImageAssembly<'_>> {
+    let mut assemblies = Vec::new();
+    for image in images {
+        for cell in &image.platforms {
+            let MatrixCell::Artifact { artifact } = &cell.decision else {
+                continue;
+            };
+            for planned in &artifact.artifacts {
+                if planned.id.rsplit('/').next() != Some("logical-disk") {
+                    continue;
+                }
+                if let (Some(derivation), Some(store_path)) =
+                    (planned.derivation.as_deref(), planned.store_path.as_deref())
+                {
+                    assemblies.push(PlannedImageAssembly {
+                        derivation,
+                        store_path,
+                    });
+                }
+            }
+        }
+    }
+    assemblies
+}
+
+/// Returns the sorted unique union of package, image assembly, and container
+/// derivations that must exist in the Nix store before realization.
+fn collect_all_planned_derivations(
+    package_derivations: &[PathBuf],
+    image_assemblies: &[PlannedImageAssembly<'_>],
+    containers: &[ContainerPlan],
+) -> Vec<PathBuf> {
+    package_derivations
+        .iter()
+        .cloned()
+        .chain(
+            image_assemblies
+                .iter()
+                .map(|assembly| PathBuf::from(assembly.derivation)),
+        )
+        .chain(
+            containers
+                .iter()
+                .map(|container| PathBuf::from(&container.derivation)),
+        )
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect()
+}
+
+/// Returns the sorted unique unsigned image assembly derivations whose output
+/// store path is not yet valid in `valid_outputs`.
+fn select_unrealized_image_assemblies(
+    assemblies: &[PlannedImageAssembly<'_>],
+    valid_outputs: &BTreeSet<String>,
+) -> Vec<PathBuf> {
+    assemblies
+        .iter()
+        .filter(|assembly| !valid_outputs.contains(assembly.store_path))
+        .map(|assembly| PathBuf::from(assembly.derivation))
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect()
+}
+
+/// Verifies every planned `logical-disk` unsigned image assembly output path
+/// in the Nix store and realizes any unrealized derivations.
+fn realize_planned_image_assemblies(
+    nix: &NixRunner,
+    image_assemblies: &[PlannedImageAssembly<'_>],
+    printer: &Printer,
+) -> Result<()> {
+    if image_assemblies.is_empty() {
+        return Ok(());
+    }
+
+    let image_output_paths = image_assemblies
+        .iter()
+        .map(|assembly| PathBuf::from(assembly.store_path))
+        .collect::<Vec<_>>();
+    let valid_image_outputs = query_valid_store_paths(
+        &image_output_paths,
+        |path| fs::symlink_metadata(path).is_ok(),
+        |batch| nix.path_info_json(batch),
+    );
+    let unrealized = select_unrealized_image_assemblies(image_assemblies, &valid_image_outputs);
+    let total_derivations = image_assemblies
+        .iter()
+        .map(|assembly| assembly.derivation)
+        .collect::<BTreeSet<_>>()
+        .len();
+
+    if unrealized.is_empty() {
+        printer.info(&format!(
+            "All {} planned unsigned image assembly output(s) from {} derivation(s) are already \
+             valid in the Nix store; skipping image assembly realization",
+            image_assemblies.len(),
+            total_derivations
+        ));
+        return Ok(());
+    }
+
+    printer.info(&format!(
+        "Realizing {} unrealized planned unsigned image assembly derivation(s) ({} of {} already \
+         valid in the Nix store)...",
+        unrealized.len(),
+        total_derivations.saturating_sub(unrealized.len()),
+        total_derivations
+    ));
+    nix.realise_derivations(&unrealized, false)
+}
+
+/// Platforms, image cells, and containers whose planned derivations are missing from the store.
 struct MissingInstantiationTargets<'a> {
     missing_derivations: BTreeSet<&'a Path>,
     package_platforms: Vec<Platform>,
     images: Vec<(&'a str, Platform)>,
+    containers: Vec<&'a str>,
 }
 
 /// Partitions planned derivations by store presence and selects only the
-/// package platforms and image cells that own at least one missing `.drv`.
+/// package platforms, image cells, and containers that own at least one
+/// missing `.drv`.
 fn select_missing_instantiation_targets<'a>(
     packages: &'a [PackagePlan],
     images: &'a [ImagePlan],
+    containers: &'a [ContainerPlan],
     planned_derivations: &'a [PathBuf],
     is_present: impl Fn(&Path) -> bool,
 ) -> MissingInstantiationTargets<'a> {
@@ -665,6 +797,7 @@ fn select_missing_instantiation_targets<'a>(
             missing_derivations,
             package_platforms: Vec::new(),
             images: Vec::new(),
+            containers: Vec::new(),
         };
     }
 
@@ -702,29 +835,40 @@ fn select_missing_instantiation_targets<'a>(
         }
     }
 
+    let mut missing_containers = BTreeSet::new();
+    for container in containers {
+        if missing_derivations.contains(Path::new(&container.derivation)) {
+            missing_containers.insert(container.nix_attribute.as_str());
+        }
+    }
+
     MissingInstantiationTargets {
         missing_derivations,
         package_platforms: package_platforms.into_iter().collect(),
         images: missing_images.into_iter().collect(),
+        containers: missing_containers.into_iter().collect(),
     }
 }
 
-/// Runs instantiation for every missing package platform and image cell
-/// concurrently and verifies that every missing planned derivation was produced.
-fn instantiate_missing_targets<FP, FI>(
+/// Runs instantiation for every missing package platform, image cell, and
+/// container concurrently and verifies that every missing planned derivation
+/// was produced.
+fn instantiate_missing_targets<FP, FI, FC>(
     targets: &MissingInstantiationTargets<'_>,
     instantiate_package_platform: FP,
     instantiate_image: FI,
+    instantiate_container: FC,
 ) -> Result<()>
 where
     FP: Fn(Platform) -> Result<Vec<PathBuf>> + Sync,
     FI: Fn(&str, Platform) -> Result<PathBuf> + Sync,
+    FC: Fn(&str) -> Result<PathBuf> + Sync,
 {
     if targets.missing_derivations.is_empty() {
         return Ok(());
     }
 
-    let (package_results, image_results) = std::thread::scope(|scope| {
+    let (package_results, image_results, container_results) = std::thread::scope(|scope| {
         let package_handles = targets
             .package_platforms
             .iter()
@@ -745,6 +889,15 @@ where
                     platform,
                     scope.spawn(move || runner(variant, platform)),
                 )
+            })
+            .collect::<Vec<_>>();
+        let container_handles = targets
+            .containers
+            .iter()
+            .copied()
+            .map(|attribute| {
+                let runner = &instantiate_container;
+                (attribute, scope.spawn(move || runner(attribute)))
             })
             .collect::<Vec<_>>();
 
@@ -770,7 +923,17 @@ where
             })
             .collect::<Vec<_>>();
 
-        (package_results, image_results)
+        let container_results = container_handles
+            .into_iter()
+            .map(|(attribute, handle)| {
+                let outcome = handle.join().map_err(|_| {
+                    anyhow::anyhow!("container instantiation thread panicked for {attribute}")
+                })?;
+                outcome.with_context(|| format!("instantiating container {attribute}"))
+            })
+            .collect::<Vec<_>>();
+
+        (package_results, image_results, container_results)
     });
 
     let mut instantiated = BTreeSet::new();
@@ -778,6 +941,9 @@ where
         instantiated.extend(result?);
     }
     for result in image_results {
+        instantiated.insert(result?);
+    }
+    for result in container_results {
         instantiated.insert(result?);
     }
 
@@ -859,6 +1025,7 @@ fn instantiate_planned_roots(
     let targets = select_missing_instantiation_targets(
         &plan.packages,
         &plan.images,
+        &plan.containers,
         planned_derivations,
         is_store_derivation_present,
     );
@@ -871,15 +1038,18 @@ fn instantiate_planned_roots(
     }
 
     printer.info(&format!(
-        "Instantiating {} missing planned derivation(s) across {} package platform(s) and {} image cell(s)...",
+        "Instantiating {} missing planned derivation(s) across {} package platform(s), \
+         {} image cell(s), and {} container(s)...",
         targets.missing_derivations.len(),
         targets.package_platforms.len(),
-        targets.images.len()
+        targets.images.len(),
+        targets.containers.len()
     ));
 
     // Instantiate exactly as `step plan` evaluated: the native platform
     // without `crossSystem`, because passing it selects a cross stdenv whose
-    // derivations differ from the planned native ones.
+    // derivations differ from the planned native ones, and pass the planned
+    // release version via `--argstr releaseVersion` for system/container roots.
     let build_platform: String =
         serde_json::from_value(nix.eval_json("stdenv.buildPlatform.system")?)
             .context("decoding the native Nix build platform")?;
@@ -898,10 +1068,11 @@ fn instantiate_planned_roots(
         },
         |variant, platform| {
             let attribute = format!("systems.{variant}.config.system.build.unsignedImageAssembly");
-            match cross_target(platform) {
-                Some(target) => nix.instantiate_for_target(&attribute, target),
-                None => nix.instantiate(&attribute),
-            }
+            nix.instantiate_for_release(&attribute, cross_target(platform), &plan.version)
+        },
+        |container_attr| {
+            let attribute = format!("{container_attr}.publicationInputs");
+            nix.instantiate_for_release(&attribute, None, &plan.version)
         },
     )
 }
@@ -1382,17 +1553,20 @@ mod tests {
         let targets = select_missing_instantiation_targets(
             &packages,
             &[],
+            &[],
             &planned_drvs,
             is_store_derivation_present,
         );
         assert!(targets.missing_derivations.is_empty());
         assert!(targets.package_platforms.is_empty());
         assert!(targets.images.is_empty());
+        assert!(targets.containers.is_empty());
 
         instantiate_missing_targets(
             &targets,
             |_| bail!("package instantiation must be skipped when all .drv files exist"),
             |_, _| bail!("image instantiation must be skipped when all .drv files exist"),
+            |_| bail!("container instantiation must be skipped when all .drv files exist"),
         )?;
 
         #[cfg(unix)]
@@ -1473,6 +1647,7 @@ mod tests {
         let targets = select_missing_instantiation_targets(
             &packages,
             &images,
+            &[],
             &planned_drvs,
             is_store_derivation_present,
         );
@@ -1506,6 +1681,7 @@ mod tests {
                 assert_eq!(platform, Platform::Aarch64Linux);
                 Ok(missing_img.clone())
             },
+            |_| bail!("no container should be instantiated"),
         )?;
         assert_eq!(
             *seen_platforms
@@ -1519,6 +1695,7 @@ mod tests {
             &targets,
             |_| Ok(Vec::new()),
             |_, _| Ok(missing_img.clone()),
+            |_| bail!("no container should be instantiated"),
         )
         .expect_err("omitted missing derivation must fail closed");
         assert!(
@@ -1825,6 +2002,280 @@ mod tests {
         fs::write(&key_path, pub_bytes)?;
         let spec = format!("evidence-1={}", key_path.display());
         assert!(load_verified_predecessor_build_report(&plan, dir.path(), &[spec]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn delta_build_selects_unrealized_image_assemblies_even_when_all_packages_are_valid()
+    -> Result<()> {
+        let mut plan = crate::workflow::testing::sample_plan("release-2026.12.0-dev.20261231.1")?;
+        let pkg_drv = "/nix/store/11111111111111111111111111111111-pkg-unchanged.drv";
+        let pkg_out = "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-pkg-unchanged";
+        let img_x86_drv = "/nix/store/22222222222222222222222222222222-aos-image-unsigned-x86.drv";
+        let img_x86_out = "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-aos-image-unsigned-x86";
+        let img_arm_drv = "/nix/store/33333333333333333333333333333333-aos-image-unsigned-arm.drv";
+        let img_arm_out = "/nix/store/cccccccccccccccccccccccccccccccc-aos-image-unsigned-arm";
+
+        // Bind a valid package output on a delta plan (with predecessor set),
+        // matching a second experimental delta release where no packages changed.
+        assert!(plan.qualification_predecessor.is_some());
+        plan.packages = vec![PackagePlan {
+            name: "example".to_owned(),
+            publication: Some(aos_release_format::inventory::PackagePublicationMetadata {
+                version: "1.0.0".to_owned(),
+                license_expression: "Apache-2.0".to_owned(),
+                output_packages: BTreeMap::new(),
+                description: "example package".to_owned(),
+                homepage: None,
+                maintainers: Vec::new(),
+            }),
+            platform_versions: BTreeMap::from([(Platform::X86_64Linux, "1.0.0".to_owned())]),
+            platforms: vec![planned_cell(
+                Platform::X86_64Linux,
+                "package/example/x86_64-linux/out",
+                pkg_drv,
+                pkg_out,
+            )],
+        }];
+        plan.images = vec![ImagePlan {
+            system_variant: "aos-experimental".to_owned(),
+            platforms: vec![
+                aos_release_format::plan::PlatformCell {
+                    platform: Platform::X86_64Linux,
+                    decision: MatrixCell::Artifact {
+                        artifact: aos_release_format::plan::PlannedArtifactSet {
+                            artifacts: vec![
+                                aos_release_format::plan::PlannedArtifact {
+                                    id: "image/aos-experimental/x86_64-linux/logical-disk"
+                                        .to_owned(),
+                                    derivation: Some(img_x86_drv.to_owned()),
+                                    output: Some("out".to_owned()),
+                                    store_path: Some(img_x86_out.to_owned()),
+                                    source_store_paths: Vec::new(),
+                                },
+                                aos_release_format::plan::PlannedArtifact {
+                                    id: "image/aos-experimental/x86_64-linux/raw".to_owned(),
+                                    derivation: None,
+                                    output: None,
+                                    store_path: None,
+                                    source_store_paths: Vec::new(),
+                                },
+                            ],
+                        },
+                    },
+                },
+                aos_release_format::plan::PlatformCell {
+                    platform: Platform::Aarch64Linux,
+                    decision: MatrixCell::Artifact {
+                        artifact: aos_release_format::plan::PlannedArtifactSet {
+                            artifacts: vec![aos_release_format::plan::PlannedArtifact {
+                                id: "image/aos-experimental/aarch64-linux/logical-disk".to_owned(),
+                                derivation: Some(img_arm_drv.to_owned()),
+                                output: Some("out".to_owned()),
+                                store_path: Some(img_arm_out.to_owned()),
+                                source_store_paths: Vec::new(),
+                            }],
+                        },
+                    },
+                },
+            ],
+        }];
+
+        // All planned package outputs are already valid in `/nix/store`, so
+        // package realization is a no-op (exact delta build scenario).
+        let planned_packages = planned_nix_outputs(&plan)?;
+        let pkg_paths = planned_packages
+            .values()
+            .map(|output| PathBuf::from(output.store_path))
+            .collect::<Vec<_>>();
+        let valid_packages = query_valid_store_paths(
+            &pkg_paths,
+            |_| true,
+            |_| Ok(serde_json::json!({ pkg_out: { "narSize": 100 } })),
+        );
+        assert!(
+            select_unrealized_derivations(&planned_packages, &valid_packages).is_empty(),
+            "all package outputs are valid in the delta build"
+        );
+
+        // Image assemblies are collected independently of `planned_nix_outputs`
+        // and included in both instantiation and realization checks.
+        let assemblies = planned_image_assemblies(&plan.images);
+        assert_eq!(assemblies.len(), 2);
+
+        let package_drvs = vec![PathBuf::from(pkg_drv)];
+        let all_drvs =
+            collect_all_planned_derivations(&package_drvs, &assemblies, &plan.containers);
+        let missing_targets = select_missing_instantiation_targets(
+            &plan.packages,
+            &plan.images,
+            &plan.containers,
+            &all_drvs,
+            |path| path == Path::new(pkg_drv),
+        );
+        assert!(missing_targets.package_platforms.is_empty());
+        assert_eq!(
+            missing_targets.images,
+            vec![
+                ("aos-experimental", Platform::X86_64Linux),
+                ("aos-experimental", Platform::Aarch64Linux),
+            ]
+        );
+
+        // When x86_64-linux is absent on disk and aarch64-linux is already
+        // valid, only the unrealized x86_64-linux assembly derivation is
+        // scheduled for realization; when both are absent, both are realized.
+        let image_paths = assemblies
+            .iter()
+            .map(|assembly| PathBuf::from(assembly.store_path))
+            .collect::<Vec<_>>();
+        let partially_valid = query_valid_store_paths(
+            &image_paths,
+            |path| path == Path::new(img_arm_out),
+            |_| Ok(serde_json::json!({ img_arm_out: { "narSize": 200 } })),
+        );
+        assert_eq!(
+            select_unrealized_image_assemblies(&assemblies, &partially_valid),
+            vec![PathBuf::from(img_x86_drv)]
+        );
+
+        let none_valid =
+            query_valid_store_paths(&image_paths, |_| false, |_| Ok(serde_json::json!({})));
+        assert_eq!(
+            select_unrealized_image_assemblies(&assemblies, &none_valid),
+            vec![PathBuf::from(img_x86_drv), PathBuf::from(img_arm_drv)]
+        );
+
+        // Verify `realize_planned_image_assemblies` actually invokes
+        // `nix-store --realise` for every unrealized assembly derivation.
+        #[cfg(unix)]
+        {
+            use std::ffi::OsString;
+            use std::os::unix::fs::PermissionsExt as _;
+
+            let dir = tempfile::tempdir()?;
+            let repo_root = dir.path().join("repo");
+            let bin_dir = dir.path().join("bin");
+            let log_file = dir.path().join("nix-store.log");
+            fs::create_dir_all(&repo_root)?;
+            fs::create_dir_all(&bin_dir)?;
+            fs::write(repo_root.join("default.nix"), "{}\n")?;
+
+            let store_script = format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"{}\"\n",
+                log_file.display()
+            );
+            let fake_store = bin_dir.join("nix-store");
+            fs::write(&fake_store, store_script)?;
+            fs::set_permissions(&fake_store, fs::Permissions::from_mode(0o755))?;
+
+            let existing_path = std::env::var_os("PATH").unwrap_or_default();
+            let mut combined_path = OsString::from(bin_dir.as_os_str());
+            if !existing_path.is_empty() {
+                combined_path.push(":");
+                combined_path.push(existing_path);
+            }
+            let nix = NixRunner::for_root(&repo_root, 0, true)?
+                .with_command_environment([(OsString::from("PATH"), combined_path)]);
+            let printer = Printer::new(0, true, false);
+
+            realize_planned_image_assemblies(&nix, &assemblies, &printer)?;
+            let recorded = fs::read_to_string(&log_file)?;
+            assert!(
+                recorded.contains(&format!(
+                    "--realise --keep-going {img_x86_drv} {img_arm_drv}"
+                )),
+                "expected realize_planned_image_assemblies to realise both unrealized image derivations, got:\n{recorded}"
+            );
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn instantiate_planned_roots_passes_release_version_for_images_and_containers() -> Result<()> {
+        use std::ffi::OsString;
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir()?;
+        let repo_root = dir.path().join("repo");
+        let bin_dir = dir.path().join("bin");
+        let log_file = dir.path().join("nix-instantiate.log");
+        fs::create_dir_all(&repo_root)?;
+        fs::create_dir_all(&bin_dir)?;
+        fs::write(repo_root.join("default.nix"), "{}\n")?;
+
+        let img_drv = dir.path().join("aos-image-unsigned.drv");
+        let ctr_drv = dir.path().join("aos-container-inputs.drv");
+        let script = format!(
+            "#!/bin/sh\n\
+             printf '%s\\n' \"$*\" >> \"{}\"\n\
+             case \"$*\" in\n\
+               *stdenv.buildPlatform.system*) printf '\"x86_64-linux\"\\n' ;;\n\
+               *unsignedImageAssembly*) printf '%s\\n' \"{}\" ;;\n\
+               *publicationInputs*) printf '%s\\n' \"{}\" ;;\n\
+               *) exit 1 ;;\n\
+             esac\n",
+            log_file.display(),
+            img_drv.display(),
+            ctr_drv.display(),
+        );
+        let fake_instantiate = bin_dir.join("nix-instantiate");
+        fs::write(&fake_instantiate, script)?;
+        fs::set_permissions(&fake_instantiate, fs::Permissions::from_mode(0o755))?;
+
+        let existing_path = std::env::var_os("PATH").unwrap_or_default();
+        let mut combined_path = OsString::from(bin_dir.as_os_str());
+        if !existing_path.is_empty() {
+            combined_path.push(":");
+            combined_path.push(existing_path);
+        }
+        let nix = NixRunner::for_root(&repo_root, 0, true)?
+            .with_command_environment([(OsString::from("PATH"), combined_path)]);
+
+        let mut plan = crate::workflow::testing::sample_plan("release-2026.12.0-dev.20261231.1")?;
+        plan.version = "2026.12.0-dev.20261231.1".to_owned();
+        plan.images = vec![ImagePlan {
+            system_variant: "aos-experimental".to_owned(),
+            platforms: vec![planned_cell(
+                Platform::Aarch64Linux,
+                "image/aos-experimental/aarch64-linux/logical-disk",
+                &img_drv.display().to_string(),
+                MAIN_PATH,
+            )],
+        }];
+        plan.containers = vec![ContainerPlan {
+            repository: "aos-experimental".to_owned(),
+            image: "aos".to_owned(),
+            package: "aos".to_owned(),
+            nix_attribute: "systems.aos-experimental.build.containers.aos".to_owned(),
+            derivation: ctr_drv.display().to_string(),
+            output: "out".to_owned(),
+            store_path: GETENT_PATH.to_owned(),
+            platforms: vec![Platform::X86_64Linux, Platform::Aarch64Linux],
+            oci_tags: Vec::new(),
+            attestation: None,
+        }];
+
+        let printer = Printer::new(0, true, false);
+        instantiate_planned_roots(&nix, &plan, &[img_drv, ctr_drv], &printer)?;
+
+        let recorded = fs::read_to_string(&log_file)?;
+        assert!(
+            recorded.contains(
+                "-A systems.aos-experimental.config.system.build.unsignedImageAssembly \
+                 --argstr crossSystem aarch64-linux \
+                 --argstr releaseVersion 2026.12.0-dev.20261231.1"
+            ),
+            "expected image instantiation to pass --argstr releaseVersion, got:\n{recorded}"
+        );
+        assert!(
+            recorded.contains(
+                "-A systems.aos-experimental.build.containers.aos.publicationInputs \
+                 --argstr releaseVersion 2026.12.0-dev.20261231.1"
+            ),
+            "expected container instantiation to pass --argstr releaseVersion, got:\n{recorded}"
+        );
         Ok(())
     }
 }

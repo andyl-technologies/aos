@@ -228,6 +228,18 @@ sets when the unsigned assembly digest, platform, and active signing keys match
 exactly. Any single-byte input change, key rotation, or corrupted predecessor
 signature fails closed.
 
+Release evaluations pass the planned calendar version dynamically via
+`--argstr releaseVersion <version>` into `default.nix` (`lib/build/mk-system.nix`
+into `modules/base/system.nix`), overriding static profile fallbacks during
+image assembly derivation, container `publicationInputs` instantiation, and
+artifact profile verification while leaving default evaluations unchanged when
+`releaseVersion` is omitted. During Stage 2 (`build`), root instantiation
+covers packages, planned `logical-disk` unsigned image assemblies, and planned
+containers, and `build` unconditionally verifies store validity and realizes
+every unrealized planned `logical-disk` unsigned image assembly (as well as
+planned container derivations) before entering Stage 3 (`sign`) — including on
+delta builds where all package outputs are already valid in `/nix/store`.
+
 Operational recovery preserves monotonic anti-rollback and signature custody:
 `aos maintain release halt --to <dest> --reason <text>` records an audited halt
 in `<work>/state.sqlite` and `<work>/journal.jsonl` that immediately stops

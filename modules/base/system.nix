@@ -12,6 +12,7 @@
   pkgs,
   lib,
   packageModulesAvailable ? false,
+  releaseVersion ? null,
   ...
 }: let
   cfg = config.aos.system;
@@ -84,6 +85,10 @@ in {
 
   config = lib.mkMerge [
     {
+      # Canonical release evaluations pass `--argstr releaseVersion <version>`
+      # to `default.nix` so disk assemblies and OCI containers stamp the exact
+      # planned release version without mutating static profile fallbacks.
+      aos.system.version = lib.mkIf (releaseVersion != null) (lib.mkForce releaseVersion);
       aos.packages.aos-runtime-checks = {
         package = pkgs.aos-runtime-checks;
         enable = true;

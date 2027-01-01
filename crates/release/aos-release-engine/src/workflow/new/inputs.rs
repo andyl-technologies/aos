@@ -90,11 +90,12 @@ pub(in crate::workflow::new) trait LiveState: Sync {
     fn source_registry(&self, path: &Path) -> Result<RootRegistryBase>;
 
     /// Evaluates `systems.<variant>.config.system.build.unsignedImageAssembly`
-    /// for one non-deferred Linux target without building it.
+    /// for one non-deferred Linux target and release version without building it.
     fn unsigned_image_assembly(
         &self,
         variant: &str,
         platform: Platform,
+        release_version: &str,
     ) -> Result<UnsignedImageAssembly>;
 }
 
@@ -231,19 +232,19 @@ impl LiveState for Live<'_> {
         &self,
         variant: &str,
         platform: Platform,
+        release_version: &str,
     ) -> Result<UnsignedImageAssembly> {
         // Evaluate with the same native-vs-cross split as `step plan` and
-        // `step build` so the native platform retains the ordinary stdenv.
+        // `step build` so the native platform retains the ordinary stdenv, and
+        // pass the planned release version via `--argstr releaseVersion`.
         let build_platform: String =
             serde_json::from_value(self.nix.eval_json("stdenv.buildPlatform.system")?)
                 .context("decoding the native Nix build platform")?;
         let attribute = format!("systems.{variant}.config.system.build.unsignedImageAssembly");
-        let derivation = if platform.as_str() == build_platform {
-            self.nix.instantiate(&attribute)?
-        } else {
-            self.nix
-                .instantiate_for_target(&attribute, platform.as_str())?
-        };
+        let target = (platform.as_str() != build_platform).then_some(platform.as_str());
+        let derivation = self
+            .nix
+            .instantiate_for_release(&attribute, target, release_version)?;
         let outputs = self.nix.derivation_outputs(&derivation)?;
         let store_path = outputs.get("out").cloned().with_context(|| {
             format!(
@@ -279,6 +280,7 @@ impl LiveState for Live<'_> {
 /// derivation or output store path fails.
 pub(super) fn derive_images(
     contract: &QualificationContract,
+    release_version: &str,
     live: &dyn LiveState,
 ) -> Result<Vec<ImagePlan>> {
     let mut variants: BTreeSet<String> = contract
@@ -312,7 +314,7 @@ pub(super) fn derive_images(
     let evaluated_assemblies =
         capture::parallel_try_map_with_workers(non_deferred, 4, |(variant, platform)| {
             let assembly = live
-                .unsigned_image_assembly(&variant, platform)
+                .unsigned_image_assembly(&variant, platform, release_version)
                 .with_context(|| {
                     format!("deriving unsigned image assembly for {variant} on {platform}")
                 })?;

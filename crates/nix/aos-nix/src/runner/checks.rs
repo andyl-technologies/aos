@@ -171,7 +171,11 @@ pub(super) fn check_failure_report(failures: &[CheckFailure], checked: usize) ->
 /// after failures. Failures are returned with their item index, sorted by
 /// index so reports do not depend on thread scheduling. A `workers` of zero
 /// is treated as one.
-pub(super) fn run_with_bounded_workers<T, E, F>(items: &[T], workers: usize, task: F) -> Vec<(usize, E)>
+pub(super) fn run_with_bounded_workers<T, E, F>(
+    items: &[T],
+    workers: usize,
+    task: F,
+) -> Vec<(usize, E)>
 where
     T: Sync,
     E: Send,
@@ -212,4 +216,3 @@ where
 pub(super) fn target_packages_expression() -> &'static str {
     "{ defaultNix, target }: let aos = import (builtins.toPath defaultNix) { crossSystem = target; }; in builtins.attrValues (aos.pkgs.targetPackagesFor target)"
 }
-

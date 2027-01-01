@@ -119,8 +119,11 @@ andyl-experimental:Ed25519:AAAAC3NzaC1lZDI1NTE5AAAAIPYTer3cRwGWxUbdiEA2FRYkWlY9Y
 
 ## Publish the first or a later edge release
 
-Update `aos.system.version` in the experimental profile to the next calendar
-SemVer (`YYYY.M.P-dev.<YYYYMMDD>.<N>`) via reviewed PR before planning.
+Pass the target calendar SemVer (`YYYY.M.P-dev.<YYYYMMDD>.<N>`) via `--version`
+to `aos maintain release new` or `aos maintain release run`. The release engine
+plumbs `--argstr releaseVersion <version>` into `default.nix`, stamping
+unsigned image assemblies and OCI container release inputs with the planned
+version automatically without editing `modules/profiles/experimental-release.nix`.
 Committed policy documents bound by the plan are
 [`release-contributor-authorization.json`](release-contributor-authorization.json)
 and [`release-retention-policy.md`](release-retention-policy.md)

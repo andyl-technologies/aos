@@ -15,9 +15,10 @@ use std::time::Duration;
 
 use super::checks::{check_failure_report, stderr_tail};
 use super::{
-    CheckFailure, CheckReport, NixRunner, add_cross_system_arg, batches_by_argument_bytes,
-    release_platforms_expression, require_exact_derivation_paths, run_with_bounded_workers,
-    strip_nix_output_selector, target_packages_expression,
+    CheckFailure, CheckReport, NixRunner, add_cross_system_arg, add_release_version_arg,
+    batches_by_argument_bytes, eval_json_args, instantiate_args, release_platforms_expression,
+    require_exact_derivation_paths, run_with_bounded_workers, strip_nix_output_selector,
+    target_packages_expression,
 };
 
 #[test]
@@ -299,6 +300,92 @@ fn native_evaluation_adds_no_cross_system_argument() {
     add_cross_system_arg(&mut arguments, None);
 
     assert_eq!(arguments, ["default.nix"]);
+}
+
+#[test]
+fn release_version_argument_uses_canonical_argstr_spelling_and_rejects_unsafe_values() {
+    let mut arguments = vec!["default.nix".to_string()];
+    add_release_version_arg(&mut arguments, Some("2026.12.0-dev.20261231.1"))
+        .expect("canonical release version should be accepted");
+    assert_eq!(
+        arguments,
+        [
+            "default.nix",
+            "--argstr",
+            "releaseVersion",
+            "2026.12.0-dev.20261231.1"
+        ]
+    );
+
+    let mut omitted = vec!["default.nix".to_string()];
+    add_release_version_arg(&mut omitted, None).expect("None should succeed");
+    assert_eq!(omitted, ["default.nix"]);
+
+    for invalid in [
+        "",
+        "2026.12.0; abort",
+        "2026.12.0 1",
+        " 2026.12.0",
+        "2026.12.0\0",
+        "--eval",
+        "-1.0.0",
+        "..",
+        ".1",
+        "_1.0.0",
+    ] {
+        assert!(
+            add_release_version_arg(&mut omitted, Some(invalid)).is_err(),
+            "expected unsafe releaseVersion {invalid:?} to be rejected"
+        );
+    }
+
+    let inst_args = instantiate_args(
+        Path::new("/repo/default.nix"),
+        "systems.aos-experimental.config.system.build.unsignedImageAssembly",
+        Some("aarch64-linux"),
+        Some("2026.12.0-dev.20261231.1"),
+    )
+    .expect("instantiate_args should succeed");
+    assert_eq!(
+        inst_args,
+        [
+            "/repo/default.nix",
+            "-A",
+            "systems.aos-experimental.config.system.build.unsignedImageAssembly",
+            "--argstr",
+            "crossSystem",
+            "aarch64-linux",
+            "--argstr",
+            "releaseVersion",
+            "2026.12.0-dev.20261231.1",
+        ]
+    );
+
+    let eval_args = eval_json_args(
+        Path::new("/repo/default.nix"),
+        "systems.aos-experimental.config.aos.release",
+        None,
+        None,
+        Some("2026.12.0-dev.20261231.1"),
+    )
+    .expect("eval_json_args should succeed");
+    assert_eq!(
+        eval_args,
+        [
+            "--eval",
+            "--strict",
+            "--json",
+            "--option",
+            "allow-import-from-derivation",
+            "false",
+            "/repo/default.nix",
+            "-A",
+            "systems.aos-experimental.config.aos.release",
+            "--argstr",
+            "releaseVersion",
+            "2026.12.0-dev.20261231.1",
+        ]
+    );
 }
 
 #[test]
