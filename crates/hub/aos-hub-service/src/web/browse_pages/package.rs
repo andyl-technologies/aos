@@ -14,10 +14,12 @@ use maud::{Html, html};
 use super::RegistrySetup;
 use super::chrome::{command, crumb, document, hash, query_string, registry_crumbs, state_line};
 use super::setup::{narinfo_link, store_path_link};
+use crate::web::assets::asset_version;
 use crate::web::console::manage::ui::{self, Tone};
 use crate::web::console_render::{SessionIndicator, urlencode};
 use crate::web::reference_ui::{
-    AbilityOperationRow, OptionRow, ReferenceContext, ReferenceFacetBar,
+    AbilityOperationRow, IslandPackageMeta, OptionRow, PageDataKind, ReferenceContext,
+    ReferenceFacetBar, ReferencePageData,
 };
 use crate::web::release_browse::ReleaseContext;
 use crate::web::render::human_size;
@@ -135,6 +137,38 @@ pub fn package_page(
         .map(|doc| doc.version.as_str())
         .or_else(|| latest.map(String::as_str));
 
+    let mut page_data = ReferencePageData::new(PageDataKind::Package, slug);
+    page_data.release = release.filter(|value| !value.is_empty()).map(str::to_owned);
+    page_data.package = Some(detail.name.clone());
+    page_data.version = scope_version.map(str::to_owned);
+    page_data.platform = scope_platform.map(str::to_owned);
+    page_data.digest = documentation.map(|doc| doc.document_sha256.clone());
+    if let Some(reference) = module_ref {
+        page_data.package_meta = Some(IslandPackageMeta::from_reference(
+            &detail.name,
+            scope_version,
+            scope_platform,
+            reference,
+        ));
+        let (preview_ops, _) = select_inline_operations(reference, &detail.name);
+        for (ability, op_name, op_ref) in preview_ops {
+            page_data.push_operation(
+                None,
+                ability,
+                op_name,
+                op_ref,
+                Some(&detail.name),
+                scope_version,
+                false,
+            );
+        }
+        let (preview_opts, _, _, _) = select_inline_options(reference, &detail.name);
+        for option in preview_opts {
+            page_data.push_option(option);
+        }
+    }
+    let composer_src = format!("/_assets/ref-composer.js?v={}", asset_version());
+
     let body = html! {
         (context.bar(slug, "packages", &page_path, &[]))
         h1 #overview { (detail.name) @if let Some(latest) = latest { " " span.dim { (latest) } } }
@@ -209,6 +243,10 @@ pub fn package_page(
                 summary { "Raw metadata" }
                 pre { (raw_metadata(detail)) }
             }
+        }
+        (page_data.render_island())
+        @if module_ref.is_some() {
+            script src=(composer_src) defer {}
         }
     };
 
@@ -644,6 +682,71 @@ fn documentation_section(
     }
 }
 
+fn select_inline_operations<'a>(
+    reference: &'a ModuleReference,
+    package_name: &str,
+) -> (Vec<(&'a str, &'a str, &'a OperationReference)>, usize) {
+    let mut all_ops: Vec<(&str, &str, &OperationReference)> = reference
+        .abilities
+        .iter()
+        .flat_map(|(ability, ops)| {
+            ops.iter()
+                .map(move |(op_name, op_ref)| (ability.as_str(), op_name.as_str(), op_ref))
+        })
+        .collect();
+    // Package-owned operations lead the inline preview while preserving lexical order.
+    all_ops.sort_by_key(|(ability, op_name, op_ref)| {
+        let tier = u8::from(!operation_involves_package(op_ref, package_name));
+        (tier, *ability, *op_name)
+    });
+    let total = all_ops.len();
+    all_ops.truncate(INLINE_ABILITY_LIMIT);
+    (all_ops, total)
+}
+
+fn select_inline_options<'a>(
+    reference: &'a ModuleReference,
+    package_name: &str,
+) -> (Vec<&'a NativeOption>, usize, usize, bool) {
+    let mut package_owned: Vec<&NativeOption> = Vec::new();
+    let mut inherited: Vec<&NativeOption> = Vec::new();
+    for option in &reference.options {
+        if option.visibility == Visibility::Hidden {
+            continue;
+        }
+        if option.owner == package_name {
+            package_owned.push(option);
+        } else {
+            inherited.push(option);
+        }
+    }
+
+    package_owned
+        .sort_by_key(|option| (visibility_rank(option.visibility), option.path.as_slice()));
+    inherited.sort_by_key(|option| {
+        let env_tier = u8::from(option.owner.starts_with('@'));
+        (
+            env_tier,
+            visibility_rank(option.visibility),
+            option.owner.as_str(),
+            option.path.as_slice(),
+        )
+    });
+
+    let total_visible = package_owned.len() + inherited.len();
+    let has_pkg_owned = !package_owned.is_empty();
+    let (inline, inherited_extra) = if has_pkg_owned {
+        package_owned.truncate(INLINE_OPTION_LIMIT);
+        (package_owned, inherited.len())
+    } else {
+        let total_inherited = inherited.len();
+        inherited.truncate(INLINE_OPTION_LIMIT);
+        let extra = total_inherited.saturating_sub(inherited.len());
+        (inherited, extra)
+    };
+    (inline, total_visible, inherited_extra, has_pkg_owned)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn abilities_section(
     slug: &str,
@@ -657,27 +760,10 @@ fn abilities_section(
     unavailable: bool,
     ref_ctx: &ReferenceContext<'_>,
 ) -> Html {
-    let mut all_ops: Vec<(&str, &str, &OperationReference)> = module_ref
-        .map(|reference| {
-            reference
-                .abilities
-                .iter()
-                .flat_map(|(ability, ops)| {
-                    ops.iter()
-                        .map(move |(op_name, op_ref)| (ability.as_str(), op_name.as_str(), op_ref))
-                })
-                .collect()
-        })
+    let (inline_ops, total_ops) = module_ref
+        .map(|reference| select_inline_operations(reference, package_name))
         .unwrap_or_default();
-
-    // Package-owned operations lead the inline preview while preserving lexical order.
-    all_ops.sort_by_key(|(ability, op_name, op_ref)| {
-        let tier = u8::from(!operation_involves_package(op_ref, package_name));
-        (tier, *ability, *op_name)
-    });
-
-    let total_ops = all_ops.len();
-    let inline_ops = &all_ops[..total_ops.min(INLINE_ABILITY_LIMIT)];
+    let inline_ops = inline_ops.as_slice();
 
     let abilities_ref_href = documentation.map(|doc| {
         package_docs_href(
@@ -796,43 +882,10 @@ fn options_section(
     unavailable: bool,
     ref_ctx: &ReferenceContext<'_>,
 ) -> Html {
-    let mut package_owned: Vec<&NativeOption> = Vec::new();
-    let mut inherited: Vec<&NativeOption> = Vec::new();
-    if let Some(reference) = module_ref {
-        for option in &reference.options {
-            if option.visibility == Visibility::Hidden {
-                continue;
-            }
-            if option.owner == package_name {
-                package_owned.push(option);
-            } else {
-                inherited.push(option);
-            }
-        }
-    }
-
-    package_owned
-        .sort_by_key(|option| (visibility_rank(option.visibility), option.path.as_slice()));
-    inherited.sort_by_key(|option| {
-        let env_tier = u8::from(option.owner.starts_with('@'));
-        (
-            env_tier,
-            visibility_rank(option.visibility),
-            option.owner.as_str(),
-            option.path.as_slice(),
-        )
-    });
-
-    let total_visible = package_owned.len() + inherited.len();
-    let (inline_options, inherited_extra) = if !package_owned.is_empty() {
-        (
-            &package_owned[..package_owned.len().min(INLINE_OPTION_LIMIT)],
-            inherited.len(),
-        )
-    } else {
-        let shown = inherited.len().min(INLINE_OPTION_LIMIT);
-        (&inherited[..shown], inherited.len().saturating_sub(shown))
-    };
+    let (inline_options, total_visible, inherited_extra, has_package_owned) = module_ref
+        .map(|reference| select_inline_options(reference, package_name))
+        .unwrap_or_default();
+    let inline_options = inline_options.as_slice();
 
     let options_ref_href = documentation.map(|doc| {
         package_docs_href(
@@ -888,11 +941,10 @@ fn options_section(
                     } @else {
                         span.ref-inherited-pill { (pill_text) }
                     }
-                } @else if package_owned.is_empty() && !inherited.is_empty() {
+                } @else if !has_package_owned && total_visible > 0 {
                     @let pill_text = format!(
-                        "{} inherited / @base {}",
-                        inherited.len(),
-                        if inherited.len() == 1 { "option" } else { "options" },
+                        "{total_visible} inherited / @base {}",
+                        if total_visible == 1 { "option" } else { "options" },
                     );
                     span.ref-inherited-pill { (pill_text) }
                 }
@@ -1551,11 +1603,14 @@ mod tests {
             &anon(),
         );
 
-        // Zero raw RuntimeDocument::render_html() leftovers.
+        // Zero raw RuntimeDocument::render_html() leftovers outside the bounded JSON data island.
         assert!(!html.contains("Imported configuration document; not live runtime state."));
         assert!(!html.contains("<h2>Runtime abilities</h2>"));
         assert!(!html.contains("<summary>Full text reference</summary>"));
-        assert!(!html.contains("{\"kind\":\"integer\""));
+        let island_start = html
+            .find("<script id=\"ref-page-data\" type=\"application/json\">")
+            .expect("package page must emit #ref-page-data island");
+        assert!(!html[..island_start].contains("{\"kind\":\"integer\""));
 
         // Nav exposes Documentation, Abilities (N), Options (M).
         assert!(html.contains("href=\"#configure\">Documentation</a>"));
@@ -1815,6 +1870,20 @@ mod tests {
 
         // Both inline filter bars present.
         assert_eq!(html.matches("data-ref-local-filter").count(), 2);
+
+        // Bounded #ref-page-data JSON island matches the exact inline preview slice.
+        let island_prefix = "<script id=\"ref-page-data\" type=\"application/json\">";
+        let start = html
+            .find(island_prefix)
+            .expect("package page must emit #ref-page-data island")
+            + island_prefix.len();
+        let end = start + html[start..].find("</script>").expect("closing island tag");
+        let island: serde_json::Value =
+            serde_json::from_str(&html[start..end]).expect("valid island JSON");
+        assert_eq!(island["pageKind"], "package");
+        assert_eq!(island["options"].as_array().map(Vec::len), Some(20));
+        assert_eq!(island["operations"].as_array().map(Vec::len), Some(10));
+        assert!(html.contains("/_assets/ref-composer.js?v="));
 
         // Zero raw dump leftovers & strict CSP.
         assert!(!html.contains("Imported configuration document; not live runtime state."));

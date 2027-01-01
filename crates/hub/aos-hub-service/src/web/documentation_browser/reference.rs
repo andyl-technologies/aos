@@ -18,6 +18,7 @@ use super::{
     DocSection, MAX_OWNER_FILTER_CHOICES, NIX_SKELETON_MAX_OPTIONS, OPTIONS_PER_PAGE,
     VisibilityFilter, reference_path,
 };
+use crate::web::assets::asset_version;
 use crate::web::browse::{BrowseQuery, Rendered};
 use crate::web::browse_pages::{
     command, crumb, document, hidden_inputs, query_string, registry_crumbs, state_line,
@@ -27,8 +28,9 @@ use crate::web::console_render::{Pager, SessionIndicator, urlencode};
 use crate::web::reference_ui::options::nix_option_snippet;
 use crate::web::reference_ui::{
     AbilityOperationRow, ActiveFilterChip, CoordinateHeader, FacetOption, FacetSelect,
-    OptionPrefixTree, OptionRow, PaginationBar, PlatformLink, QuickAction, ReferenceContext,
-    ReferenceFacetBar, SectionTab, SectionTabs, ability_anchor, format_inline_type,
+    IslandPackageMeta, OptionPrefixTree, OptionRow, PageDataKind, PaginationBar, PlatformLink,
+    QuickAction, ReferenceContext, ReferenceFacetBar, ReferencePageData, SectionTab, SectionTabs,
+    ability_anchor, format_inline_type,
 };
 use crate::web::release_browse::ReleaseContext;
 
@@ -352,6 +354,42 @@ pub(super) fn render_package_reference_page(
         html! {}
     };
 
+    let mut page_data = ReferencePageData::new(PageDataKind::Docs, slug);
+    page_data.release = Some(release.to_owned());
+    page_data.package = Some(package.to_owned());
+    page_data.version = Some(version.to_owned());
+    page_data.platform = Some(platform.to_owned());
+    page_data.digest = Some(digest.to_owned());
+    page_data.package_meta = Some(IslandPackageMeta::from_reference(
+        package,
+        Some(version),
+        Some(platform),
+        reference,
+    ));
+    if active_section.includes_options() {
+        for option in options_pager.slice(&filtered_options) {
+            page_data.push_option(option);
+        }
+    }
+    if active_section.includes_abilities() {
+        for (ability, operations) in &reference.abilities {
+            for (op_name, op_ref) in operations {
+                if matches_operation_query(ability, op_name, op_ref, &query_tokens) {
+                    page_data.push_operation(
+                        None,
+                        ability,
+                        op_name,
+                        op_ref,
+                        Some(package),
+                        Some(version),
+                        false,
+                    );
+                }
+            }
+        }
+    }
+    let composer_src = format!("/_assets/ref-composer.js?v={}", asset_version());
+
     let body = html! {
         (context.bar(slug, "docs", &doc_path, &[]))
         (coord_header.render())
@@ -370,6 +408,8 @@ pub(super) fn render_package_reference_page(
                 (packages_html)
             }
         }
+        (page_data.render_island())
+        script src=(composer_src) defer {}
     };
 
     let docs_href = format!("/{slug}/-/docs?release={}", urlencode(release));

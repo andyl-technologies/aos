@@ -177,7 +177,7 @@
           input = "The Worker shim, WebAssembly module, and static-asset tree.";
           operation = "Inspect the deployment surface and validate its binary module.";
           expected = "The shim references the module, the module is WebAssembly, and required static assets exist.";
-          script = "import pathlib\nroot = pathlib.Path(\"@out@\")\nshim = (root / \"shim.mjs\").read_text()\nwasm = (root / \"index.wasm\").read_bytes()\nassets = root / \"assets/_assets\"\nassert \"index.wasm\" in shim and wasm.startswith(b\"\\\\0asm\")\nassert all((assets / name).stat().st_size > 0 for name in [\"style.css\", \"app.js\", \"theme.js\", \"hub.css\", \"hub.js\", \"passkey.js\", \"upload.js\"])\nprint(\"aos-hub-worker-dist data passed\")\n";
+          script = "import pathlib\nroot = pathlib.Path(\"@out@\")\nshim = (root / \"shim.mjs\").read_text()\nwasm = (root / \"index.wasm\").read_bytes()\nassets = root / \"assets/_assets\"\nassert \"index.wasm\" in shim and wasm.startswith(b\"\\\\0asm\")\nassert all((assets / name).stat().st_size > 0 for name in [\"style.css\", \"app.js\", \"ref-composer.js\", \"theme.js\", \"hub.css\", \"hub.js\", \"passkey.js\", \"upload.js\"])\nprint(\"aos-hub-worker-dist data passed\")\n";
           stdout = "aos-hub-worker-dist data passed\n";
         };
         badInput = {
@@ -395,7 +395,7 @@
             cp ${staticAssetsDir}/style.css "$out/assets/_assets/style.css"
             cp ${staticAssetsDir}/app.js    "$out/assets/_assets/app.js"
             cp ${staticAssetsDir}/theme.js  "$out/assets/_assets/theme.js"
-            for page_asset in hub.css hub.js passkey.js upload.css upload.js upload-cache.js upload-registry.js; do
+            for page_asset in ref-composer.js hub.css hub.js passkey.js upload.css upload.js upload-cache.js upload-registry.js; do
               cp ${staticAssetsDir}/"$page_asset" "$out/assets/_assets/$page_asset"
             done
             cp ${staticAssetsDir}/Geist-Variable.woff2 \
@@ -407,6 +407,7 @@
             # by the version that the build script derives from the same bytes.
             cat ${staticAssetsDir}/style.css \
               ${staticAssetsDir}/app.js \
+              ${staticAssetsDir}/ref-composer.js \
               ${staticAssetsDir}/theme.js \
               ${staticAssetsDir}/hub.css \
               ${staticAssetsDir}/hub.js \

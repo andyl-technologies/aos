@@ -28,12 +28,17 @@ use super::browse_pages::query_string;
 use super::console_render::urlencode;
 
 pub mod abilities;
+pub mod island;
 pub mod nav;
 pub mod options;
 pub mod prose;
 pub mod types;
 
 pub use abilities::{AbilityOperationRow, OperationDrawer};
+pub use island::{
+    IslandOperation, IslandOption, IslandPackageMeta, MAX_PAGE_DATA_ISLAND_BYTES, PageDataKind,
+    REFERENCE_PAGE_DATA_SCHEMA, ReferencePageData, serialize_safe_json_for_html,
+};
 pub use nav::{
     ActiveFilterChip, CoordinateHeader, FacetOption, FacetSelect, PaginationBar, PlatformLink,
     QuickAction, ReferenceFacetBar, SectionTab, SectionTabs,
@@ -304,6 +309,8 @@ mod tests {
         assert!(css.contains(".ref-op"));
         assert!(css.contains(".ref-doc-card"));
         assert!(css.contains(".ref-inline-cta"));
+        assert!(css.contains(".ref-composer"));
+        assert!(css.contains(".ref-cursor"));
         assert!(css.contains("@media (max-width: 60rem)"));
         assert!(!css.contains(".doc-browser"));
         assert!(!css.contains(".doc-layout"));
@@ -322,6 +329,54 @@ mod tests {
         assert!(js.contains("[data-ref-toggle-all]"));
         assert!(js.contains("[data-copy-anchor]"));
         assert!(js.contains("IntersectionObserver"));
+        assert!(js.contains("ref-cursor"));
+        assert!(js.contains("isTypingTarget"));
         assert!(!js.contains("eval("));
+
+        let composer_js = crate::web::assets::REF_COMPOSER_JS;
+        for variant in [
+            "\"bool\"",
+            "\"integer\"",
+            "\"unsigned\"",
+            "\"port\"",
+            "\"string\"",
+            "\"path\"",
+            "\"duration\"",
+            "\"cidr\"",
+            "\"opaque-reference\"",
+            "\"artifact-reference\"",
+            "\"json\"",
+            "\"enum\"",
+            "\"nullable\"",
+            "\"optional\"",
+            "\"list\"",
+            "\"set\"",
+            "\"attrs-of\"",
+            "\"map\"",
+            "\"submodule\"",
+            "\"record\"",
+            "\"document-record\"",
+            "\"tagged-union\"",
+            "\"disjoint-union\"",
+            "\"one-of\"",
+            "\"refined\"",
+            "local-key-v1",
+            "qualified-name-v1",
+            "execution-path-v1",
+            "relative-path-v1",
+            "apm credential encrypt ",
+            "NIX_RESERVED_KEYWORDS",
+            "store_path",
+            "nar_hash",
+            "closure",
+        ] {
+            assert!(
+                composer_js.contains(variant),
+                "ref-composer.js missing support for {variant}"
+            );
+        }
+        assert!(!composer_js.contains("eval("));
+        assert!(!composer_js.contains("new Function"));
+        assert!(!composer_js.contains(".innerHTML"));
     }
 }

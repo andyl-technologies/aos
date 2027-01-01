@@ -24,6 +24,7 @@ fn main() -> io::Result<()> {
 
     let stylesheet = read_static(&manifest_dir, "src/web/static_assets/style.css")?;
     let app_js = read_static(&manifest_dir, "src/web/static_assets/app.js")?;
+    let ref_composer_js = read_static(&manifest_dir, "src/web/static_assets/ref-composer.js")?;
     let theme_js = read_static(&manifest_dir, "src/web/static_assets/theme.js")?;
 
     let hub_css = read_static(&manifest_dir, "src/web/static_assets/hub.css")?;
@@ -40,6 +41,7 @@ fn main() -> io::Result<()> {
     let mut hasher = Sha256::new();
     hasher.update(&stylesheet);
     hasher.update(&app_js);
+    hasher.update(&ref_composer_js);
     hasher.update(&theme_js);
     hasher.update(&hub_css);
     hasher.update(&hub_js);

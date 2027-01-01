@@ -317,6 +317,8 @@ impl OperationDrawer<'_> {
                     }
                 }
 
+                div data-ref-composer-slot hidden {}
+
                 details.ref-raw-contract {
                     summary { "Raw JSON contracts" }
                     div.ref-raw-contract-body {

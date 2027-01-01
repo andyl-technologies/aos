@@ -1025,6 +1025,32 @@ document.addEventListener("keydown", function (event) {
     }
   }
 
+  // Copy sibling Nix snippet for `[data-copy-snippet]` buttons without
+  // duplicating snippet text inside data attributes.
+  document.addEventListener("click", function (event) {
+    var button =
+      event.target instanceof Element && event.target.closest("[data-copy-snippet]");
+    if (!button || !navigator.clipboard) return;
+    var wrap = button.closest(".ref-snippet");
+    var code = wrap && wrap.querySelector("code");
+    if (!code) return;
+    if (!button.hasAttribute("data-orig-label")) {
+      button.setAttribute("data-orig-label", button.textContent);
+    }
+    var origLabel = button.getAttribute("data-orig-label");
+    navigator.clipboard
+      .writeText(code.textContent)
+      .then(function () {
+        if (button._refCopyTimer) clearTimeout(button._refCopyTimer);
+        button.textContent = "Copied";
+        button._refCopyTimer = setTimeout(function () {
+          button.textContent = origLabel;
+          button._refCopyTimer = null;
+        }, 1400);
+      })
+      .catch(function () {});
+  });
+
   // Copy permalink for `[data-copy-anchor]` buttons.
   document.addEventListener("click", function (event) {
     var button =
@@ -1093,18 +1119,120 @@ document.addEventListener("keydown", function (event) {
   // multi-scope pages like `/-/packages/<pkg>` focus the active section's filter.
   // Registered in `app.js` (loaded before `hub.js`) so the page-local reference
   // filter takes precedence over the global command palette when present.
+  var cursorItem = null;
+
+  function visibleRefItems() {
+    return toArray(document.querySelectorAll("[data-ref-scope] [data-ref-item]")).filter(
+      function (item) {
+        return !item.hidden && item.offsetParent !== null;
+      }
+    );
+  }
+
+  function setCursor(next) {
+    if (cursorItem && cursorItem !== next) {
+      cursorItem.classList.remove("ref-cursor");
+    }
+    cursorItem = next || null;
+    if (cursorItem) {
+      cursorItem.classList.add("ref-cursor");
+      if (cursorItem.scrollIntoView) {
+        cursorItem.scrollIntoView({ block: "nearest" });
+      }
+    }
+  }
+
+  function isTypingTarget(target) {
+    return Boolean(
+      target instanceof Element &&
+        target.closest("input, textarea, select, [contenteditable]")
+    );
+  }
+
   document.addEventListener("keydown", function (event) {
-    if (event.key !== "/" || event.metaKey || event.ctrlKey || event.altKey) return;
-    var typing =
-      event.target instanceof Element &&
-      event.target.closest("input, textarea, select, [contenteditable]");
-    if (typing) return;
-    var localFilter = pickLocalFilter();
-    if (!localFilter) return;
-    event.preventDefault();
-    event.stopImmediatePropagation();
-    localFilter.focus();
-    localFilter.select();
+    if (event.metaKey || event.ctrlKey || event.altKey) return;
+    if (isTypingTarget(event.target)) return;
+
+    if (event.key === "/") {
+      var localFilter = pickLocalFilter();
+      if (!localFilter) return;
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      localFilter.focus();
+      localFilter.select();
+      return;
+    }
+
+    var items = visibleRefItems();
+    if (cursorItem && items.indexOf(cursorItem) === -1) {
+      setCursor(null);
+    }
+    if (!items.length) return;
+
+    if (event.key === "j" || event.key === "k") {
+      event.preventDefault();
+      var idx = cursorItem ? items.indexOf(cursorItem) : -1;
+      if (event.key === "j") {
+        idx = idx < 0 ? 0 : Math.min(idx + 1, items.length - 1);
+      } else {
+        idx = idx <= 0 ? 0 : idx - 1;
+      }
+      setCursor(items[idx]);
+      return;
+    }
+
+    if (event.key === "o" || event.key === "Enter") {
+      if (!cursorItem || cursorItem.tagName !== "DETAILS") return;
+      if (
+        event.key === "Enter" &&
+        event.target instanceof Element &&
+        event.target.closest("a, button, summary")
+      ) {
+        return;
+      }
+      event.preventDefault();
+      cursorItem.open = !cursorItem.open;
+      return;
+    }
+
+    if (event.key === "e") {
+      var scope =
+        (cursorItem && cursorItem.closest("[data-ref-scope]")) ||
+        document.querySelector("[data-ref-scope]");
+      var toggleBtn = scope && scope.querySelector("[data-ref-toggle-all]");
+      if (!toggleBtn || toggleBtn.hidden) return;
+      event.preventDefault();
+      toggleBtn.click();
+      return;
+    }
+
+    if (event.key === "c") {
+      var active =
+        cursorItem ||
+        items.find(function (it) {
+          return it.tagName === "DETAILS" && it.open;
+        });
+      if (!active) return;
+      var copyBtn =
+        active.querySelector("[data-ref-composer-copy]") ||
+        active.querySelector("[data-copy-snippet]") ||
+        active.querySelector(".ref-snippet [data-copy]") ||
+        active.querySelector("[data-copy]");
+      if (!copyBtn) return;
+      event.preventDefault();
+      copyBtn.click();
+      return;
+    }
+
+    if (event.key === "Escape") {
+      if (cursorItem && cursorItem.tagName === "DETAILS" && cursorItem.open) {
+        event.preventDefault();
+        cursorItem.open = false;
+      } else if (cursorItem) {
+        event.preventDefault();
+        setCursor(null);
+      }
+    }
   });
 
   toArray(document.querySelectorAll("[data-ref-scope]")).forEach(initReferenceScope);

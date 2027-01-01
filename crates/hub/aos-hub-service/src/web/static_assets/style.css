@@ -3026,6 +3026,7 @@ a.ref-inherited-pill:focus-visible {
   font-size: 0.82rem;
 }
 .ref-drawer-actions { display: inline-flex; align-items: center; gap: 0.4rem; }
+.ref-drawer-footer.ref-drawer-actions { display: flex; justify-content: flex-start; }
 .ref-anchor-link {
   display: inline-grid;
   place-items: center;
@@ -3331,6 +3332,246 @@ a.ref-inherited-pill:focus-visible {
 }
 .ref-facet-form .ref-search-wrap .ref-search-input {
   padding-right: 2rem;
+}
+
+/* Interactive typed config composer, effect stub builder, and row cursor. */
+.ref-option.ref-cursor, .ref-op.ref-cursor {
+  border-color: var(--accent);
+  box-shadow: inset 3px 0 0 var(--accent);
+}
+.ref-composer {
+  display: flex;
+  flex-direction: column;
+  gap: 0.55rem;
+  padding: 0.7rem 0.8rem;
+  border: 1px solid var(--rule);
+  border-radius: 2px;
+  background: var(--surface);
+}
+.ref-composer-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.4rem 0.75rem;
+}
+.ref-composer-head h4 {
+  margin: 0;
+  font-family: var(--font-mono);
+  font-size: 0.76rem;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--dim);
+}
+.ref-composer-targets {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 0.25rem;
+}
+.ref-composer-target-btn, .ref-composer-pill {
+  padding: 0.16rem 0.5rem;
+  border: 1px solid var(--rule);
+  border-radius: 2px;
+  background: var(--paper);
+  color: var(--ink);
+  font-family: var(--font-mono);
+  font-size: 0.76rem;
+  cursor: pointer;
+}
+.ref-composer-target-btn[aria-pressed="true"],
+.ref-composer-pill[aria-pressed="true"] {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-weight: 600;
+}
+.ref-composer-default-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.4rem;
+  padding: 0.35rem 0.55rem;
+  border: 1px dashed var(--rule-strong);
+  border-radius: 2px;
+  background: var(--paper);
+}
+.ref-composer-hint {
+  margin: 0;
+  color: var(--dim);
+  font-size: 0.78rem;
+}
+.ref-composer-locked {
+  margin: 0;
+  padding: 0.45rem 0.6rem;
+  border-left: 3px solid var(--warn);
+  background: var(--warn-soft);
+  color: var(--ink);
+  font-size: 0.82rem;
+}
+.ref-composer-warn-note {
+  margin: 0;
+  padding: 0.4rem 0.6rem;
+  border-left: 3px solid var(--warn);
+  background: var(--warn-soft);
+  color: var(--ink);
+  font-size: 0.8rem;
+}
+.ref-composer-secret {
+  display: flex;
+  flex-direction: column;
+  gap: 0.4rem;
+  padding: 0.5rem 0.6rem;
+  border: 1px solid color-mix(in srgb, var(--warn) 45%, transparent);
+  border-radius: 2px;
+  background: var(--warn-soft);
+}
+.ref-composer-secret-note {
+  margin: 0;
+  font-size: 0.8rem;
+  color: var(--ink);
+}
+.ref-composer-secret-cmd {
+  display: block;
+  padding: 0.25rem 0.45rem;
+  border: 1px solid var(--rule);
+  border-radius: 2px;
+  background: var(--paper);
+  font-family: var(--font-mono);
+  font-size: 0.78rem;
+  overflow-x: auto;
+}
+.ref-composer-controls {
+  display: flex;
+  flex-direction: column;
+  gap: 0.45rem;
+}
+.ref-composer-input-row {
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+}
+.ref-composer-input, .ref-composer-select, .ref-composer-textarea {
+  width: 100%;
+  box-sizing: border-box;
+  padding: 0.3rem 0.5rem;
+  border: 1px solid var(--rule);
+  border-radius: 2px;
+  background: var(--paper);
+  color: var(--ink);
+  font-family: var(--font-mono);
+  font-size: 0.82rem;
+}
+.ref-composer-input[aria-invalid="true"] {
+  border-color: var(--bad);
+}
+.ref-composer-counter {
+  flex: none;
+  font-family: var(--font-mono);
+  font-size: 0.74rem;
+  font-variant-numeric: tabular-nums;
+  color: var(--dim);
+}
+.ref-composer-counter-over { color: var(--bad); font-weight: 600; }
+.ref-composer-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+  font-family: var(--font-mono);
+  font-size: 0.82rem;
+  cursor: pointer;
+}
+.ref-composer-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.3rem;
+}
+.ref-composer-collection, .ref-composer-rows, .ref-composer-fieldset, .ref-composer-union, .ref-composer-refined {
+  display: flex;
+  flex-direction: column;
+  gap: 0.4rem;
+}
+.ref-composer-fieldset, .ref-composer-nested {
+  padding-left: 0.65rem;
+  border-left: 2px solid var(--rule);
+}
+.ref-composer-row, .ref-composer-kv-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  gap: 0.35rem;
+}
+.ref-composer-row > :first-child, .ref-composer-kv-row > :nth-child(2) {
+  flex: 1 1 12rem;
+  min-width: 0;
+}
+.ref-composer-key-input { flex: 0 1 10rem; }
+.ref-composer-row-actions, .ref-composer-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.4rem;
+}
+.ref-composer-mini-btn {
+  padding: 0.16rem 0.5rem;
+  font-size: 0.76rem;
+}
+.ref-composer-subfield {
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+}
+.ref-composer-subhead {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.35rem;
+}
+.ref-composer-sublabel {
+  font-family: var(--font-mono);
+  font-size: 0.78rem;
+  font-weight: 600;
+}
+.ref-composer-subdesc {
+  margin: 0;
+  color: var(--dim);
+  font-size: 0.78rem;
+}
+.ref-composer-op-meta {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 11rem), 1fr));
+  gap: 0.5rem;
+  align-items: end;
+}
+.ref-composer-field-error {
+  margin: 0.15rem 0 0;
+  color: var(--bad);
+  font-family: var(--font-mono);
+  font-size: 0.76rem;
+}
+.ref-composer-checklist {
+  list-style: none;
+  margin: 0.2rem 0 0;
+  padding: 0.4rem 0.55rem;
+  border: 1px solid var(--rule-faint);
+  border-radius: 2px;
+  background: var(--paper);
+  font-family: var(--font-mono);
+  font-size: 0.76rem;
+}
+.ref-composer-check-ok { color: var(--ok); }
+.ref-composer-check-fail { color: var(--bad); }
+.ref-composer-status {
+  font-family: var(--font-mono);
+  font-size: 0.76rem;
+  font-weight: 600;
+}
+.ref-composer-status-ok { color: var(--ok); }
+.ref-composer-status-err { color: var(--bad); }
+.ref-composer-nix, .ref-composer-apm {
+  margin: 0;
+  background: var(--paper);
 }
 
 /* Dependency counts belong to one architecture, never a combined total. */

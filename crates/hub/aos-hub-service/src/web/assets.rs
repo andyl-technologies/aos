@@ -36,6 +36,14 @@ pub static APP_JS: &str = include_str!("static_assets/app.js");
 #[cfg(not(feature = "embedded-assets"))]
 pub static APP_JS: &str = "";
 
+/// Interactive typed config composer and ability effect stub builder
+/// (`/_assets/ref-composer.js`).
+#[cfg(feature = "embedded-assets")]
+pub static REF_COMPOSER_JS: &str = include_str!("static_assets/ref-composer.js");
+/// Empty placeholder when static assets are served by the edge `[assets]` binding.
+#[cfg(not(feature = "embedded-assets"))]
+pub static REF_COMPOSER_JS: &str = "";
+
 /// The appearance preference bootstrap, loaded before the stylesheet paints.
 #[cfg(feature = "embedded-assets")]
 pub static THEME_JS: &str = include_str!("static_assets/theme.js");
@@ -217,6 +225,11 @@ pub async fn hub_js() -> Response {
 /// Serves the passkey script with a one-hour cache.
 pub async fn passkey_js() -> Response {
     page_script(PASSKEY_JS)
+}
+
+/// Serves the interactive typed config composer script with a one-hour cache.
+pub async fn ref_composer_js() -> Response {
+    page_script(REF_COMPOSER_JS)
 }
 
 /// Serves the upload panel script with a one-hour cache.
@@ -458,6 +471,7 @@ mod tests {
         let mut hasher = Sha256::new();
         hasher.update(STYLESHEET.as_bytes());
         hasher.update(APP_JS.as_bytes());
+        hasher.update(REF_COMPOSER_JS.as_bytes());
         hasher.update(THEME_JS.as_bytes());
         hasher.update(HUB_CSS.as_bytes());
         hasher.update(HUB_JS.as_bytes());
@@ -486,6 +500,33 @@ mod tests {
 
         let stale = versioned_asset(HeaderMap::new(), Path("hub-upload-0.js".into())).await;
         assert_eq!(stale.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn ref_composer_js_asset_is_served_with_strict_csp_invariants() {
+        let response = ref_composer_js().await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers().get(header::CONTENT_TYPE).unwrap(),
+            "text/javascript; charset=utf-8"
+        );
+        assert_eq!(
+            response
+                .headers()
+                .get(header::X_CONTENT_TYPE_OPTIONS)
+                .unwrap(),
+            "nosniff"
+        );
+        let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let body = String::from_utf8(bytes.to_vec()).unwrap();
+        assert!(body.contains("ref-page-data"));
+        assert!(body.contains("data-ref-composer-slot"));
+        assert!(body.contains("apm credential encrypt "));
+        assert!(!body.contains("eval("));
+        assert!(!body.contains("new Function"));
+        assert!(!body.contains(".innerHTML"));
     }
 
     #[test]
