@@ -24,11 +24,8 @@ pub struct ReleaseDirectUploadArgs {
     #[cfg_attr(feature = "clap", arg(long, value_name = "FILE"))]
     pub direct_provider_policy: Option<PathBuf>,
     /// Resume or create this owner-private direct upload journal
-    #[cfg_attr(feature = "clap", arg(long, value_name = "FILE"))]
+    #[cfg_attr(feature = "clap", arg(long, hide = true, value_name = "FILE"))]
     pub direct_upload_journal: Option<PathBuf>,
-    /// Use a new direct upload run while preserving prior journals
-    #[cfg_attr(feature = "clap", arg(long))]
-    pub new_direct_upload_run: bool,
 }
 
 impl ReleaseDirectUploadArgs {
@@ -38,7 +35,6 @@ impl ReleaseDirectUploadArgs {
         aos_hub_client::DirectUploadOptions {
             journal: self.direct_upload_journal.clone(),
             provider_policy: self.direct_provider_policy.clone(),
-            new_run: self.new_direct_upload_run,
             ..aos_hub_client::DirectUploadOptions::default()
         }
     }
@@ -49,7 +45,6 @@ impl ReleaseDirectUploadArgs {
         Self {
             direct_provider_policy: options.provider_policy.clone(),
             direct_upload_journal: options.journal.clone(),
-            new_direct_upload_run: options.new_run,
         }
     }
 }

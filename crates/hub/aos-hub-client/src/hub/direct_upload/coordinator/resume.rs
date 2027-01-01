@@ -30,12 +30,13 @@ use aos_transfer::direct_upload::{
     DirectUploadObject,
 };
 
+use super::barrier::ConfirmedSession;
 use super::{DirectUploadCoordinator, commitment, discovery_target, now};
 
 /// Outcome of reconciling retained completions for an active staging wave.
 pub(super) struct ReconciledResumed {
-    /// Validated `Committed` completion fingerprints confirmed during probing.
-    pub(super) confirmed: Vec<String>,
+    /// Validated `Committed` completions confirmed during probing.
+    pub(super) confirmed: Vec<ConfirmedSession>,
     /// Retained completions whose server sessions remain live or transiently
     /// unavailable and should be tracked by background completion and barriers.
     pub(super) pending: Vec<DirectRetainedCompletion>,
@@ -84,7 +85,7 @@ impl DirectUploadCoordinator {
     async fn reconcile_resumed_page(
         &self,
         chunk: Vec<(DirectUploadObject, DirectRetainedCompletion)>,
-        confirmed: &mut Vec<String>,
+        confirmed: &mut Vec<ConfirmedSession>,
         pending: &mut Vec<DirectRetainedCompletion>,
         rotated: &mut Vec<DirectUploadObject>,
     ) -> Result<(), DirectClientError> {
@@ -178,6 +179,7 @@ impl DirectUploadCoordinator {
         let mut seen = BTreeSet::new();
         let mut to_confirm_expired = Vec::new();
         let mut to_rotate = Vec::new();
+        let mut newly_settled = Vec::new();
 
         for status in &response.sessions {
             let session_id = &status.session.session_id;
@@ -209,12 +211,15 @@ impl DirectUploadCoordinator {
             };
             match status.state {
                 DirectSessionState::Committed => {
-                    confirmed.push(
-                        completion
+                    newly_settled.push(completion.request.session.clone());
+                    confirmed.push(ConfirmedSession {
+                        fingerprint: completion
                             .request
                             .fingerprint()
                             .map_err(|_| DirectClientError::Invalid)?,
-                    );
+                        session: completion.request.session,
+                        phase: completion.intent.dependency_phase,
+                    });
                 }
                 DirectSessionState::Freezing
                 | DirectSessionState::CompletingStaging
@@ -258,12 +263,15 @@ impl DirectUploadCoordinator {
                 .await?
             {
                 ExpiredDisposition::Committed => {
-                    confirmed.push(
-                        completion
+                    newly_settled.push(completion.request.session.clone());
+                    confirmed.push(ConfirmedSession {
+                        fingerprint: completion
                             .request
                             .fingerprint()
                             .map_err(|_| DirectClientError::Invalid)?,
-                    );
+                        session: completion.request.session,
+                        phase: completion.intent.dependency_phase,
+                    });
                 }
                 ExpiredDisposition::Aborted => {
                     to_rotate.push((object, completion.request.session));
@@ -273,6 +281,10 @@ impl DirectUploadCoordinator {
 
         if !by_session.is_empty() {
             return Err(DirectClientError::Invalid);
+        }
+
+        if !newly_settled.is_empty() {
+            self.store.prune_settled_sessions(&newly_settled).await?;
         }
 
         for (mut object, aborted_session) in to_rotate {

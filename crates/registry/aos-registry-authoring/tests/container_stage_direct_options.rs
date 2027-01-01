@@ -237,17 +237,17 @@ async fn staged_client_preserves_selected_provider_policy_before_blob_allocation
 }
 
 #[tokio::test]
-async fn staged_client_preserves_selected_journal_and_new_run_without_replacing_old_bytes() {
+async fn staged_client_uses_explicit_journal_path_without_replacing_foreign_files() {
     let root = tempfile::tempdir().unwrap();
     fs::set_permissions(root.path(), fs::Permissions::from_mode(0o700)).unwrap();
-    let old_journal = root.path().join("selected.sqlite");
+    let old_journal = root.path().join("existing-foreign.sqlite");
     let unresolved = b"retained older run must never be opened or replaced";
     fs::write(&old_journal, unresolved).unwrap();
+    let fresh_journal = root.path().join("isolated-run.sqlite");
     let metrics = Arc::new(DirectTransferMetrics::default());
     let server = Server::start().await;
     let direct = DirectUploadOptions {
-        journal: Some(old_journal.clone()),
-        new_run: true,
+        journal: Some(fresh_journal.clone()),
         metrics: Arc::clone(&metrics),
         ..Default::default()
     };
@@ -256,21 +256,6 @@ async fn staged_client_preserves_selected_journal_and_new_run_without_replacing_
 
     assert!(result.is_err());
     assert_eq!(fs::read(&old_journal).unwrap(), unresolved);
-    let new_journals = fs::read_dir(root.path())
-        .unwrap()
-        .map(|entry| entry.unwrap().path())
-        .filter(|path| {
-            path.file_name()
-                .unwrap()
-                .to_str()
-                .unwrap()
-                .starts_with("selected.sqlite.")
-        })
-        .filter(|path| {
-            path.extension()
-                .is_some_and(|extension| extension.len() == 32)
-        })
-        .collect::<Vec<_>>();
     if foreign_absolute_root_owner() {
         // This is the production ancestry refusal, not a skipped admission.
         let failure = result.unwrap_err();
@@ -278,7 +263,7 @@ async fn staged_client_preserves_selected_journal_and_new_run_without_replacing_
             failure.downcast_ref::<DirectClientError>(),
             Some(&DirectClientError::Checkpoint),
         );
-        assert!(new_journals.is_empty());
+        assert!(!fresh_journal.exists());
         assert_eq!(
             metrics
                 .snapshot()
@@ -294,8 +279,8 @@ async fn staged_client_preserves_selected_journal_and_new_run_without_replacing_
         return;
     }
 
-    assert_eq!(new_journals.len(), 1);
-    let journal = rusqlite::Connection::open(&new_journals[0]).unwrap();
+    assert!(fresh_journal.exists());
+    let journal = rusqlite::Connection::open(&fresh_journal).unwrap();
     let integrity: String = journal
         .query_row("PRAGMA integrity_check", [], |row| row.get(0))
         .unwrap();

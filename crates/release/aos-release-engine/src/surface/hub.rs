@@ -838,7 +838,6 @@ mod tests {
         let direct_args = crate::options::ReleaseDirectUploadArgs {
             direct_provider_policy: Some(std::path::PathBuf::from("/tmp/release-policy.toml")),
             direct_upload_journal: Some(std::path::PathBuf::from("/tmp/release-journal.sqlite")),
-            new_direct_upload_run: true,
         };
         let raw_options = direct_args.options();
         assert!(
@@ -864,7 +863,6 @@ mod tests {
             effective.journal.as_deref(),
             Some(std::path::Path::new("/tmp/release-journal.sqlite"))
         );
-        assert!(effective.new_run);
         let auth = effective
             .authentication
             .as_ref()

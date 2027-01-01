@@ -355,35 +355,20 @@ async fn reopened_content_barrier_skips_confirmed_completions_and_preserves_visi
             captured.push(batch);
         }
 
-        // A fresh ordinary barrier checks Visibility and both Content originals
-        // in parallel.
-        let mut final_pass = std::collections::BTreeSet::new();
-        for _ in 0..3 {
-            let (mut stream, batch) = request(&listener);
-            assert_eq!(batch.items.len(), 1);
-            let item = &batch.items[0];
-            assert!(final_pass.insert(item.session.session_id.clone()));
-            let status = if item == &visibility.0 {
-                &visibility.1
-            } else if item == &content.0 {
-                &content.1
-            } else if item == &pending.0 {
-                &pending.1
-            } else {
-                panic!("unexpected original in final barrier: {item:?}");
-            };
-            reply(
-                &mut stream,
-                &batch,
-                DirectSessionStatus {
-                    state: DirectSessionState::Committed,
-                    resource_version: WireInteger::new(2),
-                    ..status.clone()
-                },
-            );
-            captured.push(batch);
-        }
-        assert_eq!(final_pass.len(), 3);
+        // A fresh ordinary barrier sees only the unresolved Visibility original;
+        // settled Content sessions were pruned when finish_staged_content passed.
+        let (mut stream, batch) = request(&listener);
+        assert_eq!(batch.items, vec![visibility.0.clone()]);
+        reply(
+            &mut stream,
+            &batch,
+            DirectSessionStatus {
+                state: DirectSessionState::Committed,
+                resource_version: WireInteger::new(2),
+                ..visibility.1.clone()
+            },
+        );
+        captured.push(batch);
         captured
     });
 
@@ -397,8 +382,13 @@ async fn reopened_content_barrier_skips_confirmed_completions_and_preserves_visi
             .await
             .unwrap();
     normal.finish(Duration::from_secs(5)).await.unwrap();
+    assert_eq!(
+        normal.store.retained_record_count().await.unwrap(),
+        0,
+        "clean finish() must leave zero retained checkpoint rows"
+    );
     let captured = worker.join().unwrap();
-    assert_eq!(captured.len(), 8);
+    assert_eq!(captured.len(), 6);
     let content_pass_items: Vec<_> = captured[..2]
         .iter()
         .map(|batch| batch.items[0].clone())
@@ -413,13 +403,7 @@ async fn reopened_content_barrier_skips_confirmed_completions_and_preserves_visi
         assert_eq!(batch.items, vec![pending_original.clone()]);
         assert_eq!(batch, first_pending);
     }
-    let final_items: Vec<_> = captured[5..8]
-        .iter()
-        .map(|batch| batch.items[0].clone())
-        .collect();
-    assert!(final_items.contains(&visibility_original));
-    assert!(final_items.contains(&content_original));
-    assert!(final_items.contains(&pending_original));
+    assert_eq!(captured[5].items, vec![visibility_original]);
     drop(normal);
     std::fs::remove_dir_all(directory).unwrap();
 }
@@ -1717,6 +1701,554 @@ async fn stage_rotates_aborted_retained_completion_to_next_generation_and_reuplo
         }])
         .await
         .unwrap();
+
+    let listener = worker.join().unwrap();
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    assert_eq!(
+        coordinator.store.retained_record_count().await.unwrap(),
+        0,
+        "rotated session that committed must prune both aborted and committed rows"
+    );
+    drop(coordinator);
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[tokio::test]
+async fn finish_prunes_committed_records_and_preserves_unresolved_blocked_records_across_restart() {
+    let Fixture {
+        directory,
+        checkpoint,
+        listener,
+        hub,
+        profile,
+        mut capabilities,
+    } = fixture();
+    capabilities.maximum_batch_items = 2;
+
+    let coordinator = DirectUploadCoordinator::open(
+        &hub,
+        capabilities.clone(),
+        &checkpoint,
+        ProviderOptions::default(),
+    )
+    .await
+    .unwrap();
+    let initial_run_id = coordinator.store.run_id();
+
+    let committed = retain_completion(
+        &coordinator,
+        &profile,
+        "a-committed",
+        1,
+        "nar/committed.nar",
+        DirectDependencyPhase::Content,
+    )
+    .await;
+    let blocked = retain_completion(
+        &coordinator,
+        &profile,
+        "b-blocked",
+        2,
+        "nar/blocked.nar",
+        DirectDependencyPhase::Content,
+    )
+    .await;
+
+    let committed_clone = committed.clone();
+    let blocked_clone = blocked.clone();
+    let worker = std::thread::spawn(move || {
+        // First pass: session `a-committed` settles as Committed while
+        // `b-blocked` returns BlockedUnknown.
+        let (mut stream, batch) = request(&listener);
+        assert_eq!(batch.items.len(), 2);
+        let response = DirectUploadResponse {
+            operation_id: batch.operation_id,
+            sessions: vec![DirectSessionStatus {
+                state: DirectSessionState::Committed,
+                resource_version: WireInteger::new(2),
+                ..committed_clone.1
+            }],
+            grants: Vec::new(),
+            errors: vec![DirectItemError {
+                item_id: blocked_clone.0.operation_id.clone(),
+                code: DirectItemErrorCode::BlockedUnknown,
+            }],
+        };
+        respond(&mut stream, &response);
+
+        // Subsequent retries of `b-blocked` keep returning BlockedUnknown until
+        // BLOCKED_PATIENCE expires and the barrier fails closed.
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while std::time::Instant::now() < deadline {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let batch = read_request(&mut stream);
+                    assert_eq!(batch.items, vec![blocked_clone.0.clone()]);
+                    let response = DirectUploadResponse {
+                        operation_id: batch.operation_id,
+                        sessions: Vec::new(),
+                        grants: Vec::new(),
+                        errors: vec![DirectItemError {
+                            item_id: blocked_clone.0.operation_id.clone(),
+                            code: DirectItemErrorCode::BlockedUnknown,
+                        }],
+                    };
+                    respond(&mut stream, &response);
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(error) => panic!("listener accept failed: {error}"),
+            }
+        }
+    });
+
+    let err = coordinator
+        .finish(Duration::from_secs(10))
+        .await
+        .unwrap_err();
+    assert_eq!(err, DirectClientError::Blocked);
+
+    // The committed session was pruned while the unresolved blocked session
+    // and the original run_id remain strictly preserved for reconciliation.
+    assert_eq!(coordinator.store.run_id(), initial_run_id);
+    let page = coordinator.store.completion_page(None, 16).await.unwrap();
+    assert_eq!(page.items.len(), 1);
+    assert_eq!(page.items[0].request, blocked.0);
+    drop(coordinator);
+
+    let reopened =
+        DirectUploadCoordinator::open(&hub, capabilities, &checkpoint, ProviderOptions::default())
+            .await
+            .unwrap();
+    assert_eq!(reopened.store.run_id(), initial_run_id);
+    let reopened_page = reopened.store.completion_page(None, 16).await.unwrap();
+    assert_eq!(reopened_page.items.len(), 1);
+    assert_eq!(reopened_page.items[0].request, blocked.0);
+    drop(reopened);
+
+    worker.join().unwrap();
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[tokio::test]
+async fn rerunning_upload_on_same_journal_after_clean_finish_rotates_run_id_with_zero_stale_rows() {
+    let Fixture {
+        directory,
+        checkpoint,
+        listener,
+        hub,
+        profile,
+        capabilities,
+    } = fixture();
+
+    // Run 1: retain a completion for target path `nar/reused.nar`, finish
+    // cleanly, and verify all rows are pruned and run_id rotates.
+    let run1 = DirectUploadCoordinator::open(
+        &hub,
+        capabilities.clone(),
+        &checkpoint,
+        ProviderOptions::default(),
+    )
+    .await
+    .unwrap();
+    let run1_id = run1.store.run_id();
+    let (run1_complete, run1_status) = retain_completion(
+        &run1,
+        &profile,
+        "run1-session",
+        1,
+        "nar/reused.nar",
+        DirectDependencyPhase::Content,
+    )
+    .await;
+
+    let run2_body = b"updated-content-for-same-target";
+    let run2_sha = hex::encode(Sha256::digest(run2_body));
+    let source_path = directory.join("reused.nar");
+    std::fs::write(&source_path, run2_body).unwrap();
+
+    let placement = run1_status.placements[0].clone();
+    let target = run1_status.intent.target.clone();
+    let run1_op_id = run1_status.intent.client_operation_id.clone();
+
+    let worker = std::thread::spawn(move || {
+        // Run 1 finish(): CompleteBatch -> Committed.
+        let (mut stream, batch) = request(&listener);
+        assert_eq!(batch.items, vec![run1_complete]);
+        reply(
+            &mut stream,
+            &batch,
+            DirectSessionStatus {
+                state: DirectSessionState::Committed,
+                resource_version: WireInteger::new(2),
+                ..run1_status
+            },
+        );
+
+        // Run 2 stage_paths(): BeginBatch for the SAME target with updated
+        // bytes must carry a fresh client_operation_id (different from run 1).
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let mut stream = loop {
+            match listener.accept() {
+                Ok((stream, _)) => break stream,
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    assert!(std::time::Instant::now() < deadline);
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(error) => panic!("{error}"),
+            }
+        };
+        stream.set_nonblocking(false).unwrap();
+        let mut bytes = Vec::new();
+        let mut header_end = None;
+        let mut content_length = 0usize;
+        let mut chunk = [0u8; 4096];
+        while header_end.is_none() || bytes.len() < header_end.unwrap() + content_length {
+            let read = stream.read(&mut chunk).unwrap();
+            assert!(read > 0);
+            bytes.extend_from_slice(&chunk[..read]);
+            if header_end.is_none()
+                && let Some(pos) = bytes.windows(4).position(|window| window == b"\r\n\r\n")
+            {
+                let head = std::str::from_utf8(&bytes[..pos]).unwrap();
+                assert!(head.starts_with("POST /aos.hub.v1.DirectUploadService/BeginBatch "));
+                content_length = head
+                    .lines()
+                    .find_map(|line| {
+                        let (name, value) = line.split_once(':')?;
+                        name.eq_ignore_ascii_case("content-length")
+                            .then(|| value.trim().parse().unwrap())
+                    })
+                    .unwrap();
+                header_end = Some(pos + 4);
+            }
+        }
+        let body = &bytes[header_end.unwrap()..header_end.unwrap() + content_length];
+        let begin: DirectBeginBatch = decode_direct_control(body).unwrap();
+        assert_eq!(begin.items.len(), 1);
+        assert_ne!(
+            begin.items[0].client_operation_id, run1_op_id,
+            "run 2 must derive a fresh client_operation_id after run 1 rotated run_id"
+        );
+        let response = DirectUploadResponse {
+            operation_id: begin.operation_id,
+            sessions: vec![DirectSessionStatus {
+                session: DirectSessionRef {
+                    session_id: "run2-session".into(),
+                    logical_fingerprint: begin.items[0].fingerprint().unwrap(),
+                },
+                resource_version: WireInteger::new(2),
+                intent: begin.items[0].clone(),
+                placements: vec![placement],
+                state: DirectSessionState::Committed,
+                parts: Vec::new(),
+                next_cursor: None,
+                outstanding_grants: false,
+            }],
+            grants: Vec::new(),
+            errors: Vec::new(),
+        };
+        respond(&mut stream, &response);
+        listener
+    });
+
+    run1.finish(Duration::from_secs(5)).await.unwrap();
+    assert_eq!(run1.store.retained_record_count().await.unwrap(), 0);
+    let run2_expected_id = run1.store.run_id();
+    assert_ne!(run2_expected_id, run1_id);
+    drop(run1);
+
+    // Run 2 reopens the EXACT same journal path and uploads updated content
+    // for the same logical target cleanly, then finishes with zero rows left.
+    let run2 =
+        DirectUploadCoordinator::open(&hub, capabilities, &checkpoint, ProviderOptions::default())
+            .await
+            .unwrap();
+    assert_eq!(run2.store.run_id(), run2_expected_id);
+    run2.stage_paths(vec![super::super::DirectStagePath {
+        source: source_path,
+        expected_sha256: Some(run2_sha),
+        target,
+        phase: DirectDependencyPhase::Content,
+    }])
+    .await
+    .unwrap();
+    run2.finish(Duration::from_secs(5)).await.unwrap();
+    assert_eq!(run2.store.retained_record_count().await.unwrap(), 0);
+    assert_ne!(run2.store.run_id(), run2_expected_id);
+
+    let listener = worker.join().unwrap();
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    drop(run2);
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[tokio::test]
+async fn reconcile_resumed_prunes_committed_and_expired_sessions_while_preserving_pending() {
+    let Fixture {
+        directory,
+        checkpoint,
+        listener,
+        hub,
+        profile,
+        mut capabilities,
+    } = fixture();
+    capabilities.maximum_batch_items = 4;
+
+    let coordinator =
+        DirectUploadCoordinator::open(&hub, capabilities, &checkpoint, ProviderOptions::default())
+            .await
+            .unwrap();
+
+    let committed_path = directory.join("committed.bin");
+    let expired_path = directory.join("expired.bin");
+    let pending_path = directory.join("pending.bin");
+    for path in [&committed_path, &expired_path, &pending_path] {
+        std::fs::write(path, b"abc").unwrap();
+    }
+
+    let (committed_req, committed_status) = retain_completion(
+        &coordinator,
+        &profile,
+        "resumed-committed",
+        10,
+        "nar/resumed-committed.nar",
+        DirectDependencyPhase::Content,
+    )
+    .await;
+    let (expired_req, expired_status) = retain_completion(
+        &coordinator,
+        &profile,
+        "resumed-expired",
+        11,
+        "nar/resumed-expired.nar",
+        DirectDependencyPhase::Content,
+    )
+    .await;
+    let (pending_req, pending_status) = retain_completion(
+        &coordinator,
+        &profile,
+        "resumed-pending",
+        12,
+        "nar/resumed-pending.nar",
+        DirectDependencyPhase::Content,
+    )
+    .await;
+
+    let expected_gen1_op = aos_transfer::direct_upload::direct_attempt_operation_id(
+        &expired_status.intent.client_operation_id,
+        1,
+    )
+    .unwrap();
+    let placement = expired_status.placements[0].clone();
+    let sha256 = committed_status.intent.expected_sha256.clone();
+    let targets = (
+        committed_status.intent.target.clone(),
+        expired_status.intent.target.clone(),
+        pending_status.intent.target.clone(),
+    );
+
+    let read_http = |listener: &TcpListener| -> (TcpStream, String, Vec<u8>) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let mut stream = loop {
+            match listener.accept() {
+                Ok((stream, _)) => break stream,
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    assert!(std::time::Instant::now() < deadline);
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(error) => panic!("{error}"),
+            }
+        };
+        stream.set_nonblocking(false).unwrap();
+        let mut bytes = Vec::new();
+        let mut header_end = None;
+        let mut content_length = 0usize;
+        let mut first_line = String::new();
+        let mut chunk = [0u8; 4096];
+        while header_end.is_none() || bytes.len() < header_end.unwrap() + content_length {
+            let read = stream.read(&mut chunk).unwrap();
+            assert!(read > 0);
+            bytes.extend_from_slice(&chunk[..read]);
+            if header_end.is_none()
+                && let Some(pos) = bytes.windows(4).position(|window| window == b"\r\n\r\n")
+            {
+                let head = std::str::from_utf8(&bytes[..pos]).unwrap();
+                first_line = head.lines().next().unwrap().to_owned();
+                content_length = head
+                    .lines()
+                    .find_map(|line| {
+                        let (name, value) = line.split_once(':')?;
+                        name.eq_ignore_ascii_case("content-length")
+                            .then(|| value.trim().parse().unwrap())
+                    })
+                    .unwrap();
+                header_end = Some(pos + 4);
+            }
+        }
+        let body = bytes[header_end.unwrap()..header_end.unwrap() + content_length].to_vec();
+        (stream, first_line, body)
+    };
+
+    let worker = std::thread::spawn(move || {
+        // 1. reconcile_resumed probes all 3 completions in one CompleteBatch.
+        let (mut stream, line, body) = read_http(&listener);
+        assert!(line.starts_with("POST /aos.hub.v1.DirectUploadService/CompleteBatch "));
+        let probe: DirectBatch<DirectCompleteRequest> = decode_direct_control(&body).unwrap();
+        assert_eq!(probe.items.len(), 3);
+        let probe_reply = DirectUploadResponse {
+            operation_id: probe.operation_id,
+            sessions: vec![
+                DirectSessionStatus {
+                    state: DirectSessionState::Committed,
+                    resource_version: WireInteger::new(2),
+                    ..committed_status
+                },
+                DirectSessionStatus {
+                    state: DirectSessionState::Freezing,
+                    resource_version: WireInteger::new(2),
+                    ..pending_status.clone()
+                },
+            ],
+            grants: Vec::new(),
+            errors: vec![DirectItemError {
+                item_id: expired_req.session.session_id.clone(),
+                code: DirectItemErrorCode::Expired,
+            }],
+        };
+        respond(&mut stream, &probe_reply);
+
+        // 2. Expired session triggers StatusBatch -> Active, then Abort -> Aborted.
+        let (mut stream, line, body) = read_http(&listener);
+        assert!(line.starts_with("POST /aos.hub.v1.DirectUploadService/StatusBatch "));
+        let status_req: DirectBatch<DirectStatusQuery> = decode_direct_control(&body).unwrap();
+        respond(
+            &mut stream,
+            &DirectUploadResponse {
+                operation_id: status_req.operation_id,
+                sessions: vec![DirectSessionStatus {
+                    state: DirectSessionState::Active,
+                    resource_version: WireInteger::new(1),
+                    ..expired_status.clone()
+                }],
+                grants: Vec::new(),
+                errors: Vec::new(),
+            },
+        );
+
+        let (mut stream, line, body) = read_http(&listener);
+        assert!(line.starts_with("POST /aos.hub.v1.DirectUploadService/Abort "));
+        let abort_req: DirectBatch<DirectAbortRequest> = decode_direct_control(&body).unwrap();
+        respond(
+            &mut stream,
+            &DirectUploadResponse {
+                operation_id: abort_req.operation_id,
+                sessions: vec![DirectSessionStatus {
+                    state: DirectSessionState::Aborted,
+                    resource_version: WireInteger::new(2),
+                    ..expired_status
+                }],
+                grants: Vec::new(),
+                errors: Vec::new(),
+            },
+        );
+
+        // 3. Rotated gen-1 BeginBatch for the expired object commits cleanly.
+        let (mut stream, line, body) = read_http(&listener);
+        assert!(line.starts_with("POST /aos.hub.v1.DirectUploadService/BeginBatch "));
+        let begin: DirectBeginBatch = decode_direct_control(&body).unwrap();
+        assert_eq!(begin.items.len(), 1);
+        assert_eq!(begin.items[0].client_operation_id, expected_gen1_op);
+        respond(
+            &mut stream,
+            &DirectUploadResponse {
+                operation_id: begin.operation_id,
+                sessions: vec![DirectSessionStatus {
+                    session: DirectSessionRef {
+                        session_id: "resumed-expired-gen1".into(),
+                        logical_fingerprint: begin.items[0].fingerprint().unwrap(),
+                    },
+                    resource_version: WireInteger::new(2),
+                    intent: begin.items[0].clone(),
+                    placements: vec![placement],
+                    state: DirectSessionState::Committed,
+                    parts: Vec::new(),
+                    next_cursor: None,
+                    outstanding_grants: false,
+                }],
+                grants: Vec::new(),
+                errors: Vec::new(),
+            },
+        );
+
+        // 4. Final finish() only sees the still-pending session (both the
+        //    committed session and the expired->rotated session were pruned!).
+        let (mut stream, line, body) = read_http(&listener);
+        assert!(line.starts_with("POST /aos.hub.v1.DirectUploadService/CompleteBatch "));
+        let finish_batch: DirectBatch<DirectCompleteRequest> =
+            decode_direct_control(&body).unwrap();
+        assert_eq!(finish_batch.items, vec![pending_req]);
+        respond(
+            &mut stream,
+            &DirectUploadResponse {
+                operation_id: finish_batch.operation_id,
+                sessions: vec![DirectSessionStatus {
+                    state: DirectSessionState::Committed,
+                    resource_version: WireInteger::new(3),
+                    ..pending_status
+                }],
+                grants: Vec::new(),
+                errors: Vec::new(),
+            },
+        );
+
+        let _ = committed_req;
+        listener
+    });
+
+    coordinator
+        .stage_paths(vec![
+            super::super::DirectStagePath {
+                source: committed_path,
+                expected_sha256: Some(sha256.clone()),
+                target: targets.0,
+                phase: DirectDependencyPhase::Content,
+            },
+            super::super::DirectStagePath {
+                source: expired_path,
+                expected_sha256: Some(sha256.clone()),
+                target: targets.1,
+                phase: DirectDependencyPhase::Content,
+            },
+            super::super::DirectStagePath {
+                source: pending_path,
+                expected_sha256: Some(sha256),
+                target: targets.2,
+                phase: DirectDependencyPhase::Content,
+            },
+        ])
+        .await
+        .unwrap();
+
+    // Right after stage_paths (before finish): only `resumed-pending` remains
+    // in SQLite; `resumed-committed` and `resumed-expired` (gen0 + gen1) are
+    // already pruned.
+    let remaining_before_finish = coordinator.store.completion_page(None, 16).await.unwrap();
+    assert_eq!(remaining_before_finish.items.len(), 1);
+    assert_eq!(
+        remaining_before_finish.items[0].request.session.session_id,
+        "resumed-pending"
+    );
+
+    coordinator.finish(Duration::from_secs(5)).await.unwrap();
+    assert_eq!(coordinator.store.retained_record_count().await.unwrap(), 0);
 
     let listener = worker.join().unwrap();
     assert_eq!(

@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 use aos_hub_api::direct_upload::*;
 use rusqlite::{Connection, OptionalExtension as _, Transaction};
-use serde::{de::DeserializeOwned, Serialize};
+use serde::{Serialize, de::DeserializeOwned};
 
 use crate::direct_upload::DirectClientError;
 
@@ -184,4 +184,32 @@ pub(super) fn immutable<T: Serialize + DeserializeOwned + PartialEq>(
         Some(_) => Ok(()),
         None => write(transaction, kind, owner, placement, part, value),
     }
+}
+
+pub(super) fn delete_exact(
+    transaction: &Transaction<'_>,
+    kind: &str,
+    owner: &str,
+    placement: u64,
+    part: u32,
+) -> Result<usize, DirectClientError> {
+    transaction
+        .execute(
+            "DELETE FROM direct_records WHERE kind=?1 AND owner=?2 AND placement=?3 AND part=?4",
+            rusqlite::params![kind, owner, placement.to_string(), part],
+        )
+        .map_err(|_| DirectClientError::Checkpoint)
+}
+
+pub(super) fn delete_owner(
+    transaction: &Transaction<'_>,
+    kind: &str,
+    owner: &str,
+) -> Result<usize, DirectClientError> {
+    transaction
+        .execute(
+            "DELETE FROM direct_records WHERE kind=?1 AND owner=?2",
+            rusqlite::params![kind, owner],
+        )
+        .map_err(|_| DirectClientError::Checkpoint)
 }

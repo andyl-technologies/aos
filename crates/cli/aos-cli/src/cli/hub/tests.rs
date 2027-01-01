@@ -74,8 +74,11 @@ fn hub_command_families_accept_valid_invocations() {
         "hub org project list --hub https://aos.example andyl",
         "hub registry package list --hub https://aos.example andyl/main",
         // Direct-upload flags on upload and release commands
-        "hub registry publish upload --hub https://aos.example --root /tmp/surface andyl/main --direct-provider-policy preferred --new-direct-upload-run",
-        "maintain release advance --to staging --direct-provider-policy required",
+        "hub registry publish upload --hub https://aos.example --root /tmp/surface andyl/main --direct-provider-policy /tmp/policy.json",
+        "hub registry publish upload --hub https://aos.example --root /tmp/surface andyl/main --direct-upload-journal /tmp/journal.sqlite",
+        "maintain release advance --to staging --direct-provider-policy /tmp/policy.json",
+        "cache push --to https://cache.example --direct-provider-policy /tmp/policy.json",
+        "cache prefetch --to https://cache.example --direct-provider-policy /tmp/policy.json",
         // Parity profile, setup, doctor, metadata, objects, write-authority, docs, container GC
         "hub logout --local",
         "hub doctor --hub https://hub.example",
@@ -167,8 +170,17 @@ fn hub_command_families_reject_invalid_conflicting_and_removed_invocations() {
         "hub registry cache-stack add plan andyl/main --hub https://aos.example --idempotency-key stack-add-2 --cache nix --url https://cache.example",
         "hub operation list registry:andyl/main",
         "hub operation list --target registry:andyl/main --scope instance",
-        // Direct-upload flags must not leak onto non-upload commands
-        "hub whoami --hub https://aos.example --direct-provider-policy preferred",
+        // Direct-upload flags must not leak onto non-upload or read-only commands
+        "hub whoami --hub https://aos.example --direct-provider-policy /tmp/policy.json",
+        "cache pull --from https://cache.example --direct-provider-policy /tmp/policy.json",
+        "cache pull --from https://cache.example --direct-upload-journal /tmp/journal.sqlite",
+        "cache list --from https://cache.example --direct-provider-policy /tmp/policy.json",
+        "cache list --from https://cache.example --direct-upload-journal /tmp/journal.sqlite",
+        // Removed --new-direct-upload-run flag must be rejected on all upload commands
+        "hub registry publish upload --hub https://aos.example --root /tmp/surface andyl/main --new-direct-upload-run",
+        "maintain release advance --to staging --new-direct-upload-run",
+        "cache push --to https://cache.example --new-direct-upload-run",
+        "container push ./image registry.example/app:latest --new-direct-upload-run",
         // Removed / migrated commands
         "hub storage-binding list --hub https://aos.example --org andyl",
         "hub registry token",
@@ -437,4 +449,56 @@ fn hub_parsed_field_and_alias_contracts_hold() {
         HubCmd::NetworkPolicy { command }
             if matches!(*command, HubNetworkPolicyCmd::Show { ref boundary, .. } if boundary == "corp")
     ));
+}
+
+#[test]
+fn direct_upload_journal_flag_is_hidden_from_help_and_new_run_flag_is_absent() {
+    use clap::CommandFactory as _;
+
+    let mut root = crate::cli::Cli::command();
+    for path in [
+        &["hub", "registry", "publish", "upload"][..],
+        &["maintain", "release", "advance"][..],
+        &["cache", "push"][..],
+        &["cache", "prefetch"][..],
+        &["container", "push"][..],
+    ] {
+        let mut current = &mut root;
+        for segment in path {
+            current = current
+                .find_subcommand_mut(segment)
+                .unwrap_or_else(|| panic!("missing subcommand segment `{segment}` in {path:?}"));
+        }
+        let help = current.render_long_help().to_string();
+        assert!(
+            help.contains("--direct-provider-policy"),
+            "expected --direct-provider-policy in help for {path:?}"
+        );
+        assert!(
+            !help.contains("--direct-upload-journal"),
+            "expected --direct-upload-journal to be hidden from help for {path:?}"
+        );
+        assert!(
+            !help.contains("--new-direct-upload-run"),
+            "expected --new-direct-upload-run to be removed from help for {path:?}"
+        );
+    }
+
+    for path in [&["cache", "pull"][..], &["cache", "list"][..]] {
+        let mut current = &mut root;
+        for segment in path {
+            current = current
+                .find_subcommand_mut(segment)
+                .unwrap_or_else(|| panic!("missing subcommand segment `{segment}` in {path:?}"));
+        }
+        let help = current.render_long_help().to_string();
+        assert!(
+            !help.contains("--direct-provider-policy"),
+            "read-only {path:?} must not expose --direct-provider-policy"
+        );
+        assert!(
+            !help.contains("--direct-upload-journal"),
+            "read-only {path:?} must not expose --direct-upload-journal"
+        );
+    }
 }

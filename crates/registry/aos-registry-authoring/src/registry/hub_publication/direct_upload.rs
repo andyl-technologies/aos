@@ -482,7 +482,6 @@ mod tests {
         let explicit = DirectUploadOptions {
             journal: Some(std::path::PathBuf::from("/tmp/direct-upload.sqlite")),
             provider_policy: Some(std::path::PathBuf::from("/tmp/provider-policy.toml")),
-            new_run: true,
             authentication: None,
             ..DirectUploadOptions::default()
         };
@@ -496,7 +495,6 @@ mod tests {
             resolved.provider_policy.as_deref(),
             Some(std::path::Path::new("/tmp/provider-policy.toml"))
         );
-        assert!(resolved.new_run);
         let auth = resolved
             .authentication
             .as_ref()

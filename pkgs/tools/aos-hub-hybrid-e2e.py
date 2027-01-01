@@ -1679,24 +1679,26 @@ def scenario_h_resume_and_index_recovery(env: HybridEnv, rc2: dict):
     )
     _wait_registry_index(env, "andyl/main", rc3_pub_id, rc3["head_commit"])
 
-    # Sub-scenario (h1b): Idempotent CompleteBatch replay on an already-Committed session
-    # must return state=committed with zero errors (never FreezeAuthorization Unavailable).
+    # Sub-scenario (h1b): Settled direct-upload checkpoint rows are pruned automatically
+    # after clean finish(), and server-side idempotent CompleteBatch replay on an
+    # already-Committed session returns state=committed with zero errors.
     import sqlite3
-    committed_ids = set(
-        env.psql(
-            f"SELECT session_id FROM direct_upload_sessions "
-            f"WHERE publication_id = '{rc3_pub_id}' AND state = 'committed';"
-        ).splitlines()
-    )
-    complete_item = None
     with sqlite3.connect(str(journal_rc3)) as conn:
-        for (body_blob,) in conn.execute("SELECT body FROM direct_records WHERE kind = 'complete'"):
-            rec = json.loads(body_blob.decode("utf-8") if isinstance(body_blob, bytes) else body_blob)
-            req = rec["value"]
-            if req["session"]["sessionId"] in committed_ids:
-                complete_item = req
-                break
-    assert complete_item is not None, "expected retained committed CompleteBatch item in SQLite journal"
+        remaining_rows = conn.execute("SELECT COUNT(*) FROM direct_records").fetchone()[0]
+    env.ok(
+        remaining_rows == 0,
+        f"settled SQLite direct-upload journal automatically pruned (remaining rows={remaining_rows})",
+    )
+    intent_json = env.psql(
+        f"SELECT ci.intent_json "
+        f"FROM direct_upload_completion_intents ci "
+        f"JOIN direct_upload_sessions s "
+        f"  ON s.deployment_id = ci.deployment_id AND s.session_id = ci.session_id "
+        f"WHERE s.publication_id = '{rc3_pub_id}' AND s.state = 'committed' "
+        f"LIMIT 1;"
+    ).strip()
+    assert intent_json, "expected committed DirectCompleteRequest intent_json in Postgres"
+    complete_item = json.loads(intent_json)
     replay_batch = {
         "operationId": secrets.token_hex(32),
         "items": [complete_item],

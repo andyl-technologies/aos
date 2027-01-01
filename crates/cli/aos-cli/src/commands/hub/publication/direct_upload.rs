@@ -65,7 +65,6 @@ mod tests {
         let direct_upload = DirectUploadArgs {
             direct_provider_policy: Some(PathBuf::from("/tmp/cli-policy.toml")),
             direct_upload_journal: Some(PathBuf::from("/tmp/cli-journal.sqlite")),
-            new_direct_upload_run: true,
         };
 
         let resolved = options(&access, &direct_upload);
@@ -77,7 +76,6 @@ mod tests {
             resolved.journal.as_deref(),
             Some(Path::new("/tmp/cli-journal.sqlite"))
         );
-        assert!(resolved.new_run);
 
         let auth = resolved
             .authentication
