@@ -678,7 +678,7 @@ async fn abilities_browse_paginates_filters_and_stays_compact_on_large_release()
         seed_documented_release("abilities-paginate", 60, &op_indices, Duration::ZERO).await;
     let headers = HeaderMap::new();
 
-    // Page 1 renders 25 compact summaries well below the 256 KiB budget.
+    // Page 1 (default `view=operations`) renders 25 compact operation rows strictly under 120 KiB.
     let p1_query = BrowseQuery {
         release: Some("1.0.0".into()),
         platform: Some("x86_64-linux".into()),
@@ -689,17 +689,17 @@ async fn abilities_browse_paginates_filters_and_stays_compact_on_large_release()
     else {
         panic!("expected HTML abilities page 1");
     };
-    assert!(p1.len() < 256 * 1024);
-    assert!(p1.contains("Showing 1–25 of 60 packages."));
+    assert!(p1.len() < 120 * 1024);
+    assert!(p1.contains("Showing 1–25 of 60 operations."));
     assert!(p1.contains("page 1 of 3"));
-    assert!(p1.contains("pkg-00"));
-    assert!(p1.contains("pkg-24"));
-    assert!(!p1.contains("pkg-25"));
+    assert!(p1.contains("data-ref-package=\"pkg-00\""));
+    assert!(p1.contains("data-ref-package=\"pkg-24\""));
+    assert!(!p1.contains("data-ref-package=\"pkg-25\""));
     assert!(!p1.contains("Full text reference"));
     assert!(!p1.contains("Generated options"));
     assert!(p1.contains("release=1.0.0&amp;platform=x86_64-linux&amp;page=2"));
 
-    // Page 3 renders the remaining 10 packages using the cached release graph.
+    // Page 3 renders the remaining 10 operations using the cached release graph.
     let p3_query = BrowseQuery {
         release: Some("1.0.0".into()),
         platform: Some("x86_64-linux".into()),
@@ -711,13 +711,29 @@ async fn abilities_browse_paginates_filters_and_stays_compact_on_large_release()
     else {
         panic!("expected HTML abilities page 3");
     };
-    assert!(p3.contains("Showing 51–60 of 60 packages."));
+    assert!(p3.contains("Showing 51–60 of 60 operations."));
     assert!(p3.contains("page 3 of 3"));
-    assert!(p3.contains("pkg-50"));
-    assert!(p3.contains("pkg-59"));
-    assert!(!p3.contains("pkg-49"));
+    assert!(p3.contains("data-ref-package=\"pkg-50\""));
+    assert!(p3.contains("data-ref-package=\"pkg-59\""));
+    assert!(!p3.contains("data-ref-package=\"pkg-49\""));
 
-    // `?q=` narrows to matching packages while preserving platform and release.
+    // `?view=packages` switches to package-grouped pagination cleanly.
+    let pkgs_query = BrowseQuery {
+        release: Some("1.0.0".into()),
+        platform: Some("x86_64-linux".into()),
+        view: Some("packages".into()),
+        ..BrowseQuery::default()
+    };
+    let Rendered::Html(pkgs) =
+        browse::abilities(&fixture.service, &headers, &fixture.slug, &pkgs_query).await
+    else {
+        panic!("expected HTML abilities packages view");
+    };
+    assert!(pkgs.len() < 120 * 1024);
+    assert!(pkgs.contains("Showing 1–25 of 60 packages."));
+    assert!(pkgs.contains("view=packages&amp;page=2"));
+
+    // `?q=` narrows to matching operations while preserving platform and release.
     let filtered_query = BrowseQuery {
         release: Some("1.0.0".into()),
         platform: Some("x86_64-linux".into()),
@@ -729,7 +745,7 @@ async fn abilities_browse_paginates_filters_and_stays_compact_on_large_release()
     else {
         panic!("expected HTML filtered abilities page");
     };
-    assert!(filtered.contains("Showing 1–1 of 1 matching packages (60 total)."));
-    assert!(filtered.contains("pkg-42"));
-    assert!(!filtered.contains("pkg-00"));
+    assert!(filtered.contains("Showing 1–1 of 1 matching operation (60 total)."));
+    assert!(filtered.contains("data-ref-package=\"pkg-42\""));
+    assert!(!filtered.contains("data-ref-package=\"pkg-00\""));
 }

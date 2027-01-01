@@ -75,6 +75,14 @@ pub struct BrowseQuery {
     pub section: Option<String>,
     /// Documentation option visibility filter (`public`, `internal`, or `all`).
     pub visibility: Option<String>,
+    /// Ability family filter on `/-/abilities`.
+    pub ability: Option<String>,
+    /// OS subsystem bucket filter on `/-/abilities`.
+    pub subsystem: Option<String>,
+    /// Ability role filter (`declares`, `handles`, or `consumes`).
+    pub role: Option<String>,
+    /// Ability handler status filter (`selected`, `unselected`, or `multi`).
+    pub handler: Option<String>,
     /// Source package version for a documentation comparison.
     pub from: Option<String>,
     /// Destination package version for a documentation comparison.
@@ -174,6 +182,40 @@ impl BrowseQuery {
                         out.visibility = Some(normalized);
                     }
                 }
+                "ability" => {
+                    let trimmed = value.trim();
+                    if is_bounded_identifier(trimmed) {
+                        out.ability = Some(trimmed.to_owned());
+                    }
+                }
+                "subsystem" => {
+                    let normalized = value.trim().to_ascii_lowercase();
+                    if matches!(
+                        normalized.as_str(),
+                        "boot"
+                            | "services"
+                            | "networking"
+                            | "storage"
+                            | "identity"
+                            | "orchestration"
+                            | "kernel"
+                            | "other"
+                    ) {
+                        out.subsystem = Some(normalized);
+                    }
+                }
+                "role" => {
+                    let normalized = value.trim().to_ascii_lowercase();
+                    if matches!(normalized.as_str(), "declares" | "handles" | "consumes") {
+                        out.role = Some(normalized);
+                    }
+                }
+                "handler" => {
+                    let normalized = value.trim().to_ascii_lowercase();
+                    if matches!(normalized.as_str(), "selected" | "unselected" | "multi") {
+                        out.handler = Some(normalized);
+                    }
+                }
                 "from" => out.from = Some(value.into_owned()),
                 "to" => out.to = Some(value.into_owned()),
                 "platform" => out.platform = Some(value.into_owned()),
@@ -218,6 +260,16 @@ impl BrowseQuery {
     }
 }
 
+/// Validates a bounded ASCII browse token (matching the Worker edge-cache
+/// token charset).
+fn is_bounded_identifier(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 64
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_' | b'+'))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -244,5 +296,32 @@ mod tests {
         assert!(invalid.visibility.is_none());
         assert!(invalid.extensible.is_none());
         assert!(invalid.writable.is_none());
+    }
+
+    #[test]
+    fn parse_bounds_ability_explorer_facets() {
+        let valid = BrowseQuery::parse(Some(
+            "release=2026.9.0&platform=x86_64-linux&view=packages&ability=storageProvisioning&subsystem=Storage&role=HANDLES&handler=MULTI&q=zfs&page=3",
+        ));
+        assert_eq!(valid.release.as_deref(), Some("2026.9.0"));
+        assert_eq!(valid.platform.as_deref(), Some("x86_64-linux"));
+        assert_eq!(valid.view.as_deref(), Some("packages"));
+        assert_eq!(valid.ability.as_deref(), Some("storageProvisioning"));
+        assert_eq!(valid.subsystem.as_deref(), Some("storage"));
+        assert_eq!(valid.role.as_deref(), Some("handles"));
+        assert_eq!(valid.handler.as_deref(), Some("multi"));
+        assert_eq!(valid.q.as_deref(), Some("zfs"));
+        assert_eq!(valid.page, Some(3));
+
+        let long_ability = format!("ability={}", "a".repeat(65));
+        assert!(BrowseQuery::parse(Some(&long_ability)).ability.is_none());
+
+        let invalid = BrowseQuery::parse(Some(
+            "ability=bad/slash&subsystem=unknown&role=admin&handler=maybe",
+        ));
+        assert!(invalid.ability.is_none());
+        assert!(invalid.subsystem.is_none());
+        assert!(invalid.role.is_none());
+        assert!(invalid.handler.is_none());
     }
 }

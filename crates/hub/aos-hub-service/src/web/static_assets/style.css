@@ -2286,6 +2286,48 @@ label.inline {
   color: var(--accent);
   text-decoration: none;
 }
+.ref-metric[aria-current="true"] {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-weight: 600;
+}
+.ref-metric-good strong { color: var(--ok); }
+.ref-metric-warn {
+  border-color: color-mix(in srgb, var(--warn) 45%, transparent);
+  background: var(--warn-soft);
+  color: var(--warn);
+}
+.ref-metric-busy {
+  border-color: color-mix(in srgb, var(--accent) 40%, transparent);
+}
+.ref-metric-sep { color: var(--dim); font-family: var(--font-mono); font-size: 0.78rem; }
+.ref-health-strip { margin: 0 0 1rem; }
+.ref-rail-toc a.ref-rail-warn .ref-count { color: var(--warn); font-weight: 600; }
+.ref-op-pkg { display: inline-flex; align-items: center; }
+.ref-pkg-group {
+  margin: 0 0 1.25rem;
+  padding: 0.75rem;
+  border: 1px solid var(--rule);
+  border-radius: 2px;
+  background: var(--surface);
+}
+.ref-pkg-group-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 0.45rem 0.65rem;
+  margin: 0 0 0.6rem;
+  padding-bottom: 0.45rem;
+  border-bottom: 1px solid var(--rule-faint);
+}
+.ref-pkg-group-head h2 { margin: 0; font-size: 0.95rem; }
+.ref-pkg-group-head > .ref-direct-link { margin-left: auto; }
+.ref-source-facts {
+  margin-top: 1.5rem;
+  padding-top: 0.75rem;
+  border-top: 1px solid var(--rule-faint);
+}
 .ref-doc-section {
   margin: 0 0 1.75rem;
   scroll-margin-top: 1rem;
@@ -2795,6 +2837,11 @@ label.inline {
   border-color: color-mix(in srgb, var(--accent) 40%, transparent);
   background: var(--accent-soft);
   color: var(--accent);
+}
+.ref-badge-good {
+  border-color: color-mix(in srgb, var(--ok) 40%, transparent);
+  background: color-mix(in srgb, var(--ok) 10%, var(--paper));
+  color: var(--ok);
 }
 .ref-badge-extensible {
   border-color: var(--rule-strong);

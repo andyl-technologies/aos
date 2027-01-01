@@ -405,7 +405,7 @@ fn is_canonical_page_number(value: &str) -> bool {
 /// container-detail queries can never fragment or flood the edge cache:
 ///
 /// - `/?page=<N>`
-/// - `/{slug}/-/abilities?release=<R>[&platform=<P>][&page=<N>]`
+/// - `/{slug}/-/abilities?release=<R>[&platform=<P>][&view=<operations|packages>][&ability=<A>][&subsystem=<boot|services|networking|storage|identity|orchestration|kernel|other>][&role=<declares|handles|consumes>][&handler=<selected|unselected|multi>][&page=<N>]`
 /// - `/{slug}/-/docs?release=<R>[&kind=<package|option|operation>][&platform=<P>][&page=<N>]`
 /// - `/{slug}/-/docs/{pkg}/{ver}/{plat}?release=<R>&digest=sha256:<hex>[&section=<overview|abilities|options|packages>][&page=<N>]` (or either pin)
 /// - `/{slug}/-/packages?release=<R>[&page=<N>]`, `/{slug}/-/packages/{name}?release=<R>`
@@ -437,6 +437,7 @@ pub(crate) fn canonical_browse_url(url: &url::Url) -> Option<url::Url> {
         return None;
     }
 
+    let mut is_abilities = false;
     let allowed = if url.path() == "/" {
         params.len() == 1
             && params
@@ -444,9 +445,24 @@ pub(crate) fn canonical_browse_url(url: &url::Url) -> Option<url::Url> {
                 .is_some_and(|value| is_canonical_page_number(value))
     } else if let Some((_, tail)) = url.path().split_once("/-/") {
         if tail == "abilities" {
+            is_abilities = true;
             params.contains_key("release")
                 && params.iter().all(|(key, value)| match key.as_str() {
-                    "release" | "platform" => is_safe_browse_token(value),
+                    "release" | "platform" | "ability" => is_safe_browse_token(value),
+                    "subsystem" => matches!(
+                        value.as_str(),
+                        "boot"
+                            | "services"
+                            | "networking"
+                            | "storage"
+                            | "identity"
+                            | "orchestration"
+                            | "kernel"
+                            | "other"
+                    ),
+                    "view" => matches!(value.as_str(), "operations" | "packages"),
+                    "role" => matches!(value.as_str(), "declares" | "handles" | "consumes"),
+                    "handler" => matches!(value.as_str(), "selected" | "unselected" | "multi"),
                     "page" => is_canonical_page_number(value),
                     _ => false,
                 })
@@ -506,6 +522,16 @@ pub(crate) fn canonical_browse_url(url: &url::Url) -> Option<url::Url> {
     // page 1 shares a single edge-cache entry with its base route.
     if params.get("page").is_some_and(|value| value == "1") {
         params.remove("page");
+    }
+
+    // Normalize default `view=operations` on `/-/abilities` so explicit and
+    // implicit operations views share one edge-cache entry.
+    if is_abilities
+        && params
+            .get("view")
+            .is_some_and(|value| value == "operations")
+    {
+        params.remove("view");
     }
 
     let mut canonical = url.clone();

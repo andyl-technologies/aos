@@ -1274,6 +1274,23 @@ fn pinned_docs_and_abilities_browse_queries_are_edge_cacheable_and_canonicalized
             .to_string(),
         "https://public.invalid/acme/main/-/abilities?release=2026.9.0&platform=x86_64-linux&page=100000"
             .to_string(),
+        "https://public.invalid/acme/main/-/abilities?release=2026.9.0&view=operations".to_string(),
+        "https://public.invalid/acme/main/-/abilities?release=2026.9.0&view=packages&page=2"
+            .to_string(),
+        "https://public.invalid/acme/main/-/abilities?release=2026.9.0&subsystem=storage"
+            .to_string(),
+        "https://public.invalid/acme/main/-/abilities?release=2026.9.0&ability=storageProvisioning"
+            .to_string(),
+        "https://public.invalid/acme/main/-/abilities?release=2026.9.0&role=declares".to_string(),
+        "https://public.invalid/acme/main/-/abilities?release=2026.9.0&role=handles".to_string(),
+        "https://public.invalid/acme/main/-/abilities?release=2026.9.0&role=consumes".to_string(),
+        "https://public.invalid/acme/main/-/abilities?release=2026.9.0&handler=selected"
+            .to_string(),
+        "https://public.invalid/acme/main/-/abilities?release=2026.9.0&handler=unselected"
+            .to_string(),
+        "https://public.invalid/acme/main/-/abilities?release=2026.9.0&handler=multi".to_string(),
+        "https://public.invalid/acme/main/-/abilities?release=2026.9.0&platform=x86_64-linux&view=packages&subsystem=services&ability=serviceManagement&role=handles&handler=multi&page=2"
+            .to_string(),
         "https://public.invalid/acme/main/-/packages?release=2026.9.0".to_string(),
         "https://public.invalid/acme/main/-/packages?release=2026.9.0&page=2".to_string(),
         "https://public.invalid/acme/main/-/packages/nginx?release=2026.9.0".to_string(),
@@ -1318,17 +1335,17 @@ fn pinned_docs_and_abilities_browse_queries_are_edge_cacheable_and_canonicalized
         "equivalent query parameter orders must share one cache key"
     );
     let page_order_a = url::Url::parse(
-        "https://public.invalid/acme/main/-/abilities?release=2026.9.0&platform=x86_64-linux&page=2",
+        "https://public.invalid/acme/main/-/abilities?release=2026.9.0&platform=x86_64-linux&view=packages&subsystem=services&ability=serviceManagement&role=handles&handler=multi&page=2",
     )
     .unwrap();
     let page_order_b = url::Url::parse(
-        "https://public.invalid/acme/main/-/abilities?page=2&platform=x86_64-linux&release=2026.9.0",
+        "https://public.invalid/acme/main/-/abilities?page=2&handler=multi&role=handles&ability=serviceManagement&subsystem=services&view=packages&platform=x86_64-linux&release=2026.9.0",
     )
     .unwrap();
     assert_eq!(
         canonical_browse_url(&page_order_a),
         canonical_browse_url(&page_order_b),
-        "paginated query pairs must canonicalize deterministically"
+        "paginated and faceted abilities query pairs must canonicalize deterministically"
     );
 
     let doc_section_a = url::Url::parse(&format!(
@@ -1368,6 +1385,18 @@ fn pinned_docs_and_abilities_browse_queries_are_edge_cacheable_and_canonicalized
         (
             "https://public.invalid/acme/main/-/abilities?release=2026.9.0&page=1",
             "https://public.invalid/acme/main/-/abilities?release=2026.9.0",
+        ),
+        (
+            "https://public.invalid/acme/main/-/abilities?release=2026.9.0&view=operations",
+            "https://public.invalid/acme/main/-/abilities?release=2026.9.0",
+        ),
+        (
+            "https://public.invalid/acme/main/-/abilities?release=2026.9.0&view=operations&page=1",
+            "https://public.invalid/acme/main/-/abilities?release=2026.9.0",
+        ),
+        (
+            "https://public.invalid/acme/main/-/abilities?release=2026.9.0&subsystem=storage&view=operations&page=2",
+            "https://public.invalid/acme/main/-/abilities?page=2&release=2026.9.0&subsystem=storage",
         ),
         (
             &format!(
@@ -1433,6 +1462,15 @@ fn pinned_docs_and_abilities_browse_queries_are_edge_cacheable_and_canonicalized
         "https://public.invalid/acme/main/-/abilities?platform=x86_64-linux",
         "https://public.invalid/acme/main/-/abilities?release=2026.9.0&q=systemd",
         "https://public.invalid/acme/main/-/abilities?release=2026.9.0&q=systemd&page=2",
+        "https://public.invalid/acme/main/-/abilities?release=2026.9.0&subsystem=services&q=systemd",
+        "https://public.invalid/acme/main/-/abilities?release=2026.9.0&view=graph",
+        "https://public.invalid/acme/main/-/abilities?release=2026.9.0&role=owner",
+        "https://public.invalid/acme/main/-/abilities?release=2026.9.0&handler=partial",
+        "https://public.invalid/acme/main/-/abilities?release=2026.9.0&ability=bad/slash",
+        "https://public.invalid/acme/main/-/abilities?release=2026.9.0&subsystem=bad/slash",
+        "https://public.invalid/acme/main/-/abilities?release=2026.9.0&subsystem=unknown",
+        "https://public.invalid/acme/main/-/abilities?view=packages",
+        "https://public.invalid/acme/main/-/abilities?handler=unselected",
         "https://public.invalid/acme/main/-/abilities?release=2026.9.0&release=2026.8.0",
         "https://public.invalid/acme/main/-/abilities?release=2026.9.0&page=0",
         "https://public.invalid/acme/main/-/abilities?release=2026.9.0&page=01",

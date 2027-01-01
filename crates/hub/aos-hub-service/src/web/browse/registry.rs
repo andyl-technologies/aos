@@ -282,6 +282,7 @@ pub async fn abilities(
         status.as_ref(),
         &context,
         &bundle.graph,
+        &bundle.summary,
         &bundle.platforms,
         requested_platform,
         query,
