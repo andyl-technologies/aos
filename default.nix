@@ -27,6 +27,7 @@
   system ? builtins.currentSystem,
   crossSystem ? null,
   releasePlatforms ? null,
+  releaseVersion ? null,
   containerPublicationInputsOverride ? null,
   sharedImageCacheDir ? null,
   sharedGoCacheDir ? null,
@@ -44,7 +45,8 @@
   sharedReleaseQualification ? null,
 }:
 assert (sharedAccacheDir == null) == (sharedAccacheStateDir == null);
-assert !sharedBazelRemoteExec || sharedBazelRemoteSocket != null; let
+assert !sharedBazelRemoteExec || sharedBazelRemoteSocket != null;
+assert releaseVersion == null || (builtins.isString releaseVersion && releaseVersion != ""); let
   anySharedCache =
     sharedGoCacheDir
     != null
@@ -235,7 +237,7 @@ assert !sharedBazelRemoteExec || sharedBazelRemoteSocket != null; let
   # Auto-discovered module list and golden-image system constructors.
   modules = import ./modules;
   systemSupport = import ./lib/build/mk-system.nix {
-    inherit lib pkgs modules;
+    inherit lib pkgs modules releaseVersion;
   };
   inherit
     (systemSupport)
@@ -272,7 +274,7 @@ assert !sharedBazelRemoteExec || sharedBazelRemoteSocket != null; let
     if crossSystem == null && hostPlatform.system == "x86_64-linux"
     then
       import ./. {
-        inherit system;
+        inherit system releaseVersion;
         crossSystem = "aarch64-linux";
         releasePlatforms =
           if releasePlatforms != null && builtins.elem "aarch64-linux" releasePlatforms

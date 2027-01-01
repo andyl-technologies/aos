@@ -138,7 +138,7 @@ pub(in crate::workflow::new) async fn prepare(
             .await
             .context("joining image decisions reader worker")??
         }
-        None => derive_images(&contract, live)?,
+        None => derive_images(&contract, &args.version, live)?,
     };
     let inputs = RequestInputs {
         version: args.version.clone(),

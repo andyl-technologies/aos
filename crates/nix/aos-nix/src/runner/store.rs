@@ -231,7 +231,7 @@ impl NixRunner {
     /// another error if `nix-instantiate` cannot be spawned or prints
     /// no output.
     pub fn instantiate(&self, attr: &str) -> Result<PathBuf> {
-        self.instantiate_inner(attr, None)
+        self.instantiate_inner(attr, None, None)
     }
 
     /// Instantiates a derivation for a cross-compilation target.
@@ -243,7 +243,28 @@ impl NixRunner {
     /// Returns [`NixError::NixBuild`] if instantiation fails, or another
     /// error if `nix-instantiate` cannot be spawned or prints no output.
     pub fn instantiate_for_target(&self, attr: &str, target: &str) -> Result<PathBuf> {
-        self.instantiate_inner(attr, Some(target))
+        self.instantiate_inner(attr, Some(target), None)
+    }
+
+    /// Instantiates a release derivation with an explicit top-level
+    /// `releaseVersion` string argument and optional `crossSystem` target.
+    ///
+    /// Passing `target = None` evaluates the repository's ordinary native
+    /// system definition, whereas `Some(target)` passes `--argstr crossSystem
+    /// <target>`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `target` or `release_version` is unsafe,
+    /// [`NixError::NixBuild`] if instantiation fails, or another error if
+    /// `nix-instantiate` cannot be spawned or prints no output.
+    pub fn instantiate_for_release(
+        &self,
+        attr: &str,
+        target: Option<&str>,
+        release_version: &str,
+    ) -> Result<PathBuf> {
+        self.instantiate_inner(attr, target, Some(release_version))
     }
 
     /// Instantiates every derivation returned by a derivation list.
@@ -292,13 +313,13 @@ impl NixRunner {
             .collect())
     }
 
-    pub(super) fn instantiate_inner(&self, attr: &str, cross_system: Option<&str>) -> Result<PathBuf> {
-        let mut args: Vec<String> = vec![
-            self.default_nix().to_string_lossy().to_string(),
-            "-A".to_string(),
-            attr.to_string(),
-        ];
-        add_cross_system_arg(&mut args, cross_system);
+    pub(super) fn instantiate_inner(
+        &self,
+        attr: &str,
+        cross_system: Option<&str>,
+        release_version: Option<&str>,
+    ) -> Result<PathBuf> {
+        let args = instantiate_args(&self.default_nix(), attr, cross_system, release_version)?;
 
         let output = self.run_nix("nix-instantiate", &args)?;
         let stdout = String::from_utf8_lossy(&output.stdout);
@@ -434,11 +455,21 @@ impl NixRunner {
         self.run_nix_inner(cmd, args, None)
     }
 
-    pub(super) fn run_nix_with_timeout(&self, cmd: &str, args: &[String], limit: Duration) -> Result<Output> {
+    pub(super) fn run_nix_with_timeout(
+        &self,
+        cmd: &str,
+        args: &[String],
+        limit: Duration,
+    ) -> Result<Output> {
         self.run_nix_inner(cmd, args, Some(limit))
     }
 
-    pub(super) fn run_nix_inner(&self, cmd: &str, args: &[String], limit: Option<Duration>) -> Result<Output> {
+    pub(super) fn run_nix_inner(
+        &self,
+        cmd: &str,
+        args: &[String],
+        limit: Option<Duration>,
+    ) -> Result<Output> {
         const MAX_NIX_STDOUT_BYTES: usize = 64 * 1024 * 1024;
         const MAX_NIX_STDERR_BYTES: usize = 8 * 1024 * 1024;
 
@@ -447,14 +478,11 @@ impl NixRunner {
         }
 
         let mut command = Command::new(cmd);
-        command
-            .args(args)
-            .current_dir(&self.root)
-            .envs(
-                self.command_environment
-                    .iter()
-                    .map(|(key, value)| (key, value)),
-            );
+        command.args(args).current_dir(&self.root).envs(
+            self.command_environment
+                .iter()
+                .map(|(key, value)| (key, value)),
+        );
 
         let limits = aos_proc::CommandLimits::new()
             .optional_timeout(limit)

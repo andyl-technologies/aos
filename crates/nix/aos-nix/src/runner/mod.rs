@@ -348,7 +348,24 @@ impl NixRunner {
         attr: &str,
         target: Option<&str>,
     ) -> Result<serde_json::Value> {
-        self.eval_json_with_platform_args(attr, target, None)
+        self.eval_json_with_platform_args(attr, target, None, None)
+    }
+
+    /// Evaluates an attribute with an explicit top-level `releaseVersion`
+    /// string argument (and optional cross target) to strict JSON.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NixError::NixBuild`] if evaluation fails, an error when the
+    /// target or release version is unsafe, or another error when output is
+    /// not valid JSON.
+    pub fn eval_json_for_release(
+        &self,
+        attr: &str,
+        target: Option<&str>,
+        release_version: &str,
+    ) -> Result<serde_json::Value> {
+        self.eval_json_with_platform_args(attr, target, None, Some(release_version))
     }
 
     /// Evaluates a release attribute with its complete caller-selected target set.
@@ -389,7 +406,7 @@ impl NixRunner {
         release_platforms: &[&str],
     ) -> Result<Vec<u8>> {
         let expression = release_platforms_expression(release_platforms)?;
-        self.eval_json_bytes_with_platform_args(attr, target, Some(&expression))
+        self.eval_json_bytes_with_platform_args(attr, target, Some(&expression), None)
     }
 
     fn eval_json_with_platform_args(
@@ -397,9 +414,14 @@ impl NixRunner {
         attr: &str,
         target: Option<&str>,
         release_platforms_expression: Option<&str>,
+        release_version: Option<&str>,
     ) -> Result<serde_json::Value> {
-        let bytes =
-            self.eval_json_bytes_with_platform_args(attr, target, release_platforms_expression)?;
+        let bytes = self.eval_json_bytes_with_platform_args(
+            attr,
+            target,
+            release_platforms_expression,
+            release_version,
+        )?;
         serde_json::from_slice(&bytes)
             .with_context(|| format!("failed to parse JSON from nix-instantiate for attr '{attr}'"))
     }
@@ -409,32 +431,15 @@ impl NixRunner {
         attr: &str,
         target: Option<&str>,
         release_platforms_expression: Option<&str>,
+        release_version: Option<&str>,
     ) -> Result<Vec<u8>> {
-        if target.is_some_and(|target| !target_platform_name_is_safe(target)) {
-            anyhow::bail!("invalid target platform");
-        }
-        let args: Vec<String> = vec![
-            "--eval".to_string(),
-            "--strict".to_string(),
-            "--json".to_string(),
-            "--option".to_string(),
-            "allow-import-from-derivation".to_string(),
-            "false".to_string(),
-            self.default_nix().to_string_lossy().to_string(),
-            "-A".to_string(),
-            attr.to_string(),
-        ];
-
-        let mut args = args;
-        add_cross_system_arg(&mut args, target);
-        if let Some(expression) = release_platforms_expression {
-            args.extend([
-                "--arg".to_string(),
-                "releasePlatforms".to_string(),
-                expression.to_string(),
-            ]);
-        }
-
+        let args = eval_json_args(
+            &self.default_nix(),
+            attr,
+            target,
+            release_platforms_expression,
+            release_version,
+        )?;
         let output = self.run_nix("nix-instantiate", &args)?;
         Ok(output.stdout)
     }
@@ -519,7 +524,6 @@ impl NixRunner {
         let unquoted = stdout.trim_matches('"').to_string();
         Ok(unquoted)
     }
-
 }
 
 mod checks;

@@ -29,8 +29,8 @@ struct StubLive {
     clone_name: &'static str,
     /// Optional deferred platforms override injected into the contract fixture.
     deferred_platforms: Vec<Platform>,
-    /// Recorded `(variant, platform)` pairs queried through `unsigned_image_assembly`.
-    evaluated_images: Mutex<Vec<(String, Platform)>>,
+    /// Recorded `(variant, platform, release_version)` tuples queried through `unsigned_image_assembly`.
+    evaluated_images: Mutex<Vec<(String, Platform, String)>>,
 }
 
 impl StubLive {
@@ -186,12 +186,13 @@ impl LiveState for StubLive {
         &self,
         variant: &str,
         platform: Platform,
+        release_version: &str,
     ) -> Result<UnsignedImageAssembly> {
         if self.deferred_platforms.contains(&platform) {
             bail!("must not evaluate unsigned image assembly for deferred platform {platform}");
         }
         if let Ok(mut calls) = self.evaluated_images.lock() {
-            calls.push((variant.to_owned(), platform));
+            calls.push((variant.to_owned(), platform, release_version.to_owned()));
         }
         let hash = match platform {
             Platform::X86_64Linux => "0123456789abcdfghijklmnpqrsvwxyz",
@@ -741,9 +742,107 @@ async fn omitting_images_auto_derives_canonical_linux_image_matrix() -> Result<(
     assert_eq!(
         calls,
         vec![
-            ("server".to_owned(), Platform::X86_64Linux),
-            ("server".to_owned(), Platform::Aarch64Linux),
+            (
+                "server".to_owned(),
+                Platform::X86_64Linux,
+                "2026.9.0-dev.20260929.1".to_owned(),
+            ),
+            (
+                "server".to_owned(),
+                Platform::Aarch64Linux,
+                "2026.9.0-dev.20260929.1".to_owned(),
+            ),
         ]
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn live_unsigned_image_assembly_passes_release_version_argstr_to_nix() -> Result<()> {
+    use std::ffi::OsString;
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let dir = tempfile::tempdir()?;
+    let repo_root = dir.path().join("repo");
+    let bin_dir = dir.path().join("bin");
+    let log_file = dir.path().join("nix-instantiate.log");
+    std::fs::create_dir_all(&repo_root)?;
+    std::fs::create_dir_all(&bin_dir)?;
+    std::fs::write(repo_root.join("default.nix"), "{}\n")?;
+
+    let x86_drv = "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-aos-image-x86.drv";
+    let x86_out = "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-aos-image-x86";
+    let arm_drv = "/nix/store/cccccccccccccccccccccccccccccccc-aos-image-arm.drv";
+    let arm_out = "/nix/store/dddddddddddddddddddddddddddddddd-aos-image-arm";
+
+    let instantiate_script = format!(
+        "#!/bin/sh\n\
+         printf '%s\\n' \"$*\" >> \"{}\"\n\
+         case \"$*\" in\n\
+           *stdenv.buildPlatform.system*) printf '\"x86_64-linux\"\\n' ;;\n\
+           *crossSystem\\ aarch64-linux*) printf '%s\\n' \"{arm_drv}\" ;;\n\
+           *unsignedImageAssembly*) printf '%s\\n' \"{x86_drv}\" ;;\n\
+           *) exit 1 ;;\n\
+         esac\n",
+        log_file.display(),
+    );
+    let nix_script = format!(
+        "#!/bin/sh\n\
+         case \"$3\" in\n\
+           \"{x86_drv}\") printf '{{\"{x86_drv}\":{{\"outputs\":{{\"out\":{{\"path\":\"{x86_out}\"}}}}}}}}\\n' ;;\n\
+           \"{arm_drv}\") printf '{{\"{arm_drv}\":{{\"outputs\":{{\"out\":{{\"path\":\"{arm_out}\"}}}}}}}}\\n' ;;\n\
+           *) exit 1 ;;\n\
+         esac\n"
+    );
+
+    let fake_instantiate = bin_dir.join("nix-instantiate");
+    let fake_nix = bin_dir.join("nix");
+    std::fs::write(&fake_instantiate, instantiate_script)?;
+    std::fs::write(&fake_nix, nix_script)?;
+    std::fs::set_permissions(&fake_instantiate, std::fs::Permissions::from_mode(0o755))?;
+    std::fs::set_permissions(&fake_nix, std::fs::Permissions::from_mode(0o755))?;
+
+    let existing_path = std::env::var_os("PATH").unwrap_or_default();
+    let mut combined_path = OsString::from(bin_dir.as_os_str());
+    if !existing_path.is_empty() {
+        combined_path.push(":");
+        combined_path.push(existing_path);
+    }
+    let nix = NixRunner::for_root(&repo_root, 0, true)?
+        .with_command_environment([(OsString::from("PATH"), combined_path)]);
+    let printer = Printer::new(0, true, false);
+    let live = Live {
+        nix: &nix,
+        printer: &printer,
+    };
+
+    let version = "2026.12.0-dev.20261231.1";
+    let native =
+        live.unsigned_image_assembly("aos-experimental", Platform::X86_64Linux, version)?;
+    assert_eq!(native.derivation, x86_drv);
+    assert_eq!(native.store_path, x86_out);
+
+    let cross =
+        live.unsigned_image_assembly("aos-experimental", Platform::Aarch64Linux, version)?;
+    assert_eq!(cross.derivation, arm_drv);
+    assert_eq!(cross.store_path, arm_out);
+
+    let recorded = std::fs::read_to_string(&log_file)?;
+    assert!(
+        recorded.contains(
+            "-A systems.aos-experimental.config.system.build.unsignedImageAssembly \
+             --argstr releaseVersion 2026.12.0-dev.20261231.1"
+        ),
+        "native image evaluation must pass --argstr releaseVersion without crossSystem:\n{recorded}"
+    );
+    assert!(
+        recorded.contains(
+            "-A systems.aos-experimental.config.system.build.unsignedImageAssembly \
+             --argstr crossSystem aarch64-linux \
+             --argstr releaseVersion 2026.12.0-dev.20261231.1"
+        ),
+        "cross image evaluation must pass both --argstr crossSystem and --argstr releaseVersion:\n{recorded}"
     );
     Ok(())
 }

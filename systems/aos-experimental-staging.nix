@@ -8,7 +8,8 @@
 
   # Destination identity is baked before signing so consumers use the same
   # deployment that publishes the immutable disk and OCI artifacts.
-  aos.system.version = lib.mkForce "2026.9.0-dev.20260928.8";
+  # Static fallback for local evaluation; release builds pass `releaseVersion`.
+  aos.system.version = "2026.9.0-dev.20260928.8";
   # Reserve initrd space for signed kernel modules before embedding it in the
   # signed EFI payloads. On AArch64, CMS signatures push the compressed initrd
   # to ~176.4 MiB and the UKI with its uncompressed kernel to ~237 MiB.

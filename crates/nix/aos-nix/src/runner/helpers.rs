@@ -3,7 +3,10 @@
 use super::*;
 
 /// Resolves a candidate repository root from `AOS_REPO_ROOT` or legacy `AOS_ROOT`.
-pub(super) fn find_root_from_env(repo_root: Option<&str>, legacy_root: Option<&str>) -> Option<PathBuf> {
+pub(super) fn find_root_from_env(
+    repo_root: Option<&str>,
+    legacy_root: Option<&str>,
+) -> Option<PathBuf> {
     for candidate in [repo_root, legacy_root].into_iter().flatten() {
         if candidate.is_empty() {
             continue;
@@ -57,12 +60,106 @@ pub(super) fn add_cross_system_arg(args: &mut Vec<String>, cross_system: Option<
     }
 }
 
+/// Appends the top-level `releaseVersion` string argument when selected.
+///
+/// # Errors
+///
+/// Returns an error if `release_version` is empty or contains unsafe
+/// characters.
+pub(super) fn add_release_version_arg(
+    args: &mut Vec<String>,
+    release_version: Option<&str>,
+) -> Result<()> {
+    if let Some(version) = release_version {
+        if !release_version_is_safe(version) {
+            anyhow::bail!("invalid release version '{version}'");
+        }
+        args.extend([
+            "--argstr".to_string(),
+            "releaseVersion".to_string(),
+            version.to_string(),
+        ]);
+    }
+    Ok(())
+}
+
 /// Returns whether a target can be embedded in the generated Nix expression.
 pub(super) fn target_platform_name_is_safe(target: &str) -> bool {
     !target.is_empty()
         && target
             .chars()
             .all(|character| character.is_ascii_alphanumeric() || matches!(character, '_' | '-'))
+}
+
+/// Returns whether a release version is safe to pass as `--argstr releaseVersion`.
+///
+/// Requires a leading ASCII alphanumeric byte so option-like or path-like
+/// strings (such as `--eval`, `-1.0.0`, `..`, `.1`, or `_1.0.0`) are rejected.
+pub(super) fn release_version_is_safe(version: &str) -> bool {
+    version
+        .as_bytes()
+        .first()
+        .is_some_and(u8::is_ascii_alphanumeric)
+        && version.chars().all(|character| {
+            character.is_ascii_alphanumeric() || matches!(character, '.' | '-' | '_')
+        })
+}
+
+/// Builds the `nix-instantiate` argument vector for strict JSON evaluation.
+pub(super) fn eval_json_args(
+    default_nix: &Path,
+    attr: &str,
+    target: Option<&str>,
+    release_platforms_expression: Option<&str>,
+    release_version: Option<&str>,
+) -> Result<Vec<String>> {
+    if target.is_some_and(|target| !target_platform_name_is_safe(target)) {
+        anyhow::bail!("invalid target platform");
+    }
+    let mut args: Vec<String> = vec![
+        "--eval".to_string(),
+        "--strict".to_string(),
+        "--json".to_string(),
+        "--option".to_string(),
+        "allow-import-from-derivation".to_string(),
+        "false".to_string(),
+        default_nix.to_string_lossy().to_string(),
+        "-A".to_string(),
+        attr.to_string(),
+    ];
+
+    add_cross_system_arg(&mut args, target);
+    add_release_version_arg(&mut args, release_version)?;
+    if let Some(expression) = release_platforms_expression {
+        args.extend([
+            "--arg".to_string(),
+            "releasePlatforms".to_string(),
+            expression.to_string(),
+        ]);
+    }
+    Ok(args)
+}
+
+/// Builds the `nix-instantiate` argument vector for instantiating one derivation.
+pub(super) fn instantiate_args(
+    default_nix: &Path,
+    attr: &str,
+    cross_system: Option<&str>,
+    release_version: Option<&str>,
+) -> Result<Vec<String>> {
+    if let Some(target) = cross_system
+        && !target_platform_name_is_safe(target)
+    {
+        anyhow::bail!("invalid target platform '{target}'");
+    }
+    let mut args: Vec<String> = vec![
+        default_nix.to_string_lossy().to_string(),
+        "-A".to_string(),
+        attr.to_string(),
+    ];
+    add_cross_system_arg(&mut args, cross_system);
+    add_release_version_arg(&mut args, release_version)?;
+    Ok(args)
 }
 
 pub(super) fn release_platforms_expression(platforms: &[&str]) -> Result<String> {
@@ -149,4 +246,3 @@ pub(super) const CHECK_WORKERS: usize = 32;
 
 /// Number of trailing stderr lines kept for each failed check.
 pub(super) const CHECK_STDERR_TAIL_LINES: usize = 20;
-

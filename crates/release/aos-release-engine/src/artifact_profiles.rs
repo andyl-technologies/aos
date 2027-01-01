@@ -64,7 +64,8 @@ pub(super) fn require_plan(nix: &NixRunner, plan: &ReleasePlan) -> Result<()> {
             if !matches!(cell.decision, MatrixCell::Artifact { .. }) {
                 continue;
             }
-            let value = nix.eval_json_for_target(&attribute, Some(cell.platform.as_str()))?;
+            let value =
+                nix.eval_json_for_release(&attribute, Some(cell.platform.as_str()), &plan.version)?;
             let profile: ArtifactProfile = serde_json::from_value(value)
                 .context("decoding the image's Nix release artifact profile")?;
             profile

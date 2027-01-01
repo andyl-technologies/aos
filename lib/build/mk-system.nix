@@ -3,6 +3,7 @@
   lib,
   pkgs,
   modules,
+  releaseVersion ? null,
 }: let
   # Build a system from a system definition module (or list of modules).
   #
@@ -31,7 +32,16 @@
       if builtins.isAttrs args && args ? systemName
       then args.systemName
       else "system";
-    moduleSpecialArgs = specialArgs // {inherit systemName;};
+    effectiveReleaseVersion =
+      if builtins.isAttrs args && args ? specialArgs && args.specialArgs ? releaseVersion
+      then args.specialArgs.releaseVersion
+      else releaseVersion;
+    moduleSpecialArgs =
+      specialArgs
+      // {
+        inherit systemName;
+        releaseVersion = effectiveReleaseVersion;
+      };
     operatorModules =
       if builtins.isAttrs args && args ? operatorModules
       then args.operatorModules

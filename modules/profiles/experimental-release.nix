@@ -13,7 +13,8 @@ in {
   };
 
   config = lib.mkIf cfg.enable {
-    aos.system.version = "2026.12.0-dev.20261217.1";
+    # Static fallback used when `releaseVersion` is not passed to `default.nix`.
+    aos.system.version = lib.mkDefault "2026.12.0-dev.20261217.1";
 
     aos.release = {
       enabled = true;
