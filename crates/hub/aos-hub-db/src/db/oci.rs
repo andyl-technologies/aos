@@ -5143,6 +5143,206 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn digest_only_oci_publication_begins_and_commits_with_nullable_target_tag() {
+        let (db, registry_id, placement_id) = catalog_database().await;
+        let catalog = catalog_fixture(registry_id, placement_id);
+        record_catalog_bytes(&db, &catalog).await;
+        let repository = db.index_oci_repository_catalog(&catalog).await.unwrap();
+        let graph = db
+            .oci_repository_closed_graph(repository.id, &[catalog.objects[0].descriptor.clone()])
+            .await
+            .unwrap();
+        let catalog_digest = oci_catalog_declaration_digest(catalog.root_digest, &graph).unwrap();
+        let release_tag = "1.0.0";
+        let sidecar_sha256_hex = Sha256Digest::digest(b"signed digest-only sidecar").encoded();
+        db.backend
+            .execute(
+                "INSERT INTO releases
+                   (id, registry_id, semver, tag_oid, commit_oid, signer, tagged_at, pack_present)
+                 VALUES (91011, ?1, ?2, 'verified-tag', 'verified-commit', 'test signer', ?3, 1)",
+                &vals![registry_id, release_tag, catalog.observed_at],
+            )
+            .await
+            .unwrap();
+        db.backend
+            .execute(
+                "INSERT INTO oci_release_roots
+                   (registry_id, release_id, release_tag, repository_id, container_name,
+                    index_digest, source_commit, verified_tag_oid, catalog_digest, created_at)
+                 VALUES (?1, 91011, ?2, ?3, ?4, ?5, 'verified-commit', 'verified-tag', ?6, ?7)",
+                &vals![
+                    registry_id,
+                    release_tag,
+                    repository.id,
+                    catalog.repository.as_str(),
+                    catalog.root_digest.to_string(),
+                    sidecar_sha256_hex.as_str(),
+                    catalog.observed_at
+                ],
+            )
+            .await
+            .unwrap();
+
+        let placement = db.surface_placement(placement_id).await.unwrap().unwrap();
+        let revision = db
+            .placement_publication_write_revision(placement_id)
+            .await
+            .unwrap()
+            .unwrap();
+        let required_placements = vec![OciPublicationRequiredPlacement {
+            placement_id,
+            placement_resource_version: placement.resource_version,
+            placement_write_spec_version: placement.write_spec_version,
+            placement_observation_version: placement.observation_version.unwrap(),
+            binding_id: revision.binding_id,
+            binding_write_revision: revision.revision,
+            revision_fingerprint: revision.revision_fingerprint,
+            capability_fingerprint: revision.capability_fingerprint,
+        }];
+        let now = catalog.observed_at + 100;
+
+        // 1. Digest-only verified release publication (`target_tag: None`).
+        let release_pub = db
+            .begin_oci_publication(&BeginOciPublication {
+                registry_id,
+                repository_id: repository.id,
+                writer_id: "writer:digest-release".to_string(),
+                token_id: "token:digest-release".to_string(),
+                target_tag: None,
+                expected_tag_version: None,
+                expected_tag_digest: None,
+                root_digest: catalog.root_digest,
+                catalog_digest,
+                release_tag: Some(release_tag.to_string()),
+                sidecar_sha256_hex: Some(sidecar_sha256_hex),
+                required_placements: required_placements.clone(),
+                source_kind: "release".to_string(),
+                idempotency_key: "digest-only-release".to_string(),
+                now,
+                expires_at: now + 60,
+            })
+            .await
+            .unwrap();
+        assert_eq!(release_pub.target_tag, None);
+        let release_pub = freeze_publication_graph(
+            &db,
+            release_pub,
+            repository.id,
+            placement_id,
+            &graph,
+            now + 1,
+        )
+        .await;
+        let release_frozen = db
+            .oci_publication_catalog(
+                &release_pub.id,
+                &release_pub.writer_id,
+                &release_pub.token_id,
+                "release:digest-only",
+                now + 2,
+            )
+            .await
+            .unwrap();
+        let release_ready = db
+            .commit_oci_publication(
+                &release_pub.id,
+                &release_pub.writer_id,
+                &release_pub.token_id,
+                release_pub.resource_version,
+                "commit:digest-only-release",
+                release_pub.confirmation_hash,
+                &release_frozen,
+                now + 2,
+            )
+            .await
+            .unwrap();
+        assert_eq!(release_ready.state, "ready");
+        assert_eq!(release_ready.target_tag, None);
+
+        // 2. Digest-only manual publication (`target_tag: None`, `release_tag: None`).
+        let manual_pub = db
+            .begin_oci_publication(&BeginOciPublication {
+                registry_id,
+                repository_id: repository.id,
+                writer_id: "writer:digest-manual".to_string(),
+                token_id: "token:digest-manual".to_string(),
+                target_tag: None,
+                expected_tag_version: None,
+                expected_tag_digest: None,
+                root_digest: catalog.root_digest,
+                catalog_digest,
+                release_tag: None,
+                sidecar_sha256_hex: None,
+                required_placements,
+                source_kind: "manual".to_string(),
+                idempotency_key: "digest-only-manual".to_string(),
+                now: now + 3,
+                expires_at: now + 63,
+            })
+            .await
+            .unwrap();
+        assert_eq!(manual_pub.target_tag, None);
+        assert_eq!(manual_pub.release_tag, None);
+        let manual_pub = freeze_publication_graph(
+            &db,
+            manual_pub,
+            repository.id,
+            placement_id,
+            &graph,
+            now + 4,
+        )
+        .await;
+        let manual_frozen = db
+            .oci_publication_catalog(
+                &manual_pub.id,
+                &manual_pub.writer_id,
+                &manual_pub.token_id,
+                "manual:digest-only",
+                now + 5,
+            )
+            .await
+            .unwrap();
+        let manual_ready = db
+            .commit_oci_publication(
+                &manual_pub.id,
+                &manual_pub.writer_id,
+                &manual_pub.token_id,
+                manual_pub.resource_version,
+                "commit:digest-only-manual",
+                manual_pub.confirmation_hash,
+                &manual_frozen,
+                now + 5,
+            )
+            .await
+            .unwrap();
+        assert_eq!(manual_ready.state, "ready");
+        assert_eq!(manual_ready.target_tag, None);
+
+        // Verify the nullable text casts in `begin_oci_publication` translate
+        // cleanly across SQLite, PostgreSQL, and MySQL.
+        let begin_sql =
+            "SELECT ?1, repository.registry_id, repository.id, ?4, ?5, CAST(?6 AS TEXT),
+                    ?7, ?8, ?9, ?10, CAST(?11 AS TEXT), CAST(?12 AS TEXT), ?13, ?14, ?15, ?16";
+        let pg = crate::dialect::Dialect::Postgres
+            .translate(begin_sql)
+            .unwrap()
+            .sql;
+        assert!(pg.contains("CAST($6 AS TEXT)"));
+        assert!(pg.contains("CAST($11 AS TEXT)"));
+        assert!(pg.contains("CAST($12 AS TEXT)"));
+        let mysql = crate::dialect::Dialect::Mysql
+            .translate(begin_sql)
+            .unwrap()
+            .sql;
+        assert_eq!(mysql.matches("CAST(? AS CHAR)").count(), 3);
+        let sqlite = crate::dialect::Dialect::Sqlite
+            .translate(begin_sql)
+            .unwrap()
+            .sql;
+        assert!(sqlite.contains("CAST(?6 AS TEXT)"));
+    }
+
+    #[tokio::test]
     async fn completion_lease_renewal_extends_expiry_fences_version_and_blocks_sweeper() {
         let (db, registry_id, placement_id) = catalog_database().await;
         let catalog = catalog_fixture(registry_id, placement_id);

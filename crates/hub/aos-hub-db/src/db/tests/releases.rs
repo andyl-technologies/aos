@@ -60,6 +60,278 @@ async fn update_channels_replaces_only_channels() {
 }
 
 #[tokio::test]
+async fn update_channels_preserves_ledger_advanced_channels_and_self_heals() {
+    let db = Database::open_in_memory().await.unwrap();
+    let org_id = db.create_org("andyl", "Andyl").await.unwrap();
+    let reg_id = db
+        .create_managed_registry(org_id, "", "experimental", "public", &[], false)
+        .await
+        .unwrap();
+
+    let commit = "c".repeat(64);
+    let release_candidate = "2026.12.0-rc.1";
+    let release_edge = "2026.12.0-dev.20261201.1";
+    let base_snapshot = IndexSnapshot {
+        commit: commit.clone(),
+        name: "experimental".into(),
+        releases: vec![
+            ReleaseRow {
+                semver: release_candidate.into(),
+                tag_oid: "a".repeat(64),
+                commit_oid: commit.clone(),
+                signer: None,
+                tagged_at: Some(10),
+                pack_present: true,
+            },
+            ReleaseRow {
+                semver: release_edge.into(),
+                tag_oid: "b".repeat(64),
+                commit_oid: commit.clone(),
+                signer: None,
+                tagged_at: Some(11),
+                pack_present: true,
+            },
+        ],
+        channels: vec![ChannelSummary {
+            name: "nightly".into(),
+            frontier: Some(release_candidate.into()),
+            partitions: vec![Some(release_candidate.into()); 256],
+        }],
+        ..Default::default()
+    };
+    db.apply_snapshot(reg_id, &base_snapshot).await.unwrap();
+
+    // Seed two ready publications so both standard (`release_channel_advances`)
+    // and direct (`release_direct_channel_advances`) advances can be recorded
+    // through the production DB APIs.
+    for (pub_id, fill) in [("pub-base", "1"), ("pub-cand", "2"), ("pub-edge", "3")] {
+        db.create_registry_publication(&NewRegistryPublication {
+            publication_id: pub_id.into(),
+            registry_id: reg_id,
+            generation: format!("gen-{pub_id}"),
+            manifest_digest: fill.repeat(64),
+            refs_digest: fill.repeat(64),
+            default_commit: Some(commit.clone()),
+            parent_publication_id: None,
+        })
+        .await
+        .unwrap();
+        db.backend
+            .execute(
+                "UPDATE registry_publications SET state = 'ready', completed_at = ?2
+                 WHERE publication_id = ?1",
+                &vals![pub_id, 11_i64],
+            )
+            .await
+            .unwrap();
+    }
+
+    // 1. Standard two-surface staging advance -> `release_channel_advances` (`candidate`).
+    let cand_bundle = format!("sha256:{}", "1".repeat(64));
+    let cand_manifest = format!("sha256:{}", "2".repeat(64));
+    let cand_receipt = format!("sha256:{}", "3".repeat(64));
+    let cand_op = format!("sha256:{}", "4".repeat(64));
+    db.admit_release_bundle(
+        &NewReleaseBundle {
+            bundle_digest: cand_bundle.clone(),
+            registry_id: reg_id,
+            release_id: format!("release-{release_candidate}"),
+            manifest_digest: cand_manifest.clone(),
+            registry_base_commit: commit.clone(),
+            staging_deployment_id: "hub-staging-v1".into(),
+            production_deployment_id: "hub-prod-v1".into(),
+        },
+        "pub-base",
+        20,
+    )
+    .await
+    .unwrap();
+    db.record_release_bundle_publication(
+        &NewReleaseBundlePublication {
+            bundle_digest: cand_bundle,
+            registry_id: reg_id,
+            environment: "staging".into(),
+            publication_id: "pub-cand".into(),
+            deployment_id: "hub-staging-v1".into(),
+            receipt_digest: cand_receipt.clone(),
+            receipt_json: "{\"staging\":true}".into(),
+            staging_receipt_digest: None,
+        },
+        21,
+    )
+    .await
+    .unwrap();
+    db.advance_release_channel(
+        &NewReleaseChannelOperation {
+            registry_id: reg_id,
+            deployment_id: "hub-staging-v1".into(),
+            channel: "candidate".into(),
+            prior_generation: 0,
+            first_partition: 0,
+            last_partition: 255,
+            manifest_digest: cand_manifest,
+            publication_receipt_digest: cand_receipt,
+            operation_digest: cand_op,
+            receipt_json: "{\"channel\":\"candidate\"}".into(),
+        },
+        22,
+    )
+    .await
+    .unwrap();
+
+    // 2. Single-surface direct production advance -> `release_direct_channel_advances` (`edge`).
+    let edge_bundle = format!("sha256:{}", "5".repeat(64));
+    let edge_manifest = format!("sha256:{}", "6".repeat(64));
+    let edge_receipt = format!("sha256:{}", "7".repeat(64));
+    let edge_op = format!("sha256:{}", "8".repeat(64));
+    db.admit_release_bundle(
+        &NewReleaseBundle {
+            bundle_digest: edge_bundle.clone(),
+            registry_id: reg_id,
+            release_id: format!("release-{release_edge}"),
+            manifest_digest: edge_manifest.clone(),
+            registry_base_commit: commit.clone(),
+            staging_deployment_id: "hub-direct-v1".into(),
+            production_deployment_id: "hub-direct-v1".into(),
+        },
+        "pub-base",
+        30,
+    )
+    .await
+    .unwrap();
+    db.record_release_direct_publication(
+        &NewReleaseBundlePublication {
+            bundle_digest: edge_bundle,
+            registry_id: reg_id,
+            environment: "production".into(),
+            publication_id: "pub-edge".into(),
+            deployment_id: "hub-direct-v1".into(),
+            receipt_digest: edge_receipt.clone(),
+            receipt_json: "{\"direct\":true}".into(),
+            staging_receipt_digest: None,
+        },
+        "production/edge",
+        31,
+    )
+    .await
+    .unwrap();
+    db.advance_release_channel(
+        &NewReleaseChannelOperation {
+            registry_id: reg_id,
+            deployment_id: "hub-direct-v1".into(),
+            channel: "edge".into(),
+            prior_generation: 0,
+            first_partition: 0,
+            last_partition: 255,
+            manifest_digest: edge_manifest,
+            publication_receipt_digest: edge_receipt,
+            operation_digest: edge_op,
+            receipt_json: "{\"channel\":\"edge\"}".into(),
+        },
+        32,
+    )
+    .await
+    .unwrap();
+
+    let assert_ledger_channels_intact = |channels: &[ChannelSummary]| {
+        let names: Vec<&str> = channels.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, vec!["candidate", "edge"]);
+        let cand = channels.iter().find(|c| c.name == "candidate").unwrap();
+        assert_eq!(
+            cand.frontier.as_deref(),
+            Some(format!("release-{release_candidate}").as_str())
+        );
+        assert_eq!(cand.partitions.iter().flatten().count(), 256);
+        let edge = channels.iter().find(|c| c.name == "edge").unwrap();
+        assert_eq!(
+            edge.frontier.as_deref(),
+            Some(format!("release-{release_edge}").as_str())
+        );
+        assert_eq!(edge.partitions.iter().flatten().count(), 256);
+    };
+
+    // Case A: Incremental re-index omitting all channels preserves both ledger
+    // channels while still deactivating non-ledger `nightly`.
+    db.update_channels(reg_id, &[]).await.unwrap();
+    assert_ledger_channels_intact(&db.list_channels(reg_id).await.unwrap());
+
+    // Case B: Incremental re-index carrying null-frontier entries for ledger
+    // channels skips overwriting them.
+    db.update_channels(
+        reg_id,
+        &[
+            ChannelSummary {
+                name: "candidate".into(),
+                frontier: None,
+                partitions: vec![None; 256],
+            },
+            ChannelSummary {
+                name: "edge".into(),
+                frontier: None,
+                partitions: vec![None; 256],
+            },
+        ],
+    )
+    .await
+    .unwrap();
+    assert_ledger_channels_intact(&db.list_channels(reg_id).await.unwrap());
+
+    // Case C: Self-healing on incremental re-index restores previously
+    // deactivated ledger channels that retain a non-null frontier.
+    db.backend
+        .execute(
+            "UPDATE channels SET active = 0
+             WHERE registry_id = ?1 AND name IN ('candidate', 'edge')",
+            &vals![reg_id],
+        )
+        .await
+        .unwrap();
+    assert!(db.list_channels(reg_id).await.unwrap().is_empty());
+    db.update_channels(reg_id, &[]).await.unwrap();
+    assert_ledger_channels_intact(&db.list_channels(reg_id).await.unwrap());
+
+    // Case D: Self-healing on full snapshot re-index also restores previously
+    // deactivated ledger channels.
+    db.backend
+        .execute(
+            "UPDATE channels SET active = 0
+             WHERE registry_id = ?1 AND name IN ('candidate', 'edge')",
+            &vals![reg_id],
+        )
+        .await
+        .unwrap();
+    assert!(db.list_channels(reg_id).await.unwrap().is_empty());
+    let empty_channels_snapshot = IndexSnapshot {
+        channels: Vec::new(),
+        ..base_snapshot
+    };
+    db.apply_snapshot(reg_id, &empty_channels_snapshot)
+        .await
+        .unwrap();
+    assert_ledger_channels_intact(&db.list_channels(reg_id).await.unwrap());
+
+    // Case E: A deactivated ledger channel whose frontier was already NULL is
+    // not resurrected to active = 1.
+    db.backend
+        .execute(
+            "UPDATE channels SET active = 0, frontier = NULL
+             WHERE registry_id = ?1 AND name = 'candidate'",
+            &vals![reg_id],
+        )
+        .await
+        .unwrap();
+    db.update_channels(reg_id, &[]).await.unwrap();
+    let remaining: Vec<String> = db
+        .list_channels(reg_id)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|c| c.name)
+        .collect();
+    assert_eq!(remaining, vec!["edge"]);
+}
+
+#[tokio::test]
 async fn registry_delete_rejects_active_publication_without_partial_history() {
     let db = Database::open_in_memory().await.unwrap();
     let id = db

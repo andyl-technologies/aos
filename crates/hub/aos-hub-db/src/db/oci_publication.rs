@@ -490,6 +490,10 @@ impl Database {
                 vals![input.registry_id],
             )
             .expecting(1),
+            // Cast nullable text parameters reused across VARCHAR and TEXT
+            // columns (`?6` target_tag, `?11` release_tag, `?12` sidecar) so
+            // PostgreSQL receives an explicit text OID when bound as NULL
+            // instead of rejecting inconsistent type deduction.
             Statement::new(
                 "INSERT INTO oci_publication_sessions
                (id, registry_id, repository_id, writer_id, token_id, target_tag,
@@ -498,8 +502,8 @@ impl Database {
                 topology_digest, required_placement_count, source_kind, state,
                 idempotency_key, commit_idempotency_key, abort_idempotency_key,
                 expires_at, created_at, committed_at, resource_version)
-             SELECT ?1, repository.registry_id, repository.id, ?4, ?5, ?6,
-                    ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16,
+             SELECT ?1, repository.registry_id, repository.id, ?4, ?5, CAST(?6 AS TEXT),
+                    ?7, ?8, ?9, ?10, CAST(?11 AS TEXT), CAST(?12 AS TEXT), ?13, ?14, ?15, ?16,
                     'preparing', ?17, NULL, NULL, ?18, ?19, NULL, 1
              FROM oci_repositories repository
              WHERE repository.id = ?2 AND repository.registry_id = ?3
