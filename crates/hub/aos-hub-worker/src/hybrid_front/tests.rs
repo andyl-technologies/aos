@@ -1247,9 +1247,27 @@ fn pinned_docs_and_abilities_browse_queries_are_edge_cacheable_and_canonicalized
         "https://public.invalid/acme/main/-/docs?release=2026.9.0&page=1".to_string(),
         "https://public.invalid/acme/main/-/docs?release=2026.9.0&kind=operation&page=12"
             .to_string(),
+        "https://public.invalid/acme/main/-/docs?release=2026.9.0&platform=x86_64-linux"
+            .to_string(),
+        "https://public.invalid/acme/main/-/docs?release=2026.9.0&kind=option&platform=aarch64-linux&page=3"
+            .to_string(),
         format!(
             "https://public.invalid/acme/main/-/docs/nginx/1.30.4/x86_64-linux?release=2026.9.0&digest={digest}"
         ),
+        format!(
+            "https://public.invalid/acme/main/-/docs/nginx/1.30.4/x86_64-linux?release=2026.9.0&digest={digest}&section=overview"
+        ),
+        format!(
+            "https://public.invalid/acme/main/-/docs/nginx/1.30.4/x86_64-linux?release=2026.9.0&digest={digest}&section=abilities"
+        ),
+        format!(
+            "https://public.invalid/acme/main/-/docs/nginx/1.30.4/x86_64-linux?release=2026.9.0&digest={digest}&section=options&page=2"
+        ),
+        format!(
+            "https://public.invalid/acme/main/-/docs/nginx/1.30.4/x86_64-linux?release=2026.9.0&digest={digest}&section=packages"
+        ),
+        "https://public.invalid/acme/main/-/docs/nginx/1.30.4/x86_64-linux?release=2026.9.0&page=2"
+            .to_string(),
         "https://public.invalid/acme/main/-/abilities?release=2026.9.0".to_string(),
         "https://public.invalid/acme/main/-/abilities?release=2026.9.0&page=3".to_string(),
         "https://public.invalid/acme/main/-/abilities?release=2026.9.0&platform=x86_64-linux"
@@ -1313,6 +1331,33 @@ fn pinned_docs_and_abilities_browse_queries_are_edge_cacheable_and_canonicalized
         "paginated query pairs must canonicalize deterministically"
     );
 
+    let doc_section_a = url::Url::parse(&format!(
+        "https://public.invalid/acme/main/-/docs/nginx/1.30.4/x86_64-linux?release=2026.9.0&digest={digest}&section=options&page=2"
+    ))
+    .unwrap();
+    let doc_section_b = url::Url::parse(&format!(
+        "https://public.invalid/acme/main/-/docs/nginx/1.30.4/x86_64-linux?page=2&section=options&digest={digest}&release=2026.9.0"
+    ))
+    .unwrap();
+    assert_eq!(
+        canonical_browse_url(&doc_section_a),
+        canonical_browse_url(&doc_section_b),
+        "docs detail section/page query pairs must canonicalize deterministically"
+    );
+    let docs_index_a = url::Url::parse(
+        "https://public.invalid/acme/main/-/docs?release=2026.9.0&platform=x86_64-linux&kind=option&page=2",
+    )
+    .unwrap();
+    let docs_index_b = url::Url::parse(
+        "https://public.invalid/acme/main/-/docs?page=2&kind=option&platform=x86_64-linux&release=2026.9.0",
+    )
+    .unwrap();
+    assert_eq!(
+        canonical_browse_url(&docs_index_a),
+        canonical_browse_url(&docs_index_b),
+        "docs index platform/kind/page query pairs must canonicalize deterministically"
+    );
+
     // Explicit `page=1` normalizes to the unpaged canonical URL and shares its cache key.
     for (with_page_one, base) in [
         ("https://public.invalid/?page=1", "https://public.invalid/"),
@@ -1323,6 +1368,15 @@ fn pinned_docs_and_abilities_browse_queries_are_edge_cacheable_and_canonicalized
         (
             "https://public.invalid/acme/main/-/abilities?release=2026.9.0&page=1",
             "https://public.invalid/acme/main/-/abilities?release=2026.9.0",
+        ),
+        (
+            &format!(
+                "https://public.invalid/acme/main/-/docs/nginx/1.30.4/x86_64-linux?digest={digest}&page=1&release=2026.9.0&section=options"
+            ),
+            &format!(
+                "https://public.invalid/acme/main/-/docs/nginx/1.30.4/x86_64-linux?digest=sha256%3A{}&release=2026.9.0&section=options",
+                "a".repeat(64)
+            ),
         ),
     ] {
         let p1_url = url::Url::parse(with_page_one).unwrap();
@@ -1360,10 +1414,21 @@ fn pinned_docs_and_abilities_browse_queries_are_edge_cacheable_and_canonicalized
         "https://public.invalid/acme/main/-/docs?release=2026.9.0&q=nginx",
         "https://public.invalid/acme/main/-/docs?release=2026.9.0&q=nginx&page=2",
         "https://public.invalid/acme/main/-/docs?release=2026.9.0&kind=secret",
+        "https://public.invalid/acme/main/-/docs?release=2026.9.0&platform=bad/platform",
         "https://public.invalid/acme/main/-/docs?kind=option",
+        "https://public.invalid/acme/main/-/docs?platform=x86_64-linux",
         "https://public.invalid/acme/main/-/docs?page=2",
         "https://public.invalid/acme/main/-/docs/nginx/1.30.4/x86_64-linux?digest=sha256:nothex",
-        "https://public.invalid/acme/main/-/docs/nginx/1.30.4/x86_64-linux?release=2026.9.0&page=2",
+        "https://public.invalid/acme/main/-/docs/nginx/1.30.4/x86_64-linux?section=options",
+        "https://public.invalid/acme/main/-/docs/nginx/1.30.4/x86_64-linux?page=2",
+        "https://public.invalid/acme/main/-/docs/nginx/1.30.4/x86_64-linux?release=2026.9.0&section=all",
+        "https://public.invalid/acme/main/-/docs/nginx/1.30.4/x86_64-linux?release=2026.9.0&section=secret",
+        "https://public.invalid/acme/main/-/docs/nginx/1.30.4/x86_64-linux?release=2026.9.0&q=firewall",
+        "https://public.invalid/acme/main/-/docs/nginx/1.30.4/x86_64-linux?release=2026.9.0&owner=@base",
+        "https://public.invalid/acme/main/-/docs/nginx/1.30.4/x86_64-linux?release=2026.9.0&prefix=aos.network",
+        "https://public.invalid/acme/main/-/docs/nginx/1.30.4/x86_64-linux?release=2026.9.0&visibility=internal",
+        "https://public.invalid/acme/main/-/docs/nginx/1.30.4/x86_64-linux?release=2026.9.0&extensible=true",
+        "https://public.invalid/acme/main/-/docs/nginx/1.30.4/x86_64-linux?release=2026.9.0&writable=true",
         "https://public.invalid/acme/main/-/docs/nginx/1.30.4?release=2026.9.0",
         "https://public.invalid/acme/main/-/abilities?platform=x86_64-linux",
         "https://public.invalid/acme/main/-/abilities?release=2026.9.0&q=systemd",

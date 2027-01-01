@@ -16,7 +16,7 @@ use aos_module_format::OptionType;
 use maud::{Html, html};
 
 use super::prose::{render_prose, summary_line};
-use super::types::{TypeInspector, TypeSignature, format_inline_type};
+use super::types::{TypeInspector, TypeSignature, format_inline_type, is_compound};
 use super::{ReferenceContext, option_anchor};
 
 /// Character limit for the collapsed one-line option description excerpt.
@@ -289,8 +289,15 @@ impl<'a> OptionRow<'a> {
         let anchor = option_anchor(&self.option.path);
         let dotted = self.option.path.join(".");
         let (prefix_display, leaf) = split_display_path(&self.option.path);
-        let parent_prefix = option_parent_prefix(&self.option.path);
         let excerpt = summary_line(&self.option.description, OPTION_EXCERPT_MAX_CHARS);
+        let has_badges = self.option.has_default
+            || self.option.extensible
+            || self.option.read_only
+            || self.option.visibility == Visibility::Internal;
+        let summary_shows_full_prose = !excerpt.is_empty()
+            && !self.option.description.contains('\n')
+            && !self.option.description.contains('`')
+            && excerpt == self.option.description.trim();
 
         html! {
             details.ref-option
@@ -299,7 +306,6 @@ impl<'a> OptionRow<'a> {
                 data-ref-item
                 data-ref-kind="option"
                 data-ref-path=(dotted)
-                data-ref-prefix=(parent_prefix)
                 data-ref-owner=(self.option.owner) {
                 summary.ref-option-summary {
                     div.ref-option-head {
@@ -310,18 +316,20 @@ impl<'a> OptionRow<'a> {
                             strong.ref-path-leaf { (leaf) }
                         }
                         (TypeSignature(&self.option.option_type).render())
-                        span.ref-badges {
-                            @if self.option.has_default {
-                                span.ref-badge.ref-badge-default { "default" }
-                            }
-                            @if self.option.extensible {
-                                span.ref-badge.ref-badge-extensible { "extensible" }
-                            }
-                            @if self.option.read_only {
-                                span.ref-badge.ref-badge-readonly { "read-only" }
-                            }
-                            @if self.option.visibility == Visibility::Internal {
-                                span.ref-badge.ref-badge-internal { "internal" }
+                        @if has_badges {
+                            span.ref-badges {
+                                @if self.option.has_default {
+                                    span.ref-badge.ref-badge-default { "default" }
+                                }
+                                @if self.option.extensible {
+                                    span.ref-badge.ref-badge-extensible { "extensible" }
+                                }
+                                @if self.option.read_only {
+                                    span.ref-badge.ref-badge-readonly { "read-only" }
+                                }
+                                @if self.option.visibility == Visibility::Internal {
+                                    span.ref-badge.ref-badge-internal { "internal" }
+                                }
                             }
                         }
                         (self.context.owner_chip(&self.option.owner))
@@ -333,7 +341,7 @@ impl<'a> OptionRow<'a> {
                 (OptionDrawer {
                     option: self.option,
                     context: self.context,
-                }.render())
+                }.render_inner(summary_shows_full_prose))
             }
         }
     }
@@ -350,25 +358,44 @@ pub struct OptionDrawer<'a> {
 
 impl OptionDrawer<'_> {
     /// Renders the full prose, structured type inspector, Nix snippet, path
-    /// segments, and permalink controls for this option.
+    /// segments (when ambiguous in dotted form), and permalink controls for
+    /// this option.
     #[must_use]
     pub fn render(&self) -> Html {
+        self.render_inner(false)
+    }
+
+    fn render_inner(&self, summary_shows_full_prose: bool) -> Html {
         let anchor = option_anchor(&self.option.path);
-        let dotted = self.option.path.join(".");
         let snippet = nix_option_snippet(&self.option.path, &self.option.option_type);
         let has_description = !self.option.description.trim().is_empty();
+        // Inline `TypeSignature` already conveys primitive types and simple
+        // integer `[min..max]` ranges; render the collapsible inspector only
+        // for richer compound schemas so 150-option pages stay compact.
+        let show_type_inspector = is_compound(&self.option.option_type)
+            && !matches!(
+                self.option.option_type,
+                OptionType::Integer { .. } | OptionType::Unsigned { .. }
+            );
+        let show_segments = self
+            .option
+            .path
+            .iter()
+            .any(|segment| segment.contains('.') || segment.chars().any(char::is_whitespace));
 
         html! {
             div.ref-drawer.ref-option-body {
-                @if has_description {
+                @if has_description && !summary_shows_full_prose {
                     (render_prose(&self.option.description))
-                } @else {
+                } @else if !has_description {
                     p.dim { "No description provided." }
                 }
 
-                div.ref-drawer-section {
-                    h4 { "Type" }
-                    (TypeInspector::new(&self.option.option_type).render())
+                @if show_type_inspector {
+                    div.ref-drawer-section {
+                        h4 { "Type" }
+                        (TypeInspector::new(&self.option.option_type).render())
+                    }
                 }
 
                 div.ref-drawer-section {
@@ -378,33 +405,30 @@ impl OptionDrawer<'_> {
                         button.copy
                             type="button"
                             data-copy=(snippet)
-                            aria-label=(format!("Copy Nix snippet for {dotted}")) {
+                            aria-label="Copy Nix snippet" {
                             "Copy"
                         }
                     }
                 }
 
-                div.ref-drawer-section.ref-segments {
-                    span.ref-meta-label { "Path segments" }
-                    ol.ref-segment-list {
-                        @for segment in &self.option.path {
-                            li { code { (segment) } }
+                @if show_segments {
+                    div.ref-drawer-section.ref-segments {
+                        span.ref-meta-label { "Path segments" }
+                        ol.ref-segment-list {
+                            @for segment in &self.option.path {
+                                li { code { (segment) } }
+                            }
                         }
                     }
                 }
 
                 div.ref-drawer-footer {
-                    span.ref-drawer-owner {
-                        span.ref-meta-label { "Declared by" }
-                        " "
-                        (self.context.owner_chip(&self.option.owner))
-                    }
                     span.ref-drawer-actions {
-                        a.ref-anchor-link href=(format!("#{anchor}")) title="Direct link to option" { "#" }
+                        a.ref-anchor-link href=(format!("#{anchor}")) { "#" }
                         button.copy.ref-permalink-btn
                             type="button"
                             data-copy-anchor=(anchor)
-                            aria-label=(format!("Copy permalink to {dotted}")) {
+                            aria-label="Copy permalink" {
                             "Copy link"
                         }
                     }
@@ -451,14 +475,6 @@ fn split_display_path(path: &[String]) -> (String, &str) {
         Some((leaf, [])) => (String::new(), leaf.as_str()),
         Some((leaf, prefix)) => (format!("{}.", prefix.join(".")), leaf.as_str()),
         None => (String::new(), ""),
-    }
-}
-
-fn option_parent_prefix(path: &[String]) -> String {
-    if path.len() <= 1 {
-        path.first().cloned().unwrap_or_default()
-    } else {
-        path[..path.len() - 1].join(".")
     }
 }
 
