@@ -13,7 +13,7 @@ use aos_hub_model::clock::Instant;
 use aos_module_docs::SearchDocument;
 use maud::{Html, html};
 
-use super::{ENTRIES_PER_PAGE, ENTRY_KINDS, INDEX_SUMMARY_MAX_CHARS};
+use super::{ENTRIES_PER_PAGE, ENTRY_KINDS, INDEX_SUMMARY_MAX_CHARS, OPTIONS_PER_PAGE};
 use crate::web::browse::{BrowseQuery, Rendered};
 use crate::web::browse_pages::{crumb, document, query_string, registry_crumbs, state_line};
 use crate::web::console::manage::ui;
@@ -58,6 +58,9 @@ struct PlatformDocTarget<'a> {
     version: &'a str,
     platform: &'a str,
     document_sha256: &'a str,
+    /// 1-based option pagination target when this entry is an `"option"` past
+    /// page 1 on the destination package reference page.
+    option_page: Option<usize>,
 }
 
 /// Grouping key collapsing platform duplicates into one logical result row.
@@ -78,6 +81,7 @@ struct GroupedEntry<'a> {
     owner: &'a str,
     version: Option<&'a str>,
     is_env_owner: bool,
+    exact_path: Option<&'a [String]>,
     platforms: BTreeMap<&'a str, PlatformDocTarget<'a>>,
     docs: Vec<&'a SearchDocument>,
     own_option_count: usize,
@@ -576,6 +580,7 @@ fn build_deduplicated_entries<'a>(
             version: ver,
             platform: plat,
             document_sha256: doc.document_sha256.as_str(),
+            option_page: None,
         };
 
         for entry in &doc.search {
@@ -598,6 +603,7 @@ fn build_deduplicated_entries<'a>(
                         owner: pkg,
                         version: Some(ver),
                         is_env_owner: false,
+                        exact_path: None,
                         platforms: BTreeMap::new(),
                         docs: Vec::new(),
                         own_option_count: 0,
@@ -654,11 +660,15 @@ fn build_deduplicated_entries<'a>(
                         owner,
                         version: (!is_env).then_some(ver),
                         is_env_owner: is_env,
+                        exact_path: entry.path.as_deref(),
                         platforms: BTreeMap::new(),
                         docs: Vec::new(),
                         own_option_count: 0,
                         own_operation_count: 0,
                     });
+                    if group.exact_path.is_none() && entry.path.is_some() {
+                        group.exact_path = entry.path.as_deref();
+                    }
                     if is_env {
                         if let Some(rep) = base_rep_by_platform.get(plat) {
                             group.platforms.entry(plat).or_insert(PlatformDocTarget {
@@ -666,6 +676,7 @@ fn build_deduplicated_entries<'a>(
                                 version: rep.version.as_str(),
                                 platform: rep.platform.as_str(),
                                 document_sha256: rep.document_sha256.as_str(),
+                                option_page: None,
                             });
                         }
                         if group.docs.is_empty() {
@@ -707,6 +718,7 @@ fn build_deduplicated_entries<'a>(
                         owner: pkg,
                         version: Some(ver),
                         is_env_owner: false,
+                        exact_path: None,
                         platforms: BTreeMap::new(),
                         docs: Vec::new(),
                         own_option_count: 0,
@@ -731,6 +743,50 @@ fn build_deduplicated_entries<'a>(
             entry.own_operation_count = pkg_own_operations
                 .get(&(entry.owner, ver))
                 .map_or(0, BTreeSet::len);
+        }
+    }
+
+    // Pass 3: Compute the exact 1-based option page for each option target on
+    // its destination `(package, version, platform, owner)` list so `#opt-doc:`
+    // deep links past `OPTIONS_PER_PAGE` land on the right page.
+    let mut options_by_target: BTreeMap<(&str, &str, &str, &str), Vec<(Vec<String>, &str)>> =
+        BTreeMap::new();
+    for entry in &out {
+        if entry.kind != "option" {
+            continue;
+        }
+        let segments = option_path_segments(entry.key, entry.exact_path);
+        for target in entry.platforms.values() {
+            options_by_target
+                .entry((target.package, target.version, target.platform, entry.owner))
+                .or_default()
+                .push((segments.clone(), entry.key));
+        }
+    }
+    let mut option_page_lookup: BTreeMap<(&str, &str, &str, &str, &str), usize> = BTreeMap::new();
+    for ((pkg, ver, plat, owner), mut list) in options_by_target {
+        list.sort_by(|left, right| left.0.cmp(&right.0));
+        for (idx, (_, key)) in list.into_iter().enumerate() {
+            let page = idx / OPTIONS_PER_PAGE + 1;
+            if page > 1 {
+                option_page_lookup.insert((pkg, ver, plat, owner, key), page);
+            }
+        }
+    }
+    for entry in &mut out {
+        if entry.kind != "option" {
+            continue;
+        }
+        for target in entry.platforms.values_mut() {
+            target.option_page = option_page_lookup
+                .get(&(
+                    target.package,
+                    target.version,
+                    target.platform,
+                    entry.owner,
+                    entry.key,
+                ))
+                .copied();
         }
     }
     out
@@ -823,7 +879,8 @@ fn target_href(
     entry: &GroupedEntry<'_>,
     anchor: Option<&str>,
 ) -> String {
-    if entry.is_env_owner {
+    let page_str = target.option_page.filter(|p| *p > 1).map(|p| p.to_string());
+    if entry.is_env_owner || page_str.is_some() {
         let base = format!(
             "/{}/-/docs/{}/{}/{}",
             ctx.slug,
@@ -834,8 +891,9 @@ fn target_href(
         let query = query_string(&[
             ("release", Some(release)),
             ("digest", Some(target.document_sha256)),
-            ("scope", Some("all")),
-            ("owner", Some(entry.owner)),
+            ("scope", entry.is_env_owner.then_some("all")),
+            ("owner", entry.is_env_owner.then_some(entry.owner)),
+            ("page", page_str.as_deref()),
         ]);
         let mut out = format!("{base}?{query}");
         if let Some(fragment) = anchor.filter(|v| !v.is_empty()) {
@@ -855,7 +913,7 @@ fn target_href(
 }
 
 fn render_index_entry(ctx: &ReferenceContext<'_>, release: &str, entry: &GroupedEntry<'_>) -> Html {
-    let anchor = search_entry_anchor(entry.kind, entry.key, entry.title);
+    let anchor = search_entry_anchor(entry.kind, entry.key, entry.title, entry.exact_path);
     let primary_href = entry.primary_target().map_or_else(String::new, |target| {
         target_href(ctx, release, target, entry, anchor.as_deref())
     });
@@ -920,10 +978,15 @@ fn render_index_entry(ctx: &ReferenceContext<'_>, release: &str, entry: &Grouped
 
 /// Computes the exact `#opt-…` or `#op-…` anchor for a search entry so index
 /// rows deep-link straight to the matching disclosure row on the package page.
-fn search_entry_anchor(kind: &str, key: &str, title: &str) -> Option<String> {
+fn search_entry_anchor(
+    kind: &str,
+    key: &str,
+    title: &str,
+    exact_path: Option<&[String]>,
+) -> Option<String> {
     match kind {
         "option" => {
-            let segments: Vec<String> = key.split('.').map(str::to_owned).collect();
+            let segments = option_path_segments(key, exact_path);
             Some(option_anchor(&segments))
         }
         "operation" => {
@@ -931,6 +994,13 @@ fn search_entry_anchor(kind: &str, key: &str, title: &str) -> Option<String> {
             Some(operation_anchor(ability, op_name))
         }
         _ => None,
+    }
+}
+
+fn option_path_segments(key: &str, exact_path: Option<&[String]>) -> Vec<String> {
+    match exact_path {
+        Some(segments) if !segments.is_empty() => segments.to_vec(),
+        _ => key.split('.').map(str::to_owned).collect(),
     }
 }
 

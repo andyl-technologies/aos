@@ -1306,13 +1306,26 @@ fn pinned_docs_and_abilities_browse_queries_are_edge_cacheable_and_canonicalized
             .to_string(),
         "https://public.invalid/acme/main/-/packages?release=2026.9.0".to_string(),
         "https://public.invalid/acme/main/-/packages?release=2026.9.0&page=2".to_string(),
+        "https://public.invalid/acme/main/-/packages?release=2026.9.0&sort=closure&dir=desc"
+            .to_string(),
         "https://public.invalid/acme/main/-/packages/nginx?release=2026.9.0".to_string(),
         "https://public.invalid/acme/main/-/images?release=2026.9.0".to_string(),
         "https://public.invalid/acme/main/-/images?release=2026.9.0&page=4".to_string(),
+        "https://public.invalid/acme/main/-/images?release=all&target=qemu-kvm&channel=stable&architecture=x86_64&format=qcow2"
+            .to_string(),
         "https://public.invalid/acme/main/-/containers?release=2026.9.0".to_string(),
         "https://public.invalid/acme/main/-/containers?release=2026.9.0&page=2".to_string(),
+        "https://public.invalid/acme/main/-/containers?release=all&channel=stable&architecture=amd64"
+            .to_string(),
         "https://public.invalid/acme/main/-/releases?page=2".to_string(),
+        "https://public.invalid/acme/main/-/releases?major=2026&minor=9&status=stable&page=2"
+            .to_string(),
+        "https://public.invalid/acme/main/-/releases?from=1.0.0&to=2.0.0".to_string(),
+        "https://public.invalid/acme/main/-/releases/compare?from=1.0.0&to=2.0.0".to_string(),
         "https://public.invalid/acme/main/-/channels?page=2".to_string(),
+        format!(
+            "https://public.invalid/acme/main/-/docs/nginx/1.30.4/x86_64-linux?release=2026.9.0&digest={digest}&visibility=internal&owner=@base&prefix=aos.network&extensible=true&writable=true"
+        ),
     ] {
         let url = url::Url::parse(&eligible).unwrap();
         assert!(
@@ -1433,6 +1446,46 @@ fn pinned_docs_and_abilities_browse_queries_are_edge_cacheable_and_canonicalized
             "https://public.invalid/acme/main/-/docs?release=2026.9.0&show=configurable",
             "https://public.invalid/acme/main/-/docs?release=2026.9.0",
         ),
+        // Empty optional query params submitted by HTML GET facet forms strip
+        // cleanly so form submissions hit the same edge-cache key as clean URLs.
+        (
+            "https://public.invalid/acme/main/-/abilities?release=2026.9.0&q=&ability=&role=&handler=",
+            "https://public.invalid/acme/main/-/abilities?release=2026.9.0",
+        ),
+        (
+            "https://public.invalid/acme/main/-/docs?release=2026.9.0&q=&platform=&kind=",
+            "https://public.invalid/acme/main/-/docs?release=2026.9.0",
+        ),
+        (
+            "https://public.invalid/acme/main/-/docs/nginx/compare?from=2026.8.0&to=2026.9.0&platform=",
+            "https://public.invalid/acme/main/-/docs/nginx/compare?from=2026.8.0&to=2026.9.0",
+        ),
+        (
+            &format!(
+                "https://public.invalid/acme/main/-/docs/nginx/1.30.4/x86_64-linux?release=2026.9.0&digest={digest}&q=&visibility=all&owner=&prefix=&extensible=&writable="
+            ),
+            &format!(
+                "https://public.invalid/acme/main/-/docs/nginx/1.30.4/x86_64-linux?digest=sha256%3A{}&release=2026.9.0",
+                "a".repeat(64)
+            ),
+        ),
+        (
+            "https://public.invalid/acme/main/-/packages?release=2026.9.0&filter=&sort=&dir=",
+            "https://public.invalid/acme/main/-/packages?release=2026.9.0",
+        ),
+        (
+            "https://public.invalid/acme/main/-/images?release=2026.9.0&q=&channel=&architecture=&format=&target=",
+            "https://public.invalid/acme/main/-/images?release=2026.9.0",
+        ),
+        (
+            "https://public.invalid/acme/main/-/containers?release=2026.9.0&q=&channel=&architecture=",
+            "https://public.invalid/acme/main/-/containers?release=2026.9.0",
+        ),
+        (
+            "https://public.invalid/acme/main/-/releases?major=&minor=&status=",
+            "https://public.invalid/acme/main/-/releases",
+        ),
+        ("https://public.invalid/?q=", "https://public.invalid/"),
     ] {
         let p1_url = url::Url::parse(with_page_one).unwrap();
         let base_url = url::Url::parse(base).unwrap();
@@ -1504,11 +1557,12 @@ fn pinned_docs_and_abilities_browse_queries_are_edge_cacheable_and_canonicalized
         "https://public.invalid/acme/main/-/docs/nginx/1.30.4/x86_64-linux?release=2026.9.0&section=secret",
         "https://public.invalid/acme/main/-/docs/nginx/1.30.4/x86_64-linux?release=2026.9.0&scope=secret",
         "https://public.invalid/acme/main/-/docs/nginx/1.30.4/x86_64-linux?release=2026.9.0&q=firewall",
-        "https://public.invalid/acme/main/-/docs/nginx/1.30.4/x86_64-linux?release=2026.9.0&owner=@base",
-        "https://public.invalid/acme/main/-/docs/nginx/1.30.4/x86_64-linux?release=2026.9.0&prefix=aos.network",
-        "https://public.invalid/acme/main/-/docs/nginx/1.30.4/x86_64-linux?release=2026.9.0&visibility=internal",
-        "https://public.invalid/acme/main/-/docs/nginx/1.30.4/x86_64-linux?release=2026.9.0&extensible=true",
-        "https://public.invalid/acme/main/-/docs/nginx/1.30.4/x86_64-linux?release=2026.9.0&writable=true",
+        "https://public.invalid/acme/main/-/docs/nginx/1.30.4/x86_64-linux?release=2026.9.0&owner=bad/owner",
+        "https://public.invalid/acme/main/-/docs/nginx/1.30.4/x86_64-linux?release=2026.9.0&prefix=bad/prefix",
+        "https://public.invalid/acme/main/-/docs/nginx/1.30.4/x86_64-linux?release=2026.9.0&visibility=hidden",
+        "https://public.invalid/acme/main/-/docs/nginx/1.30.4/x86_64-linux?release=2026.9.0&extensible=false",
+        "https://public.invalid/acme/main/-/docs/nginx/1.30.4/x86_64-linux?release=2026.9.0&writable=maybe",
+        "https://public.invalid/acme/main/-/docs/nginx?release=2026.9.0&platform=x86_64-linux",
         "https://public.invalid/acme/main/-/docs/nginx/1.30.4?release=2026.9.0",
         "https://public.invalid/acme/main/-/docs/nginx/compare?from=2026.8.0",
         "https://public.invalid/acme/main/-/docs/nginx/compare?to=2026.9.0",
@@ -1516,6 +1570,8 @@ fn pinned_docs_and_abilities_browse_queries_are_edge_cacheable_and_canonicalized
         "https://public.invalid/acme/main/-/docs/nginx/compare?from=bad/ver&to=2026.9.0",
         "https://public.invalid/acme/main/-/docs/a/b/compare?from=2026.8.0&to=2026.9.0",
         "https://public.invalid/acme/main/-/abilities?platform=x86_64-linux",
+        "https://public.invalid/acme/main/-/abilities?release=&q=",
+        "https://public.invalid/acme/main/-/abilities?release=2026.9.0&unknown=",
         "https://public.invalid/acme/main/-/abilities?release=2026.9.0&q=systemd",
         "https://public.invalid/acme/main/-/abilities?release=2026.9.0&q=systemd&page=2",
         "https://public.invalid/acme/main/-/abilities?release=2026.9.0&subsystem=services&q=systemd",
@@ -1536,9 +1592,16 @@ fn pinned_docs_and_abilities_browse_queries_are_edge_cacheable_and_canonicalized
         "https://public.invalid/acme/main/-/abilities?release=2026.9.0&page=abc",
         "https://public.invalid/acme/main/-/abilities?release=2026.9.0&page=1&page=2",
         "https://public.invalid/acme/main/-/packages?release=2026.9.0&filter=name:nginx",
+        "https://public.invalid/acme/main/-/packages?release=2026.9.0&sort=unknown",
+        "https://public.invalid/acme/main/-/packages?release=2026.9.0&dir=sideways",
         "https://public.invalid/acme/main/-/packages/nginx?release=2026.9.0&page=2",
-        "https://public.invalid/acme/main/-/releases?major=2026&page=2",
-        "https://public.invalid/acme/main/-/releases?from=1.0.0&to=2.0.0",
+        "https://public.invalid/acme/main/-/images?release=2026.9.0&target=unknown",
+        "https://public.invalid/acme/main/-/images?release=2026.9.0&q=qcow2",
+        "https://public.invalid/acme/main/-/containers?release=2026.9.0&q=nginx",
+        "https://public.invalid/acme/main/-/releases?major=abc",
+        "https://public.invalid/acme/main/-/releases?status=unknown",
+        "https://public.invalid/acme/main/-/releases?from=1.0.0&to=2.0.0&major=2026",
+        "https://public.invalid/acme/main/-/releases/compare?from=1.0.0",
         "https://public.invalid/acme/main/-/releases?page=01",
         "https://public.invalid/acme/main/-/channels?page=0",
         "https://public.invalid/acme/main/-/containers/repository?repository=app",

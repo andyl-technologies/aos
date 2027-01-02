@@ -84,7 +84,7 @@ pub(crate) fn registry_nav_at_release(slug: &str, active: &str, release: Option<
     };
 
     html! {
-        nav.local-nav aria-label="registry" {
+        nav.local-nav aria-label="registry" data-registry-slug=(slug) {
             @for (key, href, label) in &items {
                 a href=(format!("{href}{}", release_query(key).unwrap_or_default()))
                     aria-current=[(*key == active).then_some("page")] { (label) }
@@ -187,6 +187,7 @@ mod tests {
     #[test]
     fn navigation_keeps_a_release_only_where_the_page_accepts_it() {
         let exact = registry_nav_at_release("demo", "docs", Some("1.0")).into_string();
+        assert!(exact.contains("data-registry-slug=\"demo\""));
         assert!(exact.contains("href=\"/demo/-/packages?release=1.0\""));
         assert!(exact.contains("href=\"/demo/-/channels\""));
         assert!(exact.contains("aria-current=\"page\">Docs"));

@@ -32,8 +32,16 @@ use reference::render_package_reference_page;
 const ENTRIES_PER_PAGE: usize = 100;
 
 /// Options rendered per page on `/-/docs/<pkg>/<ver>/<platform>` so large
-/// package references stay comfortably under the 250 KiB HTML budget.
-const OPTIONS_PER_PAGE: usize = 150;
+/// package references stay comfortably under the Worker 1 MiB HTML budget.
+const OPTIONS_PER_PAGE: usize = 50;
+
+/// Maximum ability operations rendered inline inside `section=all` on
+/// `/-/docs/<pkg>/<ver>/<platform>` before linking to `?section=abilities`.
+const SECTION_ALL_ABILITIES_PREVIEW_CAP: usize = 25;
+
+/// Maximum participating packages rendered inline inside `section=all` on
+/// `/-/docs/<pkg>/<ver>/<platform>` before linking to `?section=packages`.
+const SECTION_ALL_PACKAGES_PREVIEW_CAP: usize = 50;
 
 /// Maximum summary excerpt length shown on `/-/docs` index rows.
 const INDEX_SUMMARY_MAX_CHARS: usize = 180;
@@ -231,6 +239,152 @@ pub(crate) async fn browse(
         ),
         Err(_) => Rendered::ServiceUnavailable,
     }
+}
+
+/// Resolves `GET /{slug}/-/docs/{pkg}` to the package's matching version and
+/// platform documentation coordinate in the selected release.
+///
+/// Used by the Release Picker on `/-/docs/<pkg>/<ver>/<plat>` so switching to a
+/// release where `{pkg}` changed version redirects cleanly instead of 404ing on
+/// the previous version path. Falls back to an available platform (preferring
+/// `x86_64-linux`) when the requested `?platform=` is absent in the target
+/// release, and returns `404` only when `{pkg}` has no native documentation in
+/// that release.
+pub(crate) async fn package_redirect(
+    svc: &RpcService,
+    headers: &HeaderMap,
+    slug: &str,
+    package: &str,
+    query: &BrowseQuery,
+) -> Rendered {
+    if let Some(limited) = browse_rate_limited(svc, headers).await {
+        return limited;
+    }
+    let Some((registry, _status)) = load_visible(svc, headers, slug).await else {
+        return Rendered::NotFound;
+    };
+    let requested_release = query
+        .release
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let context = match ReleaseContext::load(&svc.db, registry.id, requested_release, false).await {
+        Ok(context) => context,
+        Err(error) => return error,
+    };
+    let Some(release) = context.selected() else {
+        return Rendered::NotFound;
+    };
+    let catalog = match svc.db.release_browse_packages(registry.id, release).await {
+        Ok(Some(catalog)) => catalog,
+        Ok(None) => return Rendered::NotFound,
+        Err(_) => return Rendered::ServiceUnavailable,
+    };
+    let Some(pkg_entry) = catalog.iter().find(|entry| entry.package.name == package) else {
+        return Rendered::NotFound;
+    };
+
+    let requested_platform = query
+        .platform
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+
+    // Select the newest version in this release that publishes native
+    // documentation on at least one platform.
+    let mut documented_versions: Vec<_> = pkg_entry
+        .versions
+        .iter()
+        .filter(|version| {
+            version
+                .platforms
+                .values()
+                .any(|entry| entry.module_documentation.is_some())
+        })
+        .collect();
+    documented_versions.sort_by(|left, right| {
+        crate::filter::version_key(Some(&right.version))
+            .cmp(&crate::filter::version_key(Some(&left.version)))
+            .then_with(|| right.version.cmp(&left.version))
+    });
+
+    let mut chosen = None;
+    for version in documented_versions {
+        let mut platforms: Vec<&str> = version
+            .platforms
+            .iter()
+            .filter(|(_, entry)| entry.module_documentation.is_some())
+            .map(|(plat, _)| plat.as_str())
+            .collect();
+        platforms.sort_unstable();
+        let target_platform = requested_platform
+            .filter(|plat| platforms.contains(plat))
+            .or_else(|| {
+                platforms
+                    .iter()
+                    .copied()
+                    .find(|plat| *plat == "x86_64-linux")
+            })
+            .or_else(|| platforms.first().copied());
+        let Some(target_platform) = target_platform else {
+            continue;
+        };
+        match svc
+            .db
+            .native_documentation_locator(
+                registry.id,
+                package,
+                &version.version,
+                target_platform,
+                Some(release),
+            )
+            .await
+        {
+            Ok(Some(locator)) => {
+                chosen = Some(locator);
+                break;
+            }
+            Ok(None) => continue,
+            Err(_) => return Rendered::ServiceUnavailable,
+        }
+    }
+
+    let Some(locator) = chosen else {
+        return Rendered::NotFound;
+    };
+
+    let section = DocSection::from_query(query.section.as_deref()).query_token();
+    let scope = ReferenceScope::from_query(query.scope.as_deref()).query_token();
+    let visibility = VisibilityFilter::from_query(query.visibility.as_deref()).query_token();
+    let extensible = query.extensible.filter(|v| *v).map(|_| "true");
+    let writable = query.writable.filter(|v| *v).map(|_| "true");
+    let owner = query
+        .owner
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty());
+    let prefix = query
+        .prefix
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty());
+
+    Rendered::TemporaryRedirect(format!(
+        "{}?{}",
+        reference_path(slug, &locator.package, &locator.version, &locator.platform),
+        query_string(&[
+            ("release", Some(locator.release.as_str())),
+            ("digest", Some(locator.artifact.document_sha256.as_str())),
+            ("section", section),
+            ("scope", scope),
+            ("q", query.query()),
+            ("visibility", visibility),
+            ("owner", owner),
+            ("prefix", prefix),
+            ("extensible", extensible),
+            ("writable", writable),
+        ]),
+    ))
 }
 
 /// Resolves a coordinate URL to its exact native signed release reference.
@@ -474,6 +628,7 @@ mod tests {
                 summary: "Network configuration entry".to_string(),
                 terms,
                 owner: None,
+                path: None,
             }
         };
         let doc = |pkg: &str, platform: &str, count: usize| {
@@ -920,13 +1075,13 @@ mod tests {
     }
 
     #[test]
-    fn package_reference_filters_options_and_paginates_at_150_under_250_kib() {
+    fn package_reference_filters_options_and_paginates_at_50_under_250_kib() {
         let context = sample_context();
         let reference = sample_module_reference(220);
         let digest = format!("sha256:{}", "c".repeat(64));
         let siblings = vec![("x86_64-linux".to_string(), digest.clone())];
 
-        // Page 1 of 221 package-owned options renders exactly 150 options and stays < 250 KiB.
+        // Page 1 of 221 package-owned options renders exactly 50 options and stays < 250 KiB.
         let Rendered::Html(p1) = render_package_reference_page(
             "acme/main",
             &context,
@@ -948,8 +1103,8 @@ mod tests {
             panic!("expected HTML");
         };
         assert_eq!(p1.matches("class=\"ref-option\"").count(), OPTIONS_PER_PAGE);
-        assert!(p1.contains("Showing 1–150 of 221 options."));
-        assert!(p1.contains("page 1 of 2"));
+        assert!(p1.contains("Showing 1–50 of 221 options."));
+        assert!(p1.contains("page 1 of 5"));
         assert!(!p1.contains("<section id=\"overview\""));
         assert!(!p1.contains("<section id=\"abilities\""));
         assert!(
@@ -959,8 +1114,8 @@ mod tests {
         );
         assert_strict_csp(&p1);
 
-        // Page 2 renders the remaining 71 package-owned options.
-        let Rendered::Html(p2) = render_package_reference_page(
+        // Page 5 renders the remaining 21 package-owned options.
+        let Rendered::Html(p5) = render_package_reference_page(
             "acme/main",
             &context,
             "2026.9.0",
@@ -972,7 +1127,7 @@ mod tests {
             &reference,
             &BrowseQuery {
                 section: Some("options".into()),
-                page: Some(2),
+                page: Some(5),
                 ..BrowseQuery::default()
             },
             None,
@@ -981,9 +1136,9 @@ mod tests {
         ) else {
             panic!("expected HTML");
         };
-        assert_eq!(p2.matches("class=\"ref-option\"").count(), 71);
-        assert!(p2.contains("Showing 151–221 of 221 options."));
-        assert!(p2.len() < 250 * 1024);
+        assert_eq!(p5.matches("class=\"ref-option\"").count(), 21);
+        assert!(p5.contains("Showing 201–221 of 221 options."));
+        assert!(p5.len() < 250 * 1024);
 
         // Visibility=internal narrows strictly to internal options.
         let Rendered::Html(internal_only) = render_package_reference_page(
@@ -1358,6 +1513,7 @@ source_nar_hash = ""
                 summary: summary.to_string(),
                 terms,
                 owner: None, // Simulate legacy already-indexed DB rows without `owner`.
+                path: None,
             }
         };
 
@@ -1788,5 +1944,454 @@ source_nar_hash = ""
         ));
         assert!(lib_html.contains("Include transitive dependency abilities (+2)"));
         assert_strict_csp(&lib_html);
+    }
+
+    #[tokio::test]
+    async fn package_redirect_resolves_version_change_and_platform_fallback_across_releases() {
+        use aos_hub_db::db::{IndexSnapshot, ReleaseArtifactSnapshot, ReleaseSnapshotArtifact};
+        use sha2::{Digest as _, Sha256};
+
+        let (svc, db) = crate::service::cache_upload_tests::delivery_test_service().await;
+        let registry_id = db
+            .register_registry("redirect-docs", &[], false)
+            .await
+            .unwrap();
+        let slug = db.registry_by_id(registry_id).await.unwrap().unwrap().slug;
+
+        let commit_v1 = "1".repeat(40);
+        let tag_v1 = "2".repeat(40);
+        let commit_v2 = "3".repeat(40);
+        let tag_v2 = "4".repeat(40);
+        let commit_v3 = "5".repeat(40);
+        let tag_v3 = "6".repeat(40);
+
+        let h1 = "a".repeat(32);
+        let p1 = format!("/nix/store/{h1}-nginx-126");
+        let d1 = format!("sha256:{}", "a".repeat(64));
+
+        let h2 = "b".repeat(32);
+        let p2 = format!("/nix/store/{h2}-nginx-127");
+        let d2 = format!("sha256:{}", "b".repeat(64));
+
+        let mut pkg_v1: aos_registry_format::manifest::PackageToml = toml::from_str(
+            r#"
+[package]
+name = "nginx"
+description = "HTTP server"
+license = "MIT"
+maintainer = "aos"
+[[versions]]
+version = "1.26.0"
+[versions.platforms.x86_64-linux]
+store_path = "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-nginx"
+nar_hash = "sha256:aa"
+nar_size = 10
+closure_size = 10
+source_drv = ""
+source_nar_hash = ""
+"#,
+        )
+        .unwrap();
+        pkg_v1.versions[0]
+            .platforms
+            .get_mut("x86_64-linux")
+            .unwrap()
+            .module_documentation = Some(aos_registry_format::manifest::NativeArtifactMeta {
+            store_path: p1.clone(),
+            nar_hash: format!("sha256:{}", "0".repeat(64)),
+            nar_size: 256,
+            references: Vec::new(),
+            document_sha256: d1.clone(),
+            document_size: 64,
+        });
+
+        // Release 2 updates nginx to 1.27.0 and only ships aarch64-linux (tests platform fallback).
+        let mut pkg_v2: aos_registry_format::manifest::PackageToml = toml::from_str(
+            r#"
+[package]
+name = "nginx"
+description = "HTTP server"
+license = "MIT"
+maintainer = "aos"
+[[versions]]
+version = "1.27.0"
+[versions.platforms.aarch64-linux]
+store_path = "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-nginx"
+nar_hash = "sha256:bb"
+nar_size = 10
+closure_size = 10
+source_drv = ""
+source_nar_hash = ""
+"#,
+        )
+        .unwrap();
+        pkg_v2.versions[0]
+            .platforms
+            .get_mut("aarch64-linux")
+            .unwrap()
+            .module_documentation = Some(aos_registry_format::manifest::NativeArtifactMeta {
+            store_path: p2.clone(),
+            nar_hash: format!("sha256:{}", "0".repeat(64)),
+            nar_size: 256,
+            references: Vec::new(),
+            document_sha256: d2.clone(),
+            document_size: 64,
+        });
+
+        let a1 = vec![ReleaseSnapshotArtifact {
+            package_name: "nginx".into(),
+            package_version: "1.26.0".into(),
+            platform: "x86_64-linux".into(),
+            artifact_kind: "output".into(),
+            store_path: p1.clone(),
+            store_hash: h1,
+        }];
+        let m1 = hex::encode(Sha256::digest(serde_json::to_vec(&a1).unwrap()));
+        let a2 = vec![ReleaseSnapshotArtifact {
+            package_name: "nginx".into(),
+            package_version: "1.27.0".into(),
+            platform: "aarch64-linux".into(),
+            artifact_kind: "output".into(),
+            store_path: p2.clone(),
+            store_hash: h2,
+        }];
+        let m2 = hex::encode(Sha256::digest(serde_json::to_vec(&a2).unwrap()));
+        let a3: Vec<ReleaseSnapshotArtifact> = Vec::new();
+        let m3 = hex::encode(Sha256::digest(serde_json::to_vec(&a3).unwrap()));
+
+        db.retain_release_browse_catalog(registry_id, &commit_v1, &[pkg_v1], Some("2026.8.0"))
+            .await
+            .unwrap();
+        db.retain_native_documentation(
+            registry_id,
+            &commit_v1,
+            &[NativeDocumentationIndex {
+                package: "nginx".into(),
+                version: "1.26.0".into(),
+                platform: "x86_64-linux".into(),
+                document_sha256: d1.clone(),
+                store_path: p1,
+                search: Vec::new(),
+            }],
+        )
+        .await
+        .unwrap();
+        db.retain_release_browse_catalog(registry_id, &commit_v2, &[pkg_v2], Some("2026.9.0"))
+            .await
+            .unwrap();
+        db.retain_native_documentation(
+            registry_id,
+            &commit_v2,
+            &[NativeDocumentationIndex {
+                package: "nginx".into(),
+                version: "1.27.0".into(),
+                platform: "aarch64-linux".into(),
+                document_sha256: d2.clone(),
+                store_path: p2,
+                search: Vec::new(),
+            }],
+        )
+        .await
+        .unwrap();
+        db.retain_release_browse_catalog(registry_id, &commit_v3, &[], Some("2026.10.0"))
+            .await
+            .unwrap();
+        db.retain_native_documentation(registry_id, &commit_v3, &[])
+            .await
+            .unwrap();
+
+        db.apply_snapshot(
+            registry_id,
+            &IndexSnapshot {
+                commit: commit_v3.clone(),
+                name: "Redirect docs".into(),
+                releases: vec![
+                    ReleaseRow {
+                        semver: "2026.8.0".into(),
+                        tag_oid: tag_v1.clone(),
+                        commit_oid: commit_v1.clone(),
+                        signer: Some("key".into()),
+                        tagged_at: Some(1),
+                        pack_present: true,
+                    },
+                    ReleaseRow {
+                        semver: "2026.9.0".into(),
+                        tag_oid: tag_v2.clone(),
+                        commit_oid: commit_v2.clone(),
+                        signer: Some("key".into()),
+                        tagged_at: Some(2),
+                        pack_present: true,
+                    },
+                    ReleaseRow {
+                        semver: "2026.10.0".into(),
+                        tag_oid: tag_v3.clone(),
+                        commit_oid: commit_v3.clone(),
+                        signer: Some("key".into()),
+                        tagged_at: Some(3),
+                        pack_present: true,
+                    },
+                ],
+                release_artifact_snapshots: vec![
+                    ReleaseArtifactSnapshot {
+                        release_tag: "2026.8.0".into(),
+                        source_commit: commit_v1,
+                        verified_tag_oid: tag_v1,
+                        manifest_digest: m1,
+                        artifacts: a1,
+                        container_release: None,
+                    },
+                    ReleaseArtifactSnapshot {
+                        release_tag: "2026.9.0".into(),
+                        source_commit: commit_v2,
+                        verified_tag_oid: tag_v2,
+                        manifest_digest: m2,
+                        artifacts: a2,
+                        container_release: None,
+                    },
+                    ReleaseArtifactSnapshot {
+                        release_tag: "2026.10.0".into(),
+                        source_commit: commit_v3,
+                        verified_tag_oid: tag_v3,
+                        manifest_digest: m3,
+                        artifacts: a3,
+                        container_release: None,
+                    },
+                ],
+                ..IndexSnapshot::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        let headers = HeaderMap::new();
+        // Switching to 2026.9.0 while carrying platform=x86_64-linux resolves to
+        // version 1.27.0 and falls back to aarch64-linux while keeping section/scope.
+        let Rendered::TemporaryRedirect(target) = package_redirect(
+            &svc,
+            &headers,
+            &slug,
+            "nginx",
+            &BrowseQuery {
+                release: Some("2026.9.0".into()),
+                platform: Some("x86_64-linux".into()),
+                section: Some("options".into()),
+                scope: Some("deps".into()),
+                ..BrowseQuery::default()
+            },
+        )
+        .await
+        else {
+            panic!("expected redirect");
+        };
+        assert_eq!(
+            target,
+            format!(
+                "/{slug}/-/docs/nginx/1.27.0/aarch64-linux?release=2026.9.0&digest={}&section=options&scope=deps",
+                urlencode(&d2)
+            )
+        );
+
+        // Switching to a release where nginx was removed returns 404.
+        let absent = package_redirect(
+            &svc,
+            &headers,
+            &slug,
+            "nginx",
+            &BrowseQuery {
+                release: Some("2026.10.0".into()),
+                platform: Some("x86_64-linux".into()),
+                ..BrowseQuery::default()
+            },
+        )
+        .await;
+        assert!(matches!(absent, Rendered::NotFound));
+    }
+
+    #[test]
+    fn section_all_preview_caps_abilities_and_packages_and_prefix_tree_tracks_active_filters() {
+        let context = sample_context();
+        let src = |owner: &str| DefinitionSource {
+            file: "/module.nix".into(),
+            owner: owner.into(),
+            priority: 100,
+            provenance: "package".into(),
+        };
+        let mut reference = sample_module_reference(10);
+        // Add 35 participating operations and 70 participating packages.
+        let mut ops = BTreeMap::new();
+        for idx in 0..35 {
+            ops.insert(
+                format!("op_{idx:02}"),
+                OperationReference {
+                    input: BTreeMap::new(),
+                    result: BTreeMap::new(),
+                    input_type: OptionType::Submodule {
+                        fields: BTreeMap::new(),
+                        open: false,
+                    },
+                    input_defaults: Vec::new(),
+                    result_type: OptionType::Submodule {
+                        fields: BTreeMap::new(),
+                        open: false,
+                    },
+                    handler_available: true,
+                    configured_effects: vec!["main".into()],
+                    sources: OperationSources {
+                        input: vec![src("@base")],
+                        result: vec![src("@base")],
+                        handler: vec![src("systemd-backend")],
+                        effects: vec![src("nginx")],
+                    },
+                },
+            );
+        }
+        reference.abilities.insert("service".into(), ops);
+        for idx in 0..70 {
+            reference.packages.push(PackageIdentity {
+                name: format!("dep-{idx:02}"),
+                version: "1.0.0".into(),
+                version_requirement: None,
+            });
+        }
+        let digest = format!("sha256:{}", "9".repeat(64));
+        let siblings = vec![("x86_64-linux".to_string(), digest.clone())];
+
+        let Rendered::Html(all_html) = render_package_reference_page(
+            "andyl/aos",
+            &context,
+            "2026.9.0",
+            "nginx",
+            "1.27.0",
+            "x86_64-linux",
+            &digest,
+            &siblings,
+            &reference,
+            &BrowseQuery::default(),
+            None,
+            Instant::now(),
+            &SessionIndicator::default(),
+        ) else {
+            panic!("expected HTML");
+        };
+        // Release Picker submits to release-resolving `/-/docs/nginx` carrying platform.
+        assert!(all_html.contains("action=\"/andyl/aos/-/docs/nginx\""));
+        assert!(
+            all_html.contains("<input type=\"hidden\" name=\"platform\" value=\"x86_64-linux\">")
+        );
+        // Abilities and packages are preview-capped in section=all with View all CTAs.
+        assert_eq!(
+            all_html.matches("data-ref-kind=\"operation\"").count(),
+            SECTION_ALL_ABILITIES_PREVIEW_CAP
+        );
+        assert!(all_html.contains("Showing 25 of 35 operations — View all in Abilities section →"));
+        assert!(all_html.contains("Showing 50 of 73 participating packages — View all →"));
+        assert!(all_html.len() < 1024 * 1024);
+
+        // OptionPrefixTree counts match active filters (`visibility=internal` -> total 1).
+        let Rendered::Html(filtered_html) = render_package_reference_page(
+            "andyl/aos",
+            &context,
+            "2026.9.0",
+            "nginx",
+            "1.27.0",
+            "x86_64-linux",
+            &digest,
+            &siblings,
+            &reference,
+            &BrowseQuery {
+                visibility: Some("internal".into()),
+                ..BrowseQuery::default()
+            },
+            None,
+            Instant::now(),
+            &SessionIndicator::default(),
+        ) else {
+            panic!("expected HTML");
+        };
+        assert!(filtered_html.contains(
+            "<span class=\"ref-tree-shell-title\">Namespaces</span><span class=\"ref-count\">(1)</span>"
+        ));
+    }
+
+    #[test]
+    fn native_index_deep_links_include_target_page_and_exact_dotted_segment_anchors() {
+        let context = sample_context();
+        let sha = format!("sha256:{}", "7".repeat(64));
+        let mut search = vec![SearchDocument {
+            kind: "package".into(),
+            key: "nginx".into(),
+            title: "nginx".into(),
+            summary: "1.27.0".into(),
+            terms: BTreeMap::from([("nginx".into(), 100)]),
+            owner: Some("nginx".into()),
+            path: None,
+        }];
+        for idx in 0..65 {
+            let key = format!("aos.nginx.opt_{idx:03}");
+            search.push(SearchDocument {
+                kind: "option".into(),
+                key: key.clone(),
+                title: key,
+                summary: "Option".into(),
+                terms: BTreeMap::from([("nginx".into(), 100)]),
+                owner: Some("nginx".into()),
+                path: None,
+            });
+        }
+        // Add a dotted-segment option that sorts last (page 2).
+        let dotted_segments = vec![
+            "aos".to_string(),
+            "nginx".to_string(),
+            "z_vhosts".to_string(),
+            "example.com".to_string(),
+            "port".to_string(),
+        ];
+        search.push(SearchDocument {
+            kind: "option".into(),
+            key: dotted_segments.join("."),
+            title: dotted_segments.join("."),
+            summary: "Vhost port".into(),
+            terms: BTreeMap::from([("vhost".into(), 100), ("nginx".into(), 100)]),
+            owner: Some("nginx".into()),
+            path: Some(dotted_segments.clone()),
+        });
+        let docs = vec![NativeDocumentationIndex {
+            package: "nginx".into(),
+            version: "1.27.0".into(),
+            platform: "x86_64-linux".into(),
+            document_sha256: sha.clone(),
+            store_path: "/nix/store/x-nginx".into(),
+            search,
+        }];
+
+        let Rendered::Html(html) = native_index_page(
+            "acme/main",
+            &context,
+            "2026.9.0",
+            &BrowseQuery {
+                kind: Some("option".into()),
+                ..BrowseQuery::default()
+            },
+            &docs,
+            None,
+            Instant::now(),
+            &SessionIndicator::default(),
+        ) else {
+            panic!("expected HTML");
+        };
+
+        // Option #0 is on page 1 (no &page=), option #60 is on page 2 (&page=2).
+        let p1_anchor = option_anchor(&["aos".into(), "nginx".into(), "opt_000".into()]);
+        let p2_anchor = option_anchor(&["aos".into(), "nginx".into(), "opt_060".into()]);
+        let dotted_anchor = option_anchor(&dotted_segments);
+        assert!(html.contains(&format!("digest={}#{p1_anchor}", urlencode(&sha))));
+        assert!(html.contains(&format!(
+            "digest={}&amp;page=2#{p2_anchor}",
+            urlencode(&sha)
+        )));
+        assert!(html.contains(&format!(
+            "digest={}&amp;page=2#{dotted_anchor}",
+            urlencode(&sha)
+        )));
     }
 }

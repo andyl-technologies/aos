@@ -134,6 +134,12 @@ pub fn images_page(
     let path = format!("/{slug}/-/images");
     let mut browse = browse.normalized();
     browse.release = context.selected().or(browse.release);
+    // Channel filtering applies only across `release=all`. When a specific
+    // release is selected, the channel dropdown is hidden, so clear any stale
+    // `channel=` filter instead of trapping the user in an invisible filter.
+    if !context.is_all() {
+        browse.channel = None;
+    }
 
     let setup = RegistrySetup::new(registry, status, download_base, &[]);
     let origin = Origin {
@@ -168,7 +174,6 @@ pub fn images_page(
     let page = pager.slice(&matches);
     let kept: Vec<(&str, &str)> = [
         ("q", browse.query),
-        ("channel", browse.channel),
         ("architecture", browse.architecture),
         ("format", browse.format),
         ("target", browse.target),
@@ -327,7 +332,7 @@ fn filter_form(
     }
 
     html! {
-        form.catalog-filters method="get" data-live role="search" aria-label="Search images" {
+        form.catalog-filters method="get" action=(path) role="search" aria-label="Search images" {
             (hidden_inputs(&kept))
             div.catalog-search {
                 label {
@@ -418,6 +423,51 @@ fn checksum_command(sha256: &str, filename: &str) -> String {
     )
 }
 
+/// Renders the delivery-aware download control for one system disk image.
+///
+/// Reused by both `/{slug}/-/images` and `/{slug}/-/packages/{name}` so
+/// store-backed, private, and split-origin CDN registries always emit working
+/// download links or verified CLI commands.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn image_download_control(
+    registry: &RegistryRecord,
+    setup: &RegistrySetup,
+    download_base: Option<&str>,
+    hub_url: Option<&str>,
+    package: &str,
+    release: &str,
+    platform: &str,
+    format: &str,
+    store_path: &str,
+    delivery: &aos_registry_format::manifest::ImageDelivery,
+) -> Html {
+    if !store_path.is_empty() {
+        return download_commands_parts(
+            registry,
+            setup,
+            hub_url,
+            package,
+            release,
+            platform,
+            format,
+            &delivery.architecture,
+        );
+    }
+    if registry.visibility != "public" {
+        return html! {
+            a href=(format!("/-/images/{}/{}", registry.id, delivery.object_key))
+                download=(delivery.filename) { "Download" }
+        };
+    }
+    html! {
+        @match download_base {
+            Some(base) => a href=(format!("{}/{}", base.trim_end_matches('/'), delivery.object_key))
+                download=(delivery.filename) { "Download" },
+            None => span.dim { "route unavailable" },
+        }
+    }
+}
+
 /// Renders the way to fetch one image.
 ///
 /// A store-backed image has no plain file to link, so it is downloaded with a
@@ -425,45 +475,53 @@ fn checksum_command(sha256: &str, filename: &str) -> String {
 /// to the canonical registry surface for public registries, or through the
 /// same-origin Hub control-image route for private registries.
 fn download(image: &IndexedSystemImage, origin: &Origin<'_>) -> Html {
-    if !image.store_path.is_empty() {
-        return download_commands(image, origin);
-    }
-    if origin.registry.visibility != "public" {
-        return html! {
-            a href=(format!("/-/images/{}/{}", origin.registry.id, image.delivery.object_key))
-                download=(image.delivery.filename) { "Download" }
-        };
-    }
-    html! {
-        @match origin.download_base {
-            Some(base) => a href=(format!("{}/{}", base.trim_end_matches('/'), image.delivery.object_key))
-                download=(image.delivery.filename) { "Download" },
-            None => span.dim { "route unavailable" },
-        }
-    }
+    image_download_control(
+        origin.registry,
+        origin.setup,
+        origin.download_base,
+        Some(origin.hub_url),
+        &image.package,
+        &image.release,
+        &image.platform,
+        &image.format,
+        &image.store_path,
+        &image.delivery,
+    )
 }
 
-fn download_commands(image: &IndexedSystemImage, origin: &Origin<'_>) -> Html {
-    let hub_command = [
-        ("hub", origin.hub_url),
-        ("registry", origin.registry.slug.as_str()),
-        ("package", image.package.as_str()),
-        ("release", image.release.as_str()),
-        ("architecture", image.delivery.architecture.as_str()),
-        ("format", image.format.as_str()),
-    ]
-    .into_iter()
-    .fold(
+#[allow(clippy::too_many_arguments)]
+fn download_commands_parts(
+    registry: &RegistryRecord,
+    setup: &RegistrySetup,
+    hub_url: Option<&str>,
+    package: &str,
+    release: &str,
+    platform: &str,
+    format: &str,
+    architecture: &str,
+) -> Html {
+    let mut hub_flags: Vec<(&str, &str)> = Vec::with_capacity(6);
+    if let Some(hub_url) = hub_url.filter(|value| !value.is_empty()) {
+        hub_flags.push(("hub", hub_url));
+    }
+    hub_flags.extend([
+        ("registry", registry.slug.as_str()),
+        ("package", package),
+        ("release", release),
+        ("architecture", architecture),
+        ("format", format),
+    ]);
+    let hub_command = hub_flags.into_iter().fold(
         String::from("aos image download"),
         |command, (flag, value)| format!("{command} --{flag}={}", shell_argument(value)),
     );
 
-    let pinned = origin.setup.pinned(Some(&image.release));
+    let pinned = setup.pinned(Some(release));
     let apm_command = pinned.add_command(false).map(|add| {
         format!(
             "{add}\n{} --format {}",
-            pinned.package_command("image download", &image.package),
-            shell_argument(&image.format)
+            pinned.package_command("image download", package),
+            shell_argument(format)
         )
     });
 
@@ -472,11 +530,25 @@ fn download_commands(image: &IndexedSystemImage, origin: &Origin<'_>) -> Html {
         @if let Some(apm_command) = apm_command {
             details {
                 summary { "Download with APM" }
-                p { "Pins this release. Run on a host matching " code { (image.platform) } "." }
+                p { "Pins this release. Run on a host matching " code { (platform) } "." }
                 (command("APM image download commands", &apm_command))
             }
         }
     }
+}
+
+#[cfg(test)]
+fn download_commands(image: &IndexedSystemImage, origin: &Origin<'_>) -> Html {
+    download_commands_parts(
+        origin.registry,
+        origin.setup,
+        Some(origin.hub_url),
+        &image.package,
+        &image.release,
+        &image.platform,
+        &image.format,
+        &image.delivery.architecture,
+    )
 }
 
 fn image_facts(image: &IndexedSystemImage, targets: &str) -> Html {
@@ -888,5 +960,41 @@ mod tests {
         );
         assert!(html.contains("aos-2026.12.0-dev.1.qcow2"), "{html}");
         assert!(html.contains("/demo/-/channels/edge"), "{html}");
+    }
+
+    #[test]
+    fn specific_release_ignores_stale_channel_filter_and_omits_data_live() {
+        let single_context = super::super::fixtures::release_context("2026.09");
+        let images = vec![indexed_image("qcow2", "2026.09")];
+        // Even if a user arrived from `release=all&channel=stable` (where 2026.09 is NOT in stable),
+        // switching to specific release 2026.09 must ignore `channel=stable` instead of hiding images.
+        let html = images_page(
+            &registry(),
+            None,
+            &images,
+            &image_channels(),
+            Some("https://download.example/demo"),
+            "https://hub.example",
+            &ImageBrowse {
+                channel: Some("stable"),
+                ..ImageBrowse::default()
+            },
+            &single_context,
+            Instant::now(),
+            &anon(),
+        );
+        assert!(html.contains("aos-2026.09.qcow2"), "{html}");
+        assert!(!html.contains("No matching images"));
+        assert!(!html.contains("data-live"));
+        assert!(html.contains("action=\"/demo/-/images\""));
+        // Release picker must not carry `channel=` across release switches.
+        let picker_menu = html
+            .split("class=\"release-menu\"")
+            .nth(1)
+            .unwrap()
+            .split("</form>")
+            .next()
+            .unwrap();
+        assert!(!picker_menu.contains("name=\"channel\""));
     }
 }

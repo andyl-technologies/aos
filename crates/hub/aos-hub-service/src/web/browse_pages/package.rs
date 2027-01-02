@@ -13,6 +13,7 @@ use maud::{Html, html};
 
 use super::RegistrySetup;
 use super::chrome::{command, crumb, document, hash, query_string, registry_crumbs, state_line};
+use super::images::image_download_control;
 use super::setup::{narinfo_link, store_path_link};
 use crate::web::assets::asset_version;
 use crate::web::console::manage::ui::{self, Tone};
@@ -35,6 +36,13 @@ const INLINE_OPTION_LIMIT: usize = 20;
 
 /// Maximum compatibility requirement badges shown per kind in the docs summary card.
 const DOC_CARD_MAX_COMPAT_BADGES: usize = 4;
+
+/// Maximum store references rendered inline inside `#versions` before linking
+/// to `#dependencies`, avoiding triplicating huge store-reference lists.
+const ARTIFACT_INLINE_REF_CAP: usize = 12;
+
+/// Maximum store references printed inside `#integrity` raw metadata.
+const RAW_METADATA_REF_CAP: usize = 100;
 
 /// One store reference, resolved to the package that publishes it if possible.
 ///
@@ -60,8 +68,11 @@ pub struct PackageClosure {
     pub platform: String,
     /// The latest package version available for this architecture in the release.
     pub version: String,
-    /// Forward references of this architecture's artifact.
+    /// Forward references of this architecture's artifact, capped by the
+    /// handler. [`PackageClosure::dependencies_total`] carries the uncapped count.
     pub dependencies: Vec<ResolvedDependency>,
+    /// The total number of forward dependencies before the display cap.
+    pub dependencies_total: usize,
     /// Packages that reference this one, as `(name, version)`, capped by the
     /// handler. [`PackageClosure::reverse_total`] carries the uncapped count.
     pub reverse: Vec<(String, String)>,
@@ -200,7 +211,7 @@ pub fn package_page(
             a href="#integrity" { "Integrity" }
         }
         (install(detail, setup, release))
-        (disk_images(slug, detail))
+        (disk_images(registry, detail, setup, release))
         (versions(detail, setup))
         (about(detail, latest.map(String::as_str)))
         @if show_docs {
@@ -254,12 +265,16 @@ pub fn package_page(
         }
     };
 
+    let packages_crumb_href = match release.filter(|value| !value.is_empty()) {
+        Some(release) => format!("/{slug}/-/packages?release={}", urlencode(release)),
+        None => format!("/{slug}/-/packages"),
+    };
     document(
         &detail.name,
         &registry_crumbs(
             slug,
             &[
-                (format!("/{slug}/-/packages"), "Packages".into()),
+                (packages_crumb_href, "Packages".into()),
                 crumb(&detail.name),
             ],
         ),
@@ -365,18 +380,34 @@ fn about(detail: &PackageDetail, latest: Option<&str>) -> Html {
     html! { section #about { h2 { "About" } (ui::facts(&rows)) } }
 }
 
-/// Links the bootable disks that system packages publish.
-fn disk_images(slug: &str, detail: &PackageDetail) -> Html {
+/// Links the bootable disks that system packages publish using the same
+/// delivery-aware download resolution as `/{slug}/-/images`.
+fn disk_images(
+    registry: &RegistryRecord,
+    detail: &PackageDetail,
+    setup: &RegistrySetup,
+    release: Option<&str>,
+) -> Html {
+    let slug = &registry.slug;
     let images: Vec<_> = artifacts(detail)
-        .flat_map(|(version, artifact)| artifact.images.iter().map(move |image| (version, image)))
+        .flat_map(|(version, artifact)| {
+            artifact
+                .images
+                .iter()
+                .map(move |image| (version, artifact, image))
+        })
         .collect();
     if images.is_empty() {
         return html! {};
     }
+    let browse_images_href = match release.filter(|value| !value.is_empty()) {
+        Some(rel) => format!("/{slug}/-/images?release={}", urlencode(rel)),
+        None => format!("/{slug}/-/images"),
+    };
     html! {
         section #images {
             h2 { "Disk images" }
-            p { a href=(format!("/{slug}/-/images")) { "Browse all images →" } }
+            p { a href=(browse_images_href) { "Browse all images →" } }
             div.table-scroll role="region" aria-label="Disk images" tabindex="0" {
                 table {
                     thead { tr {
@@ -386,15 +417,28 @@ fn disk_images(slug: &str, detail: &PackageDetail) -> Html {
                         th scope="col" { "Size" }
                         th scope="col" { "Disk image" }
                     } }
-                    tbody { @for (version, image) in images {
+                    tbody { @for (version, artifact, image) in images {
+                        @let image_release = release
+                            .filter(|value| !value.is_empty())
+                            .unwrap_or(&image.delivery.release);
                         tr {
                             td { (version.version) }
                             td { (image.delivery.architecture) }
                             td { (image.format) }
                             td { (human_size(image.delivery.byte_size)) }
                             td {
-                                a href=(format!("/{slug}/{}", image.delivery.object_key))
-                                    download=(image.delivery.filename) { "Download" }
+                                (image_download_control(
+                                    registry,
+                                    setup,
+                                    setup.download_base(),
+                                    setup.hub_url(),
+                                    &detail.name,
+                                    image_release,
+                                    &artifact.platform,
+                                    &image.format,
+                                    &image.store_path,
+                                    &image.delivery,
+                                ))
                             }
                         }
                     } }
@@ -461,7 +505,13 @@ fn artifact_rows(
                 tr.artifact-detail {
                     th scope="row" { "references" }
                     td.artifact-references colspan="3" {
-                        @for reference in &artifact.refs { (narinfo_link(setup, reference)) " " }
+                        @let shown = artifact.refs.len().min(ARTIFACT_INLINE_REF_CAP);
+                        @for reference in &artifact.refs[..shown] { (narinfo_link(setup, reference)) " " }
+                        @if artifact.refs.len() > shown {
+                            a.dim href="#dependencies" {
+                                "… +" (artifact.refs.len() - shown) " more (see Dependencies)"
+                            }
+                        }
                     }
                 }
             }
@@ -1089,7 +1139,8 @@ fn dependencies(
                     h3 { (closure.platform) }
                     p.dim { "Version " code { (closure.version) } " in this release." }
 
-                    h4 { "Dependencies (" (closure.dependencies.len()) ")" }
+                    @let dep_total = closure.dependencies_total.max(closure.dependencies.len());
+                    h4 { "Dependencies (" (dep_total) ")" }
                     @if closure.dependencies.is_empty() {
                         p.dim { "No runtime dependencies recorded." }
                     } @else {
@@ -1102,6 +1153,9 @@ fn dependencies(
                                 None => (narinfo_link(setup, &dependency.hash)),
                             } }
                         } }
+                        @if dep_total > closure.dependencies.len() {
+                            p.dim { "… and " (dep_total - closure.dependencies.len()) " more" }
+                        }
                     }
 
                     h4 { "Required by (" (closure.reverse_total) ")" }
@@ -1149,7 +1203,17 @@ fn raw_metadata(detail: &PackageDetail) -> String {
                 let _ = writeln!(text, "  source_drv    {}", artifact.source_drv);
             }
             if !artifact.refs.is_empty() {
-                let _ = writeln!(text, "  references    {}", artifact.refs.join(" "));
+                let shown = artifact.refs.len().min(RAW_METADATA_REF_CAP);
+                if artifact.refs.len() > shown {
+                    let _ = writeln!(
+                        text,
+                        "  references    {} … (+{} more)",
+                        artifact.refs[..shown].join(" "),
+                        artifact.refs.len() - shown
+                    );
+                } else {
+                    let _ = writeln!(text, "  references    {}", artifact.refs.join(" "));
+                }
             }
         }
     }
@@ -1333,6 +1397,7 @@ mod tests {
                     version: None,
                 },
             ],
+            dependencies_total: 2,
             reverse: vec![("git".into(), "2.43.0".into())],
             reverse_total: 1,
         };
@@ -2040,5 +2105,201 @@ mod tests {
         assert!(html.contains("Include transitive dependency abilities (+1)"));
         assert!(html.contains("scope=deps#abilities"));
         assert_strict_csp(&html);
+    }
+
+    #[test]
+    fn disk_images_reuse_delivery_aware_downloads_and_preserve_release_links() {
+        use aos_hub_db::db::ImageDetail;
+        use aos_registry_format::manifest::{
+            ImageArtifactContractDocumentReference, ImageArtifactContractReference,
+            ImageCompression, ImageDelivery, ImageTarget,
+        };
+
+        let make_delivery = |object_key: &str| ImageDelivery {
+            schema_version: 3,
+            release: "2026.9.0".into(),
+            platform: "x86_64-linux".into(),
+            architecture: "x86_64".into(),
+            logical_image_id: "d".repeat(64),
+            logical_disk_sha256: "a".repeat(64),
+            filename: "aos-2026.9.0.qcow2".into(),
+            object_key: object_key.into(),
+            media_type: "application/vnd.aos.disk-image.qcow2".into(),
+            compression: ImageCompression::None,
+            byte_size: 4096,
+            sha256: "b".repeat(64),
+            compatible_targets: vec![ImageTarget::QemuKvm],
+            artifact_contract: ImageArtifactContractReference {
+                schema: "aos.image.metadata/v2".into(),
+                document: ImageArtifactContractDocumentReference {
+                    filename: "metadata".into(),
+                    object_key: "releases/edge/2026.9.0/images/server/x86_64-linux/metadata".into(),
+                    store_path: String::new(),
+                    nar_hash: String::new(),
+                    nar_size: 0,
+                    media_type: "application/json".into(),
+                    byte_size: 128,
+                    sha256: "c".repeat(64),
+                },
+                artifacts: None,
+            },
+        };
+
+        let direct_obj = "releases/edge/2026.9.0/images/server/x86_64-linux/qcow2";
+        let make_detail = |store_path: &str| PackageDetail {
+            name: "aos-system".into(),
+            description: "System".into(),
+            homepage: None,
+            license: "MIT".into(),
+            maintainer: "aos".into(),
+            sysroot: true,
+            versions: vec![VersionDetail {
+                version: "2026.9.0".into(),
+                previous: None,
+                platforms: vec![PlatformDetail {
+                    platform: "x86_64-linux".into(),
+                    store_path: "/nix/store/aaaa-aos-system".into(),
+                    nar_hash: "sha256:aa".into(),
+                    nar_size: 1024,
+                    closure_size: 4096,
+                    source_drv: String::new(),
+                    refs: Vec::new(),
+                    images: vec![ImageDetail {
+                        format: "qcow2".into(),
+                        store_path: store_path.into(),
+                        nar_hash: String::new(),
+                        nar_size: 0,
+                        delivery: make_delivery(direct_obj),
+                    }],
+                }],
+            }],
+        };
+
+        let reg = registry();
+        let ctx = release_context("2026.9.0");
+
+        // 1. Public split-origin CDN direct image uses download_base + preserves ?release=.
+        let cdn_setup =
+            setup(&reg, "https://cdn.example/demo", &[]).with_hub_url("https://hub.example");
+        let cdn_html = package_page(
+            &reg,
+            None,
+            &make_detail(""),
+            &[],
+            &cdn_setup,
+            &ctx,
+            None,
+            false,
+            None,
+            false,
+            Instant::now(),
+            &anon(),
+        );
+        assert!(cdn_html.contains("href=\"/demo/-/images?release=2026.9.0\""));
+        assert!(cdn_html.contains("href=\"/demo/-/packages?release=2026.9.0\""));
+        assert!(cdn_html.contains(&format!("href=\"https://cdn.example/demo/{direct_obj}\"")));
+        assert!(!cdn_html.contains(&format!("href=\"/demo/{direct_obj}\"")));
+
+        // 2. Private registry direct image routes through /-/images/{id}/{key}.
+        let mut private_reg = reg.clone();
+        private_reg.visibility = "private".into();
+        let priv_html = package_page(
+            &private_reg,
+            None,
+            &make_detail(""),
+            &[],
+            &cdn_setup,
+            &ctx,
+            None,
+            false,
+            None,
+            false,
+            Instant::now(),
+            &anon(),
+        );
+        assert!(priv_html.contains(&format!(
+            "href=\"/-/images/{}/{direct_obj}\"",
+            private_reg.id
+        )));
+
+        // 3. Store-backed image emits verified CLI commands instead of a dead href.
+        let store_html = package_page(
+            &reg,
+            None,
+            &make_detail("/nix/store/00000000000000000000000000000000-image"),
+            &[],
+            &cdn_setup,
+            &ctx,
+            None,
+            false,
+            None,
+            false,
+            Instant::now(),
+            &anon(),
+        );
+        assert!(store_html.contains("aos image download --hub=https://hub.example"));
+        assert!(!store_html.contains(&format!("href=\"/demo/{direct_obj}\"")));
+    }
+
+    #[test]
+    fn store_references_are_bounded_across_versions_dependencies_and_integrity() {
+        let refs: Vec<String> = (0..180).map(|i| format!("hash{i:04}")).collect();
+        let detail = PackageDetail {
+            name: "meta".into(),
+            description: "Meta package".into(),
+            homepage: None,
+            license: "MIT".into(),
+            maintainer: "aos".into(),
+            sysroot: false,
+            versions: vec![VersionDetail {
+                version: "1.0.0".into(),
+                previous: None,
+                platforms: vec![PlatformDetail {
+                    platform: "x86_64-linux".into(),
+                    store_path: "/nix/store/aaaa-meta".into(),
+                    nar_hash: "sha256:aa".into(),
+                    nar_size: 1024,
+                    closure_size: 4096,
+                    source_drv: String::new(),
+                    refs,
+                    images: Vec::new(),
+                }],
+            }],
+        };
+        let closure = PackageClosure {
+            platform: "x86_64-linux".into(),
+            version: "1.0.0".into(),
+            dependencies: (0..100)
+                .map(|i| ResolvedDependency {
+                    hash: format!("hash{i:04}"),
+                    name: Some(format!("dep-{i:03}")),
+                    version: Some("1.0.0".into()),
+                })
+                .collect(),
+            dependencies_total: 180,
+            reverse: Vec::new(),
+            reverse_total: 0,
+        };
+        let reg = registry();
+        let s = setup(&reg, "https://cdn.example/demo", &[]);
+        let html = package_page(
+            &reg,
+            None,
+            &detail,
+            std::slice::from_ref(&closure),
+            &s,
+            &release_context("1.0.0"),
+            None,
+            false,
+            None,
+            false,
+            Instant::now(),
+            &anon(),
+        );
+        assert!(html.contains("… +168 more (see Dependencies)"));
+        assert!(html.contains("Dependencies (180)"));
+        assert!(html.contains("… and 80 more"));
+        assert!(html.contains("… (+80 more)"));
+        assert!(!html.contains("hash0179"));
     }
 }

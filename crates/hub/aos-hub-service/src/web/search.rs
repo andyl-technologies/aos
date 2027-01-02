@@ -23,6 +23,7 @@ use super::browse::{Rendered, VISIBILITY_FANOUT, Viewer, browse_rate_limited, se
 use super::browse_pages::{crumb, document};
 use super::console::manage::ui;
 use super::console_render::{SessionIndicator, StateLine, caches_public, urlencode};
+use super::release_browse::ReleaseContext;
 use crate::service::RpcService;
 
 /// Shortest text worth searching; one letter would match nearly everything.
@@ -95,12 +96,20 @@ struct Hit {
 
 /// Searches for `query` and renders the palette's JSON or a complete page.
 ///
+/// When `release` is provided (for example from a registry release context),
+/// package matches are read from the matching release's immutable browse
+/// catalog rather than the mutable `packages` table, and emitted package links
+/// preserve `?release=<resolved>`. An optional `registry` slug scopes that
+/// release lookup to the active registry.
+///
 /// A read failure is [`Rendered::ServiceUnavailable`] rather than an empty
 /// result, which would wrongly say that nothing matches.
 pub(crate) async fn search(
     svc: &RpcService,
     headers: &HeaderMap,
     query: Option<&str>,
+    release: Option<&str>,
+    registry_scope: Option<&str>,
     as_json: bool,
 ) -> Rendered {
     let started = Instant::now();
@@ -110,6 +119,12 @@ pub(crate) async fn search(
         .chars()
         .take(MAX_QUERY_CHARS)
         .collect();
+    let release = release
+        .map(str::trim)
+        .filter(|value| !value.is_empty() && *value != "all");
+    let registry_scope = registry_scope
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
     let is_searchable = query.chars().count() >= MIN_QUERY_CHARS;
 
     let hits = if is_searchable {
@@ -117,7 +132,7 @@ pub(crate) async fn search(
         if let Some(limited) = browse_rate_limited(svc, headers).await {
             return limited;
         }
-        match find(svc, headers, &query).await {
+        match find(svc, headers, &query, release, registry_scope).await {
             Ok(hits) => hits,
             Err(_) => return Rendered::ServiceUnavailable,
         }
@@ -133,11 +148,25 @@ pub(crate) async fn search(
         };
     }
     let session = session_indicator(svc, headers).await;
-    Rendered::PrivateHtml(page(&query, is_searchable, &hits, started, &session))
+    Rendered::PrivateHtml(page(
+        &query,
+        release,
+        registry_scope,
+        is_searchable,
+        &hits,
+        started,
+        &session,
+    ))
 }
 
 /// Finds matches the caller may see, closest first.
-async fn find(svc: &RpcService, headers: &HeaderMap, query: &str) -> Result<Vec<Hit>> {
+async fn find(
+    svc: &RpcService,
+    headers: &HeaderMap,
+    query: &str,
+    release: Option<&str>,
+    registry_scope: Option<&str>,
+) -> Result<Vec<Hit>> {
     let needle = query.to_lowercase();
     let (viewer, registries, statuses) = futures_util::future::join3(
         Viewer::load(svc, headers),
@@ -158,11 +187,9 @@ async fn find(svc: &RpcService, headers: &HeaderMap, query: &str) -> Result<Vec<
         |registry| viewer.reads_active_registry(svc, registry),
     )
     .await;
-    let registry_ids: Vec<i64> = registries.iter().map(|registry| registry.id).collect();
-    let package_limit = u32::try_from(PAGE_LIMIT_PER_KIND).unwrap_or(u32::MAX);
-    let (packages, organizations, caches) = futures_util::future::join3(
-        svc.db
-            .search_packages(&registry_ids, &needle, package_limit),
+
+    let (package_hits, organizations, caches) = futures_util::future::join3(
+        search_package_hits(svc, &registries, &needle, release, registry_scope),
         organizations(svc, &viewer, &needle),
         caches(svc, &viewer, &needle),
     )
@@ -172,18 +199,7 @@ async fn find(svc: &RpcService, headers: &HeaderMap, query: &str) -> Result<Vec<
         .iter()
         .filter_map(|registry| registry_hit(registry, statuses.get(&registry.id), &needle))
         .collect();
-    hits.extend(packages?.into_iter().filter_map(|package| {
-        let registry = registries
-            .iter()
-            .find(|registry| registry.id == package.registry_id)?;
-        Some(Hit {
-            closeness: closeness(&needle, &[&package.name]).unwrap_or(Closeness::Description),
-            about: format!("Package in {}", registry.slug),
-            href: format!("/{}/-/packages/{}", registry.slug, urlencode(&package.name)),
-            label: package.name,
-            kind: Kind::Package,
-        })
-    }));
+    hits.extend(package_hits?);
     hits.extend(organizations?);
     hits.extend(caches?);
 
@@ -195,6 +211,99 @@ async fn find(svc: &RpcService, headers: &HeaderMap, query: &str) -> Result<Vec<
             &right.href,
         ))
     });
+    Ok(hits)
+}
+
+/// Searches packages either from the active release's immutable browse catalog
+/// (when `release` is set) or from the Hub-wide package index.
+async fn search_package_hits(
+    svc: &RpcService,
+    registries: &[&RegistryRecord],
+    needle: &str,
+    release: Option<&str>,
+    registry_scope: Option<&str>,
+) -> Result<Vec<Hit>> {
+    let Some(requested_release) = release else {
+        let registry_ids: Vec<i64> = registries.iter().map(|registry| registry.id).collect();
+        let package_limit = u32::try_from(PAGE_LIMIT_PER_KIND).unwrap_or(u32::MAX);
+        let packages = svc
+            .db
+            .search_packages(&registry_ids, needle, package_limit)
+            .await?;
+        return Ok(packages
+            .into_iter()
+            .filter_map(|package| {
+                let registry = registries
+                    .iter()
+                    .find(|registry| registry.id == package.registry_id)?;
+                Some(Hit {
+                    closeness: closeness(needle, &[&package.name])
+                        .unwrap_or(Closeness::Description),
+                    about: format!("Package in {}", registry.slug),
+                    href: format!("/{}/-/packages/{}", registry.slug, urlencode(&package.name)),
+                    label: package.name,
+                    kind: Kind::Package,
+                })
+            })
+            .collect());
+    };
+
+    let targets: Vec<&RegistryRecord> = registries
+        .iter()
+        .copied()
+        .filter(|registry| registry_scope.is_none_or(|slug| registry.slug == slug))
+        .collect();
+
+    let mut hits = Vec::new();
+    for registry in targets {
+        let context = match ReleaseContext::load(
+            &svc.db,
+            registry.id,
+            Some(requested_release),
+            false,
+        )
+        .await
+        {
+            Ok(context) => context,
+            Err(Rendered::NotFound) => continue,
+            Err(_) => anyhow::bail!("failed to load release context for search"),
+        };
+        let Some(resolved) = context.selected() else {
+            continue;
+        };
+        let Some(catalog) = svc
+            .db
+            .release_browse_packages(registry.id, resolved)
+            .await?
+        else {
+            continue;
+        };
+        for package in &catalog {
+            let name = &package.package.name;
+            let matched = closeness(needle, &[name.as_str()])
+                .or_else(|| mentions(Some(package.package.description.as_str()), needle));
+            let Some(closeness) = matched else {
+                continue;
+            };
+            hits.push(Hit {
+                closeness,
+                about: format!("Package in {} ({resolved})", registry.slug),
+                href: format!(
+                    "/{}/-/packages/{}?release={}",
+                    registry.slug,
+                    urlencode(name),
+                    urlencode(resolved),
+                ),
+                label: name.clone(),
+                kind: Kind::Package,
+            });
+        }
+    }
+
+    hits.sort_by(|left, right| {
+        (left.closeness, &left.label, &left.href).cmp(&(right.closeness, &right.label, &right.href))
+    });
+    hits.truncate(PAGE_LIMIT_PER_KIND);
     Ok(hits)
 }
 
@@ -361,6 +470,8 @@ fn mentions(description: Option<&str>, needle: &str) -> Option<Closeness> {
 
 fn page(
     query: &str,
+    release: Option<&str>,
+    registry_scope: Option<&str>,
     is_searchable: bool,
     hits: &[Hit],
     started: Instant,
@@ -369,6 +480,12 @@ fn page(
     let body = html! {
         h1 { "Search" }
         form.public-search method="get" action="/-/search" role="search" {
+            @if let Some(release) = release {
+                input type="hidden" name="release" value=(release);
+            }
+            @if let Some(registry_scope) = registry_scope {
+                input type="hidden" name="registry" value=(registry_scope);
+            }
             label {
                 span.visually-hidden { "Search this Hub" }
                 input type="search" name="q" value=(query) placeholder="Package, registry, cache, or organization"
@@ -503,7 +620,7 @@ mod tests {
     }
 
     async fn search_json(svc: &RpcService, headers: &HeaderMap, query: &str) -> String {
-        match search(svc, headers, Some(query), true).await {
+        match search(svc, headers, Some(query), None, None, true).await {
             Rendered::PrivateJson(body) => body,
             _ => panic!("search must answer with private JSON"),
         }
@@ -611,7 +728,15 @@ mod tests {
 
         for as_json in [true, false] {
             assert!(matches!(
-                search(&service, &HeaderMap::new(), Some("curl"), as_json).await,
+                search(
+                    &service,
+                    &HeaderMap::new(),
+                    Some("curl"),
+                    None,
+                    None,
+                    as_json
+                )
+                .await,
                 Rendered::ServiceUnavailable
             ));
         }
@@ -635,13 +760,86 @@ mod tests {
             closeness: Closeness::Exact,
         }];
         let session = SessionIndicator::default();
-        let html = page("<b>", true, &hits, Instant::now(), &session);
+        let html = page("<b>", None, None, true, &hits, Instant::now(), &session);
         assert!(!html.contains("<b>"));
         assert!(html.contains("<h2>Packages</h2>"));
         assert!(!html.contains("<h2>Registries</h2>"));
 
-        let empty = page("zz", true, &[], Instant::now(), &session);
+        let empty = page("zz", None, None, true, &[], Instant::now(), &session);
         assert!(empty.contains("Nothing matches"));
         assert!(empty.contains("href=\"/login\""));
+    }
+
+    #[tokio::test]
+    async fn release_scoped_search_reads_immutable_release_catalog_and_pins_links() {
+        use aos_hub_db::db::{ReleaseArtifactSnapshot, ReleaseRow};
+        use sha2::{Digest as _, Sha256};
+
+        let (service, db) = delivery_test_service().await;
+        let reg = db.register_registry("demo-main", &[], false).await.unwrap();
+        let commit = "1".repeat(40);
+        let tag_oid = "2".repeat(40);
+        let release_pkg: aos_registry_format::manifest::PackageToml = toml::from_str(
+            "[package]\nname = \"pinned-tool\"\ndescription = \"From release 2026.9.0\"\n\
+             license = \"MIT\"\nmaintainer = \"aos\"\n",
+        )
+        .unwrap();
+        let live_only_pkg: aos_registry_format::manifest::PackageToml = toml::from_str(
+            "[package]\nname = \"live-only-tool\"\ndescription = \"Only in mutable packages table\"\n\
+             license = \"MIT\"\nmaintainer = \"aos\"\n",
+        )
+        .unwrap();
+        db.retain_release_browse_catalog(reg, &commit, &[release_pkg], Some("2026.9.0"))
+            .await
+            .unwrap();
+        let manifest_digest = hex::encode(Sha256::digest(b"[]"));
+        db.apply_snapshot(
+            reg,
+            &IndexSnapshot {
+                commit: commit.clone(),
+                name: "Demo".into(),
+                packages: vec![live_only_pkg],
+                releases: vec![ReleaseRow {
+                    semver: "2026.9.0".into(),
+                    tag_oid: tag_oid.clone(),
+                    commit_oid: commit.clone(),
+                    signer: Some("signer".into()),
+                    tagged_at: Some(1_700_000_000),
+                    pack_present: true,
+                }],
+                release_artifact_snapshots: vec![ReleaseArtifactSnapshot {
+                    release_tag: "2026.9.0".into(),
+                    source_commit: commit,
+                    verified_tag_oid: tag_oid,
+                    manifest_digest,
+                    artifacts: Vec::new(),
+                    container_release: None,
+                }],
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        let Rendered::PrivateJson(body) = search(
+            &service,
+            &HeaderMap::new(),
+            Some("tool"),
+            Some("2026.9.0"),
+            Some("demo-main"),
+            true,
+        )
+        .await
+        else {
+            panic!("expected private JSON");
+        };
+        assert!(
+            body.contains("/demo-main/-/packages/pinned-tool?release=2026.9.0"),
+            "release-scoped search must return pinned release catalog hit: {body}"
+        );
+        assert!(
+            !body.contains("live-only-tool"),
+            "release-scoped search must not read mutable packages table: {body}"
+        );
     }
 }

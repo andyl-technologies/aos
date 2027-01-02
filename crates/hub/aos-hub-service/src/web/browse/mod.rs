@@ -82,7 +82,10 @@ pub use containers::{
     container_manifest, container_repositories, container_repository, container_tag, containers,
 };
 pub use images::images;
-pub use packages::{documentation, documentation_compare, documentation_search, package, packages};
+pub use packages::{
+    documentation, documentation_compare, documentation_package, documentation_search, package,
+    packages,
+};
 pub use query::BrowseQuery;
 pub use registry::{abilities, channel, channels, home, registry_home};
 pub use releases::{release, releases};

@@ -480,13 +480,54 @@
       return pages.filter(function (page) { return page.label.toLowerCase().indexOf(query.toLowerCase()) !== -1; });
     }
 
+    function activeSearchScope() {
+      var scope = {};
+      var params = new URLSearchParams(location.search);
+      var release = (params.get("release") || "").trim();
+      if (release && release !== "all") {
+        scope.release = release;
+        var nav = document.querySelector("[data-registry-slug]");
+        var slug = nav ? (nav.getAttribute("data-registry-slug") || "").trim() : "";
+        if (!slug) {
+          var marker = location.pathname.indexOf("/-/");
+          if (marker > 1) slug = location.pathname.slice(1, marker);
+        }
+        if (slug) scope.registry = slug;
+      }
+      return scope;
+    }
+
+    var paletteForm = dialog.querySelector("form");
+    function syncPaletteFormScope(scope) {
+      if (!paletteForm) return;
+      ["release", "registry"].forEach(function (name) {
+        var existing = paletteForm.querySelector('input[type="hidden"][name="' + name + '"]');
+        if (scope[name]) {
+          if (!existing) {
+            existing = document.createElement("input");
+            existing.type = "hidden";
+            existing.name = name;
+            paletteForm.appendChild(existing);
+          }
+          existing.value = scope[name];
+        } else if (existing) {
+          existing.remove();
+        }
+      });
+    }
+
     function search() {
       var request = ++sequence;
       var query = input.value.trim();
       var local = localMatches(query).slice(0, 6);
       box.open(local);
       if (query.length < 2) return;
-      fetch("/-/search?" + new URLSearchParams({ q: query }), {
+      var scope = activeSearchScope();
+      syncPaletteFormScope(scope);
+      var qs = new URLSearchParams({ q: query });
+      if (scope.release) qs.set("release", scope.release);
+      if (scope.registry) qs.set("registry", scope.registry);
+      fetch("/-/search?" + qs, {
         credentials: "same-origin", headers: { Accept: "application/json" }
       }).then(function (response) {
         if (!response.ok) throw new Error("search failed");
@@ -504,6 +545,7 @@
 
     function open() {
       if (dialog.open) return;
+      syncPaletteFormScope(activeSearchScope());
       dialog.showModal();
       input.select();
       search();

@@ -512,6 +512,7 @@ async fn verify_catalog_native_documentation(
                     summary: row.summary.clone(),
                     terms: row.terms.clone(),
                     owner: None,
+                    path: None,
                 })
                 .collect(),
         })

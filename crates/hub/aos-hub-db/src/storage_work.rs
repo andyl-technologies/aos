@@ -2648,6 +2648,7 @@ mod tests {
                     summary: "x".repeat(1024),
                     terms: std::collections::BTreeMap::new(),
                     owner: None,
+                    path: None,
                 })
                 .collect(),
         };

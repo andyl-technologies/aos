@@ -254,8 +254,21 @@ pub(super) async fn search_response(
         .get(header::ACCEPT)
         .and_then(|accept| accept.to_str().ok())
         .is_some_and(|accept| accept.contains("application/json") && !accept.contains("text/html"));
-    let query = browse::BrowseQuery::parse(query);
-    let rendered = crate::web::search::search(svc, headers, query.q.as_deref(), as_json).await;
+    let raw_query = query;
+    let query = browse::BrowseQuery::parse(raw_query);
+    let registry_scope = raw_query.and_then(|raw| {
+        url::form_urlencoded::parse(raw.as_bytes())
+            .find_map(|(k, v)| (k == "registry").then(|| v.into_owned()))
+    });
+    let rendered = crate::web::search::search(
+        svc,
+        headers,
+        query.q.as_deref(),
+        query.release.as_deref(),
+        registry_scope.as_deref(),
+        as_json,
+    )
+    .await;
 
     let mut response = if as_json {
         browse_response(rendered)
@@ -485,6 +498,11 @@ pub(super) async fn browse_dispatch(
                     .filter(|package| !package.is_empty() && !package.contains('/'))
                 {
                     browse::documentation_compare(&svc, &headers, &slug, package, &q).await
+                } else if let Some(package) = other
+                    .strip_prefix("docs/")
+                    .filter(|package| !package.is_empty() && !package.contains('/'))
+                {
+                    browse::documentation_package(&svc, &headers, &slug, package, &q).await
                 } else if let Some(selection) = documentation_selection(other, "docs/") {
                     browse::documentation(
                         &svc,
@@ -557,7 +575,22 @@ pub(super) fn mount_browse_routes(mut r: Router<SharedState>) -> Router<SharedSt
     r = r
         .route(
             "/-/runtime-abilities",
-            get(runtime_documentation::viewer).post(runtime_documentation::preview),
+            get(|State(state): State<SharedState>, headers: HeaderMap| {
+                let svc = from_state(state);
+                send_bridge(async move {
+                    let session = browse::session_indicator(&svc, &headers).await;
+                    runtime_documentation::viewer_with_session(&session)
+                })
+            })
+            .post(
+                |State(state): State<SharedState>, headers: HeaderMap, body: axum::body::Bytes| {
+                    let svc = from_state(state);
+                    send_bridge(async move {
+                        let session = browse::session_indicator(&svc, &headers).await;
+                        runtime_documentation::preview_with_session(body, &session)
+                    })
+                },
+            ),
         )
         .route(
             "/-/search",

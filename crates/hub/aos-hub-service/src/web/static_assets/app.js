@@ -733,6 +733,9 @@ document.addEventListener("keydown", function (event) {
 
   function matchesPrefix(item, prefix) {
     if (!prefix) return true;
+    // OptionPrefixTree namespaces strictly filter option rows; ability
+    // operation rows inside the same `section=all` workspace stay visible.
+    if (item.getAttribute("data-ref-kind") !== "option") return true;
     var path = item.getAttribute("data-ref-path") || "";
     var itemPrefix = item.getAttribute("data-ref-prefix") || "";
     return (
@@ -779,8 +782,12 @@ document.addEventListener("keydown", function (event) {
       var raw = primaryFilter ? primaryFilter.value.trim() : "";
       var tokens = raw ? raw.toLowerCase().split(/\s+/).filter(Boolean) : [];
       var shown = 0;
+      var shownOptions = 0;
+      var totalOptions = 0;
 
       items.forEach(function (item) {
+        var isOption = item.getAttribute("data-ref-kind") === "option";
+        if (isOption) totalOptions += 1;
         var prefixOk = matchesPrefix(item, activePrefix);
         var textOk = true;
         if (prefixOk && tokens.length > 0) {
@@ -797,7 +804,10 @@ document.addEventListener("keydown", function (event) {
         }
         var visible = prefixOk && textOk;
         item.hidden = !visible;
-        if (visible) shown += 1;
+        if (visible) {
+          shown += 1;
+          if (isOption) shownOptions += 1;
+        }
       });
 
       groups.forEach(function (group) {
@@ -816,14 +826,12 @@ document.addEventListener("keydown", function (event) {
           } else if (activePrefix && tokens.length === 0) {
             countEl.textContent =
               "Showing " +
-              shown +
+              shownOptions +
               " of " +
-              total +
+              totalOptions +
               " shown (" +
               declaredTotal +
-              " total) " +
-              noun +
-              " in " +
+              " total) options in " +
               activePrefix +
               ".";
           } else {
@@ -842,7 +850,13 @@ document.addEventListener("keydown", function (event) {
           countEl.textContent = "Showing " + total + " of " + total + " " + noun + ".";
         } else if (activePrefix && tokens.length === 0) {
           countEl.textContent =
-            "Showing " + shown + " of " + total + " " + noun + " in " + activePrefix + ".";
+            "Showing " +
+            shownOptions +
+            " of " +
+            totalOptions +
+            " options in " +
+            activePrefix +
+            ".";
         } else {
           countEl.textContent =
             "Showing " + shown + " of " + total + " matching " + noun + ".";
@@ -1007,6 +1021,36 @@ document.addEventListener("keydown", function (event) {
     });
   }
 
+  function decodeOptionAnchorPath(id) {
+    var prefix = "opt-doc:6f7074696f6e:";
+    if (id.indexOf(prefix) !== 0) return null;
+    var hex = id.slice(prefix.length);
+    if (!hex || hex.length % 2 !== 0 || !/^[0-9a-f]+$/i.test(hex)) return null;
+    var bytes = new Uint8Array(hex.length / 2);
+    for (var i = 0; i < bytes.length; i += 1) {
+      bytes[i] = parseInt(hex.substr(i * 2, 2), 16);
+    }
+    var framed;
+    try {
+      framed = new TextDecoder().decode(bytes);
+    } catch (_) {
+      return null;
+    }
+    var segments = [];
+    var pos = 0;
+    while (pos < framed.length) {
+      var colon = framed.indexOf(":", pos);
+      if (colon <= pos) return null;
+      var len = parseInt(framed.slice(pos, colon), 10);
+      if (isNaN(len) || len < 0) return null;
+      var start = colon + 1;
+      if (start + len > framed.length) return null;
+      segments.push(framed.slice(start, start + len));
+      pos = start + len;
+    }
+    return segments.length ? segments.join(".") : null;
+  }
+
   function openHashTarget() {
     var hash = window.location.hash;
     if (!hash || hash.length < 2) return;
@@ -1017,11 +1061,28 @@ document.addEventListener("keydown", function (event) {
       /* fall back to raw fragment */
     }
     var target = document.getElementById(id);
+    var matchedByFallback = false;
+    if (!target) {
+      var dotted = decodeOptionAnchorPath(id);
+      if (dotted) {
+        var candidates = toArray(
+          document.querySelectorAll('details[data-ref-kind="option"][data-ref-path]')
+        );
+        target =
+          candidates.find(function (el) {
+            return el.getAttribute("data-ref-path") === dotted;
+          }) || null;
+        matchedByFallback = Boolean(target);
+      }
+    }
     if (!target) return;
     var current = target;
     while (current && current !== document.body) {
       if (current.tagName === "DETAILS") current.open = true;
       current = current.parentElement;
+    }
+    if (matchedByFallback && target.scrollIntoView) {
+      target.scrollIntoView({ block: "start" });
     }
   }
 

@@ -338,14 +338,20 @@ pub(crate) struct AbilityIndexSummary {
 impl AbilityIndexSummary {
     /// Projects an [`AbilityIndexSummary`] from already-verified
     /// `(reference_index, reference, document)` triples without re-parsing JSON.
+    ///
+    /// Every operation is attributed strictly to packages that directly declare,
+    /// handle, or consume it (`OperationReference::participation_for`), so
+    /// inherited `@base` and transitive dependency operations are never
+    /// duplicated across non-participating packages.
     #[must_use]
     pub(crate) fn from_checked_refs<'a>(
         items: impl IntoIterator<Item = (usize, &'a ReleasedReference, &'a RuntimeDocument)>,
-        total_packages: usize,
+        _total_packages: usize,
     ) -> Self {
         let mut operations = Vec::new();
         let mut providers_by_operation: BTreeMap<(String, String), BTreeSet<String>> =
             BTreeMap::new();
+        let mut participating_packages: BTreeSet<usize> = BTreeSet::new();
 
         for (reference_index, reference, document) in items {
             let Some(module_ref) = document.reference() else {
@@ -360,16 +366,7 @@ impl AbilityIndexSummary {
                 }
                 let subsystem = AbilitySubsystem::classify(ability);
                 for (op_name, operation) in op_map {
-                    let declaring_owners = unique_owners(
-                        operation
-                            .sources
-                            .input
-                            .iter()
-                            .chain(&operation.sources.result),
-                    );
                     let handler_owners = unique_owners(operation.sources.handler.iter());
-                    let consumer_owners = unique_owners(operation.sources.effects.iter());
-
                     if !handler_owners.is_empty() {
                         let providers = providers_by_operation
                             .entry((ability.clone(), op_name.clone()))
@@ -379,6 +376,21 @@ impl AbilityIndexSummary {
                         }
                     }
 
+                    let participation = operation.participation_for(&identity.package);
+                    if !participation.participates() {
+                        continue;
+                    }
+                    participating_packages.insert(reference_index);
+
+                    let declaring_owners = unique_owners(
+                        operation
+                            .sources
+                            .input
+                            .iter()
+                            .chain(&operation.sources.result),
+                    );
+                    let consumer_owners = unique_owners(operation.sources.effects.iter());
+
                     let field_names: Vec<String> = operation
                         .input
                         .keys()
@@ -387,6 +399,11 @@ impl AbilityIndexSummary {
                         .collect::<BTreeSet<_>>()
                         .into_iter()
                         .collect();
+                    let configured_effects = if participation.consumes {
+                        operation.configured_effects.clone()
+                    } else {
+                        Vec::new()
+                    };
 
                     operations.push(AbilityOperationRecord {
                         reference_index,
@@ -398,20 +415,20 @@ impl AbilityIndexSummary {
                         platform: identity.platform.clone(),
                         document_sha256: document_sha256.clone(),
                         roles: AbilityRoles {
-                            declares: !declaring_owners.is_empty(),
-                            handles: !handler_owners.is_empty(),
-                            consumes: !consumer_owners.is_empty(),
+                            declares: participation.declares,
+                            handles: participation.handles,
+                            consumes: participation.consumes,
                         },
                         handler_available: operation.handler_available,
                         multi_provider: false,
                         handler_owners,
                         declaring_owners,
                         consumer_owners,
-                        configured_effect_count: operation.configured_effects.len(),
+                        configured_effect_count: configured_effects.len(),
                         input_count: operation.input.len(),
                         result_count: operation.result.len(),
                         field_names,
-                        configured_effects: operation.configured_effects.clone(),
+                        configured_effects,
                     });
                 }
             }
@@ -437,7 +454,7 @@ impl AbilityIndexSummary {
         let mut ability_counts: BTreeMap<String, usize> = BTreeMap::new();
         let mut subsystem_counts: BTreeMap<AbilitySubsystem, usize> = BTreeMap::new();
         let mut health = AbilityReleaseHealth {
-            total_packages,
+            total_packages: participating_packages.len(),
             ..AbilityReleaseHealth::default()
         };
 
@@ -636,6 +653,12 @@ pub(crate) fn estimate_doc_index_bytes(documents: &[NativeDocumentationIndex]) -
                 .saturating_add(entry.kind.len())
                 .saturating_add(entry.summary.len())
                 .saturating_add(entry.owner.as_ref().map_or(0, String::len))
+                .saturating_add(
+                    entry
+                        .path
+                        .as_ref()
+                        .map_or(0, |segs| segs.iter().map(String::len).sum()),
+                )
                 .saturating_add(entry.terms.len().saturating_mul(24));
         }
     }
@@ -927,28 +950,50 @@ mod tests {
             references: vec![
                 make_ref("nginx", "service", "ensure", true, &["systemd"], &["nginx"]),
                 make_ref("caddy", "service", "ensure", true, &["openrc"], &["caddy"]),
+                make_ref("systemd", "service", "ensure", true, &["systemd"], &[]),
+                // Inherited @base / transitive operation with zero participation
+                // from `zlib` must be omitted instead of misattributed.
+                make_ref("zlib", "service", "ensure", true, &["systemd"], &[]),
                 make_ref("app", "network", "route", false, &[], &["app"]),
             ],
         };
 
         let summary = AbilityIndexSummary::from_graph(&graph).unwrap();
-        assert_eq!(summary.health.total_packages, 3);
+        assert_eq!(summary.health.total_packages, 4);
         assert_eq!(summary.health.total_abilities, 2);
-        assert_eq!(summary.health.total_operations, 3);
-        assert_eq!(summary.health.selected_count, 2);
+        assert_eq!(summary.health.total_operations, 4);
+        assert_eq!(summary.health.selected_count, 3);
         assert_eq!(summary.health.unselected_count, 1);
-        assert_eq!(summary.health.multi_provider_count, 2);
+        assert_eq!(summary.health.multi_provider_count, 3);
         assert_eq!(summary.health.total_configured_effects, 6);
-        assert_eq!(summary.ability_counts.get("service"), Some(&2));
+        assert_eq!(summary.ability_counts.get("service"), Some(&3));
         assert_eq!(summary.ability_counts.get("network"), Some(&1));
         assert_eq!(
             summary.subsystem_counts.get(&AbilitySubsystem::Services),
-            Some(&2)
+            Some(&3)
         );
         assert_eq!(
             summary.subsystem_counts.get(&AbilitySubsystem::Networking),
             Some(&1)
         );
+
+        // Non-participating `zlib` is excluded completely, and only `systemd`
+        // matches `role=handles`.
+        assert!(summary.operations.iter().all(|rec| rec.package != "zlib"));
+        let handlers: Vec<&str> = summary
+            .operations
+            .iter()
+            .filter(|rec| rec.roles.matches("handles"))
+            .map(|rec| rec.package.as_str())
+            .collect();
+        assert_eq!(handlers, vec!["systemd"]);
+        let consumers: Vec<&str> = summary
+            .operations
+            .iter()
+            .filter(|rec| rec.roles.matches("consumes"))
+            .map(|rec| rec.package.as_str())
+            .collect();
+        assert_eq!(consumers, vec!["app", "caddy", "nginx"]);
         assert!(summary.estimated_bytes() > 0);
     }
 }

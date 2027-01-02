@@ -32,7 +32,7 @@ document.querySelector('#runtime-file')?.addEventListener('change', async (event
 });"#;
 
 /// Renders the import form, followed by the outcome of the last submission.
-fn page(outcome: Markup) -> String {
+fn page(outcome: Markup, session: &SessionIndicator) -> String {
     let version = super::assets::asset_version();
     let body = html! {
         h1 { "Runtime abilities" }
@@ -59,12 +59,13 @@ fn page(outcome: Markup) -> String {
         &[crumb("Runtime abilities")],
         body,
         &StateLine::timed(aos_hub_model::clock::Instant::now()),
-        &SessionIndicator::anonymous(),
+        session,
     )
 }
 
-/// Serves the native document import page.
-pub async fn viewer() -> Response {
+/// Serves the native document import page with the caller's resolved session header.
+#[must_use]
+pub fn viewer_with_session(session: &SessionIndicator) -> Response {
     (
         [
             (
@@ -74,10 +75,16 @@ pub async fn viewer() -> Response {
             (header::X_FRAME_OPTIONS, "DENY"),
             (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
             (header::CACHE_CONTROL, "private, no-store"),
+            (header::VARY, "Cookie, Authorization"),
         ],
-        Html(page(html! {})),
+        Html(page(html! {}, session)),
     )
         .into_response()
+}
+
+/// Serves the native document import page for an anonymous caller.
+pub async fn viewer() -> Response {
+    viewer_with_session(&SessionIndicator::anonymous())
 }
 
 /// Serves the progressive file-picker enhancement.
@@ -93,10 +100,12 @@ pub async fn script() -> Response {
         .into_response()
 }
 
-/// Parses a browser form and renders an imported document without retaining it.
+/// Parses a browser form and renders an imported document without retaining it,
+/// displaying the caller's resolved session indicator in the page header.
 ///
 /// Invalid documents return HTTP 400 with a readable diagnostic.
-pub async fn preview(body: Bytes) -> Response {
+#[must_use]
+pub fn preview_with_session(body: Bytes, session: &SessionIndicator) -> Response {
     let response = if body.len() > crate::connect::CONNECT_REQUEST_BODY_LIMIT_BYTES {
         Err("Document exceeds the viewer size limit".to_owned())
     } else {
@@ -132,10 +141,18 @@ pub async fn preview(body: Bytes) -> Response {
             (header::X_FRAME_OPTIONS, "DENY"),
             (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
             (header::CACHE_CONTROL, "no-store"),
+            (header::VARY, "Cookie, Authorization"),
         ],
-        Html(page(content)),
+        Html(page(content, session)),
     )
         .into_response()
+}
+
+/// Parses a browser form and renders an imported document without retaining it.
+///
+/// Invalid documents return HTTP 400 with a readable diagnostic.
+pub async fn preview(body: Bytes) -> Response {
+    preview_with_session(body, &SessionIndicator::anonymous())
 }
 
 /// Inspects raw document JSON through the same reader used by the CLI and browser.
@@ -270,5 +287,20 @@ mod tests {
         )]));
         let response = inspect(query, Bytes::from_static(br#"{"schema":"aos.package.transaction","scope":["host","main"],"system":"x86_64-linux","retire":[],"graph":{"schema":"aos.activation.graph","nodes":{},"order":[]}}"#)).await;
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn viewer_with_session_renders_signed_in_header_state() {
+        let signed_in = SessionIndicator::signed_in("alice@example.com");
+        let response = viewer_with_session(&signed_in);
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()[header::VARY], "Cookie, Authorization");
+        let bytes = axum::body::to_bytes(response.into_body(), 1_000_000)
+            .await
+            .unwrap();
+        let html = String::from_utf8(bytes.to_vec()).unwrap();
+        assert!(html.contains("alice@example.com"));
+        assert!(html.contains("href=\"/logout\""));
+        assert!(!html.contains("href=\"/login\""));
     }
 }

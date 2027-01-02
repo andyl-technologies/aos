@@ -464,7 +464,7 @@ impl RuntimeDocument {
             }
             let path = option.path.join(".");
             let kind = render::type_label(&option.option_type);
-            rows.push(crate::search_row(
+            let mut row = crate::search_row(
                 "option",
                 &path,
                 &path,
@@ -475,7 +475,11 @@ impl RuntimeDocument {
                     (kind.as_str(), 40),
                     (option.description.as_str(), 20),
                 ],
-            ));
+            );
+            if option.path.iter().any(|segment| segment.contains('.')) {
+                row.path = Some(option.path.clone());
+            }
+            rows.push(row);
         }
         for (ability, operations) in &reference.abilities {
             for (name, operation) in operations {
@@ -748,11 +752,53 @@ mod tests {
             .collect();
         assert_eq!(op_titles, vec![("filesystem.directory", Some("nginx"))]);
 
-        // Legacy SearchDocument JSON without `owner` still deserializes cleanly.
+        // Legacy SearchDocument JSON without `owner` or `path` still deserializes cleanly.
         let legacy: crate::SearchDocument = serde_json::from_str(
             r#"{"kind":"option","key":"aos.abilities","title":"aos.abilities","summary":"Base","terms":{"aos":100}}"#,
         )
         .unwrap();
         assert_eq!(legacy.owner, None);
+        assert_eq!(legacy.path, None);
+
+        // Options with dotted path segments retain exact segments on `SearchDocument.path`.
+        let dotted_json = serde_json::json!({
+            "schema": MODULE_DOCUMENTATION_SCHEMA,
+            "scope": ["package", "nginx"],
+            "system": "x86_64-linux",
+            "packages": [{"name": "nginx", "version": "1.27.0"}],
+            "options": [
+                {
+                    "path": ["aos", "nginx", "vhosts", "example.com", "port"],
+                    "owner": "nginx",
+                    "description": "Port for vhost.",
+                    "type": {"kind": "port"},
+                    "visibility": "public",
+                    "readOnly": false,
+                    "extensible": false,
+                    "hasDefault": false
+                }
+            ],
+            "abilities": {}
+        });
+        let dotted_doc =
+            RuntimeDocument::from_json(&serde_json::to_vec(&dotted_json).unwrap()).unwrap();
+        let dotted_rows = dotted_doc.search_documents();
+        let vhost = dotted_rows
+            .iter()
+            .find(|r| r.kind == "option")
+            .expect("dotted option row");
+        assert_eq!(vhost.key, "aos.nginx.vhosts.example.com.port");
+        assert_eq!(
+            vhost.path.as_deref(),
+            Some(
+                &[
+                    "aos".to_string(),
+                    "nginx".to_string(),
+                    "vhosts".to_string(),
+                    "example.com".to_string(),
+                    "port".to_string(),
+                ][..]
+            )
+        );
     }
 }

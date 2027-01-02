@@ -50,6 +50,11 @@ use crate::service::native_doc_cache::{
 /// per page on `/-/abilities`.
 pub const ABILITIES_PER_PAGE: usize = 25;
 
+/// Maximum ability operations rendered inline inside a single package card on
+/// `/-/abilities?view=packages` before linking out to the package's full
+/// abilities reference so large releases stay well within the 1 MiB HTML budget.
+pub const MAX_OPERATIONS_PER_PACKAGE_CARD: usize = 10;
+
 /// Upper bound on `<option>` choices rendered inside the Ability `<select>`
 /// facet so pathological releases with hundreds of distinct ability names stay
 /// comfortably within the `< 120 KiB` HTML budget.
@@ -488,8 +493,8 @@ fn verify_graph_fail_closed(
         );
     }
     ensure!(
-        summary.health.total_packages == graph.references.len(),
-        "ability index summary package count differs from release graph"
+        summary.health.total_packages <= graph.references.len(),
+        "ability index summary package count exceeds release graph references"
     );
     Ok(())
 }
@@ -915,6 +920,7 @@ fn render_operations_page(
             );
             rows.push(
                 AbilityOperationRow::new(&record.ability, &record.operation, operation, &row_ctx)
+                    .focus_owner(Some(&record.package))
                     .dom_id(Some(&dom_id))
                     .show_package(true)
                     .multi_provider(record.multi_provider)
@@ -973,8 +979,20 @@ fn render_packages_page(
             None,
         );
 
-        let mut rows: Vec<Html> = Vec::with_capacity(records.len());
-        for (op_idx, record) in records.iter().enumerate() {
+        let abilities_ref_href = format!(
+            "{}&section=abilities#abilities",
+            pkg_ctx.docs_href(
+                &identity.package,
+                &identity.version,
+                &identity.platform,
+                Some(&digest_str),
+                None,
+            )
+        );
+
+        let visible_records = &records[..records.len().min(MAX_OPERATIONS_PER_PACKAGE_CARD)];
+        let mut rows: Vec<Html> = Vec::with_capacity(visible_records.len());
+        for (op_idx, record) in visible_records.iter().enumerate() {
             let operation = checked
                 .reference()
                 .and_then(|module_ref| module_ref.abilities.get(&record.ability))
@@ -994,6 +1012,7 @@ fn render_packages_page(
             );
             rows.push(
                 AbilityOperationRow::new(&record.ability, &record.operation, operation, &pkg_ctx)
+                    .focus_owner(Some(&identity.package))
                     .dom_id(Some(&dom_id))
                     .multi_provider(record.multi_provider)
                     .render(),
@@ -1012,6 +1031,14 @@ fn render_packages_page(
                 }
                 @for row in rows {
                     (row)
+                }
+                @if records.len() > visible_records.len() {
+                    div.ref-inline-footer {
+                        a.ref-inline-cta href=(abilities_ref_href) {
+                            "Showing " (visible_records.len()) " of " (records.len())
+                            " operations — View all in Package Reference →"
+                        }
+                    }
                 }
             }
         });
@@ -1428,7 +1455,7 @@ mod tests {
                 "unitName",
             ),
             make_custom_reference(
-                "zfs-mgr",
+                "zfs-backend",
                 "storageProvisioning",
                 "prepare",
                 true,
@@ -1436,6 +1463,17 @@ mod tests {
                 &[],
                 &[],
                 "poolName",
+            ),
+            // Library inheriting an unrelated `@base` operation must be excluded.
+            make_custom_reference(
+                "zlib",
+                "serviceManagement",
+                "ensure",
+                true,
+                &["systemd"],
+                &[],
+                &[],
+                "unitName",
             ),
         ];
         let nginx_digest = references[2].identity.document_sha256.to_string();
@@ -1509,8 +1547,9 @@ mod tests {
         assert!(!base_html.contains("/packages/@base"));
 
         // Composed filters: subsystem + ability + role + handler + q (matching field & instance).
+        // `nginx` consumes (does not handle) `serviceManagement.ensure`.
         let composed_query = BrowseQuery::parse(Some(
-            "release=2026.9.0&platform=x86_64-linux&subsystem=services&ability=serviceManagement&role=handles&handler=multi&q=edge-http+unitName",
+            "release=2026.9.0&platform=x86_64-linux&subsystem=services&ability=serviceManagement&role=consumes&handler=multi&q=edge-http+unitName",
         ));
         let composed_html = page(
             &registry,
@@ -1532,10 +1571,33 @@ mod tests {
         assert!(composed_html.contains("data-ref-handler-state=\"multi\""));
         assert!(!composed_html.contains("data-ref-package=\"caddy\""));
         assert!(!composed_html.contains("data-ref-package=\"firewall\""));
+        assert!(!composed_html.contains("data-ref-package=\"zlib\""));
         assert!(composed_html.contains("Remove Subsystem filter Services &amp; Runtime"));
         assert!(composed_html.contains("Remove Ability filter serviceManagement"));
-        assert!(composed_html.contains("Remove Role filter handles"));
+        assert!(composed_html.contains("Remove Role filter consumes"));
         assert!(composed_html.contains("Remove Handler filter multi"));
+
+        // `role=handles` matches ONLY actual handler packages (`zfs-backend`), never consumers.
+        let handles_query =
+            BrowseQuery::parse(Some("release=2026.9.0&platform=x86_64-linux&role=handles"));
+        let handles_html = page(
+            &registry,
+            None,
+            &context,
+            &graph,
+            &summary,
+            &platforms,
+            Some("x86_64-linux"),
+            &handles_query,
+            "sha256:0000",
+            Instant::now(),
+            &SessionIndicator::default(),
+        )
+        .unwrap();
+        assert!(handles_html.contains("Showing 1–1 of 1 matching operation (4 total)."));
+        assert!(handles_html.contains("data-ref-package=\"zfs-backend\""));
+        assert!(!handles_html.contains("data-ref-package=\"nginx\""));
+        assert!(!handles_html.contains("data-ref-package=\"zlib\""));
 
         // Unselected health filter isolates the unselected networking operation.
         let unselected_query = BrowseQuery::parse(Some(
@@ -1619,5 +1681,101 @@ mod tests {
             &SessionIndicator::default(),
         );
         assert!(result.is_err(), "tampered reference must fail closed");
+    }
+
+    #[test]
+    fn packages_view_caps_operations_per_card_and_stays_well_under_1mib() {
+        let mut op_map = serde_json::Map::new();
+        for op_idx in 0..35 {
+            op_map.insert(
+                format!("op_{op_idx:02}"),
+                serde_json::json!({
+                    "input": {
+                        "target": {"description": "Target", "type": {"kind": "string"}}
+                    },
+                    "result": {
+                        "ok": {"description": "Done", "type": {"kind": "bool"}}
+                    },
+                    "inputType": {"kind": "record", "fields": {"target": {"kind": "string"}}, "optional_fields": []},
+                    "resultType": {"kind": "record", "fields": {"ok": {"kind": "bool"}}, "optional_fields": []},
+                    "handlerAvailable": true,
+                    "configuredEffects": ["main"],
+                    "sources": {
+                        "input": [{"file": "/module.nix", "owner": "@base", "priority": 100, "provenance": "base"}],
+                        "result": [{"file": "/module.nix", "owner": "@base", "priority": 100, "provenance": "base"}],
+                        "handler": [{"file": "/module.nix", "owner": "systemd", "priority": 100, "provenance": "package"}],
+                        "effects": [{"file": "/module.nix", "owner": "big-pkg", "priority": 100, "provenance": "package"}]
+                    }
+                }),
+            );
+        }
+        let references: Vec<_> = (0..ABILITIES_PER_PAGE)
+            .map(|pkg_idx| {
+                let name = format!("pkg-{pkg_idx:02}");
+                let mut cloned_ops = op_map.clone();
+                for value in cloned_ops.values_mut() {
+                    value["sources"]["effects"][0]["owner"] = serde_json::json!(name);
+                }
+                let reference_json = serde_json::to_string(&serde_json::json!({
+                    "schema": "aos.module.documentation",
+                    "scope": ["package", name],
+                    "system": "x86_64-linux",
+                    "packages": [{"name": name, "version": "1.0.0"}],
+                    "options": [],
+                    "abilities": {"service": cloned_ops}
+                }))
+                .unwrap();
+                let document_sha256 = Sha256Digest::of_bytes(reference_json.as_bytes());
+                ReleasedReference {
+                    identity: NativePackageIdentity {
+                        registry_commit: "a".repeat(40),
+                        package: name,
+                        version: "1.0.0".into(),
+                        platform: "x86_64-linux".into(),
+                        document_sha256,
+                    },
+                    reference_json,
+                }
+            })
+            .collect();
+        let graph = NativeReleaseGraph {
+            schema: "aos.module.release-graph".into(),
+            release: "2026.9.0".into(),
+            registry_commit: "a".repeat(40),
+            platform: "x86_64-linux".into(),
+            references,
+        };
+        let summary = AbilityIndexSummary::from_graph(&graph).unwrap();
+        let html = page(
+            &test_registry(),
+            None,
+            &test_context(),
+            &graph,
+            &summary,
+            &["x86_64-linux".into()],
+            Some("x86_64-linux"),
+            &BrowseQuery {
+                release: Some("2026.9.0".into()),
+                platform: Some("x86_64-linux".into()),
+                view: Some("packages".into()),
+                ..BrowseQuery::default()
+            },
+            "sha256:0000",
+            Instant::now(),
+            &SessionIndicator::default(),
+        )
+        .unwrap();
+
+        assert_eq!(
+            html.matches("data-ref-kind=\"operation\"").count(),
+            ABILITIES_PER_PAGE * MAX_OPERATIONS_PER_PACKAGE_CARD
+        );
+        assert!(html.contains("Showing 10 of 35 operations — View all in Package Reference →"));
+        assert!(html.contains("section=abilities#abilities"));
+        assert!(
+            html.len() < 1024 * 1024,
+            "capped packages view ({} bytes) must stay strictly under 1 MiB",
+            html.len()
+        );
     }
 }

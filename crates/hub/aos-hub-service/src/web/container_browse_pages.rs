@@ -203,7 +203,7 @@ fn release_filters(
         .map(|channel| (channel.name.clone(), channel.name.clone()))
         .collect();
     html! {
-        form.catalog-filters method="get" role="search" aria-label="Search containers" {
+        form.catalog-filters method="get" action=(path) role="search" aria-label="Search containers" {
             (hidden_inputs(&[("release", release)]))
             div.catalog-search {
                 label {
@@ -595,12 +595,16 @@ pub fn manifest(
         (next_page(&this_page, next_cursor))
         details { summary { "Details" } (manifest_summary(manifest)) }
     };
+    let containers_crumb_href = match context.and_then(ReleaseContext::selected) {
+        Some(release) => format!("/{slug}/-/containers?release={}", urlencode(release)),
+        None => format!("/{slug}/-/containers"),
+    };
     document(
         "container manifest",
         &registry_crumbs(
             slug,
             &[
-                (format!("/{slug}/-/containers"), "Containers".into()),
+                (containers_crumb_href, "Containers".into()),
                 (repository_href(slug, repository), repository.to_string()),
                 crumb(&digest.chars().take(19).collect::<String>()),
             ],
@@ -827,5 +831,8 @@ mod tests {
         assert!(html.contains("apps/demo"), "{html}");
         assert!(html.contains("· channel edge"), "{html}");
         assert!(!html.contains("No containers match these filters."));
+        // Filter form carries explicit action so rendering from /-/containers/repository
+        // never submits back to /-/containers/repository without ?repository=.
+        assert!(html.contains("action=\"/demo/-/containers\""));
     }
 }

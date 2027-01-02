@@ -3,7 +3,7 @@
 //! Search rows are generated from the shared runtime reader during admission.
 //! They cannot authenticate or replace the canonical immutable document.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use anyhow::{Context, Result, ensure};
 use aos_module_docs::SearchDocument;
@@ -592,11 +592,36 @@ impl Database {
             return Ok(None);
         };
 
-        let mut locators = Vec::new();
+        // Pin each package on `target_platform` to its single newest version in
+        // this release before inspecting ability projections so historical
+        // versions retained in a package TOML never emit duplicate locators or
+        // leak superseded ability declarations.
+        let mut latest_by_package: BTreeMap<
+            String,
+            (
+                String,
+                String,
+                String,
+                &aos_registry_format::manifest::NativeArtifactMeta,
+            ),
+        > = BTreeMap::new();
         for (package, version, platform, search_json, artifact) in verified_rows {
             if platform != target_platform {
                 continue;
             }
+            let replace = match latest_by_package.get(&package) {
+                Some((existing_version, _, _, _)) => {
+                    compare_package_versions(&version, existing_version).is_gt()
+                }
+                None => true,
+            };
+            if replace {
+                latest_by_package.insert(package, (version, platform, search_json, artifact));
+            }
+        }
+
+        let mut locators = Vec::new();
+        for (package, (version, platform, search_json, artifact)) in latest_by_package {
             // Fast prefilter before deserializing search rows: a serialized
             // SearchDocument cannot have `kind == "operation"` without this
             // JSON string literal. Any candidate is still parsed and checked
@@ -606,7 +631,13 @@ impl Database {
                 continue;
             }
             let search: Vec<SearchDocument> = serde_json::from_str(&search_json)?;
-            if !search.iter().any(|entry| entry.kind == "operation") {
+            if !search.iter().any(|entry| {
+                entry.kind == "operation"
+                    && entry
+                        .owner
+                        .as_deref()
+                        .is_none_or(|owner| owner == package.as_str())
+            }) {
                 continue;
             }
             locators.push(NativeDocumentationLocator {
@@ -891,6 +922,27 @@ fn index_native_documentation_artifacts<'a>(
     Ok(index)
 }
 
+/// Compares two package version strings using SemVer precedence when both
+/// parse as SemVer, falling back to segment-aware numeric/lexical ordering.
+fn compare_package_versions(left: &str, right: &str) -> std::cmp::Ordering {
+    fn split_version(version: &str) -> Vec<(u8, u64, &str)> {
+        version
+            .split(['.', '-', '+'])
+            .map(|part| match part.parse::<u64>() {
+                Ok(num) => (0u8, num, ""),
+                Err(_) => (1u8, 0u64, part),
+            })
+            .collect()
+    }
+
+    match (semver::Version::parse(left), semver::Version::parse(right)) {
+        (Ok(a), Ok(b)) => a.cmp(&b).then_with(|| left.cmp(right)),
+        _ => split_version(left)
+            .cmp(&split_version(right))
+            .then_with(|| left.cmp(right)),
+    }
+}
+
 fn native_documentation_artifact<'a>(
     catalog: &'a [aos_registry_format::manifest::PackageToml],
     package: &str,
@@ -1124,6 +1176,7 @@ source_nar_hash = ""
                 summary: "1.0.0".into(),
                 terms: std::collections::BTreeMap::new(),
                 owner: None,
+                path: None,
             }];
             if matches!(index, 3 | 17 | 29) {
                 search.push(SearchDocument {
@@ -1133,6 +1186,7 @@ source_nar_hash = ""
                     summary: "Run demo operation".into(),
                     terms: std::collections::BTreeMap::new(),
                     owner: None,
+                    path: None,
                 });
             } else if index == 5 {
                 search.push(SearchDocument {
@@ -1142,6 +1196,7 @@ source_nar_hash = ""
                     summary: "Describes an \"operation\" without declaring one".into(),
                     terms: std::collections::BTreeMap::new(),
                     owner: None,
+                    path: None,
                 });
             }
             documents.push(NativeDocumentationIndex {
@@ -1866,6 +1921,265 @@ source_nar_hash = ""
             db.native_documentation_platforms_for_package(registry, "nginx", "1.27.0", "1.0.0")
                 .await
                 .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn native_release_ability_locators_pins_each_package_to_newest_version() {
+        let db = Database::open_in_memory().await.unwrap();
+        let registry = db
+            .register_registry("pinned-abilities", &[], false)
+            .await
+            .unwrap();
+        let commit = "d".repeat(40);
+        let tag_oid = "e".repeat(40);
+
+        let make_locator = |tag: char| {
+            let store_hash = tag.to_string().repeat(32);
+            let store_path = format!("/nix/store/{store_hash}-nginx-doc");
+            let doc_sha = format!("sha256:{}", tag.to_string().repeat(64));
+            let nar_sha = format!("sha256:{}", tag.to_string().repeat(64));
+            (
+                store_hash,
+                aos_registry_format::manifest::NativeArtifactMeta {
+                    store_path,
+                    nar_hash: nar_sha,
+                    nar_size: 256,
+                    references: Vec::new(),
+                    document_sha256: doc_sha,
+                    document_size: 120,
+                },
+            )
+        };
+
+        let (h_old, loc_old) = make_locator('1');
+        let (h_new, loc_new) = make_locator('2');
+        let (h_drop_old, loc_drop_old) = make_locator('3');
+        let (h_drop_new, loc_drop_new) = make_locator('4');
+
+        let mut nginx: aos_registry_format::manifest::PackageToml = toml::from_str(
+            r#"
+[package]
+name = "nginx"
+description = "HTTP server"
+license = "MIT"
+maintainer = "maintainer"
+[[versions]]
+version = "1.9.0"
+[versions.platforms.x86_64-linux]
+store_path = "/nix/store/11111111111111111111111111111111-nginx"
+nar_hash = "sha256:aa"
+nar_size = 10
+closure_size = 10
+source_drv = ""
+source_nar_hash = ""
+[[versions]]
+version = "1.10.0"
+[versions.platforms.x86_64-linux]
+store_path = "/nix/store/22222222222222222222222222222222-nginx"
+nar_hash = "sha256:bb"
+nar_size = 10
+closure_size = 10
+source_drv = ""
+source_nar_hash = ""
+"#,
+        )
+        .unwrap();
+        nginx.versions[0]
+            .platforms
+            .get_mut("x86_64-linux")
+            .unwrap()
+            .module_documentation = Some(loc_old.clone());
+        nginx.versions[1]
+            .platforms
+            .get_mut("x86_64-linux")
+            .unwrap()
+            .module_documentation = Some(loc_new.clone());
+
+        // Package whose older version had an operation but whose newest version
+        // dropped it must not emit the superseded version.
+        let mut retired: aos_registry_format::manifest::PackageToml = toml::from_str(
+            r#"
+[package]
+name = "retired-op"
+description = "Retired op package"
+license = "MIT"
+maintainer = "maintainer"
+[[versions]]
+version = "1.0.0"
+[versions.platforms.x86_64-linux]
+store_path = "/nix/store/33333333333333333333333333333333-retired"
+nar_hash = "sha256:cc"
+nar_size = 10
+closure_size = 10
+source_drv = ""
+source_nar_hash = ""
+[[versions]]
+version = "2.0.0"
+[versions.platforms.x86_64-linux]
+store_path = "/nix/store/44444444444444444444444444444444-retired"
+nar_hash = "sha256:dd"
+nar_size = 10
+closure_size = 10
+source_drv = ""
+source_nar_hash = ""
+"#,
+        )
+        .unwrap();
+        retired.versions[0]
+            .platforms
+            .get_mut("x86_64-linux")
+            .unwrap()
+            .module_documentation = Some(loc_drop_old.clone());
+        retired.versions[1]
+            .platforms
+            .get_mut("x86_64-linux")
+            .unwrap()
+            .module_documentation = Some(loc_drop_new.clone());
+
+        let op_row = |owner: &str| SearchDocument {
+            kind: "operation".into(),
+            key: "7:serviceensure".into(),
+            title: "service.ensure".into(),
+            summary: "Ensure service".into(),
+            terms: std::collections::BTreeMap::new(),
+            owner: Some(owner.into()),
+            path: None,
+        };
+
+        let docs = vec![
+            NativeDocumentationIndex {
+                package: "nginx".into(),
+                version: "1.9.0".into(),
+                platform: "x86_64-linux".into(),
+                document_sha256: loc_old.document_sha256.clone(),
+                store_path: loc_old.store_path.clone(),
+                search: vec![op_row("nginx")],
+            },
+            NativeDocumentationIndex {
+                package: "nginx".into(),
+                version: "1.10.0".into(),
+                platform: "x86_64-linux".into(),
+                document_sha256: loc_new.document_sha256.clone(),
+                store_path: loc_new.store_path.clone(),
+                search: vec![op_row("nginx")],
+            },
+            NativeDocumentationIndex {
+                package: "retired-op".into(),
+                version: "1.0.0".into(),
+                platform: "x86_64-linux".into(),
+                document_sha256: loc_drop_old.document_sha256.clone(),
+                store_path: loc_drop_old.store_path.clone(),
+                search: vec![op_row("retired-op")],
+            },
+            NativeDocumentationIndex {
+                package: "retired-op".into(),
+                version: "2.0.0".into(),
+                platform: "x86_64-linux".into(),
+                document_sha256: loc_drop_new.document_sha256.clone(),
+                store_path: loc_drop_new.store_path.clone(),
+                search: Vec::new(),
+            },
+        ];
+
+        let mut artifacts = vec![
+            crate::db::ReleaseSnapshotArtifact {
+                package_name: "nginx".into(),
+                package_version: "1.10.0".into(),
+                platform: "x86_64-linux".into(),
+                artifact_kind: "output".into(),
+                store_path: loc_new.store_path.clone(),
+                store_hash: h_new,
+            },
+            crate::db::ReleaseSnapshotArtifact {
+                package_name: "nginx".into(),
+                package_version: "1.9.0".into(),
+                platform: "x86_64-linux".into(),
+                artifact_kind: "output".into(),
+                store_path: loc_old.store_path.clone(),
+                store_hash: h_old,
+            },
+            crate::db::ReleaseSnapshotArtifact {
+                package_name: "retired-op".into(),
+                package_version: "1.0.0".into(),
+                platform: "x86_64-linux".into(),
+                artifact_kind: "output".into(),
+                store_path: loc_drop_old.store_path.clone(),
+                store_hash: h_drop_old,
+            },
+            crate::db::ReleaseSnapshotArtifact {
+                package_name: "retired-op".into(),
+                package_version: "2.0.0".into(),
+                platform: "x86_64-linux".into(),
+                artifact_kind: "output".into(),
+                store_path: loc_drop_new.store_path.clone(),
+                store_hash: h_drop_new,
+            },
+        ];
+        artifacts.sort_by(|a, b| {
+            (
+                &a.package_name,
+                &a.package_version,
+                &a.platform,
+                &a.artifact_kind,
+                &a.store_path,
+                &a.store_hash,
+            )
+                .cmp(&(
+                    &b.package_name,
+                    &b.package_version,
+                    &b.platform,
+                    &b.artifact_kind,
+                    &b.store_path,
+                    &b.store_hash,
+                ))
+        });
+        let manifest_digest = hex::encode(Sha256::digest(serde_json::to_vec(&artifacts).unwrap()));
+
+        db.retain_release_browse_catalog(registry, &commit, &[nginx, retired], None)
+            .await
+            .unwrap();
+        db.retain_native_documentation(registry, &commit, &docs)
+            .await
+            .unwrap();
+        db.apply_snapshot(
+            registry,
+            &IndexSnapshot {
+                commit: commit.clone(),
+                name: "Pinned abilities".into(),
+                releases: vec![ReleaseRow {
+                    semver: "2026.9.0".into(),
+                    tag_oid: tag_oid.clone(),
+                    commit_oid: commit.clone(),
+                    signer: Some("maintainer".into()),
+                    tagged_at: Some(1),
+                    pack_present: true,
+                }],
+                release_artifact_snapshots: vec![ReleaseArtifactSnapshot {
+                    release_tag: "2026.9.0".into(),
+                    source_commit: commit,
+                    verified_tag_oid: tag_oid,
+                    manifest_digest,
+                    artifacts,
+                    container_release: None,
+                }],
+                ..IndexSnapshot::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        let batch = db
+            .native_release_ability_locators(registry, "2026.9.0", "x86_64-linux")
+            .await
+            .unwrap()
+            .expect("locators");
+        assert_eq!(batch.locators.len(), 1);
+        assert_eq!(batch.locators[0].package, "nginx");
+        assert_eq!(batch.locators[0].version, "1.10.0");
+        assert_eq!(
+            batch.locators[0].artifact.document_sha256,
+            loc_new.document_sha256
         );
     }
 }

@@ -1914,6 +1914,7 @@
             valid: errs.length === 0,
             handlers: handlers,
             handlerAvailable: op.handlerAvailable,
+            secrets: secrets,
           },
         })
       );

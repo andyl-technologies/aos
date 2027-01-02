@@ -45,6 +45,10 @@
   function parseRegistrySlug() {
     var pageData = readPageData();
     if (pageData && pageData.slug) return pageData.slug;
+    var nav = document.querySelector("[data-registry-slug]");
+    if (nav && nav.getAttribute("data-registry-slug")) {
+      return nav.getAttribute("data-registry-slug");
+    }
     var compareScope = document.querySelector("[data-ref-compare-scope]");
     if (compareScope && compareScope.getAttribute("data-ref-slug")) {
       return compareScope.getAttribute("data-ref-slug");
@@ -735,15 +739,30 @@
 
   function generateHandoffCommands(tray) {
     var slug = tray.slug || "andyl/aos";
-    var release = tray.release || "stable";
+    var release = tray.release || "";
     var platform = tray.platform || "x86_64-linux";
     var arch = platform.split("-")[0] || "x86_64";
+    var hubOrigin =
+      (window.location && window.location.origin && window.location.origin !== "null"
+        ? window.location.origin
+        : "https://hub.example");
+    var selectionFlag = release ? "--release " + release : "--channel stable";
+    var containerTag = release || "stable";
     return [
-      "# Boot a local AOS VM for this release:",
-      "aos vm run --registry " + slug + " --release " + release + " --arch " + arch,
+      "# Download a signed QCOW2 image and boot a local AOS VM with your host.nix:",
+      "aos image download --hub " +
+        hubOrigin +
+        " --registry " +
+        slug +
+        " " +
+        selectionFlag +
+        " --architecture " +
+        arch +
+        " --format qcow2 --output ./aos.qcow2",
+      "aos vm run ./aos.qcow2 --host-config ./host.nix",
       "",
-      "# Pull a signed AOS container image:",
-      "aos container pull " + slug + "/system:" + release,
+      "# Pull a signed AOS container image (see /" + slug + "/-/containers for exact authority and repository):",
+      "aos container pull <OCI_AUTHORITY>/<repository>:" + containerTag,
     ].join("\n") + "\n";
   }
 
@@ -1178,8 +1197,24 @@
     }
 
     // Wire `+ Stage override` / `+ Stage effect` inside interactive composers.
+    function syncComposerStageButton(bar) {
+      var composerBox = bar.closest(".ref-composer");
+      var stageBtn = bar.querySelector("[data-ref-tray-stage-btn]");
+      if (!composerBox || !stageBtn) return;
+      var invalid = composerBox.getAttribute("data-ref-composer-valid") === "false";
+      stageBtn.disabled = invalid;
+      if (invalid) {
+        stageBtn.title = "Fix validation issues before staging.";
+      } else {
+        stageBtn.removeAttribute("title");
+      }
+    }
+
     function enhanceComposerActions(bar) {
-      if (bar.getAttribute("data-ref-tray-wired") === "1") return;
+      if (bar.getAttribute("data-ref-tray-wired") === "1") {
+        syncComposerStageButton(bar);
+        return;
+      }
       bar.setAttribute("data-ref-tray-wired", "1");
       var kind = bar.getAttribute("data-ref-composer-actions");
       var composerBox = bar.closest(".ref-composer");
@@ -1190,12 +1225,16 @@
         kind === "operation" ? "+ Stage effect" : "+ Stage override"
       );
       stageBtn.type = "button";
+      stageBtn.setAttribute("data-ref-tray-stage-btn", "1");
       stageBtn.addEventListener("click", function () {
+        if (composerBox.getAttribute("data-ref-composer-valid") === "false") {
+          syncComposerStageButton(bar);
+          return;
+        }
         var assign = composerBox.getAttribute("data-ref-composer-nix") || "";
         var pkg = composerBox.getAttribute("data-ref-composer-package") || "";
         if (!assign) return;
         if (kind === "operation") {
-          var abOp = (composerBox.getAttribute("data-ref-composer-ability") || "").split(".");
           var inst = composerBox.getAttribute("data-ref-composer-instance") || "main";
           var details = composerBox.closest("details.ref-op");
           var rawOp = null;
@@ -1205,18 +1244,44 @@
             });
           }
           var opSnap = details && details.id ? composerSnapshotsByAnchor[details.id] : null;
+          var abilityName =
+            bar.getAttribute("data-ref-ability") ||
+            (opSnap && opSnap.ability) ||
+            (rawOp && (rawOp.ab || rawOp.ability)) ||
+            "";
+          var opName =
+            bar.getAttribute("data-ref-operation") ||
+            (opSnap && opSnap.operation) ||
+            (rawOp && (rawOp.op || rawOp.name)) ||
+            "";
+          if (!abilityName || !opName) {
+            var combined = composerBox.getAttribute("data-ref-composer-ability") || "";
+            var lastDot = combined.lastIndexOf(".");
+            if (lastDot > 0) {
+              abilityName = abilityName || combined.slice(0, lastDot);
+              opName = opName || combined.slice(lastDot + 1);
+            } else {
+              abilityName = abilityName || combined;
+            }
+          }
           var opSecrets = (
             opSnap && Array.isArray(opSnap.secrets) ? opSnap.secrets : []
           ).concat(extractSecretsFromAssignment(assign));
+          var dedupOpSecrets = [];
+          opSecrets.forEach(function (s) {
+            if (typeof s === "string" && s.trim() && dedupOpSecrets.indexOf(s.trim()) === -1) {
+              dedupOpSecrets.push(s.trim());
+            }
+          });
           stageEffect({
             package: pkg,
-            ability: abOp[0] || "",
-            operation: abOp.slice(1).join(".") || "",
+            ability: abilityName,
+            operation: opName,
             instance: inst,
             assignment: assign,
             handlers: (rawOp && (rawOp.h || rawOp.handlers)) || [],
             handlerAvailable: Boolean(rawOp && (rawOp.ha || rawOp.handlerAvailable)),
-            secrets: opSecrets,
+            secrets: dedupOpSecrets,
           });
         } else {
           var optDetails = composerBox.closest("details");
@@ -1246,6 +1311,7 @@
         }, 1200);
       });
       bar.appendChild(stageBtn);
+      syncComposerStageButton(bar);
     }
 
     Array.prototype.slice

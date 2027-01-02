@@ -330,6 +330,8 @@ mod tests {
         assert!(js.contains("[data-copy-anchor]"));
         assert!(js.contains("IntersectionObserver"));
         assert!(js.contains("ref-cursor"));
+        assert!(js.contains("data-ref-kind") && js.contains("!== \"option\""));
+        assert!(js.contains("decodeOptionAnchorPath"));
         assert!(js.contains("isTypingTarget"));
         assert!(!js.contains("eval("));
 
@@ -382,9 +384,14 @@ mod tests {
         let tray_js = crate::web::assets::REF_TRAY_JS;
         assert!(tray_js.contains("aos-hub:system-tray:v1:"));
         assert!(tray_js.contains("aos-hub:snapshot-overlay:v1"));
+        assert!(tray_js.contains("[data-registry-slug]"));
         assert!(tray_js.contains("URL.createObjectURL"));
-        assert!(tray_js.contains("aos vm run"));
-        assert!(tray_js.contains("aos container pull"));
+        assert!(tray_js.contains("aos image download"));
+        assert!(tray_js.contains("aos vm run ./aos.qcow2 --host-config ./host.nix"));
+        assert!(tray_js.contains("aos container pull <OCI_AUTHORITY>/<repository>:"));
+        assert!(tray_js.contains("data-ref-composer-valid"));
+        assert!(tray_js.contains("lastIndexOf(\".\")"));
+        assert!(!tray_js.contains("aos vm run --registry"));
         assert!(!tray_js.contains("eval("));
         assert!(!tray_js.contains("new Function"));
         assert!(!tray_js.contains(".innerHTML"));

@@ -24,6 +24,7 @@ pub(super) fn key_name_and_blob(key: &str) -> (&str, &str) {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RegistrySetup {
     registry_url: Option<String>,
+    hub_url: Option<String>,
     client_name: String,
     trust_keys: Vec<String>,
     nix_cache_public_keys: Vec<String>,
@@ -69,12 +70,34 @@ impl RegistrySetup {
 
         Self {
             registry_url,
+            hub_url: None,
             client_name,
             trust_keys: registry.trust_keys.clone(),
             nix_cache_public_keys: Vec::new(),
             substituters,
             release: None,
         }
+    }
+
+    /// Supplies the Hub control-plane origin used for CLI download commands.
+    pub(crate) fn with_hub_url(mut self, hub_url: impl Into<String>) -> Self {
+        let value = hub_url.into();
+        let trimmed = value.trim();
+        self.hub_url = (!trimmed.is_empty()).then(|| trimmed.to_owned());
+        self
+    }
+
+    /// Returns the resolved registry delivery base URL without a trailing slash.
+    pub(super) fn download_base(&self) -> Option<&str> {
+        self.registry_url
+            .as_deref()
+            .map(|url| url.trim_end_matches('/'))
+            .filter(|url| !url.is_empty())
+    }
+
+    /// Returns the Hub control-plane origin when configured.
+    pub(super) fn hub_url(&self) -> Option<&str> {
+        self.hub_url.as_deref()
     }
 
     /// Supplies the cache-specific public keys for Nix configuration.

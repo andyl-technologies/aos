@@ -12,6 +12,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use aos_hub_db::db::{IndexStatus, NativeDocumentationLocator};
 use aos_hub_model::clock::Instant;
+use aos_module_docs::Visibility;
 use aos_module_docs::runtime::compatibility::{
     CompatibilityReport, ReleaseOwner, check_compatibility,
 };
@@ -20,6 +21,9 @@ use aos_module_docs::runtime::{
 };
 use axum::http::HeaderMap;
 use maud::{Html, html};
+
+use super::reference::option_sort_key;
+use super::{OPTIONS_PER_PAGE, ReferenceScope};
 
 use crate::service::RpcService;
 use crate::web::browse::{
@@ -391,8 +395,18 @@ fn render_selector_page(
 ) -> String {
     let path = compare_route_path(slug, package);
     let title = format!("Compare {package} contract");
+    let mut kept: Vec<(&str, &str)> = Vec::new();
+    if let Some(f) = from {
+        kept.push(("from", f));
+    }
+    if let Some(t) = to {
+        kept.push(("to", t));
+    }
+    if let Some(p) = platform {
+        kept.push(("platform", p));
+    }
     let body = html! {
-        (context.bar(slug, "docs", &path, &[]))
+        (context.bar(slug, "docs", &path, &kept))
         header.ref-coord-header {
             div.ref-coord-top {
                 div.ref-coord-title {
@@ -408,7 +422,10 @@ fn render_selector_page(
         }
         (render_compare_form(&path, context, from, to, platform))
     };
-    let docs_href = format!("/{slug}/-/docs");
+    let docs_href = match context.selected() {
+        Some(release) => format!("/{slug}/-/docs?release={}", urlencode(release)),
+        None => format!("/{slug}/-/docs"),
+    };
     document(
         &title,
         &registry_crumbs(
@@ -503,12 +520,18 @@ pub(crate) fn render_compare_page(
         + cmp.module_requirements.changed.len();
 
     let compat_cmd = format!(
-        "aos ability check-compat --owner package:{package} --from options-{}.json --to options-{}.json",
+        "aos ability check-compat options-{}.json options-{}.json --owner {package}",
         pair.from_version, pair.to_version
     );
 
+    let picker_kept = [
+        ("from", pair.from_release.as_str()),
+        ("to", pair.to_release.as_str()),
+        ("platform", pair.platform.as_str()),
+    ];
+
     let body = html! {
-        (context.bar(slug, "docs", &path, &[]))
+        (context.bar(slug, "docs", &path, &picker_kept))
         (header.render())
         (render_compare_form(
             &path,
@@ -539,7 +562,7 @@ pub(crate) fn render_compare_page(
         (render_compatibility_section(pair.compatibility.as_ref(), &compat_cmd))
 
         @if let (Some(before), Some(after)) = (from_ref, to_ref) {
-            (render_option_diffs(cmp, before, after, &from_ctx, &to_ctx))
+            (render_option_diffs(package, cmp, before, after, &from_ctx, &to_ctx))
             (render_operation_diffs(cmp, before, after, &from_ctx, &to_ctx))
             (render_requirement_diffs(cmp, before, after, &to_ctx))
         }
@@ -665,7 +688,74 @@ fn render_compatibility_section(report: Option<&CompatibilityReport>, cli_cmd: &
     }
 }
 
+/// Builds an option deep link into `ctx`'s package reference with the exact
+/// ownership `scope` and 1-based `page` required so `#opt-doc:…` always targets
+/// a rendered row even when the option is past page 1 or inherited.
+fn option_deep_link(
+    ctx: &ReferenceContext<'_>,
+    reference: &ModuleReference,
+    package: &str,
+    target_path: &[String],
+) -> Option<String> {
+    let base_pkg = ctx.package?;
+    let base_ver = ctx.version?;
+    let base_plat = ctx.platform?;
+    let option = reference
+        .options
+        .iter()
+        .find(|opt| opt.visibility != Visibility::Hidden && opt.path == target_path);
+
+    let scope = match option {
+        Some(opt) if opt.owner == package => ReferenceScope::Own,
+        Some(opt) if !opt.owner.starts_with('@') => ReferenceScope::Deps,
+        Some(_) => ReferenceScope::All,
+        None => ReferenceScope::Own,
+    };
+
+    let page = if option.is_some() {
+        let mut scoped: Vec<&NativeOption> = reference
+            .options
+            .iter()
+            .filter(|opt| {
+                opt.visibility != Visibility::Hidden && scope.includes_option(opt, package)
+            })
+            .collect();
+        scoped.sort_by(|left, right| {
+            option_sort_key(left, package).cmp(&option_sort_key(right, package))
+        });
+        scoped
+            .iter()
+            .position(|opt| opt.path == target_path)
+            .map(|idx| idx / OPTIONS_PER_PAGE + 1)
+            .filter(|p| *p > 1)
+    } else {
+        None
+    };
+
+    let page_str = page.map(|p| p.to_string());
+    let base = format!(
+        "/{}/-/docs/{}/{}/{}",
+        ctx.slug,
+        urlencode(base_pkg),
+        urlencode(base_ver),
+        urlencode(base_plat),
+    );
+    let query = query_string(&[
+        ("release", ctx.release.filter(|v| !v.is_empty())),
+        ("digest", ctx.digest.filter(|v| !v.is_empty())),
+        ("scope", scope.query_token()),
+        ("page", page_str.as_deref()),
+    ]);
+    let anchor = option_anchor(target_path);
+    if query.is_empty() {
+        Some(format!("{base}#{anchor}"))
+    } else {
+        Some(format!("{base}?{query}#{anchor}"))
+    }
+}
+
 fn render_option_diffs(
+    package: &str,
     cmp: &NativeComparison,
     before: &ModuleReference,
     after: &ModuleReference,
@@ -714,8 +804,7 @@ fn render_option_diffs(
                         }
                         tbody {
                             @for path in &cmp.options.removed {
-                                @let anchor = option_anchor(path);
-                                @let from_href = from_ctx.current_docs_href(Some(&anchor));
+                                @let from_href = option_deep_link(from_ctx, before, package, path);
                                 tr.ref-diff-removed {
                                     td { span.ref-badge.ref-diff-badge-removed { "removed" } }
                                     td { code { (path.join(".")) } }
@@ -734,9 +823,8 @@ fn render_option_diffs(
                                 }
                             }
                             @for path in &cmp.options.changed {
-                                @let anchor = option_anchor(path);
-                                @let from_href = from_ctx.current_docs_href(Some(&anchor));
-                                @let to_href = to_ctx.current_docs_href(Some(&anchor));
+                                @let from_href = option_deep_link(from_ctx, before, package, path);
+                                @let to_href = option_deep_link(to_ctx, after, package, path);
                                 tr.ref-diff-changed {
                                     td { span.ref-badge.ref-diff-badge-changed { "changed" } }
                                     td { code { (path.join(".")) } }
@@ -764,8 +852,7 @@ fn render_option_diffs(
                                 }
                             }
                             @for path in &cmp.options.added {
-                                @let anchor = option_anchor(path);
-                                @let to_href = to_ctx.current_docs_href(Some(&anchor));
+                                @let to_href = option_deep_link(to_ctx, after, package, path);
                                 tr.ref-diff-added {
                                     td { span.ref-badge.ref-diff-badge-added { "added" } }
                                     td { code { (path.join(".")) } }
@@ -1189,7 +1276,15 @@ mod tests {
         assert!(html.contains("service.ensure"));
         assert!(html.contains("^2026.8"));
         assert!(html.contains("^2026.9"));
-        assert!(html.contains("aos ability check-compat --owner package:nginx"));
+        assert!(html.contains(
+            "aos ability check-compat options-1.0.0.json options-1.1.0.json --owner nginx"
+        ));
+        assert!(!html.contains("--from "));
+        assert!(!html.contains("package:nginx"));
+        // Release Picker preserves from/to/platform so switching release context is non-destructive.
+        assert!(html.contains("<input type=\"hidden\" name=\"from\" value=\"2026.8.0\">"));
+        assert!(html.contains("<input type=\"hidden\" name=\"to\" value=\"2026.9.0\">"));
+        assert!(html.contains("<input type=\"hidden\" name=\"platform\" value=\"x86_64-linux\">"));
         let opt_anchor = option_anchor(&["aos".into(), "nginx".into(), "port".into()]);
         let op_anchor = operation_anchor("service", "ensure");
         assert!(html.contains(&format!("#{opt_anchor}")));
@@ -1216,5 +1311,80 @@ mod tests {
         let disjoint_a = BTreeSet::from(["aarch64-linux".to_owned()]);
         let disjoint_b = BTreeSet::from(["x86_64-linux".to_owned()]);
         assert_eq!(select_shared_platform(&disjoint_a, &disjoint_b), None);
+    }
+
+    #[test]
+    fn option_deep_link_includes_page_for_options_past_first_page_and_scope_for_inherited_options()
+    {
+        let mut options = Vec::new();
+        for idx in 0..55 {
+            options.push(serde_json::json!({
+                "path": ["aos", "nginx", format!("opt-{idx:03}")],
+                "owner": "nginx",
+                "description": "Owned option",
+                "type": {"kind": "string"},
+                "visibility": "public",
+                "readOnly": false,
+                "extensible": false,
+                "hasDefault": false
+            }));
+        }
+        options.push(serde_json::json!({
+            "path": ["aos", "nginx", "vhosts", "example.com"],
+            "owner": "nginx",
+            "description": "Dotted segment option past page 1",
+            "type": {"kind": "string"},
+            "visibility": "public",
+            "readOnly": false,
+            "extensible": false,
+            "hasDefault": false
+        }));
+        options.push(serde_json::json!({
+            "path": ["aos", "base", "hostname"],
+            "owner": "@base",
+            "description": "Inherited base option",
+            "type": {"kind": "string"},
+            "visibility": "public",
+            "readOnly": false,
+            "extensible": false,
+            "hasDefault": false
+        }));
+
+        let json = serde_json::json!({
+            "schema": "aos.module.documentation",
+            "scope": ["package", "nginx"],
+            "system": "x86_64-linux",
+            "packages": [{"name": "nginx", "version": "1.0.0"}],
+            "options": options,
+            "abilities": {},
+            "osRequirements": [],
+            "moduleRequirements": []
+        });
+        let doc = RuntimeDocument::from_json(&serde_json::to_vec(&json).unwrap()).unwrap();
+        let reference = doc.reference().expect("module reference");
+
+        let ctx = ReferenceContext::new("andyl/aos")
+            .with_release(Some("2026.9.0"))
+            .with_coordinate("nginx", "1.0.0", "x86_64-linux");
+
+        let dotted_path = vec![
+            "aos".to_owned(),
+            "nginx".to_owned(),
+            "vhosts".to_owned(),
+            "example.com".to_owned(),
+        ];
+        let dotted_href = option_deep_link(&ctx, reference, "nginx", &dotted_path).unwrap();
+        assert!(
+            dotted_href.contains("page=2"),
+            "option past OPTIONS_PER_PAGE should link to page=2: {dotted_href}"
+        );
+        assert!(dotted_href.contains(&format!("#{}", option_anchor(&dotted_path))));
+
+        let inherited_path = vec!["aos".to_owned(), "base".to_owned(), "hostname".to_owned()];
+        let inherited_href = option_deep_link(&ctx, reference, "nginx", &inherited_path).unwrap();
+        assert!(
+            inherited_href.contains("scope=all"),
+            "inherited @base option diff should link with scope=all: {inherited_href}"
+        );
     }
 }

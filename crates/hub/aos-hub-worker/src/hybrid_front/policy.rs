@@ -14,7 +14,7 @@ pub(crate) const MAX_CACHE_BODY_BYTES: usize = 256 * 1024;
 /// while remaining comfortably within Worker memory budgets.
 pub(crate) const MAX_BROWSE_HTML_CACHE_BODY_BYTES: usize = 1024 * 1024;
 /// Maximum raw query-string byte length accepted for edge-cached browse URLs.
-const MAX_CACHEABLE_BROWSE_QUERY_BYTES: usize = 256;
+const MAX_CACHEABLE_BROWSE_QUERY_BYTES: usize = 512;
 /// Maximum 1-based page number admitted to the anonymous browse edge cache.
 const MAX_CACHEABLE_BROWSE_PAGE: u32 = 100_000;
 pub(crate) const MAX_CACHE_AGE_SECS: i64 = 60;
@@ -365,6 +365,27 @@ fn is_safe_browse_token(value: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_' | b'+'))
 }
 
+/// Validates a bounded option owner token (package name or `@`-prefixed
+/// environment owner such as `@base` or `@inherited`).
+fn is_safe_owner_token(value: &str) -> bool {
+    let rest = value.strip_prefix('@').unwrap_or(value);
+    is_safe_browse_token(rest)
+}
+
+/// Validates a bounded dotted option namespace prefix token.
+fn is_safe_prefix_token(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 128
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_' | b'+'))
+}
+
+/// Validates a bounded non-negative decimal train number (`major` / `minor`).
+fn is_safe_train_number(value: &str) -> bool {
+    !value.is_empty() && value.len() <= 6 && value.bytes().all(|byte| byte.is_ascii_digit())
+}
+
 /// Validates a canonical `sha256:<64 lowercase hex>` content digest token.
 fn is_canonical_sha256_token(value: &str) -> bool {
     value.strip_prefix("sha256:").is_some_and(|hex| {
@@ -402,16 +423,23 @@ fn is_canonical_page_number(value: &str) -> bool {
 /// Queryless browse URLs pass through unchanged. Query-bearing URLs are
 /// admitted only for bounded, deterministic release-pinned, paginated, or
 /// immutable-digest browse routes so arbitrary free-text search, filter, or
-/// container-detail queries can never fragment or flood the edge cache:
+/// container-detail queries can never fragment or flood the edge cache.
+///
+/// Empty values submitted by HTML GET facet forms (for example `?q=&ability=&handler=`)
+/// are stripped for allowlisted optional parameters so form submissions share
+/// canonical cache keys with clean links. Non-empty free-text queries (`q`,
+/// `filter`), duplicate keys, and unknown parameters remain strictly uncached.
 ///
 /// - `/?page=<N>`
-/// - `/{slug}/-/abilities?release=<R>[&platform=<P>][&view=<operations|packages>][&ability=<A>][&subsystem=<boot|services|networking|storage|identity|orchestration|kernel|other>][&role=<declares|handles|consumes>][&handler=<selected|unselected|multi>][&page=<N>]`
+/// - `/{slug}/-/abilities?release=<R>[&platform=<P>][&view=<operations|packages>][&ability=<A>][&subsystem=<...>][&role=<declares|handles|consumes>][&handler=<selected|unselected|multi>][&page=<N>]`
 /// - `/{slug}/-/docs?release=<R>[&kind=<package|option|operation>][&platform=<P>][&show=<configurable|all>][&page=<N>]`
 /// - `/{slug}/-/docs/{pkg}/compare?from=<A>&to=<B>[&platform=<P>]`
-/// - `/{slug}/-/docs/{pkg}/{ver}/{plat}?release=<R>&digest=sha256:<hex>[&section=<overview|abilities|options|packages>][&scope=<own|deps|all>][&page=<N>]` (or either pin)
-/// - `/{slug}/-/packages?release=<R>[&page=<N>]`, `/{slug}/-/packages/{name}?release=<R>`
-/// - `/{slug}/-/images?release=<R>[&page=<N>]`, `/{slug}/-/containers?release=<R>[&page=<N>]`
-/// - `/{slug}/-/releases[?page=<N>]`, `/{slug}/-/channels[?page=<N>]`
+/// - `/{slug}/-/docs/{pkg}/{ver}/{plat}?release=<R>&digest=sha256:<hex>[&section=...][&scope=...][&visibility=...][&owner=...][&prefix=...][&extensible=true][&writable=true][&page=<N>]` (or either pin)
+/// - `/{slug}/-/packages?release=<R>[&sort=...][&dir=<asc|desc>][&page=<N>]`, `/{slug}/-/packages/{name}?release=<R>`
+/// - `/{slug}/-/images?release=<R>[&target=...][&channel=...][&architecture=...][&format=...][&page=<N>]`
+/// - `/{slug}/-/containers?release=<R>[&channel=...][&architecture=...][&page=<N>]`
+/// - `/{slug}/-/releases[?major=<M>][&minor=<N>][&status=...][&page=<N>]`, `/{slug}/-/releases[|/compare]?from=<A>&to=<B>`
+/// - `/{slug}/-/channels[?page=<N>]`
 #[must_use]
 pub(crate) fn canonical_browse_url(url: &url::Url) -> Option<url::Url> {
     let Some(raw_query) = url.query() else {
@@ -422,11 +450,11 @@ pub(crate) fn canonical_browse_url(url: &url::Url) -> Option<url::Url> {
     }
     let mut params = BTreeMap::<String, String>::new();
     for (key, value) in url.query_pairs() {
-        if key.is_empty() || value.is_empty() {
+        if key.is_empty() {
             return None;
         }
-        // Reject duplicate query keys so edge cache keys never disagree with
-        // origin parameter parsing.
+        // Reject duplicate query keys (even when one is empty) so edge cache
+        // keys never disagree with origin parameter parsing.
         if params
             .insert(key.into_owned(), value.into_owned())
             .is_some()
@@ -438,76 +466,154 @@ pub(crate) fn canonical_browse_url(url: &url::Url) -> Option<url::Url> {
         return None;
     }
 
+    let non_empty = |key: &str| params.get(key).is_some_and(|value| !value.is_empty());
+    let optional = |value: &str, check: fn(&str) -> bool| value.is_empty() || check(value);
+
     let mut is_abilities = false;
     let mut is_docs_index = false;
     let mut is_docs_detail = false;
     let allowed = if url.path() == "/" {
-        params.len() == 1
-            && params
-                .get("page")
-                .is_some_and(|value| is_canonical_page_number(value))
+        params.iter().all(|(key, value)| match key.as_str() {
+            "page" => is_canonical_page_number(value),
+            "q" => value.is_empty(),
+            _ => false,
+        })
     } else if let Some((_, tail)) = url.path().split_once("/-/") {
         if tail == "abilities" {
             is_abilities = true;
-            params.contains_key("release")
+            non_empty("release")
                 && params.iter().all(|(key, value)| match key.as_str() {
-                    "release" | "platform" | "ability" => is_safe_browse_token(value),
-                    "subsystem" => matches!(
-                        value.as_str(),
-                        "boot"
-                            | "services"
-                            | "networking"
-                            | "storage"
-                            | "identity"
-                            | "orchestration"
-                            | "kernel"
-                            | "other"
-                    ),
-                    "view" => matches!(value.as_str(), "operations" | "packages"),
-                    "role" => matches!(value.as_str(), "declares" | "handles" | "consumes"),
-                    "handler" => matches!(value.as_str(), "selected" | "unselected" | "multi"),
+                    "release" => is_safe_browse_token(value),
+                    "platform" | "ability" => optional(value, is_safe_browse_token),
+                    "subsystem" => {
+                        value.is_empty()
+                            || matches!(
+                                value.as_str(),
+                                "boot"
+                                    | "services"
+                                    | "networking"
+                                    | "storage"
+                                    | "identity"
+                                    | "orchestration"
+                                    | "kernel"
+                                    | "other"
+                            )
+                    }
+                    "view" => {
+                        value.is_empty() || matches!(value.as_str(), "operations" | "packages")
+                    }
+                    "role" => {
+                        value.is_empty()
+                            || matches!(value.as_str(), "declares" | "handles" | "consumes")
+                    }
+                    "handler" => {
+                        value.is_empty()
+                            || matches!(value.as_str(), "selected" | "unselected" | "multi")
+                    }
+                    "q" => value.is_empty(),
                     "page" => is_canonical_page_number(value),
                     _ => false,
                 })
         } else if tail == "docs" {
             is_docs_index = true;
-            params.contains_key("release")
+            non_empty("release")
                 && params.iter().all(|(key, value)| match key.as_str() {
-                    "release" | "platform" => is_safe_browse_token(value),
-                    "kind" => matches!(value.as_str(), "package" | "option" | "operation"),
-                    "show" => matches!(value.as_str(), "configurable" | "all"),
+                    "release" => is_safe_browse_token(value),
+                    "platform" => optional(value, is_safe_browse_token),
+                    "kind" => {
+                        value.is_empty()
+                            || matches!(value.as_str(), "package" | "option" | "operation")
+                    }
+                    "show" => value.is_empty() || matches!(value.as_str(), "configurable" | "all"),
+                    "q" => value.is_empty(),
                     "page" => is_canonical_page_number(value),
                     _ => false,
                 })
         } else if let Some(doc_coords) = tail.strip_prefix("docs/") {
             if let Some(pkg) = doc_coords.strip_suffix("/compare") {
                 has_exact_path_segments(pkg, 1)
-                    && params.contains_key("from")
-                    && params.contains_key("to")
+                    && non_empty("from")
+                    && non_empty("to")
                     && params.iter().all(|(key, value)| match key.as_str() {
-                        "from" | "to" | "platform" => is_safe_browse_token(value),
+                        "from" | "to" => is_safe_browse_token(value),
+                        "platform" => optional(value, is_safe_browse_token),
                         _ => false,
                     })
             } else {
+                // Note: 1-segment `docs/{pkg}` is a release-resolving redirect
+                // endpoint and is intentionally excluded from edge caching.
                 is_docs_detail = true;
                 has_exact_path_segments(doc_coords, 3)
-                    && (params.contains_key("release") || params.contains_key("digest"))
+                    && (non_empty("release") || non_empty("digest"))
                     && params.iter().all(|(key, value)| match key.as_str() {
-                        "release" => is_safe_browse_token(value),
-                        "digest" => is_canonical_sha256_token(value),
-                        "section" => matches!(
-                            value.as_str(),
-                            "overview" | "abilities" | "options" | "packages"
-                        ),
-                        "scope" => matches!(value.as_str(), "own" | "deps" | "all"),
+                        "release" => optional(value, is_safe_browse_token),
+                        "digest" => optional(value, is_canonical_sha256_token),
+                        "section" => {
+                            value.is_empty()
+                                || matches!(
+                                    value.as_str(),
+                                    "overview" | "abilities" | "options" | "packages"
+                                )
+                        }
+                        "scope" => {
+                            value.is_empty() || matches!(value.as_str(), "own" | "deps" | "all")
+                        }
+                        "visibility" => {
+                            value.is_empty()
+                                || matches!(value.as_str(), "public" | "internal" | "all")
+                        }
+                        "owner" => optional(value, is_safe_owner_token),
+                        "prefix" => optional(value, is_safe_prefix_token),
+                        "extensible" | "writable" => value.is_empty() || value == "true",
+                        "q" => value.is_empty(),
                         "page" => is_canonical_page_number(value),
                         _ => false,
                     })
             }
-        } else if tail == "packages" || tail == "images" || tail == "containers" {
-            params.contains_key("release")
+        } else if tail == "packages" {
+            non_empty("release")
                 && params.iter().all(|(key, value)| match key.as_str() {
                     "release" => is_safe_browse_token(value),
+                    "sort" => {
+                        value.is_empty()
+                            || matches!(
+                                value.as_str(),
+                                "name"
+                                    | "version"
+                                    | "license"
+                                    | "closure"
+                                    | "size"
+                                    | "platforms"
+                                    | "platform"
+                            )
+                    }
+                    "dir" => value.is_empty() || matches!(value.as_str(), "asc" | "desc"),
+                    "filter" => value.is_empty(),
+                    "page" => is_canonical_page_number(value),
+                    _ => false,
+                })
+        } else if tail == "images" {
+            non_empty("release")
+                && params.iter().all(|(key, value)| match key.as_str() {
+                    "release" => is_safe_browse_token(value),
+                    "target" => {
+                        value.is_empty()
+                            || matches!(
+                                value.as_str(),
+                                "bare-metal" | "qemu-kvm" | "openstack" | "vmware" | "hyper-v"
+                            )
+                    }
+                    "channel" | "architecture" | "format" => optional(value, is_safe_browse_token),
+                    "q" => value.is_empty(),
+                    "page" => is_canonical_page_number(value),
+                    _ => false,
+                })
+        } else if tail == "containers" {
+            non_empty("release")
+                && params.iter().all(|(key, value)| match key.as_str() {
+                    "release" => is_safe_browse_token(value),
+                    "channel" | "architecture" => optional(value, is_safe_browse_token),
+                    "q" => value.is_empty(),
                     "page" => is_canonical_page_number(value),
                     _ => false,
                 })
@@ -519,7 +625,36 @@ pub(crate) fn canonical_browse_url(url: &url::Url) -> Option<url::Url> {
                 && params
                     .get("release")
                     .is_some_and(|value| is_safe_browse_token(value))
-        } else if tail == "releases" || tail == "channels" {
+        } else if tail == "releases/compare" {
+            non_empty("from")
+                && non_empty("to")
+                && params.iter().all(|(key, value)| match key.as_str() {
+                    "from" | "to" => is_safe_browse_token(value),
+                    _ => false,
+                })
+        } else if tail == "releases" {
+            if params.contains_key("from") || params.contains_key("to") {
+                non_empty("from")
+                    && non_empty("to")
+                    && params.iter().all(|(key, value)| match key.as_str() {
+                        "from" | "to" => is_safe_browse_token(value),
+                        _ => false,
+                    })
+            } else {
+                params.iter().all(|(key, value)| match key.as_str() {
+                    "major" | "minor" => optional(value, is_safe_train_number),
+                    "status" => {
+                        value.is_empty()
+                            || matches!(
+                                value.as_str(),
+                                "stable" | "candidate" | "edge" | "prerelease" | "lts"
+                            )
+                    }
+                    "page" => is_canonical_page_number(value),
+                    _ => false,
+                })
+            }
+        } else if tail == "channels" {
             params.len() == 1
                 && params
                     .get("page")
@@ -534,6 +669,11 @@ pub(crate) fn canonical_browse_url(url: &url::Url) -> Option<url::Url> {
     if !allowed {
         return None;
     }
+
+    // Strip empty values for allowlisted optional query parameters submitted
+    // by HTML GET facet forms so they hit the same canonical cache key as
+    // clean links.
+    params.retain(|_, value| !value.is_empty());
 
     // Normalize default first-page links (`page=1`) to the unpaged URL so
     // page 1 shares a single edge-cache entry with its base route.
@@ -551,8 +691,8 @@ pub(crate) fn canonical_browse_url(url: &url::Url) -> Option<url::Url> {
         params.remove("view");
     }
 
-    // Normalize default `show=configurable` on `/-/docs` and `scope=own` on
-    // `/-/docs/<pkg>/<ver>/<plat>` so explicit defaults share one cache entry.
+    // Normalize default `show=configurable` on `/-/docs` and `scope=own` /
+    // `visibility=all` on `/-/docs/<pkg>/<ver>/<plat>`.
     if is_docs_index
         && params
             .get("show")
@@ -560,8 +700,13 @@ pub(crate) fn canonical_browse_url(url: &url::Url) -> Option<url::Url> {
     {
         params.remove("show");
     }
-    if is_docs_detail && params.get("scope").is_some_and(|value| value == "own") {
-        params.remove("scope");
+    if is_docs_detail {
+        if params.get("scope").is_some_and(|value| value == "own") {
+            params.remove("scope");
+        }
+        if params.get("visibility").is_some_and(|value| value == "all") {
+            params.remove("visibility");
+        }
     }
 
     let mut canonical = url.clone();

@@ -9,7 +9,7 @@ use super::access::{browse_rate_limited, load_visible, session_indicator};
 use super::{BrowseQuery, Rendered, resolved_cache_urls};
 use crate::service::RpcService;
 use crate::web::browse_pages as pages;
-use crate::web::console_render::{SessionIndicator, urlencode};
+use crate::web::console_render::{Pager, SessionIndicator, urlencode};
 use crate::web::release_browse::{self, ReleaseContext};
 
 /// Maximum packages loaded for one browse page view.
@@ -160,19 +160,14 @@ async fn package_index_html(
     }
 
     let total_matches = filtered.len();
-    let page_number = query.page_number();
-    let start = (page_number - 1)
-        .saturating_mul(pages::PACKAGES_PER_PAGE)
-        .min(total_matches);
-    let end = start
-        .saturating_add(pages::PACKAGES_PER_PAGE)
-        .min(total_matches);
+    let pager = Pager::new(query.page_number(), pages::PACKAGES_PER_PAGE, total_matches);
+    let page_rows = pager.slice(&filtered);
     let browse = pages::PackageBrowse {
         context: &context,
         filter: filter_text,
         filter_error: filter_error.as_deref(),
         sort,
-        page_number,
+        page_number: pager.page(),
         total_matches,
         total_all,
         truncated,
@@ -182,12 +177,7 @@ async fn package_index_html(
         platforms: &platforms,
     };
     Rendered::Html(pages::package_index(
-        registry,
-        status,
-        &filtered[start..end],
-        &browse,
-        started,
-        session,
+        registry, status, page_rows, &browse, started, session,
     ))
 }
 
@@ -258,6 +248,7 @@ pub async fn package(
         external.ok().as_deref(),
         &caches,
     )
+    .with_hub_url(svc.external_url.clone())
     .with_nix_cache_public_keys(
         svc.registry_cache_public_keys
             .get(slug)
@@ -385,6 +376,18 @@ pub async fn documentation(
     .await
 }
 
+/// Resolves `/{slug}/-/docs/{pkg}` to its matching version/platform doc page
+/// in the selected release.
+pub async fn documentation_package(
+    svc: &RpcService,
+    headers: &HeaderMap,
+    slug: &str,
+    package: &str,
+    query: &BrowseQuery,
+) -> Rendered {
+    crate::web::documentation_browser::package_redirect(svc, headers, slug, package, query).await
+}
+
 /// Package-level contract surface comparison (`/{slug}/-/docs/{pkg}/compare`).
 pub async fn documentation_compare(
     svc: &RpcService,
@@ -465,5 +468,68 @@ mod package_index_tests {
             panic!("still-indexing unavailable page must return Rendered::PrivateHtml");
         };
         assert!(html.contains("still indexing"));
+    }
+
+    #[tokio::test]
+    async fn out_of_range_page_clamps_slice_and_pager_consistently() {
+        use sha2::{Digest as _, Sha256};
+
+        let db = aos_hub_db::db::Database::open_in_memory().await.unwrap();
+        let registry_id = db.register_registry("paged", &[], false).await.unwrap();
+        let commit = "3".repeat(40);
+        let tag_oid = "4".repeat(40);
+        let packages: Vec<aos_registry_format::manifest::PackageToml> = (0..3)
+            .map(|i| {
+                toml::from_str(&format!(
+                    "[package]\nname = \"pkg-{i}\"\ndescription = \"d\"\nlicense = \"MIT\"\nmaintainer = \"m\"\n"
+                ))
+                .unwrap()
+            })
+            .collect();
+        db.retain_release_browse_catalog(registry_id, &commit, &packages, Some("1.0.0"))
+            .await
+            .unwrap();
+        let manifest_digest = hex::encode(Sha256::digest(b"[]"));
+        db.apply_snapshot(
+            registry_id,
+            &aos_hub_db::db::IndexSnapshot {
+                commit: commit.clone(),
+                releases: vec![aos_hub_db::db::ReleaseRow {
+                    semver: "1.0.0".into(),
+                    tag_oid: tag_oid.clone(),
+                    commit_oid: commit.clone(),
+                    signer: Some("signer".into()),
+                    tagged_at: Some(1_700_000_000),
+                    pack_present: true,
+                }],
+                release_artifact_snapshots: vec![aos_hub_db::db::ReleaseArtifactSnapshot {
+                    release_tag: "1.0.0".into(),
+                    source_commit: commit,
+                    verified_tag_oid: tag_oid,
+                    manifest_digest,
+                    artifacts: Vec::new(),
+                    container_release: None,
+                }],
+                ..aos_hub_db::db::IndexSnapshot::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        let registry = db.registry_by_slug("paged").await.unwrap().unwrap();
+        let session = SessionIndicator::default();
+        let query = BrowseQuery {
+            release: Some("1.0.0".into()),
+            page: Some(99),
+            ..BrowseQuery::default()
+        };
+        let Rendered::Html(html) =
+            package_index_html(&db, &registry, None, &query, Instant::now(), &session).await
+        else {
+            panic!("expected HTML");
+        };
+        assert!(html.contains("pkg-0"), "{html}");
+        assert!(html.contains("pkg-2"), "{html}");
+        assert!(!html.contains("No packages on this page."));
     }
 }

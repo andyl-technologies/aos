@@ -18,7 +18,8 @@ use maud::{Html, html};
 
 use super::{
     DocSection, MAX_OWNER_FILTER_CHOICES, NIX_SKELETON_MAX_OPTIONS, OPTIONS_PER_PAGE,
-    ReferenceScope, VisibilityFilter, compare_route_path, reference_path,
+    ReferenceScope, SECTION_ALL_ABILITIES_PREVIEW_CAP, SECTION_ALL_PACKAGES_PREVIEW_CAP,
+    VisibilityFilter, compare_route_path, reference_path,
 };
 use crate::web::assets::asset_version;
 use crate::web::browse::{BrowseQuery, Rendered};
@@ -153,17 +154,22 @@ pub(super) fn render_package_reference_page(
         .map(str::to_lowercase)
         .collect();
 
-    let filtered_options: Vec<&NativeOption> = scoped_options
+    let prefix_tree_options: Vec<&NativeOption> = scoped_options
         .iter()
         .copied()
         .filter(|option| {
             visibility_filter.matches(option.visibility)
                 && matches_owner_filter(option, package, selected_owner)
-                && matches_prefix_filter(option, selected_prefix)
                 && (!extensible_only || option.extensible)
                 && (!writable_only || !option.read_only)
                 && matches_option_query(option, &query_tokens)
         })
+        .collect();
+
+    let filtered_options: Vec<&NativeOption> = prefix_tree_options
+        .iter()
+        .copied()
+        .filter(|option| matches_prefix_filter(option, selected_prefix))
         .collect();
 
     let options_pager = Pager::new(
@@ -341,8 +347,11 @@ pub(super) fn render_package_reference_page(
         },
     ];
 
-    // Namespace prefix tree strictly tracks the active ownership scope.
-    let tree = OptionPrefixTree::from_option_refs(scoped_options.iter().copied(), selected_prefix);
+    // Namespace prefix tree tracks the active scope and non-prefix filters so
+    // displayed namespace counts always agree with the filtered option list
+    // while keeping sibling namespaces navigable when `?prefix=` is selected.
+    let tree =
+        OptionPrefixTree::from_option_refs(prefix_tree_options.iter().copied(), selected_prefix);
     let use_tree_links =
         is_options_paginated || selected_prefix.is_some() || !active_section.includes_options();
     let tree_html = if tree.total == 0 {
@@ -405,6 +414,8 @@ pub(super) fn render_package_reference_page(
         html! {}
     };
 
+    let abilities_preview_cap =
+        (active_section == DocSection::All).then_some(SECTION_ALL_ABILITIES_PREVIEW_CAP);
     let abilities_html = if active_section.includes_abilities() {
         let toggle_deps_href = format!(
             "{}#abilities",
@@ -414,6 +425,7 @@ pub(super) fn render_package_reference_page(
             "{}#abilities",
             make_doc_href(active_section, ReferenceScope::Own)
         );
+        let view_all_abilities_href = format!("{href_abilities}#abilities");
         render_abilities_section(
             package,
             reference,
@@ -422,6 +434,8 @@ pub(super) fn render_package_reference_page(
             transitive_operation_count,
             &toggle_deps_href,
             &toggle_own_href,
+            abilities_preview_cap,
+            &view_all_abilities_href,
             &query_tokens,
             &ref_ctx,
         )
@@ -457,8 +471,17 @@ pub(super) fn render_package_reference_page(
         html! {}
     };
 
+    let packages_preview_cap =
+        (active_section == DocSection::All).then_some(SECTION_ALL_PACKAGES_PREVIEW_CAP);
     let packages_html = if active_section.includes_packages() {
-        render_packages_section(package, reference, &ref_ctx)
+        let view_all_packages_href = format!("{href_packages}#packages");
+        render_packages_section(
+            package,
+            reference,
+            packages_preview_cap,
+            &view_all_packages_href,
+            &ref_ctx,
+        )
     } else {
         html! {}
     };
@@ -481,7 +504,8 @@ pub(super) fn render_package_reference_page(
         }
     }
     if active_section.includes_abilities() {
-        for (ability, operations) in &reference.abilities {
+        let mut pushed_ops = 0usize;
+        'ops: for (ability, operations) in &reference.abilities {
             for (op_name, op_ref) in operations {
                 if !include_transitive_abilities
                     && !op_ref.participation_for(package).participates()
@@ -489,6 +513,9 @@ pub(super) fn render_package_reference_page(
                     continue;
                 }
                 if matches_operation_query(ability, op_name, op_ref, &query_tokens) {
+                    if abilities_preview_cap.is_some_and(|cap| pushed_ops >= cap) {
+                        break 'ops;
+                    }
                     page_data.push_operation(
                         None,
                         ability,
@@ -498,14 +525,27 @@ pub(super) fn render_package_reference_page(
                         Some(version),
                         false,
                     );
+                    pushed_ops += 1;
                 }
             }
         }
     }
     let composer_src = format!("/_assets/ref-composer.js?v={}", asset_version());
 
+    // Route the Release Picker through the release-resolving `/-/docs/{pkg}`
+    // endpoint so switching to a release where `{package}` changed version
+    // redirects to the new version instead of 404ing on the old `<version>`.
+    let picker_action = format!("/{slug}/-/docs/{}", urlencode(package));
+    let mut picker_kept: Vec<(&str, &str)> = vec![("platform", platform)];
+    if let Some(sec) = active_section.query_token() {
+        picker_kept.push(("section", sec));
+    }
+    if let Some(scope) = active_scope.query_token() {
+        picker_kept.push(("scope", scope));
+    }
+
     let body = html! {
-        (context.bar(slug, "docs", &doc_path, &[]))
+        (context.bar(slug, "docs", &picker_action, &picker_kept))
         (coord_header.render())
         (metrics_html)
         div.ref-layout data-ref-scope data-ref-noun="items" {
@@ -812,10 +852,14 @@ fn render_abilities_section(
     transitive_operation_count: usize,
     toggle_deps_href: &str,
     toggle_own_href: &str,
+    preview_cap: Option<usize>,
+    view_all_href: &str,
     query_tokens: &[String],
     ctx: &ReferenceContext<'_>,
 ) -> Html {
     let include_transitive = active_scope.includes_transitive_abilities();
+    let mut total_matching_ops = 0usize;
+    let mut shown_ops = 0usize;
     let mut matching_families: Vec<(&str, Vec<(&str, &OperationReference)>)> = Vec::new();
     for (ability, operations) in &reference.abilities {
         let matched: Vec<(&str, &OperationReference)> = operations
@@ -828,7 +872,20 @@ fn render_abilities_section(
             })
             .map(|(op_name, op_ref)| (op_name.as_str(), op_ref))
             .collect();
-        if !matched.is_empty() {
+        if matched.is_empty() {
+            continue;
+        }
+        total_matching_ops += matched.len();
+        if let Some(cap) = preview_cap {
+            let remaining = cap.saturating_sub(shown_ops);
+            if remaining == 0 {
+                continue;
+            }
+            let take = matched.len().min(remaining);
+            shown_ops += take;
+            matching_families.push((ability.as_str(), matched[..take].to_vec()));
+        } else {
+            shown_ops += matched.len();
             matching_families.push((ability.as_str(), matched));
         }
     }
@@ -900,6 +957,14 @@ fn render_abilities_section(
                                 (AbilityOperationRow::new(ability, op_name, op_ref, ctx)
                                     .focus_owner(Some(package))
                                     .render())
+                            }
+                        }
+                    }
+                    @if total_matching_ops > shown_ops {
+                        div.ref-inline-footer {
+                            a.ref-inline-cta href=(view_all_href) {
+                                "Showing " (shown_ops) " of " (total_matching_ops)
+                                " operations — View all in Abilities section →"
                             }
                         }
                     }
@@ -1295,8 +1360,15 @@ where
 fn render_packages_section(
     current_package: &str,
     reference: &ModuleReference,
+    preview_cap: Option<usize>,
+    view_all_href: &str,
     ctx: &ReferenceContext<'_>,
 ) -> Html {
+    let total_packages = reference.packages.len();
+    let visible_packages = match preview_cap {
+        Some(cap) if total_packages > cap => &reference.packages[..cap],
+        _ => reference.packages.as_slice(),
+    };
     html! {
         section #packages .ref-doc-section {
             h2 { "Participating packages" }
@@ -1314,7 +1386,7 @@ fn render_packages_section(
                             }
                         }
                         tbody {
-                            @for pkg in &reference.packages {
+                            @for pkg in visible_packages {
                                 tr {
                                     td {
                                         (ctx.owner_chip(&pkg.name))
@@ -1333,6 +1405,14 @@ fn render_packages_section(
                                     }
                                 }
                             }
+                        }
+                    }
+                }
+                @if total_packages > visible_packages.len() {
+                    div.ref-inline-footer {
+                        a.ref-inline-cta href=(view_all_href) {
+                            "Showing " (visible_packages.len()) " of " (total_packages)
+                            " participating packages — View all →"
                         }
                     }
                 }
@@ -1375,7 +1455,10 @@ fn nix_config_skeleton(
     Some(out)
 }
 
-fn option_sort_key<'a>(option: &'a NativeOption, package: &str) -> (u8, &'a str, &'a [String]) {
+pub(super) fn option_sort_key<'a>(
+    option: &'a NativeOption,
+    package: &str,
+) -> (u8, &'a str, &'a [String]) {
     let tier = if option.owner == package {
         0
     } else if !option.owner.starts_with('@') {

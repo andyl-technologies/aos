@@ -56,6 +56,10 @@ pub struct SearchDocument {
     /// stored before ownership metadata was emitted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner: Option<String>,
+    /// Exact option path segments when an option segment contains a literal `.`
+    /// that would otherwise be ambiguous after dot-joining into `key`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<Vec<String>>,
 }
 
 /// Returns a stable, collision-free HTML anchor for a kind and literal key.
@@ -123,5 +127,6 @@ fn search_row<const N: usize>(
         summary: summary.chars().take(1024).collect(),
         terms,
         owner: owner.map(str::to_owned),
+        path: None,
     }
 }

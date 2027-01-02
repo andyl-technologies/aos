@@ -546,9 +546,11 @@ fn platform_closure(
             }
         }
     }
+    let dependencies_total = platform.refs.len();
     let dependencies = platform
         .refs
         .iter()
+        .take(reverse_limit)
         .map(|hash| {
             let owner = owners.get(hash);
             ResolvedDependency {
@@ -562,6 +564,7 @@ fn platform_closure(
         platform: platform.platform.clone(),
         version: version.to_string(),
         dependencies,
+        dependencies_total,
         reverse_total: reverse.len(),
         reverse: reverse.into_iter().take(reverse_limit).collect(),
     }
@@ -637,9 +640,9 @@ mod tests {
         assert_eq!(closures.len(), 3);
         let arm = &closures[0];
         assert_eq!((&*arm.platform, &*arm.version), ("aarch64-linux", "1.0.0"));
-        assert_eq!(arm.dependencies.len(), 2);
+        assert_eq!(arm.dependencies_total, 2);
+        assert_eq!(arm.dependencies.len(), 1);
         assert_eq!(arm.dependencies[0].name.as_deref(), Some("lib-arm"));
-        assert!(arm.dependencies[1].name.is_none());
         assert_eq!(arm.reverse, vec![("tool-arm".into(), "1.0.0".into())]);
 
         let riscv = &closures[1];

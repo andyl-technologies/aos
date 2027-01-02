@@ -3,8 +3,8 @@
 //! [`AbilityOperationRow`] and [`OperationDrawer`] present each merged
 //! [`OperationReference`] as a compact, scannable `<details class="ref-op"
 //! id="op-...">` disclosure with semantic role badges, handler status,
-//! clickable owner links, bounded configured instance chips, structured
-//! two-column Inputs & Results tables, and a collapsed raw-JSON fallback.
+//! clickable owner links, bounded configured instance chips, and structured
+//! two-column Inputs & Results tables.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -12,7 +12,7 @@ use aos_module_docs::runtime::{DefinitionSource, OperationField, OperationRefere
 use maud::{Html, html};
 
 use super::prose::render_prose;
-use super::types::{TypeInspector, TypeSignature, format_inline_type, is_compound};
+use super::types::{TypeInspector, TypeSignature, is_compound};
 use super::{ReferenceContext, operation_anchor};
 use crate::web::console::manage::ui;
 
@@ -310,13 +310,6 @@ impl OperationDrawer<'_> {
             .collect();
         let same_declarers = input_owners == result_owners;
 
-        let input_json = serde_json::to_string(&self.operation.input_type)
-            .unwrap_or_else(|_| format_inline_type(&self.operation.input_type));
-        let result_json = serde_json::to_string(&self.operation.result_type)
-            .unwrap_or_else(|_| format_inline_type(&self.operation.result_type));
-        let input_code_id = format!("{}-in", self.permalink_anchor);
-        let result_code_id = format!("{}-out", self.permalink_anchor);
-
         html! {
             div.ref-drawer.ref-op-body {
                 dl.ref-owner-matrix {
@@ -380,34 +373,6 @@ impl OperationDrawer<'_> {
 
                 div data-ref-composer-slot hidden {}
 
-                details.ref-raw-contract {
-                    summary { "Raw JSON contracts" }
-                    div.ref-raw-contract-body {
-                        div.ref-raw-head {
-                            span.ref-meta-label { "Input" }
-                            button.copy
-                                type="button"
-                                data-copy-target=(input_code_id)
-                                hidden
-                                aria-label="Copy input JSON" {
-                                "Copy"
-                            }
-                        }
-                        pre.ref-code-block id=(input_code_id) { code { (escape_code_text(&input_json)) } }
-                        div.ref-raw-head {
-                            span.ref-meta-label { "Result" }
-                            button.copy
-                                type="button"
-                                data-copy-target=(result_code_id)
-                                hidden
-                                aria-label="Copy result JSON" {
-                                "Copy"
-                            }
-                        }
-                        pre.ref-code-block id=(result_code_id) { code { (escape_code_text(&result_json)) } }
-                    }
-                }
-
                 div.ref-drawer-footer {
                     span.ref-drawer-direct {
                         @if let Some(href) = direct_href {
@@ -454,21 +419,6 @@ fn render_owner_set(context: &ReferenceContext<'_>, unique: &BTreeSet<&str>) -> 
             }
         },
     }
-}
-
-/// Escapes HTML text-node characters (`&`, `<`, `>`) without expanding quotes
-/// inside `<code>` JSON blocks, keeping raw JSON contracts compact and XSS-safe.
-fn escape_code_text(text: &str) -> Html {
-    let mut out = String::with_capacity(text.len());
-    for ch in text.chars() {
-        match ch {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            other => out.push(other),
-        }
-    }
-    Html::from_already_escaped(out)
 }
 
 fn render_instance_chips(instances: &[String]) -> Html {
@@ -662,13 +612,10 @@ mod tests {
             "href=\"/andyl/aos/-/docs/nginx/1.27.0/x86_64-linux?release=2026.9.0&amp;digest=sha256%3Adeadbeef#{anchor}\""
         )));
 
-        // Raw JSON contract details are present and closed by default.
-        assert!(
-            html.contains(
-                "<details class=\"ref-raw-contract\"><summary>Raw JSON contracts</summary>"
-            )
-        );
-        assert!(!html.contains("<details class=\"ref-raw-contract\" open"));
+        // Redundant inline raw JSON contract dumps are omitted to keep HTML
+        // pages bounded well under the edge-cache size ceiling.
+        assert!(!html.contains("ref-raw-contract"));
+        assert!(!html.contains("Raw JSON contracts"));
         assert!(!html.contains("<script"));
         assert!(!html.contains(" style="));
     }
