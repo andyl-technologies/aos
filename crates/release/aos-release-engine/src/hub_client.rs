@@ -25,6 +25,22 @@ pub(crate) async fn release_hub_client(origin: &str, token: Option<&str>) -> Res
     aos_registry_client::hub_auth::authenticated_hub_client(origin, resolved.as_deref()).await
 }
 
+/// Resolves a read client for a pinned release destination origin, attaching
+/// explicit or renewable profile credentials when available and falling back
+/// to anonymous access for public registries when no credential is configured.
+///
+/// # Errors
+///
+/// Returns an error when credential refresh fails or the origin/client
+/// configuration is invalid.
+pub(crate) async fn release_hub_read_client(
+    origin: &str,
+    token: Option<&str>,
+) -> Result<HubClient> {
+    let resolved = resolve_hub_token(token);
+    aos_registry_client::hub_auth::hub_client(Some(origin), resolved.as_deref()).await
+}
+
 /// Resolves a fresh bearer token for a pinned release destination origin.
 ///
 /// # Errors

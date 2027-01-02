@@ -1212,3 +1212,357 @@ async fn confirm_surface_write_authority_blocks_while_registry_publication_activ
         "remove_surface_write_authority must succeed once no publication is active"
     );
 }
+
+#[tokio::test]
+async fn channel_generations_reads_authoritative_max_across_standard_and_direct_ledgers() {
+    let db = Database::open_in_memory().await.unwrap();
+    let org_id = db.create_org("andyl", "Andyl").await.unwrap();
+    let reg_id = db
+        .create_managed_registry(org_id, "", "experimental", "public", &[], false)
+        .await
+        .unwrap();
+    let commit = "c".repeat(64);
+
+    assert_eq!(db.channel_generation(reg_id, "edge").await.unwrap(), 0);
+    assert_eq!(db.channel_generation(reg_id, "candidate").await.unwrap(), 0);
+    assert!(db.channel_generations(reg_id).await.unwrap().is_empty());
+
+    for (pub_id, fill) in [
+        ("pub-base", "1"),
+        ("pub-std-1", "2"),
+        ("pub-direct-2", "3"),
+        ("pub-cand-1", "4"),
+    ] {
+        db.create_registry_publication(&NewRegistryPublication {
+            publication_id: pub_id.into(),
+            registry_id: reg_id,
+            generation: format!("gen-{pub_id}"),
+            manifest_digest: fill.repeat(64),
+            refs_digest: fill.repeat(64),
+            default_commit: Some(commit.clone()),
+            parent_publication_id: None,
+        })
+        .await
+        .unwrap();
+        db.backend
+            .execute(
+                "UPDATE registry_publications SET state = 'ready', completed_at = ?2
+                 WHERE publication_id = ?1",
+                &vals![pub_id, 10_i64],
+            )
+            .await
+            .unwrap();
+    }
+
+    // Standard advance on `edge` (0 -> 1) in `release_channel_advances`.
+    let std_bundle = format!("sha256:{}", "a".repeat(64));
+    let std_manifest = format!("sha256:{}", "b".repeat(64));
+    let std_receipt = format!("sha256:{}", "c".repeat(64));
+    db.admit_release_bundle(
+        &NewReleaseBundle {
+            bundle_digest: std_bundle.clone(),
+            registry_id: reg_id,
+            release_id: "release-2026.12.0-dev.20261201.1".into(),
+            manifest_digest: std_manifest.clone(),
+            registry_base_commit: commit.clone(),
+            staging_deployment_id: "hub-staging-v1".into(),
+            production_deployment_id: "hub-prod-v1".into(),
+        },
+        "pub-base",
+        20,
+    )
+    .await
+    .unwrap();
+    db.record_release_bundle_publication(
+        &NewReleaseBundlePublication {
+            bundle_digest: std_bundle,
+            registry_id: reg_id,
+            environment: "staging".into(),
+            publication_id: "pub-std-1".into(),
+            deployment_id: "hub-staging-v1".into(),
+            receipt_digest: std_receipt.clone(),
+            receipt_json: "{\"staging\":true}".into(),
+            staging_receipt_digest: None,
+        },
+        21,
+    )
+    .await
+    .unwrap();
+    db.advance_release_channel(
+        &NewReleaseChannelOperation {
+            registry_id: reg_id,
+            deployment_id: "hub-staging-v1".into(),
+            channel: "edge".into(),
+            prior_generation: 0,
+            first_partition: 0,
+            last_partition: 255,
+            manifest_digest: std_manifest.clone(),
+            publication_receipt_digest: std_receipt.clone(),
+            operation_digest: format!("sha256:{}", "d".repeat(64)),
+            receipt_json: "{\"channel\":\"edge\",\"gen\":1}".into(),
+        },
+        22,
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(db.channel_generation(reg_id, "edge").await.unwrap(), 1);
+    assert_eq!(
+        db.channel_generations(reg_id).await.unwrap(),
+        std::collections::BTreeMap::from([("edge".to_owned(), 1_u64)])
+    );
+
+    // Subsequent direct advance on `edge` (1 -> 2) in `release_direct_channel_advances`,
+    // plus a standard advance on `candidate` (0 -> 1).
+    let dir_bundle = format!("sha256:{}", "e".repeat(64));
+    let dir_manifest = format!("sha256:{}", "f".repeat(64));
+    let dir_receipt = format!("sha256:{}", "1".repeat(64));
+    db.admit_release_bundle(
+        &NewReleaseBundle {
+            bundle_digest: dir_bundle.clone(),
+            registry_id: reg_id,
+            release_id: "release-2026.12.0-dev.20261202.1".into(),
+            manifest_digest: dir_manifest.clone(),
+            registry_base_commit: commit.clone(),
+            staging_deployment_id: "hub-direct-v1".into(),
+            production_deployment_id: "hub-direct-v1".into(),
+        },
+        "pub-base",
+        30,
+    )
+    .await
+    .unwrap();
+    db.record_release_direct_publication(
+        &NewReleaseBundlePublication {
+            bundle_digest: dir_bundle,
+            registry_id: reg_id,
+            environment: "production".into(),
+            publication_id: "pub-direct-2".into(),
+            deployment_id: "hub-direct-v1".into(),
+            receipt_digest: dir_receipt.clone(),
+            receipt_json: "{\"direct\":true}".into(),
+            staging_receipt_digest: None,
+        },
+        "production/edge",
+        31,
+    )
+    .await
+    .unwrap();
+    db.advance_release_channel(
+        &NewReleaseChannelOperation {
+            registry_id: reg_id,
+            deployment_id: "hub-direct-v1".into(),
+            channel: "edge".into(),
+            prior_generation: 1,
+            first_partition: 0,
+            last_partition: 255,
+            manifest_digest: dir_manifest,
+            publication_receipt_digest: dir_receipt,
+            operation_digest: format!("sha256:{}", "2".repeat(64)),
+            receipt_json: "{\"channel\":\"edge\",\"gen\":2}".into(),
+        },
+        32,
+    )
+    .await
+    .unwrap();
+
+    db.advance_release_channel(
+        &NewReleaseChannelOperation {
+            registry_id: reg_id,
+            deployment_id: "hub-staging-v1".into(),
+            channel: "candidate".into(),
+            prior_generation: 0,
+            first_partition: 0,
+            last_partition: 255,
+            manifest_digest: std_manifest,
+            publication_receipt_digest: std_receipt,
+            operation_digest: format!("sha256:{}", "3".repeat(64)),
+            receipt_json: "{\"channel\":\"candidate\",\"gen\":1}".into(),
+        },
+        33,
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(db.channel_generation(reg_id, "edge").await.unwrap(), 2);
+    assert_eq!(db.channel_generation(reg_id, "candidate").await.unwrap(), 1);
+    assert_eq!(db.channel_generation(reg_id, "stable").await.unwrap(), 0);
+    assert_eq!(
+        db.channel_generations(reg_id).await.unwrap(),
+        std::collections::BTreeMap::from([
+            ("candidate".to_owned(), 1_u64),
+            ("edge".to_owned(), 2_u64),
+        ])
+    );
+}
+
+#[tokio::test]
+async fn edge_channel_advance_keeps_generations_contiguous_from_direct_to_standard() {
+    let db = Database::open_in_memory().await.unwrap();
+    let org_id = db.create_org("andyl", "Andyl").await.unwrap();
+    let reg_id = db
+        .create_managed_registry(org_id, "", "experimental", "public", &[], false)
+        .await
+        .unwrap();
+    let commit = "d".repeat(64);
+
+    for (pub_id, fill) in [("pub-base", "1"), ("pub-direct-1", "2"), ("pub-std-2", "3")] {
+        db.create_registry_publication(&NewRegistryPublication {
+            publication_id: pub_id.into(),
+            registry_id: reg_id,
+            generation: format!("gen-{pub_id}"),
+            manifest_digest: fill.repeat(64),
+            refs_digest: fill.repeat(64),
+            default_commit: Some(commit.clone()),
+            parent_publication_id: None,
+        })
+        .await
+        .unwrap();
+        db.backend
+            .execute(
+                "UPDATE registry_publications SET state = 'ready', completed_at = ?2
+                 WHERE publication_id = ?1",
+                &vals![pub_id, 10_i64],
+            )
+            .await
+            .unwrap();
+    }
+
+    // 1. First advance on `edge` is a direct publication (`0 -> 1`); `release_channel_advances`
+    //    has zero rows for this registry.
+    let dir_bundle = format!("sha256:{}", "1".repeat(64));
+    let dir_manifest = format!("sha256:{}", "2".repeat(64));
+    let dir_receipt = format!("sha256:{}", "3".repeat(64));
+    db.admit_release_bundle(
+        &NewReleaseBundle {
+            bundle_digest: dir_bundle.clone(),
+            registry_id: reg_id,
+            release_id: "release-2026.12.0-dev.20261201.1".into(),
+            manifest_digest: dir_manifest.clone(),
+            registry_base_commit: commit.clone(),
+            staging_deployment_id: "hub-direct-v1".into(),
+            production_deployment_id: "hub-direct-v1".into(),
+        },
+        "pub-base",
+        20,
+    )
+    .await
+    .unwrap();
+    db.record_release_direct_publication(
+        &NewReleaseBundlePublication {
+            bundle_digest: dir_bundle,
+            registry_id: reg_id,
+            environment: "production".into(),
+            publication_id: "pub-direct-1".into(),
+            deployment_id: "hub-direct-v1".into(),
+            receipt_digest: dir_receipt.clone(),
+            receipt_json: "{\"direct\":true}".into(),
+            staging_receipt_digest: None,
+        },
+        "production/edge",
+        21,
+    )
+    .await
+    .unwrap();
+    db.advance_release_channel(
+        &NewReleaseChannelOperation {
+            registry_id: reg_id,
+            deployment_id: "hub-direct-v1".into(),
+            channel: "edge".into(),
+            prior_generation: 0,
+            first_partition: 0,
+            last_partition: 255,
+            manifest_digest: dir_manifest,
+            publication_receipt_digest: dir_receipt,
+            operation_digest: format!("sha256:{}", "4".repeat(64)),
+            receipt_json: "{\"channel\":\"edge\",\"gen\":1}".into(),
+        },
+        22,
+    )
+    .await
+    .unwrap();
+    assert_eq!(db.channel_generation(reg_id, "edge").await.unwrap(), 1);
+
+    // 2. Subsequent standard two-surface advance on `edge`: stale `prior_generation = 0`
+    //    must fail closed even though `release_channel_advances` is empty, while
+    //    `prior_generation = 1` (the authoritative ledger max) succeeds (`1 -> 2`).
+    let std_bundle = format!("sha256:{}", "5".repeat(64));
+    let std_manifest = format!("sha256:{}", "6".repeat(64));
+    let std_receipt = format!("sha256:{}", "7".repeat(64));
+    db.admit_release_bundle(
+        &NewReleaseBundle {
+            bundle_digest: std_bundle.clone(),
+            registry_id: reg_id,
+            release_id: "release-2026.12.0-dev.20261202.1".into(),
+            manifest_digest: std_manifest.clone(),
+            registry_base_commit: commit.clone(),
+            staging_deployment_id: "hub-staging-v1".into(),
+            production_deployment_id: "hub-prod-v1".into(),
+        },
+        "pub-base",
+        30,
+    )
+    .await
+    .unwrap();
+    db.record_release_bundle_publication(
+        &NewReleaseBundlePublication {
+            bundle_digest: std_bundle,
+            registry_id: reg_id,
+            environment: "staging".into(),
+            publication_id: "pub-std-2".into(),
+            deployment_id: "hub-staging-v1".into(),
+            receipt_digest: std_receipt.clone(),
+            receipt_json: "{\"staging\":true}".into(),
+            staging_receipt_digest: None,
+        },
+        31,
+    )
+    .await
+    .unwrap();
+
+    let stale = db
+        .advance_release_channel(
+            &NewReleaseChannelOperation {
+                registry_id: reg_id,
+                deployment_id: "hub-staging-v1".into(),
+                channel: "edge".into(),
+                prior_generation: 0,
+                first_partition: 0,
+                last_partition: 255,
+                manifest_digest: std_manifest.clone(),
+                publication_receipt_digest: std_receipt.clone(),
+                operation_digest: format!("sha256:{}", "8".repeat(64)),
+                receipt_json: "{\"channel\":\"edge\",\"gen\":1,\"stale\":true}".into(),
+            },
+            32,
+        )
+        .await;
+    assert!(
+        stale.is_err(),
+        "standard edge advance with stale prior_generation=0 after direct advance must fail closed"
+    );
+
+    db.advance_release_channel(
+        &NewReleaseChannelOperation {
+            registry_id: reg_id,
+            deployment_id: "hub-staging-v1".into(),
+            channel: "edge".into(),
+            prior_generation: 1,
+            first_partition: 0,
+            last_partition: 255,
+            manifest_digest: std_manifest,
+            publication_receipt_digest: std_receipt,
+            operation_digest: format!("sha256:{}", "9".repeat(64)),
+            receipt_json: "{\"channel\":\"edge\",\"gen\":2}".into(),
+        },
+        33,
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(db.channel_generation(reg_id, "edge").await.unwrap(), 2);
+    assert_eq!(
+        db.channel_generations(reg_id).await.unwrap(),
+        std::collections::BTreeMap::from([("edge".to_owned(), 2_u64)])
+    );
+}

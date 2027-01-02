@@ -291,10 +291,13 @@ pub(super) trait SurfaceClient {
     /// Fetches the surface's existing publication receipt for a bundle anonymously.
     async fn published_receipt(&self, bundle_digest: Sha256Digest) -> Result<SignedReceipt>;
 
-    /// Returns the channel's current generation.
+    /// Returns the channel's current compare-and-swap generation.
     ///
-    /// Hub surfaces expose no generation read; they derive it from `known`
-    /// receipts (the largest `new_generation`, else zero).
+    /// Queries the surface's authoritative generation for `channel` (zero when
+    /// the channel has never been advanced). Hub surfaces return the maximum of
+    /// the Hub's authoritative generation and any `new_generation` already
+    /// recorded in `known` for `channel`, and fail closed if the Hub query
+    /// fails.
     async fn current_generation(&self, channel: &str, known: &[ChannelReceipt]) -> Result<u64>;
 
     /// Advances one ring by compare-and-swap and returns its signed receipt.

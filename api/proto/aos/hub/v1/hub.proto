@@ -2084,6 +2084,9 @@ message Channel {
   string frontier = 2;
   // Assigned partitions only; unassigned buckets are omitted.
   repeated Partition partitions = 3;
+  // Authoritative compare-and-swap generation from the Hub channel-advance
+  // ledgers (0 when the channel has never been advanced through the Hub).
+  uint64 generation = 4;
 }
 
 message Partition {

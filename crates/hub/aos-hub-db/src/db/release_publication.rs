@@ -974,10 +974,38 @@ impl Database {
         } else {
             "release_channel_advances"
         };
-        // Direct edge advances keep generations strictly contiguous across both
-        // ledgers so a registry never collides generations if it transitions
+        // Edge advances keep generations strictly contiguous across both
+        // ledgers in either direction (standard -> direct and direct ->
+        // standard) so a registry never collides generations if it transitions
         // between two-surface and single-surface releases.
-        let max_generation_expr = if direct_edge {
+        let check_dual_edge_ledger = if direct_edge {
+            true
+        } else if input.channel == "edge" {
+            match self
+                .backend
+                .query_opt(
+                    "SELECT 1 FROM release_direct_channel_advances
+                      WHERE registry_id = ?1 AND channel = ?2
+                      LIMIT 1",
+                    &vals![input.registry_id, input.channel],
+                )
+                .await
+            {
+                Ok(_) => true,
+                // Legacy pre-v34 isolated compatibility tests replay up to v8
+                // without running v34; absence of the v34 table means no direct rows.
+                Err(error)
+                    if format!("{error:#}")
+                        .contains("no such table: release_direct_channel_advances") =>
+                {
+                    false
+                }
+                Err(error) => return Err(error),
+            }
+        } else {
+            false
+        };
+        let max_generation_expr = if check_dual_edge_ledger {
             "CASE
                WHEN COALESCE((SELECT MAX(new_generation) FROM release_channel_advances
                               WHERE registry_id = ?1 AND channel = ?2), 0)

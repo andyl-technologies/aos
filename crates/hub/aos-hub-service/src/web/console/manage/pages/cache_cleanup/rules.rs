@@ -483,6 +483,7 @@ mod tests {
                     release: "1.1.0".into(),
                     ..Default::default()
                 }],
+                generation: 0,
             }],
         }
     }

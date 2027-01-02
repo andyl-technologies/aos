@@ -442,10 +442,10 @@ fn paginate<T>(items: Vec<T>, page_size: u32, token: &str) -> Result<(Vec<T>, St
     Ok((page, next))
 }
 
-/// Project a [`ChannelSummary`](aos_hub_db::db::ChannelSummary) onto the wire
-/// [`pb::Channel`], dropping empty partition buckets and tagging each present
-/// bucket with its index.
-fn channel_message(channel: aos_hub_db::db::ChannelSummary) -> pb::Channel {
+/// Project a [`ChannelSummary`](aos_hub_db::db::ChannelSummary) and its
+/// authoritative ledger generation onto the wire [`pb::Channel`], dropping
+/// empty partition buckets and tagging each present bucket with its index.
+fn channel_message(channel: aos_hub_db::db::ChannelSummary, generation: u64) -> pb::Channel {
     pb::Channel {
         name: channel.name,
         frontier: channel.frontier.unwrap_or_default(),
@@ -460,6 +460,7 @@ fn channel_message(channel: aos_hub_db::db::ChannelSummary) -> pb::Channel {
                 })
             })
             .collect(),
+        generation,
     }
 }
 

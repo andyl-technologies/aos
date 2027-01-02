@@ -42,6 +42,12 @@ const PUBLICATION_LIST_PAGE_SIZE: u32 = 200;
 /// Upper bound on pages scanned when verifying no non-failed publications exist.
 const MAX_PUBLICATION_LIST_PAGES: usize = 64;
 
+/// Page size used when scanning registry channels for authoritative generation.
+const CHANNEL_LIST_PAGE_SIZE: u32 = 200;
+
+/// Upper bound on pages scanned when resolving a channel's authoritative generation.
+const MAX_CHANNEL_LIST_PAGES: usize = 64;
+
 /// Maximum time to wait for asynchronous post-commit registry indexing to
 /// converge before proceeding to channel advance or returning from publication.
 const REGISTRY_INDEX_CONVERGENCE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(600);
@@ -103,6 +109,56 @@ pub(crate) async fn find_non_failed_hub_publication(
     )
 }
 
+/// Scans `ChannelService/ListChannels` for `registry` and returns the
+/// authoritative compare-and-swap generation of `channel`, or `0` when the
+/// registry exists and has no active row for `channel` yet (first release).
+///
+/// Querying `ListChannels` rather than `GetChannel` keeps a missing registry
+/// fail-closed (`not_found` error) while cleanly distinguishing an uncreated
+/// channel (`0`). Fails closed on any Hub RPC error, empty page with a
+/// continuation token, repeated continuation token, or page limit overflow.
+///
+/// # Errors
+///
+/// Returns an error if any Hub RPC fails or pagination is malformed or unbounded.
+async fn find_hub_channel_generation(
+    hub: &HubClient,
+    registry: &str,
+    channel: &str,
+) -> Result<u64> {
+    let mut page_token = String::new();
+    let mut seen_tokens = BTreeSet::new();
+    for _ in 0..MAX_CHANNEL_LIST_PAGES {
+        let page = hub
+            .call_topology(
+                hub_rpc::ListChannels,
+                &aos_hub_api::ListChannelsRequest {
+                    slug: registry.to_owned(),
+                    page_size: CHANNEL_LIST_PAGE_SIZE,
+                    page_token: page_token.clone(),
+                },
+            )
+            .await?;
+        if let Some(found) = page.channels.iter().find(|entry| entry.name == channel) {
+            return Ok(found.generation);
+        }
+        if page.next_page_token.is_empty() {
+            return Ok(0);
+        }
+        if page.channels.is_empty() {
+            bail!("Hub returned an empty channel page with a continuation token for {registry}");
+        }
+        if !seen_tokens.insert(page.next_page_token.clone()) {
+            bail!(
+                "Hub repeated channel pagination token '{}' for {registry}",
+                page.next_page_token
+            );
+        }
+        page_token = page.next_page_token;
+    }
+    bail!("Hub channel listing for {registry} exceeded {MAX_CHANNEL_LIST_PAGES} pages")
+}
+
 /// One Hub deployment named by the plan.
 pub(crate) struct HubSurface {
     planned: PlannedSurface,
@@ -148,6 +204,14 @@ impl HubSurface {
         crate::hub_client::release_hub_client(&self.planned.origin, self.token.as_deref())
             .await
             .with_context(|| format!("{} Hub operation requires credentials", self.planned.role))
+    }
+
+    /// Connects with explicit or renewable Hub profile credentials when
+    /// available, or anonymously for public registries.
+    async fn read_client(&self) -> Result<HubClient> {
+        crate::hub_client::release_hub_read_client(&self.planned.origin, self.token.as_deref())
+            .await
+            .with_context(|| format!("connecting to {} Hub for read", self.planned.role))
     }
 
     /// Hub objects are namespaced below `<hub>/<registry>/`.
@@ -584,12 +648,22 @@ impl SurfaceClient for HubSurface {
     }
 
     async fn current_generation(&self, channel: &str, known: &[ChannelReceipt]) -> Result<u64> {
-        Ok(known
+        let local_max = known
             .iter()
             .filter(|receipt| receipt.channel == channel)
             .map(|receipt| receipt.new_generation)
             .max()
-            .unwrap_or(0))
+            .unwrap_or(0);
+        let hub = self.read_client().await?;
+        let remote = find_hub_channel_generation(&hub, &self.registry, channel)
+            .await
+            .with_context(|| {
+                format!(
+                    "querying {} Hub registry '{}' channel '{channel}' generation",
+                    self.planned.role, self.registry
+                )
+            })?;
+        Ok(remote.max(local_max))
     }
 
     async fn advance_ring(&self, request: &ChannelAdvance<'_>) -> Result<SignedReceipt> {
@@ -1692,6 +1766,258 @@ mod tests {
             last_oci_put_idx < whoami_idx,
             "all OCI graph uploads must finish before registry publication admission/commit: {seen:?}"
         );
+        Ok(())
+    }
+
+    fn channel_receipt(channel: &str, ring: u16, prior: u64, new: u64) -> ChannelReceipt {
+        ChannelReceipt {
+            schema_version: aos_release_format::receipt::CHANNEL_RECEIPT.to_owned(),
+            destination: format!("production/{channel}"),
+            channel: channel.to_owned(),
+            ring,
+            first_partition: 0,
+            last_partition: 3,
+            prior_generation: prior,
+            new_generation: new,
+            manifest_digest: Sha256Digest::of_bytes(b"manifest"),
+            publication_receipt_digest: Sha256Digest::of_bytes(b"publication"),
+            surface_kind: aos_release_format::plan::SurfaceKind::Hub,
+            surface_identity: "prod-hub-v1".to_owned(),
+            committed_at: "2026-09-29T10:06:00Z".to_owned(),
+        }
+    }
+
+    #[tokio::test]
+    async fn current_generation_reads_authoritative_hub_generation_and_merges_local_receipts()
+    -> Result<()> {
+        use aos_http::test_server::{TestHttpServer, TestResponse};
+        use aos_hub_api::{Channel, ListChannelsResponse};
+
+        let make_surface = |origin: String| {
+            HubSurface::new(
+                PlannedSurface {
+                    role: SurfaceRole::Production,
+                    kind: aos_release_format::plan::SurfaceKind::Hub,
+                    origin,
+                    readback_origin: None,
+                    identity: "prod-hub-v1".to_owned(),
+                },
+                "andyl/experimental",
+                Some("fixture-token".to_owned()),
+                DirectUploadOptions::default(),
+            )
+        };
+
+        // 1. First release: Hub has no channels yet and `known` is empty -> 0.
+        let (server, captured) = TestHttpServer::serve_sequence(vec![TestResponse::json(
+            200,
+            &ListChannelsResponse {
+                channels: Vec::new(),
+                next_page_token: String::new(),
+            },
+        )?])
+        .await?;
+        let surface = make_surface(server.base_url())?;
+        assert_eq!(surface.current_generation("edge", &[]).await?, 0);
+        let requests = captured.await?;
+        assert_eq!(requests.len(), 1);
+        assert_eq!(
+            requests[0].target,
+            "/aos.hub.v1.ChannelService/ListChannels"
+        );
+        let body: serde_json::Value = serde_json::from_slice(&requests[0].body)?;
+        assert_eq!(body["slug"], "andyl/experimental");
+        assert_eq!(body["pageSize"], CHANNEL_LIST_PAGE_SIZE);
+
+        // 2. Delta release: Hub channel is at generation 1 and `known` is empty -> 1.
+        let (server, captured) = TestHttpServer::serve_sequence(vec![TestResponse::json(
+            200,
+            &ListChannelsResponse {
+                channels: vec![
+                    Channel {
+                        name: "candidate".into(),
+                        frontier: "release-2026.12.0-rc.1".into(),
+                        partitions: Vec::new(),
+                        generation: 4,
+                    },
+                    Channel {
+                        name: "edge".into(),
+                        frontier: "release-2026.12.0-dev.20261230.1".into(),
+                        partitions: Vec::new(),
+                        generation: 1,
+                    },
+                ],
+                next_page_token: String::new(),
+            },
+        )?])
+        .await?;
+        let surface = make_surface(server.base_url())?;
+        assert_eq!(surface.current_generation("edge", &[]).await?, 1);
+        assert_eq!(captured.await?.len(), 1);
+
+        // 3. Multi-page listing finds the target channel on a later page.
+        let (server, captured) = TestHttpServer::serve_sequence(vec![
+            TestResponse::json(
+                200,
+                &ListChannelsResponse {
+                    channels: vec![Channel {
+                        name: "candidate".into(),
+                        frontier: "release-2026.12.0-rc.1".into(),
+                        partitions: Vec::new(),
+                        generation: 4,
+                    }],
+                    next_page_token: "page-2".into(),
+                },
+            )?,
+            TestResponse::json(
+                200,
+                &ListChannelsResponse {
+                    channels: vec![Channel {
+                        name: "edge".into(),
+                        frontier: "release-2026.12.0-dev.20261231.1".into(),
+                        partitions: Vec::new(),
+                        generation: 3,
+                    }],
+                    next_page_token: String::new(),
+                },
+            )?,
+        ])
+        .await?;
+        let surface = make_surface(server.base_url())?;
+        assert_eq!(surface.current_generation("edge", &[]).await?, 3);
+        let requests = captured.await?;
+        assert_eq!(requests.len(), 2);
+        let page2_body: serde_json::Value = serde_json::from_slice(&requests[1].body)?;
+        assert_eq!(page2_body["pageToken"], "page-2");
+
+        // 4. Multi-ring advance: remote is 1, local `known` has ring 1 at
+        //    new_generation = 2 (plus an unrelated channel at 9) -> 2.
+        let (server, captured) = TestHttpServer::serve_sequence(vec![TestResponse::json(
+            200,
+            &ListChannelsResponse {
+                channels: vec![Channel {
+                    name: "edge".into(),
+                    frontier: "release-2026.12.0-dev.20261230.1".into(),
+                    partitions: Vec::new(),
+                    generation: 1,
+                }],
+                next_page_token: String::new(),
+            },
+        )?])
+        .await?;
+        let surface = make_surface(server.base_url())?;
+        let known = vec![
+            channel_receipt("edge", 1, 1, 2),
+            channel_receipt("stable", 1, 8, 9),
+        ];
+        assert_eq!(surface.current_generation("edge", &known).await?, 2);
+        assert_eq!(captured.await?.len(), 1);
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn current_generation_fails_closed_on_hub_rpc_and_pagination_errors() -> Result<()> {
+        use aos_http::test_server::{TestHttpServer, TestResponse};
+        use aos_hub_api::{Channel, ListChannelsResponse};
+
+        let make_surface = |origin: String| {
+            HubSurface::new(
+                PlannedSurface {
+                    role: SurfaceRole::Production,
+                    kind: aos_release_format::plan::SurfaceKind::Hub,
+                    origin,
+                    readback_origin: None,
+                    identity: "prod-hub-v1".to_owned(),
+                },
+                "andyl/experimental",
+                Some("fixture-token".to_owned()),
+                DirectUploadOptions::default(),
+            )
+        };
+
+        // Server 500, auth 401, and missing registry 404 all fail closed instead of returning 0.
+        for (status, code, message) in [
+            (500, "internal", "database unavailable"),
+            (401, "unauthenticated", "invalid token"),
+            (404, "not_found", "registry not found"),
+        ] {
+            let (server, captured) = TestHttpServer::serve_sequence(vec![TestResponse::json(
+                status,
+                &serde_json::json!({ "code": code, "message": message }),
+            )?])
+            .await?;
+            let surface = make_surface(server.base_url())?;
+            let err = format!(
+                "{:#}",
+                surface
+                    .current_generation("edge", &[])
+                    .await
+                    .expect_err("Hub RPC error must fail closed")
+            );
+            assert!(err.contains(message), "status={status}: {err}");
+            assert_eq!(captured.await?.len(), 1);
+        }
+
+        // Empty page with a continuation token fails closed.
+        let (server, captured) = TestHttpServer::serve_sequence(vec![TestResponse::json(
+            200,
+            &ListChannelsResponse {
+                channels: Vec::new(),
+                next_page_token: "loop".into(),
+            },
+        )?])
+        .await?;
+        let surface = make_surface(server.base_url())?;
+        let err = format!(
+            "{:#}",
+            surface
+                .current_generation("edge", &[])
+                .await
+                .expect_err("empty page with continuation token must fail closed")
+        );
+        assert!(err.contains("empty channel page"), "{err}");
+        assert_eq!(captured.await?.len(), 1);
+
+        // Repeated continuation token fails closed.
+        let (server, captured) = TestHttpServer::serve_sequence(vec![
+            TestResponse::json(
+                200,
+                &ListChannelsResponse {
+                    channels: vec![Channel {
+                        name: "candidate".into(),
+                        frontier: String::new(),
+                        partitions: Vec::new(),
+                        generation: 1,
+                    }],
+                    next_page_token: "stuck".into(),
+                },
+            )?,
+            TestResponse::json(
+                200,
+                &ListChannelsResponse {
+                    channels: vec![Channel {
+                        name: "stable".into(),
+                        frontier: String::new(),
+                        partitions: Vec::new(),
+                        generation: 1,
+                    }],
+                    next_page_token: "stuck".into(),
+                },
+            )?,
+        ])
+        .await?;
+        let surface = make_surface(server.base_url())?;
+        let err = format!(
+            "{:#}",
+            surface
+                .current_generation("edge", &[])
+                .await
+                .expect_err("repeated continuation token must fail closed")
+        );
+        assert!(err.contains("repeated channel pagination token"), "{err}");
+        assert_eq!(captured.await?.len(), 2);
+
         Ok(())
     }
 }

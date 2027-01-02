@@ -92,4 +92,124 @@ impl Database {
         }
         Ok(out)
     }
+
+    /// Returns the authoritative compare-and-swap generation for every channel
+    /// recorded in the Hub's channel-advance ledgers for `registry_id`.
+    ///
+    /// Takes the maximum `new_generation` across `release_channel_advances` and
+    /// `release_direct_channel_advances`, matching the compare-and-swap guard
+    /// enforced by [`Database::advance_release_channel`]. Channels that have
+    /// never been advanced through either ledger are omitted (generation `0`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a persisted generation is negative or storage fails.
+    pub async fn channel_generations(
+        &self,
+        registry_id: i64,
+    ) -> Result<std::collections::BTreeMap<String, u64>> {
+        let mut generations = std::collections::BTreeMap::new();
+        let standard_rows = self
+            .backend
+            .query(
+                "SELECT channel, MAX(new_generation)
+                 FROM release_channel_advances
+                 WHERE registry_id = ?1
+                 GROUP BY channel",
+                &vals![registry_id],
+            )
+            .await?;
+        for row in standard_rows {
+            let channel: String = row.get(0)?;
+            let generation: i64 = row.get(1)?;
+            let generation = u64::try_from(generation)
+                .context("release_channel_advances contains a negative generation")?;
+            generations.insert(channel, generation);
+        }
+
+        let direct_rows = match self
+            .backend
+            .query(
+                "SELECT channel, MAX(new_generation)
+                 FROM release_direct_channel_advances
+                 WHERE registry_id = ?1
+                 GROUP BY channel",
+                &vals![registry_id],
+            )
+            .await
+        {
+            Ok(rows) => rows,
+            // Legacy pre-v34 isolated compatibility tests replay up to v8
+            // without running v34; absence of the v34 table means no direct rows.
+            Err(error)
+                if format!("{error:#}")
+                    .contains("no such table: release_direct_channel_advances") =>
+            {
+                Vec::new()
+            }
+            Err(error) => return Err(error),
+        };
+        for row in direct_rows {
+            let channel: String = row.get(0)?;
+            let generation: i64 = row.get(1)?;
+            let generation = u64::try_from(generation)
+                .context("release_direct_channel_advances contains a negative generation")?;
+            generations
+                .entry(channel)
+                .and_modify(|existing| *existing = (*existing).max(generation))
+                .or_insert(generation);
+        }
+
+        Ok(generations)
+    }
+
+    /// Returns the authoritative compare-and-swap generation for `channel` in
+    /// `registry_id`, or `0` if the channel has never been advanced through the
+    /// Hub ledgers.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a persisted generation is negative or storage fails.
+    pub async fn channel_generation(&self, registry_id: i64, channel: &str) -> Result<u64> {
+        let standard_row = self
+            .backend
+            .query_opt(
+                "SELECT COALESCE(MAX(new_generation), 0)
+                 FROM release_channel_advances
+                 WHERE registry_id = ?1 AND channel = ?2",
+                &vals![registry_id, channel],
+            )
+            .await?
+            .context("COALESCE(MAX(new_generation), 0) returned no row")?;
+        let standard: i64 = standard_row.get(0)?;
+        let standard = u64::try_from(standard)
+            .context("release_channel_advances contains a negative generation")?;
+
+        let direct = match self
+            .backend
+            .query_opt(
+                "SELECT COALESCE(MAX(new_generation), 0)
+                 FROM release_direct_channel_advances
+                 WHERE registry_id = ?1 AND channel = ?2",
+                &vals![registry_id, channel],
+            )
+            .await
+        {
+            Ok(Some(row)) => {
+                let value: i64 = row.get(0)?;
+                u64::try_from(value)
+                    .context("release_direct_channel_advances contains a negative generation")?
+            }
+            Ok(None) => 0,
+            Err(error)
+                if format!("{error:#}")
+                    .contains("no such table: release_direct_channel_advances") =>
+            {
+                0
+            }
+            Err(error) => return Err(error),
+        };
+
+        Ok(standard.max(direct))
+    }
 }

@@ -703,6 +703,25 @@ async fn direct_production_edge_commit_and_channel_advance_work_and_fail_closed(
         let channel = channel_resp.channel.expect("channel must exist");
         assert_eq!(channel.frontier, release_id);
         assert_eq!(channel.partitions.len(), 256);
+        assert_eq!(channel.generation, 1);
+
+        let listed = service
+            .list_channels(
+                None,
+                pb::ListChannelsRequest {
+                    slug: slug.into(),
+                    page_size: 20,
+                    page_token: String::new(),
+                },
+            )
+            .await
+            .unwrap();
+        let listed_edge = listed
+            .channels
+            .iter()
+            .find(|entry| entry.name == "edge")
+            .expect("listed edge channel");
+        assert_eq!(listed_edge.generation, 1);
     }
 
     // 2. `andyl/main` MUST ALWAYS fail closed on direct `production/edge` commit.
@@ -948,6 +967,7 @@ async fn connect_http_direct_production_edge_commit_and_channel_advance_e2e() {
     .await;
     assert_eq!(status, 200, "{chan_resp}");
     assert_eq!(chan_resp["channel"]["frontier"], release_id);
+    assert_eq!(chan_resp["channel"]["generation"], "1");
 
     // Over live Connect HTTP, `andyl/main` direct production commit MUST fail closed.
     let main_bundle = Sha256Digest::of_bytes(b"http-main-bundle").to_string();
@@ -991,4 +1011,205 @@ async fn connect_http_direct_production_edge_commit_and_channel_advance_e2e() {
     assert_eq!(denied["code"], "failed_precondition");
 
     server.abort();
+}
+
+#[tokio::test]
+async fn channel_reads_expose_authoritative_generation_across_delta_releases() {
+    let (service, db, auth) = super::cache_upload_tests::release_test_service().await;
+    let service = service.with_release_evidence(authority(STAGING));
+    let org_id = db.create_org("andyl", "Andyl").await.unwrap();
+    db.create_managed_registry(org_id, "", "experimental", "public", &[], true)
+        .await
+        .unwrap();
+    let registry = db.registry_by_slug(REGISTRY).await.unwrap().unwrap();
+    ready_publication(&db, registry.id, "delta-base", '1').await;
+    ready_publication(&db, registry.id, "delta-pub-1", '2').await;
+    ready_publication(&db, registry.id, "delta-pub-2", '3').await;
+
+    // Fresh registry has no channels yet.
+    let initial = service
+        .list_channels(
+            None,
+            pb::ListChannelsRequest {
+                slug: REGISTRY.into(),
+                page_size: 20,
+                page_token: String::new(),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(initial.channels.is_empty());
+
+    // First release advances `edge` from generation 0 -> 1.
+    let bundle1 = Sha256Digest::of_bytes(b"delta-bundle-1").to_string();
+    let manifest1 = Sha256Digest::of_bytes(b"delta-manifest-1").to_string();
+    service
+        .begin_release_publication(
+            Some(&auth),
+            pb::BeginReleasePublicationRequest {
+                registry: REGISTRY.into(),
+                bundle_digest: bundle1.clone(),
+                release_id: "release-2026.12.0-dev.20261230.1".into(),
+                manifest_digest: manifest1.clone(),
+                registry_base_commit: BASE_COMMIT.into(),
+                staging_deployment_id: STAGING.into(),
+                production_deployment_id: PRODUCTION.into(),
+                backing_publication_id: "delta-base".into(),
+            },
+        )
+        .await
+        .unwrap();
+    let pub1 = service
+        .commit_release_publication(
+            Some(&auth),
+            pb::CommitReleasePublicationRequest {
+                registry: REGISTRY.into(),
+                bundle_digest: bundle1,
+                environment: "staging".into(),
+                publication_id: "delta-pub-1".into(),
+                expected_deployment_id: STAGING.into(),
+                staging_receipt_digest: String::new(),
+                destination: "staging/edge".into(),
+            },
+        )
+        .await
+        .unwrap();
+    service
+        .advance_release_channel(
+            Some(&auth),
+            pb::AdvanceReleaseChannelRequest {
+                registry: REGISTRY.into(),
+                channel: "edge".into(),
+                prior_generation: 0,
+                first_partition: 0,
+                last_partition: 255,
+                manifest_digest: manifest1,
+                publication_receipt_digest: pub1.receipt_digest,
+                destination: "staging/edge".into(),
+                ring: 1,
+            },
+        )
+        .await
+        .unwrap();
+
+    // Both ListChannels and GetChannel expose generation 1.
+    let listed1 = service
+        .list_channels(
+            None,
+            pb::ListChannelsRequest {
+                slug: REGISTRY.into(),
+                page_size: 20,
+                page_token: String::new(),
+            },
+        )
+        .await
+        .unwrap();
+    let edge1 = listed1
+        .channels
+        .iter()
+        .find(|entry| entry.name == "edge")
+        .expect("edge channel after first release");
+    assert_eq!(edge1.generation, 1);
+
+    let fetched1 = service
+        .get_channel(
+            None,
+            pb::GetChannelRequest {
+                slug: REGISTRY.into(),
+                name: "edge".into(),
+            },
+        )
+        .await
+        .unwrap()
+        .channel
+        .expect("edge channel via GetChannel");
+    assert_eq!(fetched1.generation, 1);
+
+    // Subsequent delta release discovers generation 1 via ListChannels and advances 1 -> 2.
+    let bundle2 = Sha256Digest::of_bytes(b"delta-bundle-2").to_string();
+    let manifest2 = Sha256Digest::of_bytes(b"delta-manifest-2").to_string();
+    service
+        .begin_release_publication(
+            Some(&auth),
+            pb::BeginReleasePublicationRequest {
+                registry: REGISTRY.into(),
+                bundle_digest: bundle2.clone(),
+                release_id: "release-2026.12.0-dev.20261231.1".into(),
+                manifest_digest: manifest2.clone(),
+                registry_base_commit: BASE_COMMIT.into(),
+                staging_deployment_id: STAGING.into(),
+                production_deployment_id: PRODUCTION.into(),
+                backing_publication_id: "delta-base".into(),
+            },
+        )
+        .await
+        .unwrap();
+    let pub2 = service
+        .commit_release_publication(
+            Some(&auth),
+            pb::CommitReleasePublicationRequest {
+                registry: REGISTRY.into(),
+                bundle_digest: bundle2,
+                environment: "staging".into(),
+                publication_id: "delta-pub-2".into(),
+                expected_deployment_id: STAGING.into(),
+                staging_receipt_digest: String::new(),
+                destination: "staging/edge".into(),
+            },
+        )
+        .await
+        .unwrap();
+
+    // Replaying stale prior_generation = 0 for the delta release fails closed.
+    let stale = service
+        .advance_release_channel(
+            Some(&auth),
+            pb::AdvanceReleaseChannelRequest {
+                registry: REGISTRY.into(),
+                channel: "edge".into(),
+                prior_generation: 0,
+                first_partition: 0,
+                last_partition: 255,
+                manifest_digest: manifest2.clone(),
+                publication_receipt_digest: pub2.receipt_digest.clone(),
+                destination: "staging/edge".into(),
+                ring: 1,
+            },
+        )
+        .await;
+    assert!(matches!(stale, Err(RpcError::FailedPrecondition(_))));
+
+    // Using the discovered generation (1) advances cleanly to generation 2.
+    service
+        .advance_release_channel(
+            Some(&auth),
+            pb::AdvanceReleaseChannelRequest {
+                registry: REGISTRY.into(),
+                channel: "edge".into(),
+                prior_generation: i64::try_from(edge1.generation).unwrap(),
+                first_partition: 0,
+                last_partition: 255,
+                manifest_digest: manifest2,
+                publication_receipt_digest: pub2.receipt_digest,
+                destination: "staging/edge".into(),
+                ring: 1,
+            },
+        )
+        .await
+        .unwrap();
+
+    let fetched2 = service
+        .get_channel(
+            None,
+            pb::GetChannelRequest {
+                slug: REGISTRY.into(),
+                name: "edge".into(),
+            },
+        )
+        .await
+        .unwrap()
+        .channel
+        .expect("edge channel after delta advance");
+    assert_eq!(fetched2.generation, 2);
+    assert_eq!(fetched2.frontier, "release-2026.12.0-dev.20261231.1");
 }

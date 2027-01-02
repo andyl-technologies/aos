@@ -195,7 +195,13 @@ During Stage 3 (`sign`), `finalize_container` signs each planned container over
 bundle atomically at `containers/<repo>/<image>/finalized/`. During channel
 promotion, Hub's `AdvanceReleaseChannel` updates the channel frontier,
 partitions, and verified OCI tags (`:<version>`, `:<channel>`, and `:latest`
-for `stable`) in one atomic checked database transaction.
+for `stable`) in one atomic checked database transaction. `ChannelService`
+(`ListChannels` and `GetChannel`) exposes each channel's authoritative
+compare-and-swap `generation` from the Hub's channel-advance ledgers
+(`release_channel_advances` and `release_direct_channel_advances`), and
+`HubSurface::current_generation` queries the Hub before advancing a ring
+(taking the maximum with local known receipts and failing closed on RPC errors)
+so delta releases advance cleanly from the predecessor's committed generation.
 
 ## Six-stage resumable engine and incremental fast path
 
