@@ -84,14 +84,11 @@ pub fn is_mutable_path(path: &str) -> bool {
 #[must_use]
 pub fn content_type(path: &str) -> &'static str {
     if let Ok(parsed) = crate::manifest::parse_canonical_release_image_object_key(path) {
-        return match parsed.artifact {
-            "raw" => "application/vnd.aos.disk-image.raw+zstd",
-            "qcow2" => "application/vnd.aos.disk-image.qcow2",
-            "vmdk" => "application/x-vmdk",
-            "vhd" => "application/vnd.aos.disk-image.vhd",
-            "metadata" => "application/vnd.aos.image-info+json",
-            _ => "application/octet-stream",
-        };
+        if parsed.artifact == "metadata" {
+            return "application/vnd.aos.image-info+json";
+        }
+        return crate::manifest::direct_image_format_spec(parsed.artifact)
+            .map_or("application/octet-stream", |spec| spec.media_type);
     }
     if path.ends_with(".narinfo") {
         "text/x-nix-narinfo"
@@ -99,6 +96,16 @@ pub fn content_type(path: &str) -> &'static str {
         && (path.ends_with(".img.zst") || path.ends_with(".raw.zst"))
     {
         "application/vnd.aos.disk-image.raw+zstd"
+    } else if path.starts_with("images/")
+        && (path.ends_with(".img.xz") || path.ends_with(".raw.xz"))
+    {
+        "application/vnd.aos.disk-image.raw+xz"
+    } else if path.starts_with("images/") && path.ends_with(".qcow2.xz") {
+        "application/vnd.aos.disk-image.qcow2+xz"
+    } else if path.starts_with("images/") && path.ends_with(".vmdk.xz") {
+        "application/vnd.aos.disk-image.vmdk+xz"
+    } else if path.starts_with("images/") && path.ends_with(".vhd.xz") {
+        "application/vnd.aos.disk-image.vhd+xz"
     } else if path.ends_with(".nar.zst") || path.ends_with(".zst") {
         "application/zstd"
     } else if path.ends_with(".nar.xz") || path.ends_with(".xz") {
@@ -323,9 +330,13 @@ mod tests {
     fn canonical_release_image_paths_are_immutable_with_exact_media_types() {
         for (leaf, expected_ct) in [
             ("raw", "application/vnd.aos.disk-image.raw+zstd"),
+            ("raw-xz", "application/vnd.aos.disk-image.raw+xz"),
             ("qcow2", "application/vnd.aos.disk-image.qcow2"),
+            ("qcow2-xz", "application/vnd.aos.disk-image.qcow2+xz"),
             ("vmdk", "application/x-vmdk"),
+            ("vmdk-xz", "application/vnd.aos.disk-image.vmdk+xz"),
             ("vhd", "application/vnd.aos.disk-image.vhd"),
+            ("vhd-xz", "application/vnd.aos.disk-image.vhd+xz"),
             ("metadata", "application/vnd.aos.image-info+json"),
         ] {
             let path = format!("releases/edge/2026.9.0-dev.1/images/server/x86_64-linux/{leaf}");
@@ -334,5 +345,22 @@ mod tests {
             assert_eq!(cache_control(&path), IMMUTABLE_CACHE_CONTROL, "{path}");
             assert_eq!(content_type(&path), expected_ct, "{path}");
         }
+
+        let sha = "a".repeat(64);
+        for (filename, expected_ct) in [
+            ("aos.img.zst", "application/vnd.aos.disk-image.raw+zstd"),
+            ("aos.raw.zst", "application/vnd.aos.disk-image.raw+zstd"),
+            ("aos.img.xz", "application/vnd.aos.disk-image.raw+xz"),
+            ("aos.raw.xz", "application/vnd.aos.disk-image.raw+xz"),
+            ("aos.qcow2.xz", "application/vnd.aos.disk-image.qcow2+xz"),
+            ("aos.vmdk.xz", "application/vnd.aos.disk-image.vmdk+xz"),
+            ("aos.vhd.xz", "application/vnd.aos.disk-image.vhd+xz"),
+        ] {
+            let path = format!("images/sha256/{sha}/{filename}");
+            assert!(is_machine_path(&path), "{path}");
+            assert!(!is_mutable_path(&path), "{path}");
+            assert_eq!(content_type(&path), expected_ct, "{path}");
+        }
+        assert_eq!(content_type("nar/abc.nar.xz"), "application/x-xz");
     }
 }

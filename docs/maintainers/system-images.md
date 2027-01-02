@@ -162,15 +162,21 @@ writable `/var/lib/apm/config` overlay.
 ## Build an image
 
 The image pipeline targets `x86_64-linux` and `aarch64-linux` and produces a
-raw GPT disk, QCOW2, VMDK, and dynamic VHD from the same evaluated system:
+raw GPT disk, QCOW2, VMDK, and dynamic VHD — alongside deterministic
+`.xz`-compressed variants of every format (`raw-xz`, `qcow2-xz`, `vmdk-xz`,
+`vhd-xz`) — from the same evaluated system:
 
 ```sh
 git add systems/acme-server.nix
 nix-build -A systems.acme-server.build.toplevel
 nix build .#acme-server-image-raw
+nix build .#acme-server-image-raw-xz
 nix build .#acme-server-image-qcow2
+nix build .#acme-server-image-qcow2-xz
 nix build .#acme-server-image-vmdk
+nix build .#acme-server-image-vmdk-xz
 nix build .#acme-server-image-vhd
+nix build .#acme-server-image-vhd-xz
 ```
 
 Build the experimental artifacts from the same variant evaluation. The
@@ -283,9 +289,10 @@ respectively, and an 800 MiB download ceiling to accommodate its x86_64 VHD.
 Development payload and forbidden-artifact checks remain the same on both
 architectures.
 
-The server and edge golden images cap compressed raw downloads at 768 MiB
-with `maxDownloadMiB`. The uncompressed qcow2, VMDK, and VHD encodings use
-`maxConvertedDownloadMiB`, which defaults to the raw limit. Secure Boot test
+The server and edge golden images cap compressed raw downloads (`raw`,
+`raw-xz`) at 768 MiB with `maxDownloadMiB`. The converted QCOW2, VMDK, and VHD
+encodings (and their `.xz`-compressed variants `qcow2-xz`, `vmdk-xz`, `vhd-xz`)
+use `maxConvertedDownloadMiB`, which defaults to the raw limit. Secure Boot test
 fixtures allow 800 MiB compressed raw because their recovery UKIs remain in
 the disk. The diagnostic server-test images also allow 800 MiB compressed raw
 on both architectures. Converted limits follow the measured target payloads:

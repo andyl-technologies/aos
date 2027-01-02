@@ -848,4 +848,99 @@ mod tests {
         assert_eq!(fs::read(&output)?, payload);
         Ok(())
     }
+
+    #[tokio::test]
+    async fn canonical_release_surface_direct_download_verifies_xz_bytes() -> Result<()> {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let payload = b"canonical-release-aos-qcow2-xz-payload-bytes".to_vec();
+        let sha256 = format!("{:x}", Sha256::digest(&payload));
+        let expected_path =
+            "/andyl/main/releases/edge/2026.9.0-dev.1/images/server/x86_64-linux/qcow2-xz";
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let server_payload = payload.clone();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buf = [0_u8; 4096];
+            let read = stream.read(&mut buf).await.unwrap();
+            let request = String::from_utf8_lossy(&buf[..read]);
+            assert!(
+                request.starts_with(&format!("GET {expected_path} HTTP/1.1")),
+                "unexpected request: {request}"
+            );
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.aos.disk-image.qcow2+xz\r\nAccept-Ranges: bytes\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                server_payload.len()
+            );
+            stream.write_all(response.as_bytes()).await.unwrap();
+            stream.write_all(&server_payload).await.unwrap();
+            stream.shutdown().await.unwrap();
+        });
+
+        let dir = tempfile::tempdir()?;
+        let output = dir.path().join("aos.qcow2.xz");
+        let printer = Printer::new(0, true, false);
+        let image = SystemImage {
+            package: "server".into(),
+            release: "2026.9.0-dev.1".into(),
+            platform: "x86_64-linux".into(),
+            architecture: "x86_64".into(),
+            format: "qcow2-xz".into(),
+            filename: "aos.qcow2.xz".into(),
+            download_url: format!("http://{addr}{expected_path}"),
+            media_type: "application/vnd.aos.disk-image.qcow2+xz".into(),
+            compression: "xz".into(),
+            byte_size: payload.len() as u64,
+            sha256: sha256.clone(),
+            store_path: String::new(),
+            nar_hash: String::new(),
+            nar_size: 0,
+            ..Default::default()
+        };
+        let args = ImageDownloadArgs {
+            selection: ImageSelectionArgs {
+                hub: Some(format!("http://{addr}")),
+                registry: "andyl/main".into(),
+                package: Some("server".into()),
+                release: Some("2026.9.0-dev.1".into()),
+                channel: None,
+                architecture: Some("x86_64".into()),
+                format: Some("qcow2-xz".into()),
+                target: None,
+                token: None,
+                system: false,
+            },
+            output: Some(output.clone()),
+            no_resume: true,
+            retries: 0,
+            metadata_only: false,
+        };
+
+        validate_filename(&image.filename)?;
+        validate_sha256(&image.sha256)?;
+        prepare_partial_identity(&output, &image, true, &printer)?;
+        let transfer = printer.transfer("Downloading image", image.byte_size);
+        let mut destination = SecureDestination::open(&output, true, Some(&transfer))?;
+        let hub_access = resolve_hub_access(&args.selection).await?;
+        download_image_bytes(
+            &args,
+            hub_access.as_ref(),
+            &image,
+            &output,
+            &mut destination,
+            &transfer,
+        )
+        .await?;
+        destination.sync_all()?;
+        assert_eq!(destination.current_len()?, image.byte_size);
+        assert_eq!(destination.final_sha256()?, sha256);
+        destination.commit()?;
+        transfer.finish();
+        server.await?;
+
+        assert_eq!(fs::read(&output)?, payload);
+        Ok(())
+    }
 }

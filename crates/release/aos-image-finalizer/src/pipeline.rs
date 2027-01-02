@@ -43,7 +43,7 @@ pub struct FinalizedImageOutputV1 {
 /// function owns stage ordering and makes no artifact visible in the returned
 /// output directory until every signing and reconstruction check has passed.
 /// `work` must not exist. It is created mode `0700` and should be placed on a
-/// filesystem with enough capacity for the sparse logical disk and all four
+/// filesystem with enough capacity for the sparse logical disk and all
 /// downloadable encodings.
 ///
 /// # Errors
@@ -160,6 +160,7 @@ async fn run_format_stage(
 ) -> Result<DiskFormatsV1> {
     let format_work = create_stage(work, "format-stage").await?;
     let zstd = pin_tool(assembly, "zstd", &format_work, resolver)?;
+    let xz = pin_tool(assembly, "xz", &format_work, resolver)?;
     let qemu_img = pin_tool(assembly, "qemu_img", &format_work, resolver)?;
     build_disk_formats(
         &disk.path,
@@ -168,6 +169,7 @@ async fn run_format_stage(
         mebibytes(assembly.budgets.download_mib)?,
         mebibytes(assembly.budgets.converted_download_limit_mib())?,
         &zstd,
+        &xz,
         &qemu_img,
     )
     .await
@@ -260,10 +262,24 @@ async fn install_finalized_artifacts(
             Some(logical_digest),
         ),
         (
+            "raw-xz",
+            FinalizedImageKind::RawXz,
+            formats.raw_xz.as_path(),
+            "aos.raw.xz",
+            Some(logical_digest),
+        ),
+        (
             "qcow2",
             FinalizedImageKind::Qcow2,
             formats.qcow2.as_path(),
             "aos.qcow2",
+            Some(logical_digest),
+        ),
+        (
+            "qcow2-xz",
+            FinalizedImageKind::Qcow2Xz,
+            formats.qcow2_xz.as_path(),
+            "aos.qcow2.xz",
             Some(logical_digest),
         ),
         (
@@ -274,10 +290,24 @@ async fn install_finalized_artifacts(
             Some(logical_digest),
         ),
         (
+            "vmdk-xz",
+            FinalizedImageKind::VmdkXz,
+            formats.vmdk_xz.as_path(),
+            "aos.vmdk.xz",
+            Some(logical_digest),
+        ),
+        (
             "vhd",
             FinalizedImageKind::Vhd,
             formats.vhd.as_path(),
             "aos.vhd",
+            Some(logical_digest),
+        ),
+        (
+            "vhd-xz",
+            FinalizedImageKind::VhdXz,
+            formats.vhd_xz.as_path(),
+            "aos.vhd.xz",
             Some(logical_digest),
         ),
         (

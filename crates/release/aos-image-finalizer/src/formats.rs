@@ -19,18 +19,35 @@ const VHD_FOOTER_BYTES: u64 = 512;
 // Pin a fixed worker thread count (never `-T0`) so `zstd` multithreaded
 // compression produces bit-for-bit identical output regardless of host cores.
 const ZSTD_THREADS_ARG: &str = "-T8";
+// Pin preset, integrity check, worker thread count (never `-T0`), and block
+// size so `xz` multithreaded framing stays bit-for-bit identical across hosts
+// and across `xz` versions. Like `zstd` (`-T8` here vs `-T1` in Nix), the
+// external finalizer uses bounded multi-threading while Nix sandbox builds
+// (`modules/image/_compress-xz.sh`) stay single-threaded (`-T1`).
+const XZ_PRESET_ARG: &str = "-6";
+const XZ_THREADS_ARG: &str = "-T4";
+const XZ_BLOCK_SIZE_ARG: &str = "--block-size=25165824";
+const XZ_CHECK_ARG: &str = "--check=crc64";
 
 /// Download encodings proven to reconstruct one exact logical disk.
 #[derive(Debug)]
 pub struct DiskFormatsV1 {
     /// Zstandard-compressed raw disk.
     pub raw_zstd: PathBuf,
+    /// XZ-compressed raw disk.
+    pub raw_xz: PathBuf,
     /// Canonical QCOW2 encoding.
     pub qcow2: PathBuf,
+    /// XZ-compressed canonical QCOW2 encoding.
+    pub qcow2_xz: PathBuf,
     /// Canonical stream-optimized VMDK encoding.
     pub vmdk: PathBuf,
+    /// XZ-compressed canonical stream-optimized VMDK encoding.
+    pub vmdk_xz: PathBuf,
     /// Canonical dynamic VHD encoding.
     pub vhd: PathBuf,
+    /// XZ-compressed canonical dynamic VHD encoding.
+    pub vhd_xz: PathBuf,
     /// Exact logical-disk identity reconstructed by every format.
     pub logical_disk_sha256: Sha256Digest,
 }
@@ -43,6 +60,7 @@ pub struct DiskFormatsV1 {
 /// encoding exceeds its respective download budget, a format contains an
 /// unrecognized nondeterministic field, or any reconstruction differs in
 /// length or SHA-256 from `logical_disk`.
+#[allow(clippy::too_many_arguments)]
 pub async fn build_disk_formats(
     logical_disk: &Path,
     output_directory: &Path,
@@ -50,6 +68,7 @@ pub async fn build_disk_formats(
     raw_download_budget_bytes: u64,
     converted_download_budget_bytes: u64,
     zstd: &PinnedTool,
+    xz: &PinnedTool,
     qemu_img: &PinnedTool,
 ) -> Result<DiskFormatsV1> {
     tokio::fs::create_dir(output_directory).await?;
@@ -61,17 +80,28 @@ pub async fn build_disk_formats(
             .context("joining logical disk digest task")??;
 
     let raw_scratch = scratch.join("raw-zstd");
+    let raw_xz_scratch = scratch.join("raw-xz");
     let qcow2_scratch = scratch.join("qcow2");
     let vmdk_scratch = scratch.join("vmdk");
     let vhd_scratch = scratch.join("vhd");
-    for dir in [&raw_scratch, &qcow2_scratch, &vmdk_scratch, &vhd_scratch] {
+    for dir in [
+        &raw_scratch,
+        &raw_xz_scratch,
+        &qcow2_scratch,
+        &vmdk_scratch,
+        &vhd_scratch,
+    ] {
         tokio::fs::create_dir(dir).await?;
     }
 
     let raw_zstd = output_directory.join("aos.raw.zst");
+    let raw_xz = output_directory.join("aos.raw.xz");
     let qcow2 = output_directory.join("aos.qcow2");
+    let qcow2_xz = output_directory.join("aos.qcow2.xz");
     let vmdk = output_directory.join("aos.vmdk");
+    let vmdk_xz = output_directory.join("aos.vmdk.xz");
     let vhd = output_directory.join("aos.vhd");
+    let vhd_xz = output_directory.join("aos.vhd.xz");
 
     let raw_branch = async {
         let _ = zstd
@@ -94,6 +124,19 @@ pub async fn build_disk_formats(
         verify_zstd_round_trip(&raw_zstd, logical_size, logical_digest, &raw_scratch, zstd).await
     };
 
+    let raw_xz_branch = async {
+        compress_and_verify_xz(
+            logical_disk,
+            &raw_xz,
+            logical_size,
+            logical_digest,
+            raw_download_budget_bytes,
+            &raw_xz_scratch.join("raw-xz-reconstructed.img"),
+            xz,
+        )
+        .await
+    };
+
     let qcow2_branch = async {
         let round_trip = LogicalDiskExpectation {
             logical_disk,
@@ -111,7 +154,22 @@ pub async fn build_disk_formats(
         )
         .await?;
         require_bounded(&qcow2, converted_download_budget_bytes).await?;
-        verify_qemu_round_trip(&qcow2, "qcow2", &round_trip).await
+        verify_qemu_round_trip(&qcow2, "qcow2", &round_trip).await?;
+        let qcow2_path = qcow2.clone();
+        let (qcow2_size, qcow2_digest) =
+            tokio::task::spawn_blocking(move || digest_regular_file(&qcow2_path))
+                .await
+                .context("joining QCOW2 digest task")??;
+        compress_and_verify_xz(
+            &qcow2,
+            &qcow2_xz,
+            qcow2_size,
+            qcow2_digest,
+            converted_download_budget_bytes,
+            &qcow2_scratch.join("qcow2-xz-reconstructed.qcow2"),
+            xz,
+        )
+        .await
     };
 
     let vmdk_branch = async {
@@ -135,7 +193,22 @@ pub async fn build_disk_formats(
             .await
             .context("joining VMDK normalization task")??;
         require_bounded(&vmdk, converted_download_budget_bytes).await?;
-        verify_qemu_round_trip(&vmdk, "vmdk", &round_trip).await
+        verify_qemu_round_trip(&vmdk, "vmdk", &round_trip).await?;
+        let vmdk_digest_path = vmdk.clone();
+        let (vmdk_size, vmdk_digest) =
+            tokio::task::spawn_blocking(move || digest_regular_file(&vmdk_digest_path))
+                .await
+                .context("joining VMDK digest task")??;
+        compress_and_verify_xz(
+            &vmdk,
+            &vmdk_xz,
+            vmdk_size,
+            vmdk_digest,
+            converted_download_budget_bytes,
+            &vmdk_scratch.join("vmdk-xz-reconstructed.vmdk"),
+            xz,
+        )
+        .await
     };
 
     let vhd_branch = async {
@@ -159,16 +232,41 @@ pub async fn build_disk_formats(
             .await
             .context("joining VHD normalization task")??;
         require_bounded(&vhd, converted_download_budget_bytes).await?;
-        verify_qemu_round_trip(&vhd, "vpc", &round_trip).await
+        verify_qemu_round_trip(&vhd, "vpc", &round_trip).await?;
+        let vhd_digest_path = vhd.clone();
+        let (vhd_size, vhd_digest) =
+            tokio::task::spawn_blocking(move || digest_regular_file(&vhd_digest_path))
+                .await
+                .context("joining VHD digest task")??;
+        compress_and_verify_xz(
+            &vhd,
+            &vhd_xz,
+            vhd_size,
+            vhd_digest,
+            converted_download_budget_bytes,
+            &vhd_scratch.join("vhd-xz-reconstructed.vhd"),
+            xz,
+        )
+        .await
     };
 
-    tokio::try_join!(raw_branch, qcow2_branch, vmdk_branch, vhd_branch)?;
+    tokio::try_join!(
+        raw_branch,
+        raw_xz_branch,
+        qcow2_branch,
+        vmdk_branch,
+        vhd_branch
+    )?;
 
     Ok(DiskFormatsV1 {
         raw_zstd,
+        raw_xz,
         qcow2,
+        qcow2_xz,
         vmdk,
+        vmdk_xz,
         vhd,
+        vhd_xz,
         logical_disk_sha256: logical_digest,
     })
 }
@@ -217,6 +315,43 @@ async fn verify_zstd_round_trip(
         )
         .await?;
     require_reconstruction(&reconstructed, expected_size, expected_digest).await
+}
+
+async fn compress_and_verify_xz(
+    source: &Path,
+    encoded: &Path,
+    expected_size: u64,
+    expected_digest: Sha256Digest,
+    budget_bytes: u64,
+    reconstructed: &Path,
+    xz: &PinnedTool,
+) -> Result<()> {
+    let _ = xz
+        .run_to_new_file(
+            [
+                XZ_PRESET_ARG,
+                XZ_THREADS_ARG,
+                XZ_BLOCK_SIZE_ARG,
+                XZ_CHECK_ARG,
+                "-q",
+                "-c",
+                "--",
+                path_text(source)?,
+            ],
+            None,
+            encoded,
+            budget_bytes,
+        )
+        .await?;
+    let _ = xz
+        .run_to_new_file(
+            ["-d", "-q", "-c", "--", path_text(encoded)?],
+            None,
+            reconstructed,
+            expected_size,
+        )
+        .await?;
+    require_reconstruction(reconstructed, expected_size, expected_digest).await
 }
 
 /// Reference raw disk identity and scratch tools for QEMU format round-trip checks.
@@ -550,6 +685,111 @@ mod tests {
                 .arg(&compressed_path)
                 .output()?;
             anyhow::ensure!(decoded.status.success(), "zstd decompression failed");
+            assert_eq!(decoded.stdout, payload);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn xz_fixed_thread_compression_is_bit_for_bit_reproducible() -> Result<()> {
+        let Some(xz_bin) = std::env::var_os("PATH").and_then(|paths| {
+            std::env::split_paths(&paths)
+                .map(|dir| dir.join("xz"))
+                .find(|candidate| candidate.is_file())
+        }) else {
+            return Ok(());
+        };
+
+        let temporary = tempfile::tempdir()?;
+        let payload_path = temporary.path().join("payload.bin");
+        let mut payload = Vec::with_capacity(2 * 1024 * 1024);
+        for index in 0_u32..65_536 {
+            let mixed = index.wrapping_mul(2_654_435_761);
+            payload.extend_from_slice(&mixed.to_le_bytes());
+            payload.extend_from_slice(&[0_u8; 28]);
+        }
+        fs::write(&payload_path, &payload)?;
+
+        for (args, min_blocks) in [
+            (
+                vec![
+                    XZ_PRESET_ARG,
+                    XZ_THREADS_ARG,
+                    XZ_BLOCK_SIZE_ARG,
+                    XZ_CHECK_ARG,
+                    "-q",
+                    "-c",
+                    "--",
+                ],
+                1_u64,
+            ),
+            (
+                vec![
+                    XZ_PRESET_ARG,
+                    XZ_THREADS_ARG,
+                    "--block-size=524288",
+                    XZ_CHECK_ARG,
+                    "-q",
+                    "-c",
+                    "--",
+                ],
+                4_u64,
+            ),
+            (
+                vec![XZ_PRESET_ARG, "-T1", XZ_CHECK_ARG, "-q", "-c", "--"],
+                1_u64,
+            ),
+        ] {
+            let run = || -> Result<Vec<u8>> {
+                let output = std::process::Command::new(&xz_bin)
+                    .args(&args)
+                    .arg(&payload_path)
+                    .output()?;
+                anyhow::ensure!(
+                    output.status.success(),
+                    "xz failed: {}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                Ok(output.stdout)
+            };
+            let first = run()?;
+            let second = run()?;
+            assert_eq!(
+                first, second,
+                "xz {args:?} must be bit-for-bit reproducible"
+            );
+
+            let compressed_path = temporary.path().join("out.xz");
+            fs::write(&compressed_path, &first)?;
+
+            let listed = std::process::Command::new(&xz_bin)
+                .args(["--list", "--robot", "--"])
+                .arg(&compressed_path)
+                .output()?;
+            anyhow::ensure!(
+                listed.status.success(),
+                "xz --list failed: {}",
+                String::from_utf8_lossy(&listed.stderr)
+            );
+            let list_text = String::from_utf8(listed.stdout)?;
+            let blocks = list_text
+                .lines()
+                .find_map(|line| {
+                    let fields: Vec<&str> = line.split('\t').collect();
+                    (fields.first() == Some(&"file")).then(|| fields.get(2).copied())?
+                })
+                .ok_or_else(|| anyhow::anyhow!("missing file summary in xz --list output"))?
+                .parse::<u64>()?;
+            assert!(
+                blocks >= min_blocks,
+                "xz {args:?} produced {blocks} blocks, expected at least {min_blocks}"
+            );
+
+            let decoded = std::process::Command::new(&xz_bin)
+                .args(["-d", "-q", "-c", "--"])
+                .arg(&compressed_path)
+                .output()?;
+            anyhow::ensure!(decoded.status.success(), "xz decompression failed");
             assert_eq!(decoded.stdout, payload);
         }
         Ok(())

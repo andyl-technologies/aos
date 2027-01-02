@@ -187,7 +187,7 @@ pub struct CatalogImageFormatV1 {
     pub media_type: String,
     /// Canonical download filename.
     pub filename: String,
-    /// Transfer compression (`none` or `zstd`).
+    /// Transfer compression (`none`, `zstd`, or `xz`).
     pub compression: ImageCompression,
     /// Compatible virtualization/hardware targets.
     pub compatible_targets: Vec<ImageTarget>,

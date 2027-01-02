@@ -1,7 +1,7 @@
 """Binds every published image encoding to one tested logical boot subject.
 
 The report is local build/runtime evidence, not a release-admission report.
-Each system contributes four format cells and one boot subject. Aggregation
+Each system contributes eight format cells and one boot subject. Aggregation
 rejects missing cells, mismatched identities, and incomplete security checks.
 """
 
@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 from functools import partial
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -30,7 +31,7 @@ from aos_qualification.common import (
 )
 
 
-FORMATS = ("qcow2", "raw", "vhd", "vmdk")
+FORMATS = ("qcow2", "qcow2-xz", "raw", "raw-xz", "vhd", "vhd-xz", "vmdk", "vmdk-xz")
 QEMU_FORMATS = {"qcow2": "qcow2", "raw": "raw", "vhd": "vpc", "vmdk": "vmdk"}
 REPORT_SCHEMA = "aos.image-matrix-report/v1"
 REQUIRED_BOOT_CHECKS = {
@@ -143,7 +144,12 @@ def validate_metadata(
     require(metadata.get("platform") == manifest["platform"], f"{context}: platform differs")
     require(metadata.get("version") == system["expected"]["version"], f"{context}: version differs")
     require("moduleAbi" not in metadata, f"{context}: retired module ABI remains")
-    compression = "zstd" if image_format == "raw" else "none"
+    if image_format == "raw":
+        compression = "zstd"
+    elif image_format.endswith("-xz"):
+        compression = "xz"
+    else:
+        compression = "none"
     require(metadata.get("compression") == compression, f"{context}: compression differs")
     require(path.is_file(), f"{context}: artifact file is missing")
     require(type(metadata.get("byteSize")) is int and metadata["byteSize"] > 0, f"{context}: invalid size")
@@ -233,10 +239,29 @@ def validate_contract(
             artifact(efi[slot])
 
 
+def stream_xz_sha256(xz_bin: str, source: Path) -> tuple[int, str]:
+    """Decompresses an XZ stream and returns `(decoded_byte_size, sha256_hex)`."""
+
+    process = subprocess.Popen(
+        [xz_bin, "-q", "-d", "-c", "--", str(source)],
+        stdout=subprocess.PIPE,
+    )
+    if process.stdout is None:
+        raise MatrixError("xz decoder did not expose its output pipe")
+    hashed = hashlib.sha256()
+    size = 0
+    while block := process.stdout.read(8 * 1024 * 1024):
+        size += len(block)
+        hashed.update(block)
+    if process.wait() != 0:
+        raise MatrixError(f"xz decompression failed for {source}")
+    return size, hashed.hexdigest()
+
+
 def verify_formats(
     manifest: dict[str, Any], system: dict[str, Any], work: Path,
 ) -> tuple[list[dict[str, Any]], Path, dict[str, Any]]:
-    """Decodes all four artifacts and proves complete logical disk equality."""
+    """Decodes all eight artifacts and proves complete logical disk equality."""
 
     artifacts = {}
     for image_format in FORMATS:
@@ -273,7 +298,25 @@ def verify_formats(
                 metadata.get(field) == raw.get(field),
                 f"{system['name']}/{image_format}: {field} differs from raw",
             )
-        if image_format != "raw":
+        if image_format == "raw-xz":
+            decoded_size, decoded_sha256 = stream_xz_sha256(manifest["tools"]["xz"], artifact)
+            require(
+                decoded_size == raw["virtualSizeBytes"],
+                f"{image_format}: decoded geometry differs",
+            )
+            require(
+                decoded_sha256 == raw["logicalDiskSha256"],
+                f"{image_format}: decoded logical disk hash differs",
+            )
+        elif image_format.endswith("-xz"):
+            base_format = image_format.removesuffix("-xz")
+            base_meta = artifacts[base_format][0]
+            decoded_size, decoded_sha256 = stream_xz_sha256(manifest["tools"]["xz"], artifact)
+            require(
+                decoded_size == base_meta["byteSize"] and decoded_sha256 == base_meta["sha256"],
+                f"{image_format}: decoded bytes differ from canonical {base_format}",
+            )
+        elif image_format != "raw":
             information = json.loads(run([
                 manifest["tools"]["qemuImg"], "info", "--output=json",
                 "-f", QEMU_FORMATS[image_format], str(artifact),

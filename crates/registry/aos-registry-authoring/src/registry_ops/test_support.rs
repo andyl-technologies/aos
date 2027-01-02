@@ -49,7 +49,9 @@ pub(in crate::registry_ops) fn write_direct_image_output(
 ) -> StorePathInfo {
     let root = container.join("00000000000000000000000000000000-image-output");
     fs::create_dir_all(&root).unwrap();
-    let extension = if format == "raw" { "img.zst" } else { format };
+    let spec = aos_registry_format::manifest::direct_image_format_spec(format)
+        .unwrap_or_else(|| panic!("unsupported fixture format {format}"));
+    let extension = spec.extensions[0];
     let filename = format!("aos-test.{extension}");
     let image_path = root.join(&filename);
     let logical_path = container.join("logical.raw");
@@ -75,13 +77,6 @@ pub(in crate::registry_ops) fn write_direct_image_output(
         open_stable_regular_file_with_links(&image_path, false).unwrap();
     let sha256 = sha256_open_file(&mut image_file, &image_path).unwrap();
     verify_stable_regular_file(&image_path, &image_file, &image_identity).unwrap();
-    let media_type = match format {
-        "raw" => "application/vnd.aos.disk-image.raw+zstd",
-        "qcow2" => "application/vnd.aos.disk-image.qcow2",
-        "vmdk" => "application/x-vmdk",
-        "vhd" => "application/vnd.aos.disk-image.vhd",
-        other => panic!("unsupported fixture format {other}"),
-    };
     let info = serde_json::json!({
         "schemaVersion": 2,
         "name": "test",
@@ -90,8 +85,8 @@ pub(in crate::registry_ops) fn write_direct_image_output(
         "platform": "x86_64-linux",
         "format": format,
         "filename": filename,
-        "mediaType": media_type,
-        "compression": if format == "raw" { "zstd" } else { "none" },
+        "mediaType": spec.media_type,
+        "compression": spec.compression,
         "byteSize": fs::metadata(&image_path).unwrap().len(),
         "sha256": &sha256,
         "logicalDiskSha256": &logical_sha256,

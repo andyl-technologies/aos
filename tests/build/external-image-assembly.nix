@@ -33,7 +33,7 @@
       };
       local = {
         config.aos.boot.secureBoot.externalFinalization.enable = false;
-        build.image = lib.genAttrs ["qcow2" "raw" "vhd" "vmdk"] (_: null);
+        build.image = lib.genAttrs ["qcow2" "qcow2-xz" "raw" "raw-xz" "vhd" "vhd-xz" "vmdk" "vmdk-xz"] (_: null);
       };
     };
   };

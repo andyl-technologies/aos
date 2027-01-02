@@ -900,6 +900,7 @@ mod tests {
             "tar",
             "ukify",
             "veritysetup",
+            "xz",
             "zstd",
         ]
         .into_iter()
@@ -1076,14 +1077,7 @@ mod tests {
             } else {
                 format!("artifact-{id}").into_bytes()
             };
-            let reconstruction = matches!(
-                kind,
-                FinalizedImageKind::Raw
-                    | FinalizedImageKind::Qcow2
-                    | FinalizedImageKind::Vmdk
-                    | FinalizedImageKind::Vhd
-            )
-            .then_some(logical_sha);
+            let reconstruction = kind.is_disk_encoding().then_some(logical_sha);
             set_artifacts.push(FinalizedImageArtifactV1 {
                 id: id.to_owned(),
                 kind,
@@ -1175,7 +1169,7 @@ mod tests {
             relationships: Vec::new(),
         });
 
-        // Populate planned image matrix cells and all 11 finalized x86_64-linux artifacts.
+        // Populate planned image matrix cells and all finalized x86_64-linux artifacts.
         let mut image_results = Vec::new();
         for planned_image in &pred_plan.images {
             let mut result_cells = Vec::new();
@@ -1294,7 +1288,7 @@ mod tests {
             });
         }
 
-        // Write the remaining 10 finalized image artifacts under images/<variant>/<platform>/<id>.
+        // Write the remaining 14 finalized image artifacts under images/<variant>/<platform>/<id>.
         for (art_id, bytes) in &artifact_bytes_by_id {
             if art_id == "logical-disk" {
                 continue;
@@ -1516,7 +1510,10 @@ mod tests {
         )?;
         let reused = reused.context("verified predecessor image should be reused")?;
         assert!(reused.manifest.is_file());
-        assert_eq!(reused.image_set.artifacts.len(), 11);
+        assert_eq!(
+            reused.image_set.artifacts.len(),
+            aos_image_finalizer::result::FinalizedImageKind::ALL.len()
+        );
 
         // 2. Bare unverified directory without release-manifest.json fails closed.
         let bare_dir = root.path().join("bare-unverified");

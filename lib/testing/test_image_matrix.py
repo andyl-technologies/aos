@@ -38,7 +38,7 @@ def fixture_manifest(names=("server",), *, measured=False, lockdown=False):
         "platform": "aarch64-linux",
         "buildPlatform": "x86_64-linux",
         "formats": list(matrix.FORMATS),
-        "tools": {"qemuImg": "qemu-img", "zstd": "zstd"},
+        "tools": {"qemuImg": "qemu-img", "zstd": "zstd", "xz": "xz"},
         "firmwareCode": "/nix/store/firmware/FV/AAVMF_CODE.fd",
         "firmwareVars": "",
         "systems": [{
@@ -120,14 +120,14 @@ def fixture_report(manifest):
 class ReportTests(unittest.TestCase):
     """Rejects gaps that could otherwise turn partial observations into PASS."""
 
-    def test_all_nine_subjects_bind_thirty_six_formats(self):
+    def test_all_nine_subjects_bind_all_formats(self):
         names = tuple(f"system-{number}" for number in range(9))
         manifest = fixture_manifest(names)
         reports = [fixture_report(manifest | {"systems": [system]}) for system in manifest["systems"]]
 
         result = matrix.merge_reports(manifest, reports)
 
-        self.assertEqual(result["formatCells"], 36)
+        self.assertEqual(result["formatCells"], 9 * len(matrix.FORMATS))
         self.assertEqual(result["bootSubjects"], 9)
         self.assertEqual(result["evidenceScope"], "format-equivalence-and-boot-runtime")
 
@@ -280,6 +280,12 @@ class FormatTests(unittest.TestCase):
             system["images"][image_format] = str(directory)
             encoded = (image_format + " encoding").encode()
             (directory / "disk").write_bytes(encoded)
+            if image_format == "raw":
+                compression = "zstd"
+            elif image_format.endswith("-xz"):
+                compression = "xz"
+            else:
+                compression = "none"
             metadata = {
                 "schemaVersion": 2,
                 "format": image_format,
@@ -287,7 +293,7 @@ class FormatTests(unittest.TestCase):
                 "version": "1",
                 "name": "AOS",
                 "filename": "disk",
-                "compression": "zstd" if image_format == "raw" else "none",
+                "compression": compression,
                 "byteSize": len(encoded),
                 "sha256": hashlib.sha256(encoded).hexdigest(),
                 "logicalDiskSha256": hashlib.sha256(logical).hexdigest(),
@@ -359,17 +365,31 @@ class FormatTests(unittest.TestCase):
             with self.assertRaisesRegex(matrix.MatrixError, "provider artifact hash"):
                 matrix.verify_formats(manifest, system, root)
 
+    def mock_xz_decode(self, root, logical):
+        def decode(_xz_bin, source):
+            image_format = source.parent.name
+            if image_format == "raw-xz":
+                return len(logical), hashlib.sha256(logical).hexdigest()
+            base_format = image_format.removesuffix("-xz")
+            base_bytes = (root / base_format / "disk").read_bytes()
+            return len(base_bytes), hashlib.sha256(base_bytes).hexdigest()
+
+        return decode
+
     def test_canonical_contract_bytes_remain_identical_across_formats(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            manifest, system, _ = self.prepare(root)
+            manifest, system, logical = self.prepare(root)
             path = root / "vhd" / "image-info.json"
             path.write_bytes(path.read_bytes() + b"\n")
 
-            with patch.object(matrix, "run") as command:
+            with (
+                patch.object(matrix, "run") as command,
+                patch.object(matrix, "stream_xz_sha256", side_effect=self.mock_xz_decode(root, logical)),
+            ):
                 def decode(arguments):
                     if arguments[0] == "zstd":
-                        Path(arguments[-1]).write_bytes(b"logical disk".ljust(512, b"\0"))
+                        Path(arguments[-1]).write_bytes(logical)
                     elif arguments[1] == "info":
                         return subprocess.CompletedProcess(arguments, 0, '{"virtual-size":512}')
                     return subprocess.CompletedProcess(arguments, 0, "")
@@ -402,12 +422,39 @@ class FormatTests(unittest.TestCase):
                     return subprocess.CompletedProcess(arguments, 0, '{"virtual-size":512}')
                 return subprocess.CompletedProcess(arguments, 0, "")
 
-            with patch.object(matrix, "run", side_effect=command):
+            with (
+                patch.object(matrix, "run", side_effect=command),
+                patch.object(matrix, "stream_xz_sha256", side_effect=self.mock_xz_decode(root, logical)),
+            ):
                 cells, _, contract = matrix.verify_formats(manifest, system, root)
 
             self.assertEqual(len(cells), len(matrix.FORMATS))
             self.assertEqual(contract, json.loads((root / "raw" / "image-info.json").read_bytes()))
             self.assertNotIn("virtualSizeBytes", contract)
+
+    def test_xz_decode_mismatch_is_rejected(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            manifest, system, logical = self.prepare(root)
+
+            def command(arguments):
+                if arguments[0] == "zstd":
+                    Path(arguments[-1]).write_bytes(logical)
+                elif arguments[1] == "info":
+                    return subprocess.CompletedProcess(arguments, 0, json.dumps({"virtual-size": len(logical)}))
+                return subprocess.CompletedProcess(arguments, 0, "")
+
+            def bad_xz(_xz_bin, source):
+                if source.parent.name == "qcow2-xz":
+                    return 4, "0" * 64
+                return self.mock_xz_decode(root, logical)(_xz_bin, source)
+
+            with (
+                patch.object(matrix, "run", side_effect=command),
+                patch.object(matrix, "stream_xz_sha256", side_effect=bad_xz),
+            ):
+                with self.assertRaisesRegex(matrix.MatrixError, "decoded bytes differ from canonical qcow2"):
+                    matrix.verify_formats(manifest, system, root)
 
     def test_decoder_byte_difference_is_rejected(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -423,7 +470,10 @@ class FormatTests(unittest.TestCase):
                     raise matrix.MatrixError("qemu-img found different disk bytes")
                 return subprocess.CompletedProcess(arguments, 0, "")
 
-            with patch.object(matrix, "run", side_effect=command):
+            with (
+                patch.object(matrix, "run", side_effect=command),
+                patch.object(matrix, "stream_xz_sha256", side_effect=self.mock_xz_decode(root, logical)),
+            ):
                 with self.assertRaisesRegex(matrix.MatrixError, "different disk bytes"):
                     matrix.verify_formats(manifest, system, root)
 

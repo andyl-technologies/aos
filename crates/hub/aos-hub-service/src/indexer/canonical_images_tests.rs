@@ -139,19 +139,55 @@ source_nar_hash = ""
     }
 
     fn add_canonical_platform_images(&mut self, class: &str, variant: &str, platform: &str) {
+        self.add_canonical_platform_images_for_formats(
+            class,
+            variant,
+            platform,
+            &[
+                ("raw", "aos.raw.zst"),
+                ("qcow2", "aos.qcow2"),
+                ("vmdk", "aos.vmdk"),
+                ("vhd", "aos.vhd"),
+            ],
+        );
+    }
+
+    fn add_canonical_platform_images_with_xz(
+        &mut self,
+        class: &str,
+        variant: &str,
+        platform: &str,
+    ) {
+        self.add_canonical_platform_images_for_formats(
+            class,
+            variant,
+            platform,
+            &[
+                ("raw", "aos.raw.zst"),
+                ("raw-xz", "aos.raw.xz"),
+                ("qcow2", "aos.qcow2"),
+                ("qcow2-xz", "aos.qcow2.xz"),
+                ("vmdk", "aos.vmdk"),
+                ("vmdk-xz", "aos.vmdk.xz"),
+                ("vhd", "aos.vhd"),
+                ("vhd-xz", "aos.vhd.xz"),
+            ],
+        );
+    }
+
+    fn add_canonical_platform_images_for_formats(
+        &mut self,
+        class: &str,
+        variant: &str,
+        platform: &str,
+        formats_spec: &[(&str, &str)],
+    ) {
         let logical_bytes = format!("logical-disk-{variant}-{platform}").into_bytes();
         let logical_sha = format!("sha256:{}", hex::encode(Sha256::digest(&logical_bytes)));
 
-        let formats_spec = [
-            ("raw", "aos.raw.zst", format!("raw-bytes-{platform}")),
-            ("qcow2", "aos.qcow2", format!("qcow2-bytes-{platform}")),
-            ("vmdk", "aos.vmdk", format!("vmdk-bytes-{platform}")),
-            ("vhd", "aos.vhd", format!("vhd-bytes-{platform}")),
-        ];
-
         let mut format_entries = Vec::new();
-        for (id, filename, payload) in formats_spec {
-            let bytes = payload.into_bytes();
+        for &(id, filename) in formats_spec {
+            let bytes = format!("{id}-bytes-{platform}").into_bytes();
             let sha = format!("sha256:{}", hex::encode(Sha256::digest(&bytes)));
             let key =
                 canonical_release_image_object_key(class, RELEASE_VERSION, variant, platform, id)
@@ -1320,4 +1356,201 @@ async fn detached_head_oid_canonical_release_images_index_and_refresh_incrementa
         Some(head_commit.to_hex().as_str())
     );
     assert_eq!(db.list_system_images(registry.id).await.unwrap().len(), 8);
+}
+
+#[tokio::test]
+async fn canonical_release_images_index_resolve_and_serve_xz_formats() {
+    let db = Arc::new(Database::open_in_memory().await.unwrap());
+    let key = SigningKey::from_bytes(&[91; 32]);
+    let trusted = sshsig::trusted_key_line("release", &key.verifying_key());
+    let (registry, placement_id) =
+        setup_registry_and_placement(&db, "xz-main", &[trusted], true).await;
+
+    let mut surface = CanonicalReleaseSurface::default();
+    let commit = surface.commit(&key);
+    let tag = surface.signed_tag(RELEASE_VERSION, commit, "commit", &key);
+    surface.channel(tag, &key);
+    let refs_digest = surface.refs(commit, tag);
+    surface.add_canonical_platform_images_with_xz("edge", "server", "x86_64-linux");
+    surface.add_canonical_platform_images_with_xz("edge", "server", "aarch64-linux");
+
+    commit_publication_from_surface(
+        &db,
+        registry.id,
+        placement_id,
+        "pub-xz-1",
+        "gen-xz-1",
+        &commit.to_hex(),
+        &refs_digest,
+        &surface,
+        &[],
+    )
+    .await;
+
+    let outcome = index_registry(&db, &surface, &registry, Some(placement_id))
+        .await
+        .unwrap();
+    assert_eq!(outcome.releases, 1);
+    assert_eq!(surface.metadata_fetches.load(Ordering::SeqCst), 2);
+    assert_eq!(surface.disk_fetches.load(Ordering::SeqCst), 0);
+
+    let indexed = db.list_system_images(registry.id).await.unwrap();
+    assert_eq!(indexed.len(), 16);
+
+    let jwt =
+        aos_hub_model::auth::jwt::JwtKeys::from_secret(b"canonical-release-xz-test-secret-32");
+    let coordinator = Arc::new(crate::coordinator::InMemoryCoordinator::new());
+    let svc = RpcService::new(
+        Arc::clone(&db),
+        jwt,
+        "https://hub.example".into(),
+        Arc::new(CoordinatorRateLimiter::new(coordinator)),
+        Arc::new(StaticSurfaceProvider {
+            surface: surface.clone(),
+        }),
+        Arc::new(UnusedWriteProvider),
+        Arc::new(InMemoryLease::new()),
+        Arc::new(NoopReindexer),
+        Arc::new(DatabaseTopologyProbeScheduler::new(Arc::clone(&db))),
+        None,
+    );
+
+    let now =
+        aos_hub_model::delivery_http::HttpTimestamp::from_unix_seconds(1_700_000_000).unwrap();
+    let req = crate::image_http::ImageHttpRequest {
+        method: aos_hub_model::delivery_http::DeliveryMethod::Get,
+        range: None,
+        if_match: None,
+        if_unmodified_since: None,
+        if_none_match: None,
+        if_modified_since: None,
+        if_range: None,
+        now,
+    };
+
+    for (format, filename, media_type) in [
+        (
+            "raw-xz",
+            "aos.raw.xz",
+            "application/vnd.aos.disk-image.raw+xz",
+        ),
+        (
+            "qcow2-xz",
+            "aos.qcow2.xz",
+            "application/vnd.aos.disk-image.qcow2+xz",
+        ),
+        (
+            "vmdk-xz",
+            "aos.vmdk.xz",
+            "application/vnd.aos.disk-image.vmdk+xz",
+        ),
+        (
+            "vhd-xz",
+            "aos.vhd.xz",
+            "application/vnd.aos.disk-image.vhd+xz",
+        ),
+    ] {
+        let resolved = svc
+            .resolve_image(
+                None,
+                pb::ResolveImageRequest {
+                    slug: registry.slug.clone(),
+                    release: RELEASE_VERSION.into(),
+                    architecture: "x86_64".into(),
+                    format: format.into(),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap()
+            .image
+            .unwrap();
+        assert_eq!(resolved.filename, filename);
+        assert_eq!(resolved.media_type, media_type);
+        assert_eq!(resolved.compression, "xz");
+        assert!(resolved.download_url.ends_with(&format!(
+            "/releases/edge/{RELEASE_VERSION}/images/server/x86_64-linux/{format}"
+        )));
+
+        let outcome = svc
+            .serve_control_signed_image(
+                crate::service::ReadAuthorization::AuthorizationHeader(None),
+                &registry,
+                &resolved.object_key,
+                req,
+            )
+            .await
+            .unwrap();
+        let crate::service::RegistryServeOutcome::Response(response) = outcome else {
+            panic!("expected signed image response for {format}");
+        };
+        assert_eq!(response.status(), axum::http::StatusCode::OK);
+        assert_eq!(
+            response
+                .headers()
+                .get("content-type")
+                .and_then(|value| value.to_str().ok()),
+            Some(media_type)
+        );
+        assert_eq!(
+            response
+                .headers()
+                .get("content-disposition")
+                .and_then(|value| value.to_str().ok()),
+            Some(format!("attachment; filename=\"{filename}\"").as_str())
+        );
+        let body = axum::body::to_bytes(response.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        assert_eq!(
+            body.as_ref(),
+            surface.objects[&resolved.object_key].as_slice()
+        );
+    }
+
+    // Target-only resolution without `--format` deterministically selects the
+    // canonical non-`-xz` encoding when both canonical and `-xz` variants exist
+    // for the same package, release, and platform.
+    for (target, expected_format) in [
+        ("bare-metal", "raw"),
+        ("qemu-kvm", "qcow2"),
+        ("openstack", "qcow2"),
+        ("vmware", "vmdk"),
+        ("hyper-v", "vhd"),
+    ] {
+        let resolved = svc
+            .resolve_image(
+                None,
+                pb::ResolveImageRequest {
+                    slug: registry.slug.clone(),
+                    release: RELEASE_VERSION.into(),
+                    architecture: "x86_64".into(),
+                    target: target.into(),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap()
+            .image
+            .unwrap();
+        assert_eq!(resolved.format, expected_format);
+    }
+
+    // Omitting architecture across x86_64 + aarch64 must still fail closed.
+    let err = svc
+        .resolve_image(
+            None,
+            pb::ResolveImageRequest {
+                slug: registry.slug.clone(),
+                release: RELEASE_VERSION.into(),
+                target: "qemu-kvm".into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        crate::service::RpcError::FailedPrecondition(_)
+    ));
 }

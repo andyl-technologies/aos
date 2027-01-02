@@ -160,26 +160,38 @@ class Scenario(RecoveryMixin, WorkloadMixin, TransitionMixin):
         if self.assessment["scope_digest"] != profile_digest:
             raise RuntimeError("reviewed assessment covers another environment profile")
 
+    def _stream_decompressed_sha256(self, decoder: list[str], label: str) -> str:
+        process = subprocess.Popen(decoder, stdout=subprocess.PIPE)
+        hashed = hashlib.sha256()
+        if process.stdout is None:
+            raise RuntimeError(f"{label} decoder did not expose its output pipe")
+        while block := process.stdout.read(8 * 1024 * 1024):
+            hashed.update(block)
+        if process.wait() != 0:
+            raise RuntimeError(f"{label} decompression failed")
+        return hashed.hexdigest()
+
     def verify_formats(self) -> None:
         _, logical = object_with_suffix(self.objects, "logical-disk")
         _, raw = object_with_suffix(self.objects, "raw")
+        _, raw_xz = object_with_suffix(self.objects, "raw-xz")
         _, qcow2 = object_with_suffix(self.objects, "qcow2")
+        _, qcow2_xz = object_with_suffix(self.objects, "qcow2-xz")
         _, vmdk = object_with_suffix(self.objects, "vmdk")
+        _, vmdk_xz = object_with_suffix(self.objects, "vmdk-xz")
         _, vhd = object_with_suffix(self.objects, "vhd")
+        _, vhd_xz = object_with_suffix(self.objects, "vhd-xz")
 
         expected = hash_file(logical)
-        process = subprocess.Popen(
-            [self.env.zstd, "-q", "-d", "-c", str(raw)],
-            stdout=subprocess.PIPE,
-        )
-        hashed = hashlib.sha256()
-        if process.stdout is None:
-            raise RuntimeError("zstd decoder did not expose its output pipe")
-        while block := process.stdout.read(8 * 1024 * 1024):
-            hashed.update(block)
-        if process.wait() != 0 or hashed.hexdigest() != expected:
+        if self._stream_decompressed_sha256([self.env.zstd, "-q", "-d", "-c", str(raw)], "zstd") != expected:
             raise RuntimeError("compressed raw image differs from the logical disk")
-        for image_format, path in (("qcow2", qcow2), ("vmdk", vmdk), ("vpc", vhd)):
+        if self._stream_decompressed_sha256([self.env.xz, "-q", "-d", "-c", "--", str(raw_xz)], "xz") != expected:
+            raise RuntimeError("xz-compressed raw image differs from the logical disk")
+        for image_format, path, xz_path in (
+            ("qcow2", qcow2, qcow2_xz),
+            ("vmdk", vmdk, vmdk_xz),
+            ("vpc", vhd, vhd_xz),
+        ):
             run(
                 [
                     self.env.qemu_img,
@@ -192,6 +204,11 @@ class Scenario(RecoveryMixin, WorkloadMixin, TransitionMixin):
                     str(path),
                 ]
             )
+            if (
+                self._stream_decompressed_sha256([self.env.xz, "-q", "-d", "-c", "--", str(xz_path)], "xz")
+                != hash_file(path)
+            ):
+                raise RuntimeError(f"xz-compressed {image_format} image differs from its canonical encoding")
 
     def enroll(self, machine: VirtualMachine) -> str:
         machine.start()

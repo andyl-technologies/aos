@@ -24,7 +24,7 @@ class RebootEvidenceTests(unittest.TestCase):
         settings = (
             "PLATFORM", "ASSESSMENTS", "STAGING_HUB_URL", "QEMU", "QEMU_IMG",
             "FIRMWARE_CODE", "FIRMWARE_VARS", "SWTPM", "SGDISK", "MKE2FS",
-            "ZSTD", "SSH", "SCP", "SSH_KEYGEN", "OPENSSL", "OBJCOPY", "NIX_STORE",
+            "XZ", "ZSTD", "SSH", "SCP", "SSH_KEYGEN", "OPENSSL", "OBJCOPY", "NIX_STORE",
         )
         environment = {f"AOS_QUALIFICATION_{name}": "" for name in settings}
         environment["AOS_QUALIFICATION_PLATFORM"] = "x86_64-linux"

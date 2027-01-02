@@ -237,6 +237,10 @@
         executable = "${buildPackages.zstd}/bin/zstd";
         environment = {};
       };
+      xz = {
+        executable = "${buildPackages.xz}/bin/xz";
+        environment = {};
+      };
       cpio = {
         executable = "${buildPackages.cpio}/bin/cpio";
         environment = {};

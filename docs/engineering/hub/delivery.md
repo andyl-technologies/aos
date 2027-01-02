@@ -470,12 +470,13 @@ encoding participate in this transaction. Canonical releases built by
 (`ImageDelivery` schema v3). During indexing of each signed release tag, the
 indexer discovers canonical `metadata` objects from the committed publication's
 `registry_publication_objects`, verifies the bounded metadata JSON digest and
-schema fields against the release identity, and attests every `raw`, `qcow2`,
-`vmdk`, and `vhd` encoding against exact committed publication evidence and
-strong ETags without re-streaming multi-gigabyte disk bytes. Image discovery
-therefore cannot lead publication: raw, QCOW2, VMDK, and VHD bytes become
-visible on `/{slug}/-/images`, `/{slug}/-/releases`, and `ImageService` only
-after the signed release metadata and all required placement copies are
+schema fields against the release identity, and attests every `raw`, `raw-xz`,
+`qcow2`, `qcow2-xz`, `vmdk`, `vmdk-xz`, `vhd`, and `vhd-xz` encoding against
+exact committed publication evidence and strong ETags without re-streaming
+multi-gigabyte disk bytes. Image discovery therefore cannot lead publication:
+raw, QCOW2, VMDK, VHD, and their deterministic `.xz`-compressed counterparts
+become visible on `/{slug}/-/images`, `/{slug}/-/releases`, and `ImageService`
+only after the signed release metadata and all required placement copies are
 available.
 
 ### Cache object uploads

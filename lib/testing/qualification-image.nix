@@ -45,6 +45,7 @@
     native.qemu
     native.swtpm
     native.tar
+    native.xz
     native.zstd
     native.nix
   ];
@@ -102,6 +103,7 @@ in
       export AOS_QUALIFICATION_SWTPM=${lib.escapeShellArg "${native.swtpm}/bin/swtpm"}
       export AOS_QUALIFICATION_SGDISK=${lib.escapeShellArg "${native.gptfdisk}/sbin/sgdisk"}
       export AOS_QUALIFICATION_MKE2FS=${lib.escapeShellArg "${native.e2fsprogs}/sbin/mke2fs"}
+      export AOS_QUALIFICATION_XZ=${lib.escapeShellArg "${native.xz}/bin/xz"}
       export AOS_QUALIFICATION_ZSTD=${lib.escapeShellArg "${native.zstd}/bin/zstd"}
       export AOS_QUALIFICATION_SSH=${lib.escapeShellArg "${native.openssh}/bin/ssh"}
       export AOS_QUALIFICATION_SCP=${lib.escapeShellArg "${native.openssh}/bin/scp"}

@@ -598,6 +598,35 @@ fn content_type_maps_web_surface_extensions() {
         ),
         "application/vnd.aos.disk-image.raw+zstd"
     );
+    assert_eq!(
+        content_type(
+            "images/sha256/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/aos.raw.xz"
+        ),
+        "application/vnd.aos.disk-image.raw+xz"
+    );
+    assert_eq!(
+        content_type(
+            "images/sha256/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/aos.qcow2.xz"
+        ),
+        "application/vnd.aos.disk-image.qcow2+xz"
+    );
+    assert_eq!(
+        content_type(
+            "images/sha256/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/aos.vmdk.xz"
+        ),
+        "application/vnd.aos.disk-image.vmdk+xz"
+    );
+    assert_eq!(
+        content_type(
+            "images/sha256/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/aos.vhd.xz"
+        ),
+        "application/vnd.aos.disk-image.vhd+xz"
+    );
+    assert_eq!(
+        content_type("releases/edge/2026.9.0-dev.1/images/server/x86_64-linux/qcow2-xz"),
+        "application/vnd.aos.disk-image.qcow2+xz"
+    );
+    assert_eq!(content_type("nar/sample.nar.xz"), "application/x-xz");
 }
 
 /// Shared upload event log: `(destination name, relative path)` in

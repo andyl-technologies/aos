@@ -28,7 +28,7 @@
 //! - [`tools`] invokes only assembly-pinned executables with bounded evidence.
 //! - [`uki`] assembles and verifies signed normal/recovery EFI artifacts.
 //! - [`verity`] derives and independently verifies finalized dm-verity data.
-//! - [`result`] defines the complete two-slot, four-format finalized output.
+//! - [`result`] defines the complete two-slot, multi-format finalized output.
 
 #![forbid(unsafe_code)]
 
