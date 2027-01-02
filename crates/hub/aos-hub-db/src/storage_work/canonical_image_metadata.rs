@@ -33,7 +33,8 @@ const MAX_FILENAME_BYTES: usize = 256;
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ProjectedCanonicalImageArtifactFact {
-    /// Artifact identifier (`"logical-disk"`, `"raw"`, `"qcow2"`, `"vmdk"`, or `"vhd"`).
+    /// Artifact identifier (`"logical-disk"`, `"raw"`, `"raw-xz"`, `"qcow2"`,
+    /// `"qcow2-xz"`, `"vmdk"`, `"vmdk-xz"`, `"vhd"`, or `"vhd-xz"`).
     pub id: String,
     /// Relative artifact filename declared by the image metadata document.
     pub path: String,
@@ -155,7 +156,8 @@ impl ProjectedCanonicalImageMetadata {
         let mut seen_formats = BTreeSet::new();
         for format in &self.formats {
             ensure!(
-                matches!(format.id.as_str(), "raw" | "qcow2" | "vmdk" | "vhd"),
+                aos_registry_format::manifest::direct_image_format_spec(format.id.as_str())
+                    .is_some(),
                 "canonical image metadata declares unsupported format '{}'",
                 format.id
             );
@@ -318,9 +320,13 @@ mod tests {
 
         for invalid in [
             "releases/stable/2026.9.0/images/server/x86_64-linux/raw",
+            "releases/stable/2026.9.0/images/server/x86_64-linux/raw-xz",
             "releases/stable/2026.9.0/images/server/x86_64-linux/qcow2",
+            "releases/stable/2026.9.0/images/server/x86_64-linux/qcow2-xz",
             "releases/stable/2026.9.0/images/server/x86_64-linux/vmdk",
+            "releases/stable/2026.9.0/images/server/x86_64-linux/vmdk-xz",
             "releases/stable/2026.9.0/images/server/x86_64-linux/vhd",
+            "releases/stable/2026.9.0/images/server/x86_64-linux/vhd-xz",
             "releases/stable/2026.9.0/images/server/x86_64-linux/logical-disk",
             "releases/nightly/2026.9.0/images/server/x86_64-linux/metadata",
             "releases/stable/2026.9.0/release-catalog.json",
@@ -389,6 +395,23 @@ mod tests {
         let mut zero_size = projected.clone();
         zero_size.formats[0].size_bytes = 0;
         assert!(zero_size.validate().is_err());
+
+        let mut with_xz = projected.clone();
+        let sha = format!("sha256:{}", "a".repeat(64));
+        for (id, path) in [
+            ("raw-xz", "aos.raw.xz"),
+            ("qcow2-xz", "aos.qcow2.xz"),
+            ("vmdk-xz", "aos.vmdk.xz"),
+            ("vhd-xz", "aos.vhd.xz"),
+        ] {
+            with_xz.formats.push(ProjectedCanonicalImageArtifactFact {
+                id: id.into(),
+                path: path.into(),
+                size_bytes: 512,
+                sha256: sha.clone(),
+            });
+        }
+        assert!(with_xz.validate().is_ok());
 
         let mut bad_digest = projected;
         bad_digest.disk.logical.sha256 = "not-a-digest".into();

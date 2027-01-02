@@ -35,6 +35,47 @@ fn image_publisher_binds_disk_and_opaque_contract_bytes() {
 }
 
 #[test]
+fn image_publisher_accepts_all_xz_compressed_disk_formats() {
+    for (format, filename, media_type, targets) in [
+        (
+            "raw-xz",
+            "aos-test.img.xz",
+            "application/vnd.aos.disk-image.raw+xz",
+            serde_json::json!(["bare-metal"]),
+        ),
+        (
+            "qcow2-xz",
+            "aos-test.qcow2.xz",
+            "application/vnd.aos.disk-image.qcow2+xz",
+            serde_json::json!(["qemu-kvm", "openstack"]),
+        ),
+        (
+            "vmdk-xz",
+            "aos-test.vmdk.xz",
+            "application/vnd.aos.disk-image.vmdk+xz",
+            serde_json::json!(["vmware"]),
+        ),
+        (
+            "vhd-xz",
+            "aos-test.vhd.xz",
+            "application/vnd.aos.disk-image.vhd+xz",
+            serde_json::json!(["hyper-v"]),
+        ),
+    ] {
+        let temp = TempDir::new().unwrap();
+        let store = write_direct_image_output(temp.path(), format, targets);
+        let image = inspect_test_image(format, store, "2026.08", "x86_64-linux").unwrap();
+        assert_eq!(image.format, format);
+        assert_eq!(image.delivery.filename, filename);
+        assert_eq!(image.delivery.media_type, media_type);
+        assert_eq!(
+            image.delivery.compression,
+            aos_registry_client::registry::parse::ImageCompression::Xz
+        );
+    }
+}
+
+#[test]
 fn image_publisher_accepts_provider_owned_contract_fields() {
     let temp = TempDir::new().unwrap();
     let store = write_direct_image_output(

@@ -25,26 +25,9 @@ fn catalog_digest_binds_registry_and_is_order_independent() {
 fn delivery(format: &str) -> ImageDelivery {
     let image_sha256 = "a".repeat(64);
     let info_sha256 = "b".repeat(64);
-    let (extension, media_type, targets) = match format {
-        "raw" => (
-            "img.zst",
-            "application/vnd.aos.disk-image.raw+zstd",
-            vec![ImageTarget::BareMetal],
-        ),
-        "qcow2" => (
-            "qcow2",
-            "application/vnd.aos.disk-image.qcow2",
-            vec![ImageTarget::QemuKvm, ImageTarget::Openstack],
-        ),
-        "vmdk" => ("vmdk", "application/x-vmdk", vec![ImageTarget::Vmware]),
-        "vhd" => (
-            "vhd",
-            "application/vnd.aos.disk-image.vhd",
-            vec![ImageTarget::HyperV],
-        ),
-        other => panic!("unsupported fixture format {other}"),
-    };
-    let filename = format!("aos-server.{extension}");
+    let spec = direct_image_format_spec(format)
+        .unwrap_or_else(|| panic!("unsupported fixture format {format}"));
+    let filename = format!("aos-server.{}", spec.extensions[0]);
     ImageDelivery {
         schema_version: 1,
         release: "2026.08".to_string(),
@@ -54,15 +37,11 @@ fn delivery(format: &str) -> ImageDelivery {
         logical_disk_sha256: image_sha256.clone(),
         filename: filename.clone(),
         object_key: immutable_image_object_key(&image_sha256, &filename),
-        media_type: media_type.to_string(),
-        compression: if format == "raw" {
-            ImageCompression::Zstd
-        } else {
-            ImageCompression::None
-        },
+        media_type: spec.media_type.to_string(),
+        compression: spec.compression,
         byte_size: 4096,
         sha256: image_sha256.clone(),
-        compatible_targets: targets,
+        compatible_targets: spec.compatible_targets.to_vec(),
         artifact_contract: ImageArtifactContractReference {
             schema: "aos.test-image/v1".to_string(),
             document: ImageArtifactContractDocumentReference {
@@ -142,7 +121,9 @@ nar_size = 1
 
 #[test]
 fn every_supported_format_has_one_canonical_target_mapping() {
-    for format in ["raw", "qcow2", "vmdk", "vhd"] {
+    for format in [
+        "raw", "raw-xz", "qcow2", "qcow2-xz", "vmdk", "vmdk-xz", "vhd", "vhd-xz",
+    ] {
         delivery(format)
             .validate(format, "2026.08", "x86_64-linux")
             .unwrap();
@@ -235,6 +216,24 @@ fn delivery_contract_rejects_path_traversal_and_tampering() {
     assert!(
         compressed_qcow2
             .validate("qcow2", "2026.08", "x86_64-linux")
+            .is_err()
+    );
+
+    let mut wrong_xz_compression = delivery("qcow2-xz");
+    wrong_xz_compression.compression = ImageCompression::None;
+    assert!(
+        wrong_xz_compression
+            .validate("qcow2-xz", "2026.08", "x86_64-linux")
+            .is_err()
+    );
+
+    let mut wrong_xz_extension = delivery("raw-xz");
+    wrong_xz_extension.filename = "aos-server.img.zst".to_string();
+    wrong_xz_extension.object_key =
+        immutable_image_object_key(&wrong_xz_extension.sha256, &wrong_xz_extension.filename);
+    assert!(
+        wrong_xz_extension
+            .validate("raw-xz", "2026.08", "x86_64-linux")
             .is_err()
     );
 }
@@ -342,23 +341,17 @@ fn filename_policy_rejects_header_and_url_ambiguity() {
 fn canonical_release_delivery(format: &str) -> ImageDelivery {
     let image_sha256 = "a".repeat(64);
     let info_sha256 = "b".repeat(64);
-    let (filename, media_type, targets) = match format {
-        "raw" => (
-            "aos.raw.zst",
-            "application/vnd.aos.disk-image.raw+zstd",
-            vec![ImageTarget::BareMetal],
-        ),
-        "qcow2" => (
-            "aos.qcow2",
-            "application/vnd.aos.disk-image.qcow2",
-            vec![ImageTarget::QemuKvm, ImageTarget::Openstack],
-        ),
-        "vmdk" => ("aos.vmdk", "application/x-vmdk", vec![ImageTarget::Vmware]),
-        "vhd" => (
-            "aos.vhd",
-            "application/vnd.aos.disk-image.vhd",
-            vec![ImageTarget::HyperV],
-        ),
+    let spec = direct_image_format_spec(format)
+        .unwrap_or_else(|| panic!("unsupported fixture format {format}"));
+    let filename = match format {
+        "raw" => "aos.raw.zst",
+        "raw-xz" => "aos.raw.xz",
+        "qcow2" => "aos.qcow2",
+        "qcow2-xz" => "aos.qcow2.xz",
+        "vmdk" => "aos.vmdk",
+        "vmdk-xz" => "aos.vmdk.xz",
+        "vhd" => "aos.vhd",
+        "vhd-xz" => "aos.vhd.xz",
         other => panic!("unsupported fixture format {other}"),
     };
     ImageDelivery {
@@ -377,15 +370,11 @@ fn canonical_release_delivery(format: &str) -> ImageDelivery {
             format,
         )
         .unwrap(),
-        media_type: media_type.to_string(),
-        compression: if format == "raw" {
-            ImageCompression::Zstd
-        } else {
-            ImageCompression::None
-        },
+        media_type: spec.media_type.to_string(),
+        compression: spec.compression,
         byte_size: 4096,
         sha256: image_sha256,
-        compatible_targets: targets,
+        compatible_targets: spec.compatible_targets.to_vec(),
         artifact_contract: ImageArtifactContractReference {
             schema: "aos.image.metadata/v2".to_string(),
             document: ImageArtifactContractDocumentReference {
@@ -411,7 +400,9 @@ fn canonical_release_delivery(format: &str) -> ImageDelivery {
 
 #[test]
 fn canonical_release_surface_delivery_validates_all_formats() {
-    for format in ["raw", "qcow2", "vmdk", "vhd"] {
+    for format in [
+        "raw", "raw-xz", "qcow2", "qcow2-xz", "vmdk", "vmdk-xz", "vhd", "vhd-xz",
+    ] {
         let delivery = canonical_release_delivery(format);
         assert!(delivery.is_release_surface_direct());
         assert!(!delivery.is_store_backed());
@@ -424,6 +415,12 @@ fn canonical_release_surface_delivery_validates_all_formats() {
     raw_img_ext.filename = "aos.img.zst".to_string();
     raw_img_ext
         .validate("raw", "2026.9.0-dev.20260929.1", "x86_64-linux")
+        .unwrap();
+
+    let mut raw_xz_img_ext = canonical_release_delivery("raw-xz");
+    raw_xz_img_ext.filename = "aos.img.xz".to_string();
+    raw_xz_img_ext
+        .validate("raw-xz", "2026.9.0-dev.20260929.1", "x86_64-linux")
         .unwrap();
 }
 

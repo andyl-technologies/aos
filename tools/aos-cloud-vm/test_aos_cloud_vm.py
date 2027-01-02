@@ -3,6 +3,7 @@
 import base64
 import hashlib
 import json
+import lzma
 import os
 from pathlib import Path
 import shutil
@@ -16,7 +17,7 @@ ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = Path(__file__).resolve().with_name("aos-cloud-vm.sh")
 
 FAKE = r'''
-import json, os, pathlib, re, sys
+import json, lzma, os, pathlib, re, sys
 root = pathlib.Path(os.environ['CLOUD_FIXTURE'])
 args = sys.argv[1:]
 name = pathlib.Path(sys.argv[0]).name
@@ -125,6 +126,10 @@ elif name == 'aws':
         instance = read('aws-instance.json'); instance['State']['Name'] = 'terminated'; write('aws-instance.json', instance)
     elif 'presign' in args: print('https://storage.example/config?temporary=' + str(len((root/'calls').read_text())))
     elif 'describe-security-groups' in args: print('test-network')
+elif name == 'xz':
+    if '--' not in args:
+        sys.exit('missing -- separator')
+    sys.stdout.buffer.write(lzma.decompress(pathlib.Path(args[-1]).read_bytes()))
 elif name not in ('zstd', 'sgdisk', 'truncate', 'sleep'):
     sys.exit('unexpected tool ' + name)
 '''
@@ -154,7 +159,7 @@ class LauncherTests(unittest.TestCase):
             ),
         )
         self.write_info()
-        for tool in ["aos", "gcloud", "aws", "zstd", "sgdisk", "truncate", "sleep"]:
+        for tool in ["aos", "gcloud", "aws", "zstd", "xz", "sgdisk", "truncate", "sleep"]:
             path = self.bin / tool
             path.write_text("#!" + sys.executable + "\n" + FAKE)
             path.chmod(0o755)
@@ -517,6 +522,25 @@ class LauncherTests(unittest.TestCase):
         source.mkdir()
         (source / "escape").symlink_to(self.key)
         self.run_launcher(extra=["--config-root", str(source)], success=False, state=self.root / "other")
+
+    def test_prepare_disk_decompresses_xz_image_and_verifies_logical_sha256(self):
+        raw_disk = b"synthetic xz raw disk fixture"
+        compressed = lzma.compress(raw_disk)
+        (self.root / "disk").write_bytes(compressed)
+        compressed_sha = hashlib.sha256(compressed).hexdigest()
+        logical_sha = hashlib.sha256(raw_disk).hexdigest()
+        (self.root / "selection.json").write_text(
+            json.dumps(dict(release="1.0.0", sha256=compressed_sha, compression="xz"))
+        )
+        self.info["disk"]["logical"] = dict(sha256=logical_sha, size_bytes=len(raw_disk))
+        self.write_info()
+
+        state = self.root / "xz-image-state"
+        self.run_launcher("image-create", state=state)
+        self.assertEqual((state / "disk.raw").read_bytes(), raw_disk)
+        xz_calls = [call for call in self.calls() if call[0] == "xz"]
+        self.assertEqual(len(xz_calls), 1)
+        self.assertEqual(xz_calls[0][:6], ["xz", "-d", "-q", "-c", "--", str(state / "image.download")])
 
 
 if __name__ == "__main__":

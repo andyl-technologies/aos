@@ -136,12 +136,12 @@ pub(super) fn validate_output_path(output: &Path) -> Result<()> {
 
 fn print_image_table(images: &[SystemImage], printer: &Printer) {
     printer.header(&format!(
-        "{:<20} {:<8} {:<7} {:<24} {:>10}  {:<12} {:<10}",
+        "{:<20} {:<8} {:<9} {:<24} {:>10}  {:<12} {:<10}",
         "RELEASE", "ARCH", "FORMAT", "TARGETS", "SIZE", "VERIFICATION", "BOOT"
     ));
     for image in images {
         printer.plain(&format!(
-            "{:<20} {:<8} {:<7} {:<24} {:>10}  {:<12} {:<10}",
+            "{:<20} {:<8} {:<9} {:<24} {:>10}  {:<12} {:<10}",
             image.release,
             image.architecture,
             image.format,
@@ -241,9 +241,14 @@ mod tests {
             "aos-server.qcow2",
             "aos.raw.zst",
             "aos.img.zst",
+            "aos.raw.xz",
+            "aos.img.xz",
             "aos.qcow2",
+            "aos.qcow2.xz",
             "aos.vmdk",
+            "aos.vmdk.xz",
             "aos.vhd",
+            "aos.vhd.xz",
             "image-info.json",
         ] {
             assert!(validate_filename(filename).is_ok(), "{filename}");

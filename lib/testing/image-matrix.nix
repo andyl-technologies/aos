@@ -11,7 +11,7 @@
   platform = pkgs.stdenv.hostPlatform.system;
   buildPlatform = buildPackages.stdenv.hostPlatform.system;
   isX86 = platform == "x86_64-linux";
-  formats = ["qcow2" "raw" "vhd" "vmdk"];
+  formats = ["qcow2" "qcow2-xz" "raw" "raw-xz" "vhd" "vhd-xz" "vmdk" "vmdk-xz"];
   # External signing produces assemblies, not locally bootable disk formats.
   # Build those inputs here; qualification of their signed disks belongs to
   # the release executor, which has access to the signing authorities.
@@ -38,6 +38,7 @@
     }";
     qemuImg = "${buildPackages.qemu}/bin/qemu-img";
     zstd = "${buildPackages.zstd}/bin/zstd";
+    xz = "${buildPackages.xz}/bin/xz";
     ssh = "${buildPackages.openssh}/bin/ssh";
     scp = "${buildPackages.openssh}/bin/scp";
     sshKeygen = "${buildPackages.openssh}/bin/ssh-keygen";
@@ -64,6 +65,7 @@
     buildPackages.python3
     buildPackages.qemu
     buildPackages.zstd
+    buildPackages.xz
     buildPackages.openssh
     buildPackages.swtpm
     buildPackages.gptfdisk

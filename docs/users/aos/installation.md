@@ -62,16 +62,19 @@ The same golden system may be published in several disk encodings:
 
 | Format | Typical target |
 | --- | --- |
-| Zstd-compressed raw GPT disk | Bare metal, custom image pipelines, QEMU |
-| QCOW2 | QEMU/KVM, OpenStack, Proxmox |
-| VMDK | VMware and vSphere |
-| Dynamic VHD | Hyper-V and VHD-based conversion pipelines |
+| Zstd- or XZ-compressed raw GPT disk (`raw`, `raw-xz`) | Bare metal, custom image pipelines, QEMU |
+| QCOW2 (`qcow2`, `qcow2-xz`) | QEMU/KVM, OpenStack, Proxmox |
+| VMDK (`vmdk`, `vmdk-xz`) | VMware and vSphere |
+| Dynamic VHD (`vhd`, `vhd-xz`) | Hyper-V and VHD-based conversion pipelines |
 
-Use the format published for the target. Raw images are delivered as
-`aos-<system>.img.zst`; fixed partition headroom and the empty inactive slot
-therefore add almost no transfer cost. The CLI verifies the compressed object's
-signed size and SHA-256. Publication also verifies that decompression produces
-the exact `virtualSizeBytes` and `logicalDiskSha256` recorded in
+Use the format published for the target. Target-only selection (`--target`)
+resolves to the canonical encoding (`raw`, `qcow2`, `vmdk`, or `vhd`); pass
+`--format <format>-xz` when you want the `.xz`-compressed transfer artifact.
+Raw images are delivered as `aos-<system>.img.zst` (or `aos-<system>.raw.xz`
+for `raw-xz`); fixed partition headroom and the empty inactive slot therefore
+add almost no transfer cost. The CLI verifies the downloaded object's signed
+size and SHA-256. Publication also verifies that decompression produces the
+exact `virtualSizeBytes` and `logicalDiskSha256` recorded in
 `image-delivery.json`. The provider's `image-info.json` separately records the
 root, disk layout, and boot artifacts; disk-format conversion preserves that
 contract. Retain both documents with the deployment record. UEFI

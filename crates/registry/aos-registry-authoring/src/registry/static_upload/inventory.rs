@@ -391,6 +391,15 @@ fn validate_pack_index(relative_path: &str, source: &Path) -> Result<()> {
 
 /// Pick a `Content-Type` for a git-origin path by name and extension.
 pub(super) fn content_type(relative_path: &str) -> &'static str {
+    if let Ok(parsed) =
+        aos_registry_format::manifest::parse_canonical_release_image_object_key(relative_path)
+    {
+        if parsed.artifact == "metadata" {
+            return "application/vnd.aos.image-info+json";
+        }
+        return aos_registry_format::manifest::direct_image_format_spec(parsed.artifact)
+            .map_or("application/octet-stream", |spec| spec.media_type);
+    }
     if relative_path == "HEAD"
         || relative_path == "info/refs"
         || relative_path.starts_with("objects/info/")
@@ -403,10 +412,24 @@ pub(super) fn content_type(relative_path: &str) -> &'static str {
         "application/x-git-packed-objects"
     } else if relative_path.ends_with(".idx") {
         "application/x-git-packed-objects-toc"
-    } else if relative_path.starts_with("images/") && relative_path.ends_with(".img.zst") {
+    } else if relative_path.starts_with("images/")
+        && (relative_path.ends_with(".img.zst") || relative_path.ends_with(".raw.zst"))
+    {
         "application/vnd.aos.disk-image.raw+zstd"
+    } else if relative_path.starts_with("images/")
+        && (relative_path.ends_with(".img.xz") || relative_path.ends_with(".raw.xz"))
+    {
+        "application/vnd.aos.disk-image.raw+xz"
+    } else if relative_path.starts_with("images/") && relative_path.ends_with(".qcow2.xz") {
+        "application/vnd.aos.disk-image.qcow2+xz"
+    } else if relative_path.starts_with("images/") && relative_path.ends_with(".vmdk.xz") {
+        "application/vnd.aos.disk-image.vmdk+xz"
+    } else if relative_path.starts_with("images/") && relative_path.ends_with(".vhd.xz") {
+        "application/vnd.aos.disk-image.vhd+xz"
     } else if relative_path.ends_with(".zst") {
         "application/zstd"
+    } else if relative_path.ends_with(".xz") {
+        "application/x-xz"
     } else if relative_path.ends_with(".wasm") {
         "application/wasm"
     } else if relative_path.ends_with(".html") {

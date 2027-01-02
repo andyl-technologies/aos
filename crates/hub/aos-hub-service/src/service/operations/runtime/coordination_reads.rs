@@ -290,6 +290,10 @@ impl RpcService {
                 })?;
             release = crate::web::release_browse::normalize_release_semver(&frontier).to_owned();
         }
+        let format_omitted = req.format.is_empty();
+        // Fetch up to 3 rows so a canonical encoding paired with its `-xz`
+        // counterpart (2 rows) can be disambiguated while >2 matches still
+        // surface truncation or ambiguity cleanly.
         let mut response = self
             .list_images(
                 auth,
@@ -300,7 +304,7 @@ impl RpcService {
                     architecture: req.architecture,
                     format: req.format,
                     target: req.target,
-                    page_size: 2,
+                    page_size: 3,
                     page_token: String::new(),
                     package: req.package,
                 },
@@ -316,9 +320,20 @@ impl RpcService {
                 image: Some(image.clone()),
             }),
             [] => Err(RpcError::not_found("system image")),
-            _ => Err(RpcError::FailedPrecondition(
-                "image selection is ambiguous; specify architecture, format, or target".to_string(),
-            )),
+            candidates => {
+                if format_omitted
+                    && response.next_page_token.is_empty()
+                    && let Some(image) = select_canonical_non_xz_encoding(candidates)
+                {
+                    return Ok(pb::GetImageResponse {
+                        image: Some(image.clone()),
+                    });
+                }
+                Err(RpcError::FailedPrecondition(
+                    "image selection is ambiguous; specify architecture, format, or target"
+                        .to_string(),
+                ))
+            }
         }
     }
 
@@ -734,6 +749,28 @@ impl RpcService {
             },
         })
     }
+}
+
+/// Disambiguates a target-only image query when a canonical encoding is paired
+/// solely with its `-xz` counterpart for the exact same package, release, and
+/// platform. Callers must pass `--format <fmt>-xz` explicitly to opt into `.xz`.
+fn select_canonical_non_xz_encoding(candidates: &[pb::SystemImage]) -> Option<&pb::SystemImage> {
+    let mut base_iter = candidates
+        .iter()
+        .filter(|image| !image.format.ends_with("-xz"));
+    let base = base_iter.next()?;
+    if base_iter.next().is_some() {
+        return None;
+    }
+
+    let all_pair_with_base = candidates.iter().all(|candidate| {
+        candidate.package == base.package
+            && candidate.release == base.release
+            && candidate.platform == base.platform
+            && (candidate.format == base.format
+                || candidate.format.strip_suffix("-xz") == Some(base.format.as_str()))
+    });
+    all_pair_with_base.then_some(base)
 }
 
 #[cfg(test)]

@@ -6,8 +6,8 @@ use anyhow::{Context, Result, bail};
 use aos_hub_db::db::Database;
 use aos_hub_db::storage_work::MAX_CANONICAL_IMAGE_METADATA_BYTES;
 use aos_registry_format::manifest::{
-    ImageArtifactContractDocumentReference, ImageArtifactContractReference, ImageCompression,
-    ImageDelivery, ImageTarget, canonical_release_image_object_key,
+    ImageArtifactContractDocumentReference, ImageArtifactContractReference, ImageDelivery,
+    canonical_release_image_object_key, direct_image_format_spec,
     parse_canonical_release_image_object_key,
 };
 use futures_util::TryStreamExt as _;
@@ -226,31 +226,14 @@ pub(super) async fn verify_canonical_release_system_images(
                 seen_formats.insert(format_id),
                 "canonical image metadata '{metadata_key}' repeats format '{format_id}'"
             );
-            let (media_type, compression, compatible_targets) = match format_id {
-                "raw" => (
-                    "application/vnd.aos.disk-image.raw+zstd",
-                    ImageCompression::Zstd,
-                    vec![ImageTarget::BareMetal],
-                ),
-                "qcow2" => (
-                    "application/vnd.aos.disk-image.qcow2",
-                    ImageCompression::None,
-                    vec![ImageTarget::QemuKvm, ImageTarget::Openstack],
-                ),
-                "vmdk" => (
-                    "application/x-vmdk",
-                    ImageCompression::None,
-                    vec![ImageTarget::Vmware],
-                ),
-                "vhd" => (
-                    "application/vnd.aos.disk-image.vhd",
-                    ImageCompression::None,
-                    vec![ImageTarget::HyperV],
-                ),
-                _ => bail!(
+            let spec = direct_image_format_spec(format_id).with_context(|| {
+                format!(
                     "canonical image metadata '{metadata_key}' declares unsupported format '{format_id}'"
-                ),
-            };
+                )
+            })?;
+            let media_type = spec.media_type;
+            let compression = spec.compression;
+            let compatible_targets = spec.compatible_targets.to_vec();
             anyhow::ensure!(
                 format.size_bytes > 0,
                 "canonical image metadata '{metadata_key}' format '{format_id}' has zero byte size"

@@ -22,12 +22,20 @@ pub enum FinalizedImageKind {
     LogicalDisk,
     /// Zstandard-compressed raw disk.
     Raw,
+    /// XZ-compressed raw disk.
+    RawXz,
     /// QCOW2 disk encoding.
     Qcow2,
+    /// XZ-compressed QCOW2 disk encoding.
+    Qcow2Xz,
     /// VMDK disk encoding.
     Vmdk,
+    /// XZ-compressed VMDK disk encoding.
+    VmdkXz,
     /// Dynamic VHD disk encoding.
     Vhd,
+    /// XZ-compressed dynamic VHD disk encoding.
+    VhdXz,
     /// Normal slot-A UKI.
     UkiA,
     /// Normal slot-B UKI.
@@ -44,12 +52,16 @@ pub enum FinalizedImageKind {
 
 impl FinalizedImageKind {
     /// Complete selected-provider artifact inventory.
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 15] = [
         Self::LogicalDisk,
         Self::Raw,
+        Self::RawXz,
         Self::Qcow2,
+        Self::Qcow2Xz,
         Self::Vmdk,
+        Self::VmdkXz,
         Self::Vhd,
+        Self::VhdXz,
         Self::UkiA,
         Self::UkiB,
         Self::RecoveryUkiA,
@@ -58,15 +70,36 @@ impl FinalizedImageKind {
         Self::Metadata,
     ];
 
+    /// Reports whether this output kind is a downloadable disk encoding that
+    /// reconstructs [`Self::LogicalDisk`].
+    #[must_use]
+    pub const fn is_disk_encoding(self) -> bool {
+        matches!(
+            self,
+            Self::Raw
+                | Self::RawXz
+                | Self::Qcow2
+                | Self::Qcow2Xz
+                | Self::Vmdk
+                | Self::VmdkXz
+                | Self::Vhd
+                | Self::VhdXz
+        )
+    }
+
     /// Returns the stable artifact id assigned to this output kind.
     #[must_use]
     pub const fn artifact_id(self) -> &'static str {
         match self {
             Self::LogicalDisk => "logical-disk",
             Self::Raw => "raw",
+            Self::RawXz => "raw-xz",
             Self::Qcow2 => "qcow2",
+            Self::Qcow2Xz => "qcow2-xz",
             Self::Vmdk => "vmdk",
+            Self::VmdkXz => "vmdk-xz",
             Self::Vhd => "vhd",
+            Self::VhdXz => "vhd-xz",
             Self::UkiA => "uki-a",
             Self::UkiB => "uki-b",
             Self::RecoveryUkiA => "recovery-uki-a",
@@ -92,10 +125,22 @@ impl FinalizedImageKind {
                 Compression::Zstd,
                 Some("logical-disk"),
             ),
+            Self::RawXz => (
+                "aos.systemd.image-artifact.raw-xz-delivery/v1",
+                "application/vnd.aos.disk-image.raw+xz",
+                Compression::Xz,
+                Some("logical-disk"),
+            ),
             Self::Qcow2 => (
                 "aos.systemd.image-artifact.qcow2-delivery/v1",
                 "application/vnd.aos.disk-image.qcow2",
                 Compression::None,
+                Some("logical-disk"),
+            ),
+            Self::Qcow2Xz => (
+                "aos.systemd.image-artifact.qcow2-xz-delivery/v1",
+                "application/vnd.aos.disk-image.qcow2+xz",
+                Compression::Xz,
                 Some("logical-disk"),
             ),
             Self::Vmdk => (
@@ -104,10 +149,22 @@ impl FinalizedImageKind {
                 Compression::None,
                 Some("logical-disk"),
             ),
+            Self::VmdkXz => (
+                "aos.systemd.image-artifact.vmdk-xz-delivery/v1",
+                "application/vnd.aos.disk-image.vmdk+xz",
+                Compression::Xz,
+                Some("logical-disk"),
+            ),
             Self::Vhd => (
                 "aos.systemd.image-artifact.vhd-delivery/v1",
                 "application/vnd.microsoft.vhd",
                 Compression::None,
+                Some("logical-disk"),
+            ),
+            Self::VhdXz => (
+                "aos.systemd.image-artifact.vhd-xz-delivery/v1",
+                "application/vnd.aos.disk-image.vhd+xz",
+                Compression::Xz,
                 Some("logical-disk"),
             ),
             Self::UkiA => (
@@ -210,7 +267,7 @@ pub struct FinalizedImageSetV1 {
 }
 
 impl FinalizedImageSetV1 {
-    /// Validates output closure and four-format logical-disk equivalence.
+    /// Validates output closure and multi-format logical-disk equivalence.
     ///
     /// # Errors
     ///
@@ -266,15 +323,11 @@ impl FinalizedImageSetV1 {
             .find(|artifact| artifact.kind == FinalizedImageKind::LogicalDisk)
             .map(|artifact| artifact.sha256)
             .ok_or_else(|| anyhow::anyhow!("logical disk is absent"))?;
-        for artifact in self.artifacts.iter().filter(|artifact| {
-            matches!(
-                artifact.kind,
-                FinalizedImageKind::Raw
-                    | FinalizedImageKind::Qcow2
-                    | FinalizedImageKind::Vmdk
-                    | FinalizedImageKind::Vhd
-            )
-        }) {
+        for artifact in self
+            .artifacts
+            .iter()
+            .filter(|artifact| artifact.kind.is_disk_encoding())
+        {
             if artifact.reconstructed_logical_disk != Some(logical) {
                 bail!("disk encoding does not reconstruct the finalized logical disk");
             }

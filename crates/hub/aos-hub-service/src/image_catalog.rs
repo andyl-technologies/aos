@@ -179,6 +179,12 @@ impl SignedImageCatalog {
 
     /// Resolves `query` to exactly one immutable image encoding.
     ///
+    /// When `query.format` is omitted and the only ambiguity is a canonical
+    /// encoding paired with its `-xz` counterpart for the same package,
+    /// release, channel, and platform, the canonical non-`-xz` encoding is
+    /// selected deterministically. Callers must pass `format` explicitly to
+    /// select a `-xz` variant when its canonical counterpart is also published.
+    ///
     /// # Errors
     ///
     /// Returns an error when no record or more than one record matches.
@@ -187,7 +193,14 @@ impl SignedImageCatalog {
         match matches.as_slice() {
             [record] => Ok(*record),
             [] => bail!("no signed system image matches the selection"),
-            _ => bail!("image selection is ambiguous; specify architecture, format, or target"),
+            candidates => {
+                if query.format.is_none()
+                    && let Some(record) = select_canonical_non_xz_record(candidates)
+                {
+                    return Ok(record);
+                }
+                bail!("image selection is ambiguous; specify architecture, format, or target")
+            }
         }
     }
 
@@ -255,6 +268,27 @@ fn object_url(download_base: &Url, object_key: &str) -> Result<Url> {
         .pop_if_empty()
         .extend(object_key.split('/'));
     Ok(url)
+}
+
+fn select_canonical_non_xz_record<'a>(candidates: &[&'a ImageRecord]) -> Option<&'a ImageRecord> {
+    let mut base_iter = candidates
+        .iter()
+        .copied()
+        .filter(|record| !record.format.ends_with("-xz"));
+    let base = base_iter.next()?;
+    if base_iter.next().is_some() {
+        return None;
+    }
+
+    let all_pair_with_base = candidates.iter().all(|candidate| {
+        candidate.package == base.package
+            && candidate.release == base.release
+            && candidate.channel == base.channel
+            && candidate.platform == base.platform
+            && (candidate.format == base.format
+                || candidate.format.strip_suffix("-xz") == Some(base.format.as_str()))
+    });
+    all_pair_with_base.then_some(base)
 }
 
 fn matches_query(record: &ImageRecord, query: &ImageQuery) -> bool {
@@ -412,5 +446,236 @@ sha256 = "{info}"
         .unwrap();
         assert!(catalog.list(&ImageQuery::default()).is_empty());
         assert_eq!(catalog.retention_roots().count(), 0);
+    }
+
+    fn image_entry_toml(
+        platform: &str,
+        architecture: &str,
+        format: &str,
+        filename: &str,
+        media_type: &str,
+        compression: &str,
+        targets: &str,
+        sha_char: char,
+    ) -> String {
+        let image_sha256 = sha_char.to_string().repeat(64);
+        let info_sha256 = "c".repeat(64);
+        let object_key = immutable_image_object_key(&image_sha256, filename);
+        let info_key =
+            immutable_image_contract_object_key(&image_sha256, &info_sha256, "image-info.json");
+        format!(
+            r#"
+[[versions.platforms.{platform}.images]]
+format = "{format}"
+store_path = "/aos/store/00000000000000000000000000000000-server-{format}"
+nar_hash = "sha256:0000000000000000000000000000000000000000000000000000"
+nar_size = 1
+
+[versions.platforms.{platform}.images.delivery]
+schema_version = 1
+release = "2026.08"
+platform = "{platform}"
+architecture = "{architecture}"
+logical_image_id = "{logical}"
+logical_disk_sha256 = "{disk}"
+filename = "{filename}"
+object_key = "{object_key}"
+media_type = "{media_type}"
+compression = "{compression}"
+byte_size = 10
+sha256 = "{image_sha256}"
+compatible_targets = [{targets}]
+
+[versions.platforms.{platform}.images.delivery.artifact_contract]
+schema = "aos.test.boot-artifacts/v1"
+
+[versions.platforms.{platform}.images.delivery.artifact_contract.document]
+filename = "image-info.json"
+object_key = "{info_key}"
+media_type = "application/vnd.aos.image-info+json"
+byte_size = 20
+sha256 = "{info_sha256}"
+"#,
+            logical = "b".repeat(64),
+            disk = "d".repeat(64),
+        )
+    }
+
+    #[test]
+    fn target_only_resolution_prefers_canonical_encoding_over_xz_and_fails_on_real_ambiguity() {
+        let mut toml = String::from(
+            r#"
+[package]
+name = "server"
+description = "AOS server"
+license = "MIT"
+maintainer = "aos"
+sysroot = true
+
+[[versions]]
+version = "2026.08"
+
+[versions.platforms.x86_64-linux]
+store_path = "/aos/store/server-x86"
+closure_size = 1
+source_drv = ""
+source_nar_hash = ""
+
+[versions.platforms.x86_64-linux.references]
+hashes = []
+min-format = 1
+requires-features = ["image-artifact-contract-v1"]
+"#,
+        );
+        for (format, filename, media_type, compression, targets, sha_char) in [
+            (
+                "raw",
+                "aos-server.img.zst",
+                "application/vnd.aos.disk-image.raw+zstd",
+                "zstd",
+                "\"bare-metal\"",
+                '1',
+            ),
+            (
+                "raw-xz",
+                "aos-server.raw.xz",
+                "application/vnd.aos.disk-image.raw+xz",
+                "xz",
+                "\"bare-metal\"",
+                '2',
+            ),
+            (
+                "qcow2",
+                "aos-server.qcow2",
+                "application/vnd.aos.disk-image.qcow2",
+                "none",
+                "\"qemu-kvm\", \"openstack\"",
+                '3',
+            ),
+            (
+                "qcow2-xz",
+                "aos-server.qcow2.xz",
+                "application/vnd.aos.disk-image.qcow2+xz",
+                "xz",
+                "\"qemu-kvm\", \"openstack\"",
+                '4',
+            ),
+            (
+                "vmdk",
+                "aos-server.vmdk",
+                "application/x-vmdk",
+                "none",
+                "\"vmware\"",
+                '5',
+            ),
+            (
+                "vmdk-xz",
+                "aos-server.vmdk.xz",
+                "application/vnd.aos.disk-image.vmdk+xz",
+                "xz",
+                "\"vmware\"",
+                '6',
+            ),
+            (
+                "vhd",
+                "aos-server.vhd",
+                "application/vnd.aos.disk-image.vhd",
+                "none",
+                "\"hyper-v\"",
+                '7',
+            ),
+            (
+                "vhd-xz",
+                "aos-server.vhd.xz",
+                "application/vnd.aos.disk-image.vhd+xz",
+                "xz",
+                "\"hyper-v\"",
+                '8',
+            ),
+        ] {
+            toml.push_str(&image_entry_toml(
+                "x86_64-linux",
+                "x86_64",
+                format,
+                filename,
+                media_type,
+                compression,
+                targets,
+                sha_char,
+            ));
+        }
+        toml.push_str(
+            r#"
+[versions.platforms.aarch64-linux]
+store_path = "/aos/store/server-arm"
+closure_size = 1
+source_drv = ""
+source_nar_hash = ""
+
+[versions.platforms.aarch64-linux.references]
+hashes = []
+min-format = 1
+requires-features = ["image-artifact-contract-v1"]
+"#,
+        );
+        toml.push_str(&image_entry_toml(
+            "aarch64-linux",
+            "aarch64",
+            "qcow2-xz",
+            "aos-server-arm.qcow2.xz",
+            "application/vnd.aos.disk-image.qcow2+xz",
+            "xz",
+            "\"qemu-kvm\", \"openstack\"",
+            '9',
+        ));
+
+        let parsed = parse_package_file(&toml).unwrap();
+        let catalog = SignedImageCatalog::build(
+            &[parsed],
+            &BTreeMap::new(),
+            &Url::parse("https://hub.invalid/download/").unwrap(),
+        )
+        .unwrap();
+
+        for (target, expected_format) in [
+            (ImageTarget::BareMetal, "raw"),
+            (ImageTarget::QemuKvm, "qcow2"),
+            (ImageTarget::Openstack, "qcow2"),
+            (ImageTarget::Vmware, "vmdk"),
+            (ImageTarget::HyperV, "vhd"),
+        ] {
+            let resolved = catalog
+                .resolve(&ImageQuery {
+                    release: Some("2026.08".into()),
+                    architecture: Some("x86_64".into()),
+                    target: Some(target),
+                    ..ImageQuery::default()
+                })
+                .unwrap();
+            assert_eq!(resolved.format, expected_format);
+        }
+
+        // Explicit `-xz` format selection continues to resolve to `.xz`.
+        let resolved_xz = catalog
+            .resolve(&ImageQuery {
+                release: Some("2026.08".into()),
+                architecture: Some("x86_64".into()),
+                format: Some("qcow2-xz".into()),
+                ..ImageQuery::default()
+            })
+            .unwrap();
+        assert_eq!(resolved_xz.format, "qcow2-xz");
+
+        // Cross-architecture ambiguity ({x86_64 qcow2, x86_64 qcow2-xz, aarch64 qcow2-xz})
+        // must fail closed even though only one candidate is non-`-xz`.
+        assert!(
+            catalog
+                .resolve(&ImageQuery {
+                    release: Some("2026.08".into()),
+                    target: Some(ImageTarget::QemuKvm),
+                    ..ImageQuery::default()
+                })
+                .is_err()
+        );
     }
 }

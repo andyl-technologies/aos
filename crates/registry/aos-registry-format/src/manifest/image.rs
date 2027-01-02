@@ -209,48 +209,24 @@ impl ImageDelivery {
             }
             _ => bail!("unsupported image delivery schema"),
         }
-        let (extensions, media_type, targets): (&[&str], &str, &[ImageTarget]) = match format {
-            "raw" => (
-                &["img.zst", "raw.zst"],
-                "application/vnd.aos.disk-image.raw+zstd",
-                &[ImageTarget::BareMetal],
-            ),
-            "qcow2" => (
-                &["qcow2"],
-                "application/vnd.aos.disk-image.qcow2",
-                &[ImageTarget::QemuKvm, ImageTarget::Openstack],
-            ),
-            "vmdk" => (&["vmdk"], "application/x-vmdk", &[ImageTarget::Vmware]),
-            "vhd" => (
-                &["vhd"],
-                "application/vnd.aos.disk-image.vhd",
-                &[ImageTarget::HyperV],
-            ),
-            _ => bail!("unsupported direct image format '{format}'"),
-        };
-        if format == "raw" {
-            ensure!(
-                self.compression == ImageCompression::Zstd,
-                "raw image must use zstd delivery compression"
-            );
-        } else {
-            ensure!(
-                self.compression == ImageCompression::None,
-                "converted disk images must not declare outer compression"
-            );
-        }
+        let spec = direct_image_format_spec(format)
+            .ok_or_else(|| anyhow::anyhow!("unsupported direct image format '{format}'"))?;
         ensure!(
-            extensions
+            self.compression == spec.compression,
+            "image compression does not match format '{format}'"
+        );
+        ensure!(
+            spec.extensions
                 .iter()
                 .any(|extension| self.filename.ends_with(&format!(".{extension}"))),
             "image filename extension does not match format"
         );
         ensure!(
-            self.media_type == media_type,
+            self.media_type == spec.media_type,
             "image media type does not match format"
         );
         ensure!(
-            self.compatible_targets.as_slice() == targets,
+            self.compatible_targets.as_slice() == spec.compatible_targets,
             "image compatible targets do not match format"
         );
         self.artifact_contract
@@ -357,6 +333,82 @@ pub enum ImageCompression {
     None,
     /// Zstandard compression of the complete named disk encoding.
     Zstd,
+    /// XZ (LZMA2) compression of the complete named disk encoding.
+    Xz,
+}
+
+/// Canonical delivery contract invariants for one direct disk-image format.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DirectImageFormatSpec {
+    /// Allowed portable filename suffixes without the leading dot.
+    pub extensions: &'static [&'static str],
+    /// Exact HTTP and catalog media type for the encoded disk bytes.
+    pub media_type: &'static str,
+    /// Required outer delivery compression for this format.
+    pub compression: ImageCompression,
+    /// Compatible end-user execution or installation targets.
+    pub compatible_targets: &'static [ImageTarget],
+}
+
+/// Returns the canonical delivery contract invariants for a direct image format.
+#[must_use]
+pub fn direct_image_format_spec(format: &str) -> Option<DirectImageFormatSpec> {
+    const BARE_METAL: &[ImageTarget] = &[ImageTarget::BareMetal];
+    const QEMU_OPENSTACK: &[ImageTarget] = &[ImageTarget::QemuKvm, ImageTarget::Openstack];
+    const VMWARE: &[ImageTarget] = &[ImageTarget::Vmware];
+    const HYPER_V: &[ImageTarget] = &[ImageTarget::HyperV];
+
+    match format {
+        "raw" => Some(DirectImageFormatSpec {
+            extensions: &["img.zst", "raw.zst"],
+            media_type: "application/vnd.aos.disk-image.raw+zstd",
+            compression: ImageCompression::Zstd,
+            compatible_targets: BARE_METAL,
+        }),
+        "raw-xz" => Some(DirectImageFormatSpec {
+            extensions: &["img.xz", "raw.xz"],
+            media_type: "application/vnd.aos.disk-image.raw+xz",
+            compression: ImageCompression::Xz,
+            compatible_targets: BARE_METAL,
+        }),
+        "qcow2" => Some(DirectImageFormatSpec {
+            extensions: &["qcow2"],
+            media_type: "application/vnd.aos.disk-image.qcow2",
+            compression: ImageCompression::None,
+            compatible_targets: QEMU_OPENSTACK,
+        }),
+        "qcow2-xz" => Some(DirectImageFormatSpec {
+            extensions: &["qcow2.xz"],
+            media_type: "application/vnd.aos.disk-image.qcow2+xz",
+            compression: ImageCompression::Xz,
+            compatible_targets: QEMU_OPENSTACK,
+        }),
+        "vmdk" => Some(DirectImageFormatSpec {
+            extensions: &["vmdk"],
+            media_type: "application/x-vmdk",
+            compression: ImageCompression::None,
+            compatible_targets: VMWARE,
+        }),
+        "vmdk-xz" => Some(DirectImageFormatSpec {
+            extensions: &["vmdk.xz"],
+            media_type: "application/vnd.aos.disk-image.vmdk+xz",
+            compression: ImageCompression::Xz,
+            compatible_targets: VMWARE,
+        }),
+        "vhd" => Some(DirectImageFormatSpec {
+            extensions: &["vhd"],
+            media_type: "application/vnd.aos.disk-image.vhd",
+            compression: ImageCompression::None,
+            compatible_targets: HYPER_V,
+        }),
+        "vhd-xz" => Some(DirectImageFormatSpec {
+            extensions: &["vhd.xz"],
+            media_type: "application/vnd.aos.disk-image.vhd+xz",
+            compression: ImageCompression::Xz,
+            compatible_targets: HYPER_V,
+        }),
+        _ => None,
+    }
 }
 
 /// End-user execution or installation target for an AOS system image.
@@ -498,7 +550,8 @@ pub struct CanonicalReleaseImagePath<'a> {
     pub variant: &'a str,
     /// Complete target platform triple (for example `x86_64-linux`).
     pub platform: &'a str,
-    /// Artifact leaf (`raw`, `qcow2`, `vmdk`, `vhd`, or `metadata`).
+    /// Artifact leaf (`raw`, `raw-xz`, `qcow2`, `qcow2-xz`, `vmdk`, `vmdk-xz`,
+    /// `vhd`, `vhd-xz`, or `metadata`).
     pub artifact: &'a str,
 }
 
@@ -516,7 +569,7 @@ pub fn canonical_release_image_object_key(
     format: &str,
 ) -> anyhow::Result<String> {
     anyhow::ensure!(
-        matches!(format, "raw" | "qcow2" | "vmdk" | "vhd"),
+        direct_image_format_spec(format).is_some(),
         "unsupported direct image format '{format}'"
     );
     let key = format!("releases/{release_class}/{release}/images/{variant}/{platform}/{format}");
@@ -544,7 +597,9 @@ pub fn canonical_release_image_metadata_object_key(
 /// Parses and validates a canonical release-surface image object key.
 ///
 /// The accepted shape is strictly:
-/// `releases/<stable|candidate|edge>/<release>/images/<variant>/<platform>/<raw|qcow2|vmdk|vhd|metadata>`.
+/// `releases/<stable|candidate|edge>/<release>/images/<variant>/<platform>/<format|metadata>`,
+/// where `<format>` is one of the supported direct image formats (`raw`,
+/// `raw-xz`, `qcow2`, `qcow2-xz`, `vmdk`, `vmdk-xz`, `vhd`, `vhd-xz`).
 ///
 /// # Errors
 ///
@@ -581,7 +636,7 @@ pub fn parse_canonical_release_image_object_key(
         "release image platform '{platform}' must include architecture and OS"
     );
     anyhow::ensure!(
-        matches!(*artifact, "raw" | "qcow2" | "vmdk" | "vhd" | "metadata"),
+        *artifact == "metadata" || direct_image_format_spec(artifact).is_some(),
         "unsupported release image artifact '{artifact}'"
     );
     Ok(CanonicalReleaseImagePath {

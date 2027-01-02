@@ -88,10 +88,10 @@ Use the format native to the platform:
 
 | Output | Typical targets |
 | --- | --- |
-| `image-qcow2` | QEMU/KVM, OpenStack, Proxmox |
-| `image-vmdk` | VMware and vSphere |
-| `image-vhd` | Hyper-V and VHD conversion pipelines |
-| `image-raw` | Bare metal and custom conversion pipelines |
+| `image-qcow2`, `image-qcow2-xz` | QEMU/KVM, OpenStack, Proxmox |
+| `image-vmdk`, `image-vmdk-xz` | VMware and vSphere |
+| `image-vhd`, `image-vhd-xz` | Hyper-V and VHD conversion pipelines |
+| `image-raw`, `image-raw-xz` | Bare metal and custom conversion pipelines |
 
 The dynamic VHD output is a disk format, not a guarantee that every cloud's
 image-import requirements are satisfied. Provider import policy may require

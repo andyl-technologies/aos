@@ -403,9 +403,13 @@ fn image_rows(
 fn format_hint(format: &str) -> &'static str {
     match format {
         "raw" => "Physical machines and custom tools",
+        "raw-xz" => "Physical machines and custom tools (XZ)",
         "qcow2" => "QEMU, OpenStack, Proxmox",
+        "qcow2-xz" => "QEMU, OpenStack, Proxmox (XZ)",
         "vmdk" => "VMware and vSphere",
+        "vmdk-xz" => "VMware and vSphere (XZ)",
         "vhd" => "Hyper-V",
+        "vhd-xz" => "Hyper-V (XZ)",
         _ => "",
     }
 }
@@ -481,17 +485,29 @@ fn download_commands(image: &IndexedSystemImage, origin: &Origin<'_>) -> Html {
 
 fn image_facts(image: &IndexedSystemImage, targets: &str) -> Html {
     let delivery = &image.delivery;
-    // An uncompressed file is the disk itself, so a second checksum would
-    // only repeat the first.
-    let compressed = !matches!(delivery.compression, ImageCompression::None);
+    // Decompressing a raw image yields the logical GPT disk itself. Converted
+    // disk containers (compressed or uncompressed) wrap the logical disk, so
+    // label `logical_disk_sha256` accurately instead of conflating it with
+    // simple transport decompression.
+    let secondary_sha256_label = if matches!(image.format.as_str(), "raw" | "raw-xz") {
+        (!matches!(delivery.compression, ImageCompression::None)
+            && !delivery.logical_disk_sha256.is_empty())
+        .then_some("Uncompressed SHA-256")
+    } else if !delivery.logical_disk_sha256.is_empty()
+        && delivery.logical_disk_sha256 != delivery.sha256
+    {
+        Some("Logical disk SHA-256")
+    } else {
+        None
+    };
     html! {
         table.image-facts aria-label=(format!("Details for {}", delivery.filename)) {
             tbody {
                 tr { th scope="row" { "Target" } td { (targets) } }
                 tr { th scope="row" { "File" } td { (delivery.filename) } }
                 tr { th scope="row" { "SHA-256" } td { (hash(&delivery.sha256)) } }
-                @if compressed {
-                    tr { th scope="row" { "Uncompressed SHA-256" } td { (hash(&delivery.logical_disk_sha256)) } }
+                @if let Some(label) = secondary_sha256_label {
+                    tr { th scope="row" { (label) } td { (hash(&delivery.logical_disk_sha256)) } }
                 }
             }
         }
@@ -888,5 +904,95 @@ mod tests {
         );
         assert!(html.contains("aos-2026.12.0-dev.1.qcow2"), "{html}");
         assert!(html.contains("/demo/-/channels/edge"), "{html}");
+    }
+
+    #[test]
+    fn xz_compressed_images_render_hints_filters_and_accurate_sha256_labels() {
+        let mut qcow2_xz = indexed_image("qcow2", "2026.12.0-dev.1");
+        qcow2_xz.format = "qcow2-xz".into();
+        qcow2_xz.store_path.clear();
+        qcow2_xz.nar_hash.clear();
+        qcow2_xz.nar_size = 0;
+        qcow2_xz.delivery.schema_version = 3;
+        qcow2_xz.delivery.filename = "aos.qcow2.xz".into();
+        qcow2_xz.delivery.media_type = "application/vnd.aos.disk-image.qcow2+xz".into();
+        qcow2_xz.delivery.compression = ImageCompression::Xz;
+        qcow2_xz.delivery.object_key =
+            "releases/edge/2026.12.0-dev.1/images/server/x86_64-linux/qcow2-xz".into();
+        qcow2_xz.delivery.artifact_contract.schema = "aos.image.metadata/v2".into();
+        qcow2_xz.delivery.artifact_contract.document.object_key =
+            "releases/edge/2026.12.0-dev.1/images/server/x86_64-linux/metadata".into();
+
+        let qcow2_html = images_page(
+            &registry(),
+            None,
+            &[qcow2_xz],
+            &[],
+            Some("https://cdn.example/demo"),
+            "https://hub.example",
+            &ImageBrowse {
+                format: Some("qcow2-xz"),
+                target: Some("qemu-kvm"),
+                ..ImageBrowse::default()
+            },
+            &all_release_context(),
+            Instant::now(),
+            &anon(),
+        );
+        assert!(
+            qcow2_html.contains("QEMU, OpenStack, Proxmox (XZ)"),
+            "{qcow2_html}"
+        );
+        assert!(
+            qcow2_html.contains("download=\"aos.qcow2.xz\""),
+            "{qcow2_html}"
+        );
+        assert!(qcow2_html.contains("Logical disk SHA-256"), "{qcow2_html}");
+        assert!(!qcow2_html.contains("Uncompressed SHA-256"), "{qcow2_html}");
+        assert!(
+            qcow2_html.contains(
+                "href=\"https://cdn.example/demo/releases/edge/2026.12.0-dev.1/images/server/x86_64-linux/qcow2-xz\""
+            ),
+            "{qcow2_html}"
+        );
+
+        let mut raw_xz = indexed_image("raw", "2026.12.0-dev.1");
+        raw_xz.format = "raw-xz".into();
+        raw_xz.store_path.clear();
+        raw_xz.nar_hash.clear();
+        raw_xz.nar_size = 0;
+        raw_xz.delivery.schema_version = 3;
+        raw_xz.delivery.filename = "aos.raw.xz".into();
+        raw_xz.delivery.media_type = "application/vnd.aos.disk-image.raw+xz".into();
+        raw_xz.delivery.compression = ImageCompression::Xz;
+        raw_xz.delivery.sha256 = "e".repeat(64);
+        raw_xz.delivery.object_key =
+            "releases/edge/2026.12.0-dev.1/images/server/x86_64-linux/raw-xz".into();
+        raw_xz.delivery.artifact_contract.schema = "aos.image.metadata/v2".into();
+        raw_xz.delivery.artifact_contract.document.object_key =
+            "releases/edge/2026.12.0-dev.1/images/server/x86_64-linux/metadata".into();
+
+        let raw_html = images_page(
+            &registry(),
+            None,
+            &[raw_xz],
+            &[],
+            Some("https://cdn.example/demo"),
+            "https://hub.example",
+            &ImageBrowse {
+                format: Some("raw-xz"),
+                target: Some("bare-metal"),
+                ..ImageBrowse::default()
+            },
+            &all_release_context(),
+            Instant::now(),
+            &anon(),
+        );
+        assert!(
+            raw_html.contains("Physical machines and custom tools (XZ)"),
+            "{raw_html}"
+        );
+        assert!(raw_html.contains("Uncompressed SHA-256"), "{raw_html}");
+        assert!(!raw_html.contains("Logical disk SHA-256"), "{raw_html}");
     }
 }

@@ -68,26 +68,56 @@ references = []
 fn direct_image_toml(format: &str) -> String {
     let image_sha256 = "a".repeat(64);
     let info_sha256 = "b".repeat(64);
-    let (extension, media_type, targets) = match format {
+    let (extension, media_type, compression, targets) = match format {
         "raw" => (
             "img.zst",
             "application/vnd.aos.disk-image.raw+zstd",
+            "zstd",
+            "\"bare-metal\"",
+        ),
+        "raw-xz" => (
+            "raw.xz",
+            "application/vnd.aos.disk-image.raw+xz",
+            "xz",
             "\"bare-metal\"",
         ),
         "qcow2" => (
             "qcow2",
             "application/vnd.aos.disk-image.qcow2",
+            "none",
             "\"qemu-kvm\", \"openstack\"",
         ),
-        "vmdk" => ("vmdk", "application/x-vmdk", "\"vmware\""),
-        "vhd" => ("vhd", "application/vnd.aos.disk-image.vhd", "\"hyper-v\""),
+        "qcow2-xz" => (
+            "qcow2.xz",
+            "application/vnd.aos.disk-image.qcow2+xz",
+            "xz",
+            "\"qemu-kvm\", \"openstack\"",
+        ),
+        "vmdk" => ("vmdk", "application/x-vmdk", "none", "\"vmware\""),
+        "vmdk-xz" => (
+            "vmdk.xz",
+            "application/vnd.aos.disk-image.vmdk+xz",
+            "xz",
+            "\"vmware\"",
+        ),
+        "vhd" => (
+            "vhd",
+            "application/vnd.aos.disk-image.vhd",
+            "none",
+            "\"hyper-v\"",
+        ),
+        "vhd-xz" => (
+            "vhd.xz",
+            "application/vnd.aos.disk-image.vhd+xz",
+            "xz",
+            "\"hyper-v\"",
+        ),
         other => panic!("unsupported fixture format {other}"),
     };
     let filename = format!("aos-server.{extension}");
     let object_key = immutable_image_object_key(&image_sha256, &filename);
     let info_key =
         immutable_image_contract_object_key(&image_sha256, &info_sha256, "image-info.json");
-    let compression = if format == "raw" { "zstd" } else { "none" };
     format!(
         r#"
 [package]
@@ -147,7 +177,34 @@ sha256 = "{info_sha256}"
 
 #[test]
 fn complete_signed_image_entries_parse_for_every_supported_format() {
-    for format in ["raw", "qcow2", "vmdk", "vhd"] {
+    for (format, expected_compression) in [
+        ("raw", aos_registry_format::manifest::ImageCompression::Zstd),
+        (
+            "raw-xz",
+            aos_registry_format::manifest::ImageCompression::Xz,
+        ),
+        (
+            "qcow2",
+            aos_registry_format::manifest::ImageCompression::None,
+        ),
+        (
+            "qcow2-xz",
+            aos_registry_format::manifest::ImageCompression::Xz,
+        ),
+        (
+            "vmdk",
+            aos_registry_format::manifest::ImageCompression::None,
+        ),
+        (
+            "vmdk-xz",
+            aos_registry_format::manifest::ImageCompression::Xz,
+        ),
+        ("vhd", aos_registry_format::manifest::ImageCompression::None),
+        (
+            "vhd-xz",
+            aos_registry_format::manifest::ImageCompression::Xz,
+        ),
+    ] {
         let meta = parse_package_toml(&direct_image_toml(format), "x86_64-linux")
             .unwrap()
             .unwrap();
@@ -155,6 +212,7 @@ fn complete_signed_image_entries_parse_for_every_supported_format() {
         assert_eq!(delivery.release, "2026.08");
         assert_eq!(delivery.platform, "x86_64-linux");
         assert_eq!(delivery.architecture, "x86_64");
+        assert_eq!(delivery.compression, expected_compression);
     }
 }
 

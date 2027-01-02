@@ -11,6 +11,7 @@ from pathlib import Path
 import re
 import shlex
 import shutil
+import subprocess
 import time
 import uuid
 
@@ -314,12 +315,18 @@ def prepare_plan(opts: Options, store: StateStore, shutdown_seconds: int) -> Lau
 
 
 def prepare_disk(opts: Options, store: StateStore, selection: list[str]) -> None:
-    need("zstd")
     dl_path, raw_path = store.state_dir / "image.download", store.state_dir / "disk.raw"
     run_cmd([opts.aos, "image", "download", *selection, "--output", str(dl_path)])
     compression = json.loads((store.state_dir / "image-selection.json").read_text(encoding="utf-8")).get("compression", "")
     if compression == "zstd":
+        need("zstd")
         run_cmd(["zstd", "-d", "-f", str(dl_path), "-o", str(raw_path)])
+    elif compression == "xz":
+        need("xz")
+        with raw_path.open("wb") as output_file:
+            result = subprocess.run(["xz", "-d", "-q", "-c", "--", str(dl_path)], stdout=output_file, check=False)
+        if result.returncode != 0:
+            fail("xz decompression failed")
     elif compression == "none":
         run_cmd(["cp", "--sparse=always", str(dl_path), str(raw_path)])
     else:

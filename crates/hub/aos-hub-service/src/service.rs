@@ -489,6 +489,7 @@ fn image_compression_name(compression: ImageCompression) -> &'static str {
     match compression {
         ImageCompression::None => "none",
         ImageCompression::Zstd => "zstd",
+        ImageCompression::Xz => "xz",
     }
 }
 

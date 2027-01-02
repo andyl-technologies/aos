@@ -5,10 +5,14 @@
 ##! interpreting its root filesystem or bootloader layout.
 ##!
 ##! Supported formats:
-##!   raw   — raw GPT disk image (base, bootable via dd or losetup)
-##!   qcow2 — QEMU copy-on-write (KVM, OpenStack, Proxmox)
-##!   vmdk  — VMware/vSphere
-##!   vhd   — Azure/Hyper-V
+##!   raw      — zstd-compressed raw GPT disk image (base, bootable via dd or losetup)
+##!   raw-xz   — xz-compressed raw GPT disk image
+##!   qcow2    — QEMU copy-on-write (KVM, OpenStack, Proxmox)
+##!   qcow2-xz — xz-compressed QCOW2 image
+##!   vmdk     — VMware/vSphere
+##!   vmdk-xz  — xz-compressed VMDK image
+##!   vhd      — Azure/Hyper-V
+##!   vhd-xz   — xz-compressed VHD image
 {
   config,
   lib,
@@ -56,7 +60,9 @@
   formats = import ./_formats.nix {
     inherit lib buildPackages plan;
     systemName = config.aos.system.name;
+    maxRawDownloadMiB = cfg.budgets.maxDownloadMiB;
     maxConvertedDownloadMiB = cfg.budgets.maxConvertedDownloadMiB;
+    deliveryXzCompressionLevel = cfg.deliveryXzCompressionLevel;
   };
   inherit
     (formats)
@@ -94,6 +100,16 @@ in {
         Production keeps level 22 for distribution size; VM and fleet test
         images may select a faster level without changing the logical disk or
         boot semantics.
+      '';
+    };
+
+    deliveryXzCompressionLevel = lib.mkOption {
+      type = lib.types.addCheck lib.types.int (value: value >= 0 && value <= 9);
+      default = 6;
+      description = ''
+        XZ compression preset (0-9) used for `.xz`-compressed delivery disk
+        images (`raw-xz`, `qcow2-xz`, `vmdk-xz`, `vhd-xz`). Uses single-threaded
+        CRC64 framing for bit-for-bit reproducibility in Nix sandboxes.
       '';
     };
 
@@ -168,7 +184,7 @@ in {
       ) "Maximum NAR size of the system toplevel runtime closure.";
       maxDevelopmentPayloadMiB = positiveMiB 48 "Maximum headers, static archives, and build metadata retained in the image runtime closure.";
       maxDownloadMiB = positiveMiB 640 "Maximum compressed raw disk-image object size.";
-      maxConvertedDownloadMiB = positiveMiB cfg.budgets.maxDownloadMiB "Maximum uncompressed qcow2, VMDK, or VHD disk-image object size.";
+      maxConvertedDownloadMiB = positiveMiB cfg.budgets.maxDownloadMiB "Maximum uncompressed or XZ-compressed qcow2, VMDK, or VHD disk-image object size.";
       maxRecoveryBundleMiB = positiveMiB cfg.budgets.maxDownloadMiB "Maximum compressed recovery archive size.";
     };
   };
@@ -176,19 +192,35 @@ in {
   options.system.build.image = {
     raw = lib.mkOption {
       type = lib.types.package;
-      description = "Selected provider's compressed raw disk image.";
+      description = "Selected provider's zstd-compressed raw disk image.";
+    };
+    raw-xz = lib.mkOption {
+      type = lib.types.package;
+      description = "Selected provider's xz-compressed raw disk image.";
     };
     qcow2 = lib.mkOption {
       type = lib.types.package;
       description = "QCOW2 image (QEMU/KVM, OpenStack, Proxmox).";
     };
+    qcow2-xz = lib.mkOption {
+      type = lib.types.package;
+      description = "XZ-compressed QCOW2 image (QEMU/KVM, OpenStack, Proxmox).";
+    };
     vmdk = lib.mkOption {
       type = lib.types.package;
       description = "VMDK image (VMware/vSphere).";
     };
+    vmdk-xz = lib.mkOption {
+      type = lib.types.package;
+      description = "XZ-compressed VMDK image (VMware/vSphere).";
+    };
     vhd = lib.mkOption {
       type = lib.types.package;
       description = "VHD image (Azure/Hyper-V).";
+    };
+    vhd-xz = lib.mkOption {
+      type = lib.types.package;
+      description = "XZ-compressed VHD image (Azure/Hyper-V).";
     };
   };
 
@@ -286,13 +318,17 @@ in {
     (lib.mkIf (buildingImage && platform != null && !externalFinalization) {
       system.build.image = {
         raw = rawImage;
-        inherit (convertedImages) qcow2 vmdk vhd;
+        inherit (convertedImages) raw-xz qcow2 qcow2-xz vmdk vmdk-xz vhd vhd-xz;
       };
       system.build.imageArtifacts = {
         raw = artifactFor "raw" rawImage plan.rawDiskFilename plan.rawMetadataFilename;
+        raw-xz = artifactFor "raw-xz" convertedImages.raw-xz "aos-${config.aos.system.name}.img.xz" convertedMetadataFilename;
         qcow2 = artifactFor "qcow2" convertedImages.qcow2 "aos-${config.aos.system.name}.qcow2" convertedMetadataFilename;
+        qcow2-xz = artifactFor "qcow2-xz" convertedImages.qcow2-xz "aos-${config.aos.system.name}.qcow2.xz" convertedMetadataFilename;
         vmdk = artifactFor "vmdk" convertedImages.vmdk "aos-${config.aos.system.name}.vmdk" convertedMetadataFilename;
+        vmdk-xz = artifactFor "vmdk-xz" convertedImages.vmdk-xz "aos-${config.aos.system.name}.vmdk.xz" convertedMetadataFilename;
         vhd = artifactFor "vhd" convertedImages.vhd "aos-${config.aos.system.name}.vhd" convertedMetadataFilename;
+        vhd-xz = artifactFor "vhd-xz" convertedImages.vhd-xz "aos-${config.aos.system.name}.vhd.xz" convertedMetadataFilename;
       };
       system.build.checks.image-budget = plan.budgetCheck;
       system.build.initialBootExecutable = plan.initialBootExecutable;

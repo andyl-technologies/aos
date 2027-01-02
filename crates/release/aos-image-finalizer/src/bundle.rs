@@ -69,7 +69,7 @@ pub struct SealImageRequest<'a> {
     pub efi: &'a SignedEfiArtifactsV1,
     /// Assembled logical disk image and partition layout.
     pub disk: &'a LogicalDiskV1,
-    /// Derived download formats (raw.zst, qcow2, vmdk, vhd).
+    /// Derived download formats (raw.zst, raw.xz, qcow2, qcow2.xz, vmdk, vmdk.xz, vhd, vhd.xz).
     pub formats: &'a DiskFormatsV1,
     /// Scratch/output working directory for bundle staging.
     pub work: &'a Path,
@@ -394,9 +394,13 @@ struct OwnedMetadataInputs {
     disk_path: PathBuf,
     disk_layout: crate::disk::FinalDiskLayoutV1,
     raw_zstd: PathBuf,
+    raw_xz: PathBuf,
     qcow2: PathBuf,
+    qcow2_xz: PathBuf,
     vmdk: PathBuf,
+    vmdk_xz: PathBuf,
     vhd: PathBuf,
+    vhd_xz: PathBuf,
     secure_boot_certificate: PathBuf,
 }
 
@@ -422,9 +426,13 @@ impl OwnedMetadataInputs {
             disk_path: request.disk.path.clone(),
             disk_layout: request.disk.layout.clone(),
             raw_zstd: request.formats.raw_zstd.clone(),
+            raw_xz: request.formats.raw_xz.clone(),
             qcow2: request.formats.qcow2.clone(),
+            qcow2_xz: request.formats.qcow2_xz.clone(),
             vmdk: request.formats.vmdk.clone(),
+            vmdk_xz: request.formats.vmdk_xz.clone(),
             vhd: request.formats.vhd.clone(),
+            vhd_xz: request.formats.vhd_xz.clone(),
             secure_boot_certificate: request.secure_boot_certificate.to_path_buf(),
         }
     }
@@ -492,9 +500,13 @@ impl OwnedMetadataInputs {
             },
             formats: vec![
                 artifact_fact("raw", "aos.raw.zst", &self.raw_zstd)?,
+                artifact_fact("raw-xz", "aos.raw.xz", &self.raw_xz)?,
                 artifact_fact("qcow2", "aos.qcow2", &self.qcow2)?,
+                artifact_fact("qcow2-xz", "aos.qcow2.xz", &self.qcow2_xz)?,
                 artifact_fact("vmdk", "aos.vmdk", &self.vmdk)?,
+                artifact_fact("vmdk-xz", "aos.vmdk.xz", &self.vmdk_xz)?,
                 artifact_fact("vhd", "aos.vhd", &self.vhd)?,
+                artifact_fact("vhd-xz", "aos.vhd.xz", &self.vhd_xz)?,
             ],
         };
         canonical::to_vec(&value)

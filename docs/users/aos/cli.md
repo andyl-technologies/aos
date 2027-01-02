@@ -73,7 +73,8 @@ aos image download --registry andyl --channel stable \
 ```
 
 Use `--release` instead of `--channel` for an exact signed release, or add
-`--format raw|qcow2|vmdk|vhd` when the target permits several encodings.
+`--format raw|raw-xz|qcow2|qcow2-xz|vmdk|vmdk-xz|vhd|vhd-xz` when the target
+permits several encodings.
 `--package` disambiguates registries that publish more than one sysroot package.
 Add `--system` to read machine-wide registries instead of personal registries.
 Channel resolution uses the client's persisted partition and rollback floor.

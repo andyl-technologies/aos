@@ -36,6 +36,7 @@ class ImageEnv:
     swtpm: str
     sgdisk: str
     mke2fs: str
+    xz: str
     zstd: str
     ssh: str
     scp: str
@@ -76,6 +77,7 @@ class ImageEnv:
             swtpm=os.environ["AOS_QUALIFICATION_SWTPM"],
             sgdisk=os.environ["AOS_QUALIFICATION_SGDISK"],
             mke2fs=os.environ["AOS_QUALIFICATION_MKE2FS"],
+            xz=os.environ["AOS_QUALIFICATION_XZ"],
             zstd=os.environ["AOS_QUALIFICATION_ZSTD"],
             ssh=os.environ["AOS_QUALIFICATION_SSH"],
             scp=os.environ["AOS_QUALIFICATION_SCP"],

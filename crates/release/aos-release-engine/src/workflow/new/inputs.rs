@@ -270,7 +270,7 @@ impl LiveState for Live<'_> {
 /// execution bindings (falling back to `server` when none are declared), marks
 /// platforms in `contract.deferred_platforms` inapplicable under
 /// `platform-release-deferred/v1`, and populates every non-deferred Linux cell
-/// with all 11 canonical [`FinalizedImageKind`] planned artifacts (binding
+/// with all canonical [`FinalizedImageKind`] planned artifacts (binding
 /// `logical-disk` to the evaluated `unsignedImageAssembly` derivation and store
 /// path).
 ///

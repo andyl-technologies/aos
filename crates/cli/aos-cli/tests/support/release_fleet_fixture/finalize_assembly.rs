@@ -106,9 +106,13 @@ pub(super) async fn run(arguments: &[String]) -> Result<()> {
     let recovery_uki_a_bytes = artifact_size(FinalizedImageKind::RecoveryUkiA)?;
     let recovery_uki_b_bytes = artifact_size(FinalizedImageKind::RecoveryUkiB)?;
     let download_raw_bytes = artifact_size(FinalizedImageKind::Raw)?;
+    let download_raw_xz_bytes = artifact_size(FinalizedImageKind::RawXz)?;
     let download_qcow2_bytes = artifact_size(FinalizedImageKind::Qcow2)?;
+    let download_qcow2_xz_bytes = artifact_size(FinalizedImageKind::Qcow2Xz)?;
     let download_vmdk_bytes = artifact_size(FinalizedImageKind::Vmdk)?;
+    let download_vmdk_xz_bytes = artifact_size(FinalizedImageKind::VmdkXz)?;
     let download_vhd_bytes = artifact_size(FinalizedImageKind::Vhd)?;
+    let download_vhd_xz_bytes = artifact_size(FinalizedImageKind::VhdXz)?;
     let recovery_bundle_bytes = artifact_size(FinalizedImageKind::RecoveryBundle)?;
 
     let budgets = &assembly.budgets;
@@ -151,8 +155,18 @@ pub(super) async fn run(arguments: &[String]) -> Result<()> {
         budgets.download_mib,
     )?;
     check_budget(
+        "finalized raw-xz download",
+        download_raw_xz_bytes,
+        budgets.download_mib,
+    )?;
+    check_budget(
         "finalized qcow2 download",
         download_qcow2_bytes,
+        converted_mib,
+    )?;
+    check_budget(
+        "finalized qcow2-xz download",
+        download_qcow2_xz_bytes,
         converted_mib,
     )?;
     check_budget(
@@ -160,7 +174,17 @@ pub(super) async fn run(arguments: &[String]) -> Result<()> {
         download_vmdk_bytes,
         converted_mib,
     )?;
+    check_budget(
+        "finalized vmdk-xz download",
+        download_vmdk_xz_bytes,
+        converted_mib,
+    )?;
     check_budget("finalized vhd download", download_vhd_bytes, converted_mib)?;
+    check_budget(
+        "finalized vhd-xz download",
+        download_vhd_xz_bytes,
+        converted_mib,
+    )?;
     check_budget(
         "finalized recovery bundle",
         recovery_bundle_bytes,
@@ -183,9 +207,13 @@ pub(super) async fn run(arguments: &[String]) -> Result<()> {
             "recoveryUkiABytes": recovery_uki_a_bytes,
             "recoveryUkiBBytes": recovery_uki_b_bytes,
             "downloadRawBytes": download_raw_bytes,
+            "downloadRawXzBytes": download_raw_xz_bytes,
             "downloadQcow2Bytes": download_qcow2_bytes,
+            "downloadQcow2XzBytes": download_qcow2_xz_bytes,
             "downloadVmdkBytes": download_vmdk_bytes,
+            "downloadVmdkXzBytes": download_vmdk_xz_bytes,
             "downloadVhdBytes": download_vhd_bytes,
+            "downloadVhdXzBytes": download_vhd_xz_bytes,
             "recoveryBundleBytes": recovery_bundle_bytes,
         },
         "maximumMiB": {

@@ -290,11 +290,11 @@ mod tests;
 
 use image::validate_sha256;
 pub use image::{
-    CanonicalReleaseImagePath, ImageArtifactContractDocumentReference,
+    CanonicalReleaseImagePath, DirectImageFormatSpec, ImageArtifactContractDocumentReference,
     ImageArtifactContractReference, ImageCompression, ImageDelivery, ImageEntry,
     ImageStoreReference, ImageTarget, canonical_release_image_metadata_object_key,
-    canonical_release_image_object_key, immutable_image_contract_object_key,
-    immutable_image_object_key, immutable_image_object_sha256,
+    canonical_release_image_object_key, direct_image_format_spec,
+    immutable_image_contract_object_key, immutable_image_object_key, immutable_image_object_sha256,
     parse_canonical_release_image_object_key,
 };
 pub use root::{
