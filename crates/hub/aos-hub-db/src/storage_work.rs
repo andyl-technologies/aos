@@ -2647,6 +2647,7 @@ mod tests {
                     title: format!("Option {index}"),
                     summary: "x".repeat(1024),
                     terms: std::collections::BTreeMap::new(),
+                    owner: None,
                 })
                 .collect(),
         };

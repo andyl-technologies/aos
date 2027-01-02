@@ -458,10 +458,19 @@ release, marks trains within ninety days of their end date, and lists older
 trains as end of life. Without the table, the browser applies the default rule
 alone.
 
-Docs lists the entries of the release's verified package references: packages,
-options, and operations. Search matches whole indexed words and paginates
-entries cleanly across pages. Each entry links to an exact package version and
-platform, with the document digest in the address.
+Docs lists deduplicated, platform-collapsed entries from the release's verified
+package references: packages, package-owned options, package-participating
+operations, and shared `@base` environment options. Matching entries collapse
+across platforms into one result row with clickable per-platform digest links,
+and the default unfiltered directory prioritizes configurable packages with an
+explicit `?show=all` toggle to include zero-option library packages. Search
+matches whole indexed words across all packages and paginates entries cleanly
+across pages. Package reference pages (`/-/docs/<pkg>/<ver>/<platform>`) and
+package detail pages (`/-/packages/<pkg>`) default to package-owned options and
+package-participating abilities with focused role badges and declarer/handler
+provenance chips, exposing dependency and `@base` declarations behind an
+explicit `?scope=deps` / `?scope=all` switcher (edge-cached in
+`aos-hub-worker/src/hybrid_front/policy.rs`).
 
 ### Interactive OS Workbench and Reference UI
 

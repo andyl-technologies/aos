@@ -511,6 +511,7 @@ async fn verify_catalog_native_documentation(
                     title: row.title.clone(),
                     summary: row.summary.clone(),
                     terms: row.terms.clone(),
+                    owner: None,
                 })
                 .collect(),
         })

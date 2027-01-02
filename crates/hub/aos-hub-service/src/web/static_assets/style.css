@@ -2500,6 +2500,99 @@ a.ref-inherited-pill:focus-visible {
   font-size: 0.84rem;
   overflow-wrap: anywhere;
 }
+.ref-doc-entry-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.35rem 0.65rem;
+  margin-top: 0.35rem;
+  font-size: 0.78rem;
+}
+.ref-doc-entry-platforms {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.25rem;
+}
+.ref-doc-entry-platforms .ref-platform-pill {
+  padding: 0.08rem 0.38rem;
+  font-size: 0.74rem;
+}
+.ref-doc-entry-stats {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.35rem;
+  color: var(--dim);
+  font-family: var(--font-mono);
+  font-size: 0.75rem;
+  font-variant-numeric: tabular-nums;
+}
+.ref-scope-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.35rem;
+  margin: 0 0 0.75rem;
+}
+.ref-scope-pill {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 0.35rem;
+  padding: 0.24rem 0.6rem;
+  border: 1px solid var(--rule);
+  border-radius: 2px;
+  background: var(--surface);
+  color: var(--ink);
+  font-size: 0.82rem;
+  text-decoration: none;
+}
+.ref-scope-pill:hover {
+  background: var(--surface-hover);
+  text-decoration: none;
+}
+.ref-scope-pill[aria-current="true"] {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-weight: 600;
+}
+.ref-op-provenance {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 0.25rem 0.5rem;
+  font-size: 0.76rem;
+  color: var(--dim);
+}
+.ref-prov-chip {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 0.2rem;
+}
+.ref-prov-chip code {
+  font-size: 0.74rem;
+}
+.ref-badge-transitive {
+  border-style: dashed;
+  color: var(--dim);
+}
+.ref-abilities-toggle {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.4rem 0.75rem;
+  margin: 0 0 0.75rem;
+  padding: 0.45rem 0.65rem;
+  border: 1px solid var(--rule-faint);
+  border-radius: 2px;
+  background: var(--surface);
+  font-size: 0.82rem;
+}
+.ref-empty-action {
+  margin-top: 0.5rem;
+}
 .ref-tree-shell > summary.ref-tree-shell-summary {
   display: flex;
   align-items: baseline;
