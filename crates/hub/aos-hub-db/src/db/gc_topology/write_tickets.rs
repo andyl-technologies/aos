@@ -2233,11 +2233,11 @@ impl Database {
                              FROM cache_write_tickets WHERE ticket_id = ?1) < 0
                            THEN 0 ELSE object_count - (SELECT quota_delta_objects
                              FROM cache_write_tickets WHERE ticket_id = ?1) END,
-                         updated_at = ?4
+                         updated_at = ?3
                      WHERE org_id = (SELECT quota_org_id FROM cache_write_tickets
                        WHERE ticket_id = ?1 AND resource_version = ?2
                          AND state IN ('observing', 'active') AND quota_state = 'reserved')",
-                vals![ticket_id, expected_version, state, now],
+                vals![ticket_id, expected_version, now],
             )
             .unchecked(),
             Statement::new(
@@ -2682,35 +2682,35 @@ impl Database {
                   write_credential_generation, starting_inventory_generation,
                   quota_org_id, quota_delta_bytes, quota_delta_objects, quota_state,
                   state, active_cache_slot, expires_at, created_at)
-                 SELECT ?1, ?2, ?4, ?11, 'single', placement.id, ?15, ?16, ?17, ?18,
+                 SELECT ?1, ?2, ?4, ?10, 'single', placement.id, ?14, ?15, ?16, ?17,
                         placement.resource_version, placement.write_spec_version,
                         binding.id, binding.resource_version, revision.revision,
                         revision.write_credential_purpose,
                         revision.write_credential_generation,
-                        state.inventory_generation, ?6, ?7, ?8,
-                        CASE WHEN CAST(?6 AS BIGINT) IS NULL THEN 'none' ELSE 'reserved' END,
-                        'active', 1, ?9, ?10
+                        state.inventory_generation, ?5, ?6, ?7,
+                        CASE WHEN CAST(?5 AS BIGINT) IS NULL THEN 'none' ELSE 'reserved' END,
+                        'active', 1, ?8, ?9
                  FROM surface_placements placement
                  JOIN bindings binding
                    ON binding.id = placement.binding_id
                  JOIN binding_write_revisions revision
                    ON revision.binding_id = binding.id
-                  AND revision.revision = ?13
+                  AND revision.revision = ?12
                  JOIN binding_credential_revisions credential
                    ON credential.binding_id = revision.binding_id
                   AND credential.purpose = revision.write_credential_purpose
-                  AND credential.generation = ?14
+                  AND credential.generation = ?13
                  JOIN cache_gc_state state ON state.cache_id = placement.cache_id
                  WHERE placement.id = ?3 AND placement.cache_id = ?2
-                   AND placement.resource_version = ?12
+                   AND placement.resource_version = ?11
                    AND placement.desired_state <> 'offline'
                    AND credential.validation_state = 'valid'
                    AND EXISTS (SELECT 1 FROM binary_caches owner
                      LEFT JOIN orgs org ON org.id = owner.org_id
                      WHERE owner.id = ?2
                        AND (owner.org_id IS NULL OR org.deleted_at IS NULL)
-                       AND (owner.org_id = ?6
-                         OR (owner.org_id IS NULL AND CAST(?6 AS BIGINT) IS NULL)))
+                       AND (owner.org_id = ?5
+                         OR (owner.org_id IS NULL AND CAST(?5 AS BIGINT) IS NULL)))
                    AND NOT EXISTS (SELECT 1 FROM surface_write_authorities auth
                      WHERE auth.cache_id = ?2
                        AND auth.reconciliation_state <> 'ready')
@@ -2726,14 +2726,13 @@ impl Database {
                        AND (receipt.state IN ('requested', 'responded')
                          OR (receipt.settled_at IS NULL
                            AND receipt.settlement_expires_at IS NOT NULL
-                           AND receipt.settlement_expires_at > ?10)))",
+                           AND receipt.settlement_expires_at > ?9)))",
         );
         let mut insert_values = vals![
             ticket_id,
             cache_id,
             placement_id,
             object_key,
-            "single",
             quota_org_id,
             net_quota_delta_bytes,
             quota_delta_objects,
@@ -2752,7 +2751,7 @@ impl Database {
         // `References` presence (and absence of active/unsettled deletions) in
         // SQL before admitting a replicated `.narinfo` write ticket.
         for (offset, dep_key) in required_keys.into_iter().enumerate() {
-            let param = 19 + offset;
+            let param = 18 + offset;
             insert_sql.push_str(&format!(
                 " AND (
                      EXISTS (SELECT 1 FROM object_placements presence
@@ -2785,7 +2784,7 @@ impl Database {
                        AND (dep_receipt.state IN ('requested', 'responded')
                          OR (dep_receipt.settled_at IS NULL
                            AND dep_receipt.settlement_expires_at IS NOT NULL
-                           AND dep_receipt.settlement_expires_at > ?10)))"
+                           AND dep_receipt.settlement_expires_at > ?9)))"
             ));
             insert_values.push(crate::value::Value::Text(dep_key));
         }

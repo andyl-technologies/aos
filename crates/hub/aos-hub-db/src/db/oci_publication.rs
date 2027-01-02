@@ -777,25 +777,24 @@ impl Database {
         let statements = vec![
             Statement::new(
                 "UPDATE oci_registry_state
-                 SET mutation_epoch = mutation_epoch + 1, updated_at = ?6
+                 SET mutation_epoch = mutation_epoch + 1, updated_at = ?5
                  WHERE registry_id = (SELECT registry_id FROM oci_publication_sessions
                    WHERE id = ?1 AND writer_id = ?2 AND token_id = ?3
-                     AND state = 'preparing' AND expires_at > ?6
-                     AND resource_version = ?7)
+                     AND state = 'preparing' AND expires_at > ?5
+                     AND resource_version = ?6)
                    AND NOT EXISTS (SELECT 1 FROM oci_gc_registry_locks registry_lock
                      WHERE registry_lock.registry_id = oci_registry_state.registry_id)
                    AND NOT EXISTS (SELECT 1 FROM oci_registry_purge_fences purge_fence
                      WHERE purge_fence.registry_id = oci_registry_state.registry_id
                        AND purge_fence.state = 'collecting')
                    AND EXISTS (SELECT 1 FROM surface_objects object
-                     WHERE object.id = ?5
+                     WHERE object.id = ?4
                        AND object.registry_id = oci_registry_state.registry_id
                        AND object.lifecycle_state = 'active')",
                 vals![
                     input.publication_id,
                     input.writer_id,
                     input.token_id,
-                    digest,
                     input.surface_object_id,
                     now,
                     input.expected_resource_version

@@ -1167,7 +1167,43 @@ impl Database {
                    AND object.object_kind = 'immutable'
                    AND object.lifecycle_state = 'active'
                    AND object.content_hash = ?3 AND object.size = ?4
-                 ON CONFLICT(surface_object_id, placement_id) DO NOTHING",
+                 ON CONFLICT(surface_object_id, placement_id) DO UPDATE SET
+                   state = CASE
+                     WHEN object_placements.observed_hash = excluded.observed_hash
+                       AND object_placements.observed_size = excluded.observed_size
+                     THEN excluded.state
+                     ELSE object_placements.state
+                   END,
+                   etag = CASE
+                     WHEN object_placements.observed_hash = excluded.observed_hash
+                       AND object_placements.observed_size = excluded.observed_size
+                     THEN excluded.etag
+                     ELSE object_placements.etag
+                   END,
+                   observed_inventory_generation = CASE
+                     WHEN object_placements.observed_hash = excluded.observed_hash
+                       AND object_placements.observed_size = excluded.observed_size
+                     THEN excluded.observed_inventory_generation
+                     ELSE object_placements.observed_inventory_generation
+                   END,
+                   observed_at = CASE
+                     WHEN object_placements.observed_hash = excluded.observed_hash
+                       AND object_placements.observed_size = excluded.observed_size
+                     THEN excluded.observed_at
+                     ELSE object_placements.observed_at
+                   END,
+                   catalog_object_resource_version = CASE
+                     WHEN object_placements.observed_hash = excluded.observed_hash
+                       AND object_placements.observed_size = excluded.observed_size
+                     THEN excluded.catalog_object_resource_version
+                     ELSE object_placements.catalog_object_resource_version
+                   END,
+                   provider_version = CASE
+                     WHEN object_placements.observed_hash = excluded.observed_hash
+                       AND object_placements.observed_size = excluded.observed_size
+                     THEN NULL
+                     ELSE object_placements.provider_version
+                   END",
                 vals![
                     registry_id,
                     object_key,
@@ -1897,15 +1933,10 @@ impl Database {
             .unchecked(),
             Statement::new(
                 "UPDATE oci_repositories SET resource_version = resource_version + 1,
-                    updated_at = ?4
-                 WHERE id = ?2 AND EXISTS (SELECT 1 FROM oci_repository_objects
-                   WHERE repository_id = ?2 AND digest = ?3)",
-                vals![
-                    source_repository_id,
-                    destination_repository_id,
-                    digest.to_string(),
-                    now
-                ],
+                    updated_at = ?3
+                 WHERE id = ?1 AND EXISTS (SELECT 1 FROM oci_repository_objects
+                   WHERE repository_id = ?1 AND digest = ?2)",
+                vals![destination_repository_id, digest.to_string(), now],
             )
             .expecting(1),
         ];

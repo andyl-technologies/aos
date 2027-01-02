@@ -104,7 +104,7 @@ pub(super) fn timestamp_publication_precondition(
         format!(
             "UPDATE registry_publications
                 SET state = state
-              WHERE publication_id = ?6
+              WHERE publication_id = ?5
                 AND registry_id = ?1
                 AND (state IN ('preparing', 'writing_pointers')
                   OR (state = 'ready'
@@ -118,22 +118,21 @@ pub(super) fn timestamp_publication_precondition(
                 AND EXISTS (SELECT 1 FROM registry_publication_objects declared
                     JOIN surface_objects object ON object.id = declared.surface_object_id
                    WHERE declared.publication_id = registry_publications.publication_id
-                     AND object.object_key = ?7
+                     AND object.object_key = ?6
                      AND declared.object_kind = 'mutable_pointer'
-                     AND ('sha256:' || declared.expected_hash) = ?5)
+                     AND ('sha256:' || declared.expected_hash) = ?4)
                 AND EXISTS (SELECT 1 FROM registry_publication_objects declared
                     JOIN surface_objects object ON object.id = declared.surface_object_id
                    WHERE declared.publication_id = registry_publications.publication_id
-                     AND object.object_key = ?8
+                     AND object.object_key = ?7
                      AND declared.object_kind = 'immutable'
                      AND ('sha256:' || declared.expected_hash) = ?2)
-                AND ?4 = COALESCE((SELECT MAX(timestamp_version) + 1
+                AND ?3 = COALESCE((SELECT MAX(timestamp_version) + 1
                     FROM release_timestamp_publications WHERE registry_id = ?1), 1)"
         ),
         vals![
             input.registry_id,
             input.snapshot_digest,
-            input.snapshot_version,
             input.timestamp_version,
             input.timestamp_digest,
             input.publication_id,
@@ -850,23 +849,22 @@ impl Database {
                             deployment_id, receipt_digest, receipt_json,
                             staging_receipt_digest, committed_at)
                          SELECT bundle.bundle_digest, bundle.registry_id, 'production',
-                                ?4, ?5, ?6, ?7, ?8, ?9
+                                ?3, ?4, ?5, ?6, ?7, ?8
                            FROM release_bundles bundle
                            JOIN registry_publications publication
-                             ON publication.publication_id = ?4
+                             ON publication.publication_id = ?3
                             AND publication.registry_id = bundle.registry_id
                            JOIN release_qualifications qualification
                              ON qualification.bundle_digest = bundle.bundle_digest
-                            AND qualification.staging_receipt_digest = ?8
-                            AND qualification.qualification_digest = ?10
+                            AND qualification.staging_receipt_digest = ?7
+                            AND qualification.qualification_digest = ?9
                           WHERE bundle.bundle_digest = ?1 AND bundle.registry_id = ?2
                             AND {COMMITTED_PUBLICATION_PREDICATE}
-                            AND ?5 = bundle.production_deployment_id"
+                            AND ?4 = bundle.production_deployment_id"
                     ),
                     vals![
                         publication.bundle_digest,
                         publication.registry_id,
-                        publication.environment,
                         publication.publication_id,
                         publication.deployment_id,
                         publication.receipt_digest,

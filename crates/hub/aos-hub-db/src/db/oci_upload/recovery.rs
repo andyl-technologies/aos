@@ -353,7 +353,8 @@ impl Database {
         Ok(expired)
     }
 
-    /// Lists a bounded page of terminal uploads with pending staging cleanup.
+    /// Lists a bounded page of terminal uploads with pending staging cleanup
+    /// eligible at the current wall-clock time.
     ///
     /// # Errors
     ///
@@ -363,7 +364,28 @@ impl Database {
         &self,
         limit: u32,
     ) -> Result<Vec<OciUploadCleanupRecord>> {
-        if limit == 0 || limit > 1_000 {
+        self.oci_upload_cleanup_candidates_at(aos_hub_model::clock::now_unix_secs(), limit)
+            .await
+    }
+
+    /// Lists a bounded page of terminal uploads with pending staging cleanup
+    /// eligible at `now`.
+    ///
+    /// Completed `manifest-hybrid-%` sessions keep their frozen placement and
+    /// binding pins until `finish_manifest_graph` finishes guarded catalog
+    /// admission and runs inline cleanup, or until their session deadline
+    /// (`expires_at <= now`) elapses.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for invalid bounds, malformed durable upload state,
+    /// non-contiguous chunks, or database failure.
+    pub async fn oci_upload_cleanup_candidates_at(
+        &self,
+        now: i64,
+        limit: u32,
+    ) -> Result<Vec<OciUploadCleanupRecord>> {
+        if now <= 0 || limit == 0 || limit > 1_000 {
             bail!("OCI upload cleanup bound is invalid");
         }
         let rows = self
@@ -373,9 +395,14 @@ impl Database {
                     "SELECT {OCI_UPLOAD_COLUMNS} FROM oci_upload_sessions
                      WHERE state IN('complete', 'cancelled', 'failed')
                        AND cleanup_state = 'pending'
-                     ORDER BY finished_at, id LIMIT ?1"
+                       AND NOT (
+                         state = 'complete'
+                         AND idempotency_key LIKE 'manifest-hybrid-%'
+                         AND expires_at > ?1
+                       )
+                     ORDER BY finished_at, id LIMIT ?2"
                 ),
-                &vals![i64::from(limit)],
+                &vals![now, i64::from(limit)],
             )
             .await?;
         let mut candidates = Vec::with_capacity(rows.len());
@@ -392,7 +419,10 @@ impl Database {
     /// The caller must first confirm that every recorded key is absent from
     /// the upload's frozen placement revision. Exact retries return the current
     /// terminal record. Completion clears the physical locator fields so the
-    /// immutable binding revision may be retired after no recovery work pins it.
+    /// immutable binding revision may be retired after no recovery work pins it,
+    /// while preserving `materialization_*` provenance pins for direct OCI
+    /// uploads (`authenticated_source_sha256 IS NOT NULL`) required by replay
+    /// validation.
     ///
     /// # Errors
     ///
@@ -416,17 +446,26 @@ impl Database {
                     staging_placement_resource_version = NULL,
                     staging_binding_id = NULL,
                     staging_binding_write_revision = NULL,
-                    materialization_placement_id = NULL,
-                    materialization_placement_resource_version = NULL,
-                    materialization_binding_id = NULL,
-                    materialization_binding_write_revision = NULL,
+                    materialization_placement_id = CASE
+                      WHEN authenticated_source_sha256 IS NOT NULL
+                      THEN materialization_placement_id ELSE NULL END,
+                    materialization_placement_resource_version = CASE
+                      WHEN authenticated_source_sha256 IS NOT NULL
+                      THEN materialization_placement_resource_version ELSE NULL END,
+                    materialization_binding_id = CASE
+                      WHEN authenticated_source_sha256 IS NOT NULL
+                      THEN materialization_binding_id ELSE NULL END,
+                    materialization_binding_write_revision = CASE
+                      WHEN authenticated_source_sha256 IS NOT NULL
+                      THEN materialization_binding_write_revision ELSE NULL END,
                     resource_version = resource_version + 1
                  WHERE id = ?1 AND resource_version = ?2
                    AND state IN('complete', 'cancelled', 'failed')
                    AND (cleanup_state = 'pending'
                      OR (cleanup_state = 'complete' AND
                        (staging_placement_id IS NOT NULL
-                        OR materialization_placement_id IS NOT NULL)))",
+                        OR (authenticated_source_sha256 IS NULL
+                            AND materialization_placement_id IS NOT NULL))))",
                 &vals![upload_id, expected_resource_version, now],
             )
             .await?;

@@ -327,6 +327,21 @@ fn oci_publication_confirmation_hash_fields(
     Sha256Digest::digest(&identity)
 }
 
+fn is_manifest_media_type(media_type: MediaType) -> bool {
+    media_type.is_image_manifest() || media_type.is_image_index()
+}
+
+fn descriptors_identity_compatible(existing: MediaType, size: u64, candidate: &Descriptor) -> bool {
+    if size != candidate.size {
+        return false;
+    }
+    if is_manifest_media_type(existing) || is_manifest_media_type(candidate.media_type) {
+        existing == candidate.media_type
+    } else {
+        true
+    }
+}
+
 fn validate_catalog(input: &IndexOciRepositoryCatalog) -> Result<()> {
     validate_catalog_with_readbacks(input, &[])
 }
@@ -433,7 +448,7 @@ fn validate_catalog_with_readbacks(
             let target = objects.get(&descriptor.digest).with_context(|| {
                 format!("OCI descriptor target {} is absent", descriptor.digest)
             })?;
-            if target.media_type != descriptor.media_type || target.size != descriptor.size {
+            if !descriptors_identity_compatible(target.media_type, target.size, descriptor) {
                 bail!(
                     "OCI descriptor target {} has conflicting identity",
                     descriptor.digest
@@ -883,37 +898,72 @@ fn extend_catalog_identity_guards(
             let size = i64::try_from(object.descriptor.size)
                 .context("OCI identity-guard size exceeds int64")?;
             let start = params.len() + 1;
-            sql.push_str(&format!(
-                " AND EXISTS (SELECT 1 FROM oci_repository_objects link
-                   JOIN oci_blobs stored_blob
-                     ON stored_blob.registry_id = link.registry_id
-                    AND stored_blob.digest = link.digest
-                   JOIN object_placements presence
-                     ON presence.surface_object_id = stored_blob.surface_object_id
-                    AND presence.registry_id = stored_blob.registry_id
-                   WHERE link.repository_id = oci_repositories.id
-                     AND link.digest = ?{start}
-                     AND link.media_type = ?{}
-                     AND stored_blob.byte_size = ?{}
-                     AND presence.placement_id = ?{}
-                     AND presence.state = 'present'
-                     AND presence.observed_hash = ?{}
-                     AND presence.observed_size = ?{}
-                     AND presence.etag IS NOT NULL)",
-                start + 1,
-                start + 2,
-                start + 3,
-                start + 4,
-                start + 5
-            ));
-            params.extend(vals![
-                object.descriptor.digest.to_string(),
-                object.descriptor.media_type.as_str(),
-                size,
-                input.placement_id,
-                object.descriptor.digest.encoded(),
-                size
-            ]);
+            if is_manifest_media_type(object.descriptor.media_type) {
+                sql.push_str(&format!(
+                    " AND EXISTS (SELECT 1 FROM oci_repository_objects link
+                       JOIN oci_blobs stored_blob
+                         ON stored_blob.registry_id = link.registry_id
+                        AND stored_blob.digest = link.digest
+                       JOIN object_placements presence
+                         ON presence.surface_object_id = stored_blob.surface_object_id
+                        AND presence.registry_id = stored_blob.registry_id
+                       WHERE link.repository_id = oci_repositories.id
+                         AND link.digest = ?{start}
+                         AND link.object_kind = 'manifest'
+                         AND link.media_type = ?{}
+                         AND stored_blob.byte_size = ?{}
+                         AND presence.placement_id = ?{}
+                         AND presence.state = 'present'
+                         AND presence.observed_hash = ?{}
+                         AND presence.observed_size = ?{}
+                         AND presence.etag IS NOT NULL)",
+                    start + 1,
+                    start + 2,
+                    start + 3,
+                    start + 4,
+                    start + 5
+                ));
+                params.extend(vals![
+                    object.descriptor.digest.to_string(),
+                    object.descriptor.media_type.as_str(),
+                    size,
+                    input.placement_id,
+                    object.descriptor.digest.encoded(),
+                    size
+                ]);
+            } else {
+                // Raw blobs are content-addressed by (repository_id, digest);
+                // per-manifest descriptor media types live on oci_descriptor_edges.
+                sql.push_str(&format!(
+                    " AND EXISTS (SELECT 1 FROM oci_repository_objects link
+                       JOIN oci_blobs stored_blob
+                         ON stored_blob.registry_id = link.registry_id
+                        AND stored_blob.digest = link.digest
+                       JOIN object_placements presence
+                         ON presence.surface_object_id = stored_blob.surface_object_id
+                        AND presence.registry_id = stored_blob.registry_id
+                       WHERE link.repository_id = oci_repositories.id
+                         AND link.digest = ?{start}
+                         AND link.object_kind = 'blob'
+                         AND stored_blob.byte_size = ?{}
+                         AND presence.placement_id = ?{}
+                         AND presence.state = 'present'
+                         AND presence.observed_hash = ?{}
+                         AND presence.observed_size = ?{}
+                         AND presence.etag IS NOT NULL)",
+                    start + 1,
+                    start + 2,
+                    start + 3,
+                    start + 4
+                ));
+                params.extend(vals![
+                    object.descriptor.digest.to_string(),
+                    size,
+                    input.placement_id,
+                    object.descriptor.digest.encoded(),
+                    size
+                ]);
+            }
         }
         statements.push(Statement::new(sql, params).expecting(1));
     }
@@ -2473,39 +2523,63 @@ impl Database {
         media_type: MediaType,
     ) -> Result<bool> {
         let byte_size = i64::try_from(byte_size).context("OCI object size exceeds int64")?;
-        Ok(self
-            .backend
-            .query_opt(
-                "SELECT 1
-                 FROM oci_repository_objects link
-                 JOIN oci_blobs stored_blob
-                   ON stored_blob.registry_id = link.registry_id
-                  AND stored_blob.digest = link.digest
-                 JOIN surface_objects object
-                   ON object.id = stored_blob.surface_object_id
-                  AND object.registry_id = stored_blob.registry_id
-                 JOIN object_placements presence
-                   ON presence.surface_object_id = object.id
-                  AND presence.registry_id = object.registry_id
-                 WHERE link.repository_id = ?1 AND link.digest = ?2
-                   AND presence.placement_id = ?3
-                   AND stored_blob.byte_size = ?4 AND link.media_type = ?5
-                   AND stored_blob.lifecycle_state = 'active'
-                   AND object.lifecycle_state = 'active'
-                   AND object.content_hash = ?6 AND object.size = ?4
-                   AND presence.state = 'present'
-                   AND presence.observed_hash = ?6
-                   AND presence.observed_size = ?4
-                   AND presence.etag IS NOT NULL
-                   AND presence.catalog_object_resource_version = object.resource_version",
-                &vals![
+        let (kind_predicate, params) = if is_manifest_media_type(media_type) {
+            (
+                "AND link.object_kind = 'manifest' AND link.media_type = ?6",
+                vals![
                     repository_id,
                     digest.to_string(),
                     placement_id,
                     byte_size,
-                    media_type.as_str(),
+                    digest.encoded(),
+                    media_type.as_str()
+                ],
+            )
+        } else {
+            // Raw blobs are content-addressed by (repository_id, digest);
+            // referencing an already-verified blob under a different descriptor
+            // media type stays valid while descriptor media types are recorded
+            // on oci_descriptor_edges.
+            (
+                "AND link.object_kind = 'blob'",
+                vals![
+                    repository_id,
+                    digest.to_string(),
+                    placement_id,
+                    byte_size,
                     digest.encoded()
                 ],
+            )
+        };
+        Ok(self
+            .backend
+            .query_opt(
+                &format!(
+                    "SELECT 1
+                     FROM oci_repository_objects link
+                     JOIN oci_blobs stored_blob
+                       ON stored_blob.registry_id = link.registry_id
+                      AND stored_blob.digest = link.digest
+                     JOIN surface_objects object
+                       ON object.id = stored_blob.surface_object_id
+                      AND object.registry_id = stored_blob.registry_id
+                     JOIN object_placements presence
+                       ON presence.surface_object_id = object.id
+                      AND presence.registry_id = object.registry_id
+                     WHERE link.repository_id = ?1 AND link.digest = ?2
+                       AND presence.placement_id = ?3
+                       AND stored_blob.byte_size = ?4
+                       {kind_predicate}
+                       AND stored_blob.lifecycle_state = 'active'
+                       AND object.lifecycle_state = 'active'
+                       AND object.content_hash = ?5 AND object.size = ?4
+                       AND presence.state = 'present'
+                       AND presence.observed_hash = ?5
+                       AND presence.observed_size = ?4
+                       AND presence.etag IS NOT NULL
+                       AND presence.catalog_object_resource_version = object.resource_version"
+                ),
+                &params,
             )
             .await?
             .is_some())
@@ -2743,12 +2817,10 @@ impl Database {
                 .oci_blob_for_repository(repository_id, digest)
                 .await?
                 .context("OCI repository graph object is absent")?;
-            if blob.byte_size != descriptor.size || blob.media_type != descriptor.media_type {
+            if !descriptors_identity_compatible(blob.media_type, blob.byte_size, &descriptor) {
                 bail!("OCI repository graph object has conflicting descriptor identity");
             }
-            let projection = if descriptor.media_type.is_image_manifest()
-                || descriptor.media_type.is_image_index()
-            {
+            let projection = if is_manifest_media_type(descriptor.media_type) {
                 let manifest = self
                     .oci_manifest_for_repository(
                         repository_id,
@@ -2762,9 +2834,11 @@ impl Database {
                 let projection = projection_from_records(&manifest, &edges)?;
                 for edge in edges {
                     if let Some(existing) = queued.get(&edge.descriptor.digest) {
-                        if existing.media_type != edge.descriptor.media_type
-                            || existing.size != edge.descriptor.size
-                        {
+                        if !descriptors_identity_compatible(
+                            existing.media_type,
+                            existing.size,
+                            &edge.descriptor,
+                        ) {
                             bail!("OCI repository graph edge has conflicting identity");
                         }
                     } else {
@@ -5928,6 +6002,346 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(completed.state, "complete");
+    }
+
+    #[tokio::test]
+    async fn record_oci_uploaded_object_refreshes_etag_on_matching_hash_and_size() {
+        let (db, registry_id, placement_id) = catalog_database().await;
+        let payload = b"immutable layer bytes refreshed with multipart etag";
+        let digest = Sha256Digest::digest(payload);
+        let size = payload.len() as u64;
+
+        let first = db
+            .record_oci_uploaded_object(
+                registry_id,
+                placement_id,
+                digest,
+                size,
+                "\"single-put-etag\"",
+                1_700_000_010,
+            )
+            .await
+            .unwrap();
+        assert_eq!(first.observed_etag, "\"single-put-etag\"");
+        assert_eq!(first.observed_at, 1_700_000_010);
+
+        // Simulate an earlier inventory populating a stale provider_version.
+        db.backend
+            .execute(
+                "UPDATE object_placements SET provider_version = 'stale-ver-1'
+                 WHERE surface_object_id = ?1 AND placement_id = ?2",
+                &vals![first.surface_object_id, placement_id],
+            )
+            .await
+            .unwrap();
+
+        // Re-uploading the exact same verified immutable bytes with a different
+        // multipart ETag refreshes the placement ETag, observation timestamp,
+        // and inventory generation while clearing stale provider_version.
+        let refreshed = db
+            .record_oci_uploaded_object(
+                registry_id,
+                placement_id,
+                digest,
+                size,
+                "\"multipart-etag-2\"",
+                1_700_000_020,
+            )
+            .await
+            .unwrap();
+        assert_eq!(refreshed.surface_object_id, first.surface_object_id);
+        assert_eq!(refreshed.observed_etag, "\"multipart-etag-2\"");
+        assert_eq!(refreshed.observed_at, 1_700_000_020);
+        assert!(refreshed.observed_inventory_generation > first.observed_inventory_generation);
+
+        let provider_version: Option<String> = db
+            .backend
+            .query_opt(
+                "SELECT provider_version FROM object_placements
+                 WHERE surface_object_id = ?1 AND placement_id = ?2",
+                &vals![first.surface_object_id, placement_id],
+            )
+            .await
+            .unwrap()
+            .unwrap()
+            .get(0)
+            .unwrap();
+        assert_eq!(provider_version, None);
+
+        // Conflicting size must fail closed without overwriting the placement.
+        assert!(
+            db.record_oci_uploaded_object(
+                registry_id,
+                placement_id,
+                digest,
+                size + 1,
+                "\"drifted-etag\"",
+                1_700_000_030,
+            )
+            .await
+            .is_err()
+        );
+        let unchanged_etag: String = db
+            .backend
+            .query_opt(
+                "SELECT etag FROM object_placements
+                 WHERE surface_object_id = ?1 AND placement_id = ?2",
+                &vals![first.surface_object_id, placement_id],
+            )
+            .await
+            .unwrap()
+            .unwrap()
+            .get(0)
+            .unwrap();
+        assert_eq!(unchanged_etag, "\"multipart-etag-2\"");
+    }
+
+    #[tokio::test]
+    async fn index_oci_repository_catalog_allows_reused_blob_descriptor_media_type_and_rejects_manifest_drift()
+     {
+        let (db, registry_id, placement_id) = catalog_database().await;
+        let shared_layer_bytes = b"shared compressed layer bytes";
+        let shared_layer_digest = Sha256Digest::digest(shared_layer_bytes);
+        let config_bytes = br#"{"architecture":"amd64","os":"linux","rootfs":{"type":"layers","diff_ids":["sha256:0000000000000000000000000000000000000000000000000000000000000001"]}}"#;
+        let config_digest = Sha256Digest::digest(config_bytes);
+
+        let docker_layer = Descriptor {
+            media_type: MediaType::DockerLayerGzip,
+            digest: shared_layer_digest,
+            size: shared_layer_bytes.len() as u64,
+            urls: Vec::new(),
+            annotations: Annotations::new(),
+            data: None,
+            artifact_type: None,
+            platform: None,
+        };
+        let oci_layer = Descriptor {
+            media_type: MediaType::OciLayerGzip,
+            digest: shared_layer_digest,
+            size: shared_layer_bytes.len() as u64,
+            urls: Vec::new(),
+            annotations: Annotations::new(),
+            data: None,
+            artifact_type: None,
+            platform: None,
+        };
+        let docker_config = Descriptor {
+            media_type: MediaType::DockerImageConfig,
+            digest: config_digest,
+            size: config_bytes.len() as u64,
+            urls: Vec::new(),
+            annotations: Annotations::new(),
+            data: None,
+            artifact_type: None,
+            platform: None,
+        };
+        let oci_config = Descriptor {
+            media_type: MediaType::OciImageConfig,
+            digest: config_digest,
+            size: config_bytes.len() as u64,
+            urls: Vec::new(),
+            annotations: Annotations::new(),
+            data: None,
+            artifact_type: None,
+            platform: None,
+        };
+
+        let manifest1 = ImageManifest {
+            schema_version: 2,
+            media_type: Some(MediaType::DockerImageManifest),
+            artifact_type: None,
+            config: docker_config.clone(),
+            layers: vec![docker_layer.clone()],
+            subject: None,
+            annotations: Annotations::new(),
+        };
+        let manifest1_bytes = aos_oci_types::to_canonical_json(&manifest1).unwrap();
+        let manifest1_digest = Sha256Digest::digest(&manifest1_bytes);
+        let manifest1_desc = Descriptor {
+            media_type: MediaType::DockerImageManifest,
+            digest: manifest1_digest,
+            size: manifest1_bytes.len() as u64,
+            urls: Vec::new(),
+            annotations: Annotations::new(),
+            data: None,
+            artifact_type: None,
+            platform: None,
+        };
+
+        let manifest2 = ImageManifest {
+            schema_version: 2,
+            media_type: Some(MediaType::OciImageManifest),
+            artifact_type: None,
+            config: oci_config.clone(),
+            layers: vec![oci_layer.clone()],
+            subject: None,
+            annotations: Annotations::new(),
+        };
+        let manifest2_bytes = aos_oci_types::to_canonical_json(&manifest2).unwrap();
+        let manifest2_digest = Sha256Digest::digest(&manifest2_bytes);
+        let manifest2_desc = Descriptor {
+            media_type: MediaType::OciImageManifest,
+            digest: manifest2_digest,
+            size: manifest2_bytes.len() as u64,
+            urls: Vec::new(),
+            annotations: Annotations::new(),
+            data: None,
+            artifact_type: None,
+            platform: None,
+        };
+
+        let repo_name = RepositoryName::parse("shared/blobs").unwrap();
+        let catalog1 = IndexOciRepositoryCatalog {
+            registry_id,
+            placement_id,
+            repository: repo_name.clone(),
+            objects: vec![
+                OciCatalogObject {
+                    descriptor: manifest1_desc.clone(),
+                    projection: Some(OciCatalogProjection::Manifest {
+                        document: manifest1,
+                        platform: Some(Platform::linux_amd64()),
+                        image_config: None,
+                    }),
+                },
+                OciCatalogObject {
+                    descriptor: docker_config,
+                    projection: None,
+                },
+                OciCatalogObject {
+                    descriptor: docker_layer,
+                    projection: None,
+                },
+            ],
+            root_digest: manifest1_digest,
+            tag: Some(Tag::parse("v1").unwrap()),
+            source_kind: "manual".into(),
+            actor_id: "test:reused-blob".into(),
+            observed_at: 1_700_000_100,
+        };
+        record_catalog_bytes(&db, &catalog1).await;
+        let repository = db.index_oci_repository_catalog(&catalog1).await.unwrap();
+
+        // Record only the second manifest's bytes; config and shared layer are reused.
+        db.record_oci_uploaded_object(
+            registry_id,
+            placement_id,
+            manifest2_digest,
+            manifest2_bytes.len() as u64,
+            "\"manifest2-etag\"",
+            1_700_000_101,
+        )
+        .await
+        .unwrap();
+
+        // Raw blob placement lookup succeeds under both media types and octet-stream.
+        for media_type in [
+            MediaType::DockerLayerGzip,
+            MediaType::OciLayerGzip,
+            MediaType::OctetStream,
+        ] {
+            assert!(
+                db.oci_repository_object_has_placement(
+                    repository.id,
+                    shared_layer_digest,
+                    placement_id,
+                    shared_layer_bytes.len() as u64,
+                    media_type,
+                )
+                .await
+                .unwrap(),
+                "expected raw blob placement match for {media_type:?}"
+            );
+        }
+
+        // Manifest placement lookup stays strictly typed by manifest media type.
+        assert!(
+            db.oci_repository_object_has_placement(
+                repository.id,
+                manifest1_digest,
+                placement_id,
+                manifest1_bytes.len() as u64,
+                MediaType::DockerImageManifest,
+            )
+            .await
+            .unwrap()
+        );
+        assert!(
+            !db.oci_repository_object_has_placement(
+                repository.id,
+                manifest1_digest,
+                placement_id,
+                manifest1_bytes.len() as u64,
+                MediaType::OciImageManifest,
+            )
+            .await
+            .unwrap()
+        );
+
+        let catalog2 = IndexOciRepositoryCatalog {
+            registry_id,
+            placement_id,
+            repository: repo_name,
+            objects: vec![
+                OciCatalogObject {
+                    descriptor: manifest2_desc.clone(),
+                    projection: Some(OciCatalogProjection::Manifest {
+                        document: manifest2,
+                        platform: Some(Platform::linux_amd64()),
+                        image_config: None,
+                    }),
+                },
+                OciCatalogObject {
+                    descriptor: oci_config,
+                    projection: None,
+                },
+                OciCatalogObject {
+                    descriptor: oci_layer,
+                    projection: None,
+                },
+            ],
+            root_digest: manifest2_digest,
+            tag: Some(Tag::parse("v2").unwrap()),
+            source_kind: "manual".into(),
+            actor_id: "test:reused-blob".into(),
+            observed_at: 1_700_000_102,
+        };
+        db.index_oci_repository_catalog(&catalog2).await.unwrap();
+
+        let edges1 = db
+            .oci_descriptor_edges(repository.id, manifest1_digest)
+            .await
+            .unwrap();
+        let edges2 = db
+            .oci_descriptor_edges(repository.id, manifest2_digest)
+            .await
+            .unwrap();
+        assert_eq!(
+            edges1
+                .iter()
+                .find(|edge| edge.role == "layer")
+                .unwrap()
+                .descriptor
+                .media_type,
+            MediaType::DockerLayerGzip
+        );
+        assert_eq!(
+            edges2
+                .iter()
+                .find(|edge| edge.role == "layer")
+                .unwrap()
+                .descriptor
+                .media_type,
+            MediaType::OciLayerGzip
+        );
+
+        // Closed-graph walk across both manifests sharing the same raw blob
+        // under different descriptor media types must succeed.
+        let closed = db
+            .oci_repository_closed_graph(repository.id, &[manifest1_desc, manifest2_desc])
+            .await
+            .unwrap();
+        assert_eq!(closed.len(), 4);
     }
 }
 row_decoder!(fn row_to_oci_repository(r) -> OciRepositoryRecord {

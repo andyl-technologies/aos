@@ -992,3 +992,231 @@ async fn connect_http_direct_production_edge_commit_and_channel_advance_e2e() {
 
     server.abort();
 }
+
+#[tokio::test]
+async fn commit_and_promote_release_publication_replay_identity_checks() {
+    use aos_release_format::canonical;
+    use aos_release_format::evidence::Outcome;
+    use aos_release_format::receipt::{
+        QUALIFICATION_RECEIPT, RECEIPT_SIGNATURE_DOMAIN, SIGNED_RECEIPT, SignedEnvelope,
+        StagingTestApproval,
+    };
+    use ed25519_dalek::Signer as _;
+
+    let encode = |bytes: &[u8]| base64::engine::general_purpose::STANDARD.encode(bytes);
+    let publication_seed = [7_u8; 32];
+    let publication_public = ed25519_dalek::SigningKey::from_bytes(&publication_seed)
+        .verifying_key()
+        .to_bytes();
+    let qualification_seed = [9_u8; 32];
+    let qualification_key = ed25519_dalek::SigningKey::from_bytes(&qualification_seed);
+    let qualification_public = qualification_key.verifying_key().to_bytes();
+
+    let staging_authority = Arc::new(
+        Ed25519ReleaseEvidenceAuthority::from_base64(
+            STAGING,
+            "publication-key",
+            &encode(&publication_seed),
+            "channel-key",
+            &encode(&[8_u8; 32]),
+            BTreeMap::from([("publication-key".into(), encode(&publication_public))]),
+            BTreeMap::from([("qualification-key".into(), encode(&qualification_public))]),
+        )
+        .unwrap(),
+    );
+    let production_authority = Arc::new(
+        Ed25519ReleaseEvidenceAuthority::from_base64(
+            PRODUCTION,
+            "publication-key",
+            &encode(&publication_seed),
+            "channel-key",
+            &encode(&[8_u8; 32]),
+            BTreeMap::from([("publication-key".into(), encode(&publication_public))]),
+            BTreeMap::from([("qualification-key".into(), encode(&qualification_public))]),
+        )
+        .unwrap(),
+    );
+
+    let (base_service, db, auth) = super::cache_upload_tests::release_test_service().await;
+    let org_id = db.create_org("andyl", "Andyl").await.unwrap();
+    db.create_managed_registry(org_id, "", "experimental", "public", &[], true)
+        .await
+        .unwrap();
+    let registry = db.registry_by_slug(REGISTRY).await.unwrap().unwrap();
+    ready_publication(&db, registry.id, "replay-base", '1').await;
+    ready_publication(&db, registry.id, "replay-staging-1", '2').await;
+    ready_publication(&db, registry.id, "replay-staging-2", '3').await;
+    ready_publication(&db, registry.id, "replay-prod-1", '4').await;
+    ready_publication(&db, registry.id, "replay-prod-2", '5').await;
+
+    let staging_service = base_service.with_release_evidence(staging_authority.clone());
+
+    let bundle_digest = Sha256Digest::of_bytes(b"replay-bundle").to_string();
+    let manifest_digest = Sha256Digest::of_bytes(b"replay-manifest").to_string();
+    staging_service
+        .begin_release_publication(
+            Some(&auth),
+            pb::BeginReleasePublicationRequest {
+                registry: REGISTRY.into(),
+                bundle_digest: bundle_digest.clone(),
+                release_id: "2026.04.0".into(),
+                manifest_digest: manifest_digest.clone(),
+                registry_base_commit: BASE_COMMIT.into(),
+                staging_deployment_id: STAGING.into(),
+                production_deployment_id: PRODUCTION.into(),
+                backing_publication_id: "replay-base".into(),
+            },
+        )
+        .await
+        .unwrap();
+
+    // 1. Initial staging commit and idempotent staging replay on matching deployment.
+    let staging_receipt = staging_service
+        .commit_release_publication(
+            Some(&auth),
+            pb::CommitReleasePublicationRequest {
+                registry: REGISTRY.into(),
+                bundle_digest: bundle_digest.clone(),
+                environment: "staging".into(),
+                publication_id: "replay-staging-1".into(),
+                expected_deployment_id: STAGING.into(),
+                staging_receipt_digest: String::new(),
+                destination: "staging/edge".into(),
+            },
+        )
+        .await
+        .unwrap();
+    let staging_replay = staging_service
+        .commit_release_publication(
+            Some(&auth),
+            pb::CommitReleasePublicationRequest {
+                registry: REGISTRY.into(),
+                bundle_digest: bundle_digest.clone(),
+                environment: "staging".into(),
+                publication_id: "replay-staging-2".into(),
+                expected_deployment_id: STAGING.into(),
+                staging_receipt_digest: String::new(),
+                destination: "staging/edge".into(),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(staging_replay, staging_receipt);
+
+    // Switch the service to the production deployment authority sharing the same DB.
+    let production_service = staging_service.with_release_evidence(production_authority);
+
+    // Staging replay from a different deployment MUST fail closed.
+    let wrong_deployment = production_service
+        .commit_release_publication(
+            Some(&auth),
+            pb::CommitReleasePublicationRequest {
+                registry: REGISTRY.into(),
+                bundle_digest: bundle_digest.clone(),
+                environment: "staging".into(),
+                publication_id: "replay-staging-1".into(),
+                expected_deployment_id: PRODUCTION.into(),
+                staging_receipt_digest: String::new(),
+                destination: "staging/edge".into(),
+            },
+        )
+        .await;
+    assert!(
+        matches!(wrong_deployment, Err(RpcError::FailedPrecondition(_))),
+        "CommitReleasePublication replay must reject mismatched deployment_id: {wrong_deployment:?}"
+    );
+
+    // 2. Build signed qualification evidence for staging_receipt.
+    let approval = StagingTestApproval {
+        schema_version: QUALIFICATION_RECEIPT.into(),
+        staging_receipt_digest: Sha256Digest::parse(&staging_receipt.receipt_digest).unwrap(),
+        manifest_digest: Sha256Digest::parse(&manifest_digest).unwrap(),
+        policy_id: "staging-smoke-v1".into(),
+        policy_digest: Sha256Digest::of_bytes(b"smoke-policy"),
+        result: Outcome::Passed,
+        report_digest: Sha256Digest::of_bytes(b"smoke-passed"),
+        authority_id: "qualification-key".into(),
+        nonce: "0123456789abcdef".repeat(4),
+        qualified_at: "2026-04-01T00:00:00Z".into(),
+    };
+    let approval_bytes = canonical::to_vec(&approval).unwrap();
+    let approval_json = String::from_utf8(approval_bytes.clone()).unwrap();
+    let sig_digest = Sha256Digest::separated(RECEIPT_SIGNATURE_DOMAIN, &approval_bytes);
+    let signature = qualification_key.sign(sig_digest.as_bytes());
+    let signed_approval = SignedEnvelope {
+        schema_version: SIGNED_RECEIPT.into(),
+        key_id: "qualification-key".into(),
+        payload: serde_json::from_slice(&approval_bytes).unwrap(),
+        signature_base64: encode(&signature.to_bytes()),
+    };
+    let signed_approval_bytes = canonical::to_vec(&signed_approval).unwrap();
+    let qualification_digest = Sha256Digest::of_bytes(&signed_approval_bytes).to_string();
+    let signed_approval_json = String::from_utf8(signed_approval_bytes).unwrap();
+
+    // 3. Initial PromoteReleasePublication succeeds with publication_id = "replay-prod-1".
+    let promoted = production_service
+        .promote_release_publication(
+            Some(&auth),
+            pb::PromoteReleasePublicationRequest {
+                registry: REGISTRY.into(),
+                bundle_digest: bundle_digest.clone(),
+                publication_id: "replay-prod-1".into(),
+                expected_deployment_id: PRODUCTION.into(),
+                staging_receipt_digest: staging_receipt.receipt_digest.clone(),
+                signed_staging_receipt_json: staging_receipt.signed_receipt_json.clone(),
+                qualification_digest: qualification_digest.clone(),
+                qualification_receipt_json: approval_json.clone(),
+                signed_qualification_json: signed_approval_json.clone(),
+                destination: "production/edge".into(),
+            },
+        )
+        .await
+        .unwrap();
+
+    // 4. Retrying PromoteReleasePublication after a duplicate surface upload
+    //    (new publication_id = "replay-prod-2") MUST return the committed
+    //    receipt instead of wedging with FailedPrecondition.
+    let replayed_promotion = production_service
+        .promote_release_publication(
+            Some(&auth),
+            pb::PromoteReleasePublicationRequest {
+                registry: REGISTRY.into(),
+                bundle_digest: bundle_digest.clone(),
+                publication_id: "replay-prod-2".into(),
+                expected_deployment_id: PRODUCTION.into(),
+                staging_receipt_digest: staging_receipt.receipt_digest.clone(),
+                signed_staging_receipt_json: staging_receipt.signed_receipt_json.clone(),
+                qualification_digest: qualification_digest.clone(),
+                qualification_receipt_json: approval_json.clone(),
+                signed_qualification_json: signed_approval_json.clone(),
+                destination: "production/edge".into(),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(replayed_promotion, promoted);
+
+    // 5. Promotion replay from a different deployment MUST fail closed.
+    let staging_service = production_service.with_release_evidence(staging_authority);
+    let wrong_promo_deployment = staging_service
+        .promote_release_publication(
+            Some(&auth),
+            pb::PromoteReleasePublicationRequest {
+                registry: REGISTRY.into(),
+                bundle_digest,
+                publication_id: "replay-prod-2".into(),
+                expected_deployment_id: STAGING.into(),
+                staging_receipt_digest: staging_receipt.receipt_digest,
+                signed_staging_receipt_json: staging_receipt.signed_receipt_json,
+                qualification_digest,
+                qualification_receipt_json: approval_json,
+                signed_qualification_json: signed_approval_json,
+                destination: "production/edge".into(),
+            },
+        )
+        .await;
+    assert!(
+        matches!(wrong_promo_deployment, Err(RpcError::FailedPrecondition(_))),
+        "PromoteReleasePublication replay must reject mismatched deployment_id: {wrong_promo_deployment:?}"
+    );
+}

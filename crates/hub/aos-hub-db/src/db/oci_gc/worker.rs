@@ -413,18 +413,22 @@ impl Database {
         }
         self.backend
             .checked_batch(&[
+                // Cast nullable text parameters (`?5` conditional_etag, `?6`
+                // provider_request_id) so PostgreSQL binds an explicit text OID
+                // instead of failing inconsistent parameter type deduction across
+                // KEYTEXT*/VARCHAR and TEXT comparisons when bound as NULL.
                 Statement::new(
                     format!(
                         "INSERT INTO oci_gc_deletion_evidence
                        (action_id, response_idempotency_key, outcome,
                         conditional_etag, provider_request_id, confirmed_at)
-                     SELECT action.id, ?3, ?4, ?5, ?6, ?7
+                     SELECT action.id, ?3, ?4, CAST(?5 AS TEXT), CAST(?6 AS TEXT), ?7
                      FROM oci_gc_placement_actions action
                      WHERE action.id = ?1 AND action.state = 'claimed'
                        AND action.claim_token = ?2
                        AND action.lease_expires_at > ?7 AND {} AND {}
                        AND (?4 = 'already_absent'
-                         OR action.expected_strong_etag = ?5)",
+                         OR action.expected_strong_etag = CAST(?5 AS TEXT))",
                         gc_action_authorization_sql("action", "?7"),
                         gc_action_parent_confirmed_sql("action")
                     ),

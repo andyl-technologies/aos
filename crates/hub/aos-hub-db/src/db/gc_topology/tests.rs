@@ -7214,3 +7214,71 @@ async fn orphan_archives_recorded_across_publications_kept_until_adopted_or_swep
         .unwrap();
     assert_eq!(phase, "nar");
 }
+
+#[tokio::test]
+async fn stage_cache_object_presence_and_idempotent_accept_none_optional_fields() {
+    let db = gc_fixture().await;
+    install_inventory_placement(&db).await;
+    db.begin_cache_inventory_topology(1, 2, 0, "inv-null", 5_000, 5_600)
+        .await
+        .unwrap();
+    db.stage_cache_surface_object_identity(
+        1,
+        2,
+        1,
+        "inv-null",
+        "nar/missing-one.nar.zst",
+        &"a".repeat(64),
+        42,
+    )
+    .await
+    .unwrap();
+    db.stage_cache_surface_object_identity(
+        1,
+        2,
+        1,
+        "inv-null",
+        "nar/missing-two.nar.zst",
+        &"b".repeat(64),
+        84,
+    )
+    .await
+    .unwrap();
+
+    db.stage_cache_object_presence(
+        "inv-null",
+        &CacheObjectPresenceObservation {
+            cache_id: 1,
+            inventory_generation: 2,
+            object_key: "nar/missing-one.nar.zst".into(),
+            placement_id: 1,
+            state: "missing".into(),
+            observed_hash: None,
+            observed_size: None,
+            etag: None,
+            provider_version: None,
+            observed_at: 5_001,
+        },
+    )
+    .await
+    .unwrap();
+
+    let idempotent_obs = CacheObjectPresenceObservation {
+        cache_id: 1,
+        inventory_generation: 2,
+        object_key: "nar/missing-two.nar.zst".into(),
+        placement_id: 1,
+        state: "missing".into(),
+        observed_hash: None,
+        observed_size: None,
+        etag: None,
+        provider_version: None,
+        observed_at: 5_002,
+    };
+    db.stage_cache_object_presence_idempotent("inv-null", &idempotent_obs)
+        .await
+        .unwrap();
+    db.stage_cache_object_presence_idempotent("inv-null", &idempotent_obs)
+        .await
+        .unwrap();
+}

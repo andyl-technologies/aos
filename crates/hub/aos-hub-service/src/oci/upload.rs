@@ -147,7 +147,7 @@ pub async fn recover_expired_oci_work(
 ) -> anyhow::Result<OciRecoverySummary> {
     let expired_publications = db.expire_due_oci_publications(now, limit).await?;
     let expired_uploads = db.expire_due_oci_uploads(now, limit).await?;
-    let candidates = db.oci_upload_cleanup_candidates(limit).await?;
+    let candidates = db.oci_upload_cleanup_candidates_at(now, limit).await?;
     let mut cleaned_uploads = 0_u32;
     for candidate in candidates {
         cleanup_upload_staging(db, writers, &candidate, now).await?;

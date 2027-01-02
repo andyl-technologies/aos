@@ -460,6 +460,21 @@ async fn publish_new(
     policy: ReadBackPolicy,
     printer: &Printer,
 ) -> Result<SignedReceipt> {
+    // If a prior attempt already committed this bundle on the surface before
+    // local receipt/journal persistence finished, verify the published objects
+    // and reuse that committed receipt instead of uploading a duplicate.
+    if let Ok(existing) = client.published_receipt(bundle.bundle_digest).await {
+        printer.info(
+            "Found existing committed publication receipt on surface; verifying published objects",
+        );
+        let verified =
+            verify_existing_publication(client, projected, bundle, policy, printer).await?;
+        if verified != existing {
+            bail!("anonymous receipt read-back changed while verifying existing publication");
+        }
+        return Ok(verified);
+    }
+
     let plan = &bundle.plan;
     let publication = match stage {
         Some(revision) => {
@@ -604,5 +619,259 @@ fn require_receipt_binds(
         // receipt that this journal already recorded.
         (Some(_), Some(predecessor)) if journal.contains_evidence(predecessor) => Ok(()),
         _ => bail!("publication receipt continuity differs from the destination's role"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use anyhow::{Result, bail};
+    use aos_cli_ui::output::Printer;
+    use aos_registry_format::staging::StageRevision;
+    use aos_release_coordinator::readback::{ReadBackPolicy, ReadBackReport, SurfaceObject};
+    use aos_release_coordinator::surface_layout;
+    use aos_release_format::canonical;
+    use aos_release_format::digest::Sha256Digest;
+    use aos_release_format::plan::{
+        PlannedDestination, PlannedSurface, ReleasePlan, SurfaceKind, SurfaceRole,
+    };
+    use aos_release_format::receipt::{
+        ChannelReceipt, PUBLICATION_RECEIPT, PublicationReceipt, SIGNED_RECEIPT, SignedEnvelope,
+    };
+    use aos_release_format::verify::VerificationSummary;
+    use async_trait::async_trait;
+
+    use super::publish_new;
+    use crate::surface::{
+        ChannelAdvance, ChannelExpectation, ContainerGraphUpload, PublicationRequest,
+        PublishedSurface, SignedReceipt, StagedSurface, SurfaceClient, TimestampPublication,
+        TimestampReceipt,
+    };
+    use crate::verify::VerifiedBundle;
+
+    struct AlreadyCommittedSurface {
+        surface: PlannedSurface,
+        receipt: SignedReceipt,
+        publish_calls: AtomicUsize,
+        finalize_calls: AtomicUsize,
+        receipt_calls: AtomicUsize,
+        read_back_calls: AtomicUsize,
+    }
+
+    #[async_trait(?Send)]
+    impl SurfaceClient for AlreadyCommittedSurface {
+        fn surface(&self) -> &PlannedSurface {
+            &self.surface
+        }
+
+        async fn verify_identity(&self) -> Result<()> {
+            Ok(())
+        }
+
+        async fn stage_surface(
+            &self,
+            _root: &Path,
+            _revision: &StageRevision,
+            _printer: &Printer,
+        ) -> Result<StagedSurface> {
+            bail!("unexpected stage_surface call")
+        }
+
+        async fn finalize_stage(
+            &self,
+            _root: &Path,
+            _revision: &StageRevision,
+            _base_commit: &str,
+            _printer: &Printer,
+        ) -> Result<PublishedSurface> {
+            self.finalize_calls.fetch_add(1, Ordering::SeqCst);
+            bail!("finalize_stage must not be called when receipt already exists")
+        }
+
+        async fn publish_surface(
+            &self,
+            _root: &Path,
+            _base_commit: &str,
+            _container: Option<ContainerGraphUpload<'_>>,
+            _printer: &Printer,
+        ) -> Result<PublishedSurface> {
+            self.publish_calls.fetch_add(1, Ordering::SeqCst);
+            bail!("publish_surface must not be called when receipt already exists")
+        }
+
+        async fn read_back(
+            &self,
+            objects: &[SurfaceObject],
+            _policy: ReadBackPolicy,
+        ) -> Result<ReadBackReport> {
+            self.read_back_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(ReadBackReport {
+                total_objects: objects.len(),
+                verified_objects: objects.len(),
+                range_probed_objects: 0,
+            })
+        }
+
+        async fn receipt(&self, _request: &PublicationRequest<'_>) -> Result<SignedReceipt> {
+            self.receipt_calls.fetch_add(1, Ordering::SeqCst);
+            bail!("receipt must not be called when receipt already exists")
+        }
+
+        async fn published_receipt(&self, _bundle_digest: Sha256Digest) -> Result<SignedReceipt> {
+            Ok(self.receipt.clone())
+        }
+
+        async fn current_generation(
+            &self,
+            _channel: &str,
+            _known: &[ChannelReceipt],
+        ) -> Result<u64> {
+            Ok(0)
+        }
+
+        async fn advance_ring(&self, _request: &ChannelAdvance<'_>) -> Result<SignedReceipt> {
+            bail!("unexpected advance_ring call")
+        }
+
+        async fn read_back_channel(&self, _expected: &ChannelExpectation<'_>) -> Result<()> {
+            bail!("unexpected read_back_channel call")
+        }
+
+        async fn bootstrap(
+            &self,
+            _root: &Path,
+            _base_commit: &str,
+            _printer: &Printer,
+        ) -> Result<PublishedSurface> {
+            bail!("unexpected bootstrap call")
+        }
+
+        async fn publish_timestamp(
+            &self,
+            _root: &Path,
+            _request: &TimestampPublication<'_>,
+            _printer: &Printer,
+        ) -> Result<TimestampReceipt> {
+            bail!("unexpected publish_timestamp call")
+        }
+    }
+
+    #[tokio::test]
+    async fn publish_new_reuses_existing_committed_receipt_without_duplicate_upload() {
+        let dir = tempfile::tempdir().unwrap();
+        let bundle_dir = dir.path().join("bundle");
+        let plan: ReleasePlan =
+            crate::workflow::testing::sample_plan("release-2026.9.0-dev.20260929.7").unwrap();
+        let plan_bytes = canonical::to_vec(&plan).unwrap();
+        let plan_digest = Sha256Digest::of_bytes(&plan_bytes);
+        let manifest_bytes = br#"{"schema_version":"test"}"#.to_vec();
+        let manifest_digest = Sha256Digest::of_bytes(&manifest_bytes);
+        let bundle_digest = Sha256Digest::of_bytes(b"already-committed-bundle");
+
+        // Build a minimal valid projected surface using an empty release manifest payload.
+        let payload = aos_release_format::manifest::ReleaseManifestV1 {
+            schema_version: aos_release_format::RELEASE_MANIFEST_V2.into(),
+            plan_digest,
+            release_id: plan.release_id.clone(),
+            version: plan.version.clone(),
+            release_class: plan.release_class,
+            registry: plan.registry.clone(),
+            source_commit: plan.source.commit.clone(),
+            packages: Vec::new(),
+            images: Vec::new(),
+            artifacts: Vec::new(),
+        };
+        std::fs::create_dir_all(&bundle_dir).unwrap();
+        let projection = surface_layout::plan_surface_layout(&bundle_dir, &payload).unwrap();
+        let projected =
+            surface_layout::materialize(&bundle_dir, &[], &projection, &manifest_bytes, None)
+                .unwrap();
+        std::fs::create_dir_all(projected.root().join("info")).unwrap();
+        std::fs::write(
+            projected.root().join("info/refs"),
+            format!("{}\trefs/heads/main\n", "0".repeat(64)),
+        )
+        .unwrap();
+        std::fs::write(projected.root().join("HEAD"), "ref: refs/heads/main\n").unwrap();
+
+        let receipt_payload = PublicationReceipt {
+            schema_version: PUBLICATION_RECEIPT.into(),
+            destination: "production/edge".into(),
+            surface_role: SurfaceRole::Production,
+            surface_kind: SurfaceKind::Hub,
+            surface_identity: "hub-prod".into(),
+            registry: plan.registry.clone(),
+            release_id: plan.release_id.clone(),
+            manifest_digest,
+            bundle_digest,
+            operation_id: "prior-committed-pub".into(),
+            predecessor_receipt_digest: None,
+            committed_at: "2026-09-29T00:00:01Z".into(),
+        };
+        let envelope = SignedEnvelope {
+            schema_version: SIGNED_RECEIPT.into(),
+            key_id: "pub-key".into(),
+            payload: serde_json::to_value(&receipt_payload).unwrap(),
+            signature_base64: "AAAA".into(),
+        };
+        let existing_receipt = SignedReceipt::new(canonical::to_vec(&envelope).unwrap());
+
+        let bundle = VerifiedBundle {
+            plan: plan.clone(),
+            manifest: aos_release_format::manifest::ManifestEnvelopeV1 {
+                schema_version: aos_release_format::manifest::MANIFEST_ENVELOPE_V1.into(),
+                payload_digest: manifest_digest,
+                payload,
+                signatures: Vec::new(),
+            },
+            summary: VerificationSummary {
+                schema_version: "aos.release.verify-result/v1",
+                release_id: plan.release_id.clone(),
+                version: plan.version.clone(),
+                plan_digest,
+                manifest_digest,
+                artifact_count: 0,
+                signatures_verified: 0,
+            },
+            bundle_digest,
+            captured: crate::capture::CapturedBundle {
+                plan_bytes,
+                manifest_bytes,
+                files: Vec::new(),
+            },
+            manifest_keys: Vec::new(),
+        };
+        let destination: PlannedDestination = plan.destinations[0].clone();
+        let client = AlreadyCommittedSurface {
+            surface: plan.surfaces[0].clone(),
+            receipt: existing_receipt.clone(),
+            publish_calls: AtomicUsize::new(0),
+            finalize_calls: AtomicUsize::new(0),
+            receipt_calls: AtomicUsize::new(0),
+            read_back_calls: AtomicUsize::new(0),
+        };
+        let printer = Printer::new(0, true, false);
+
+        let returned = publish_new(
+            &client,
+            &projected,
+            &bundle,
+            &destination,
+            None,
+            None,
+            None,
+            ReadBackPolicy::Sampled,
+            &printer,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(returned, existing_receipt);
+        assert_eq!(client.publish_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(client.finalize_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(client.receipt_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(client.read_back_calls.load(Ordering::SeqCst), 1);
     }
 }

@@ -270,11 +270,16 @@ impl Database {
                 ],
             )
             .expecting(1),
+            // Cast nullable parameters reused across KEYTEXT*/VARCHAR and TEXT
+            // comparisons (`?6` observed_hash) and nullable projection columns
+            // so PostgreSQL receives explicit OIDs when bound as NULL.
             Statement::new(
                 "INSERT INTO cache_inventory_object_observations
                  (object_key, cache_id, generation, placement_id,
                   state, observed_hash, observed_size, etag, observed_at, provider_version)
-                 SELECT staged.object_key, ?3, ?4, placement.id, ?5, ?6, ?7, ?8, ?9, ?11
+                 SELECT staged.object_key, ?3, ?4, placement.id, ?5,
+                        CAST(?6 AS TEXT), CAST(?7 AS BIGINT), CAST(?8 AS TEXT), ?9,
+                        CAST(?11 AS TEXT)
                  FROM cache_inventory_staged_surface_objects staged
                  JOIN surface_placements placement ON placement.id = ?2
                  JOIN cache_inventory_generations inventory
@@ -289,8 +294,8 @@ impl Database {
                    AND inventory.owner_token = ?10
                    AND scan.completed_at IS NULL
                    AND scan.placement_resource_version = placement.resource_version
-                   AND (?5 <> 'present' OR (staged.content_hash = ?6
-                     AND staged.size = ?7))",
+                   AND (?5 <> 'present' OR (staged.content_hash = CAST(?6 AS TEXT)
+                     AND staged.size = CAST(?7 AS BIGINT)))",
                 vals![
                     input.object_key,
                     input.placement_id,
@@ -364,11 +369,16 @@ impl Database {
                 ],
             )
             .expecting(1),
+            // Cast nullable parameters reused across KEYTEXT*/VARCHAR and TEXT
+            // comparisons (`?6` observed_hash) and nullable projection columns
+            // so PostgreSQL receives explicit OIDs when bound as NULL.
             Statement::new(
                 "INSERT INTO cache_inventory_object_observations
                  (object_key, cache_id, generation, placement_id,
                   state, observed_hash, observed_size, etag, observed_at, provider_version)
-                 SELECT staged.object_key, ?3, ?4, placement.id, ?5, ?6, ?7, ?8, ?9, ?11
+                 SELECT staged.object_key, ?3, ?4, placement.id, ?5,
+                        CAST(?6 AS TEXT), CAST(?7 AS BIGINT), CAST(?8 AS TEXT), ?9,
+                        CAST(?11 AS TEXT)
                  FROM cache_inventory_staged_surface_objects staged
                  JOIN surface_placements placement ON placement.id = ?2
                  JOIN cache_inventory_generations inventory
@@ -383,8 +393,8 @@ impl Database {
                    AND inventory.owner_token = ?10
                    AND scan.completed_at IS NULL
                    AND scan.placement_resource_version = placement.resource_version
-                   AND (?5 <> 'present' OR (staged.content_hash = ?6
-                     AND staged.size = ?7))
+                   AND (?5 <> 'present' OR (staged.content_hash = CAST(?6 AS TEXT)
+                     AND staged.size = CAST(?7 AS BIGINT)))
                  ON CONFLICT(cache_id, generation, placement_id, object_key) DO NOTHING",
                 vals![
                     input.object_key,

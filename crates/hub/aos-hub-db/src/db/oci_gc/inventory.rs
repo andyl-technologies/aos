@@ -687,19 +687,9 @@ impl Database {
                     "INSERT INTO oci_registry_state
                        (registry_id, mutation_epoch, charged_bytes,
                         charged_objects, updated_at)
-                     SELECT ?1, 0, 0, 0, ?9 FROM registries WHERE id = ?1
+                     SELECT ?1, 0, 0, 0, ?2 FROM registries WHERE id = ?1
                      ON CONFLICT(registry_id) DO NOTHING",
-                    vals![
-                        input.registry_id,
-                        input.placement_id,
-                        input.expected_placement_resource_version,
-                        input.expected_placement_observation_version,
-                        input.collector_id,
-                        input.idempotency_key,
-                        input.collector_claim_token,
-                        collector_lease_expires_at,
-                        input.now
-                    ],
+                    vals![input.registry_id, input.now],
                 )
                 .unchecked(),
                 Statement::new(

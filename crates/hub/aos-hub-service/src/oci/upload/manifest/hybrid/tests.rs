@@ -1942,6 +1942,378 @@ async fn hybrid_manifest_and_tagged_index_clean_up_staging_after_catalog_admissi
     );
 }
 
+#[tokio::test]
+async fn recover_expired_oci_work_between_manifest_completion_and_catalog_admission_preserves_pins()
+{
+    let (service, registry, repository, storage) = fixture_with_staging_cleanup().await;
+    let manifest_bytes = runnable_manifest(&service, &repository, &storage).await;
+    let manifest_digest = Sha256Digest::digest(&manifest_bytes);
+    let manifest_ref = ManifestReference::Digest(manifest_digest);
+    let mut manifest_preflight = preflight(&manifest_bytes);
+    manifest_preflight.media_type = MediaType::OciImageManifest;
+
+    let mut manifest_headers = index_headers(&storage);
+    manifest_headers.insert(
+        axum::http::header::CONTENT_TYPE,
+        axum::http::HeaderValue::from_static("application/vnd.oci.image.manifest.v1+json"),
+    );
+
+    let preflight_response = service
+        .serve_hybrid_manifest(
+            &registry,
+            &repository,
+            storage.owner.clone(),
+            "hub.example.test",
+            manifest_ref.clone(),
+            manifest_headers.clone(),
+            None,
+            Body::from(serde_json::to_vec(&manifest_preflight).unwrap()),
+            "preflight",
+        )
+        .await;
+    assert_eq!(preflight_response.status(), StatusCode::OK);
+    let admission: HybridOciManifestAdmission = serde_json::from_slice(
+        &to_bytes(preflight_response.into_body(), 4096)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    storage
+        .objects
+        .lock()
+        .unwrap()
+        .insert(admission.staging_object_key.clone(), manifest_bytes.clone());
+
+    let (placement, upload, chunks) = service
+        .load_hybrid_manifest_staging(
+            &repository,
+            &storage.owner,
+            &admission.upload_id,
+            manifest_digest,
+            manifest_bytes.len(),
+        )
+        .await
+        .unwrap();
+
+    // Complete the staged manifest upload first (state = 'complete',
+    // cleanup_state = 'pending'), simulating the window before
+    // index_oci_repository_catalog_guarded runs.
+    let authority = super::super::authority::HybridManifestAuthority::resolve(
+        &service,
+        &registry,
+        &repository,
+        "hub.example.test",
+        &manifest_headers,
+    )
+    .await
+    .unwrap();
+    let cleanup = service
+        .complete_staged_manifest(
+            &storage.owner,
+            &placement,
+            manifest_digest,
+            upload,
+            &chunks,
+            admission.managed_effect.as_ref(),
+            &registry,
+            &repository,
+            Some(&authority),
+        )
+        .await
+        .unwrap();
+    assert_eq!(cleanup.upload.state, "complete");
+    assert_eq!(cleanup.upload.cleanup_state, "pending");
+    assert!(
+        cleanup
+            .upload
+            .materialization_binding_write_revision
+            .is_some()
+    );
+
+    // Background recovery running while the completed manifest-hybrid session
+    // is unexpired cleans the 2 ordinary dependency blob uploads from
+    // `runnable_manifest`, but MUST NOT sweep the active manifest-hybrid
+    // staging chunk or clear its writer pins.
+    let recovery = crate::oci::recover_expired_oci_work(
+        &service.db,
+        service.surface_write.as_ref(),
+        now(),
+        10,
+    )
+    .await
+    .unwrap();
+    assert_eq!(recovery.cleaned_uploads, 2);
+    let intact = service
+        .db
+        .hybrid_oci_manifest_upload(&admission.upload_id, &storage.owner, now())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(intact.cleanup_state, "pending");
+    assert!(intact.materialization_binding_write_revision.is_some());
+    assert!(
+        storage
+            .objects
+            .lock()
+            .unwrap()
+            .contains_key(&admission.staging_object_key),
+        "active completed manifest-hybrid staging object must survive background recovery"
+    );
+
+    // Guarded catalog admission now completes cleanly (no "OCI writer revision is absent" / 400).
+    let query = format!("{HYBRID_OCI_MANIFEST_UPLOAD_QUERY}={}", admission.upload_id);
+    let response = service
+        .serve_hybrid_manifest(
+            &registry,
+            &repository,
+            storage.owner.clone(),
+            "hub.example.test",
+            manifest_ref.clone(),
+            manifest_headers.clone(),
+            Some(&query),
+            Body::from("{}"),
+            "complete",
+        )
+        .await;
+    let status = response.status();
+    let body = to_bytes(response.into_body(), 65536).await.unwrap();
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "{}",
+        String::from_utf8_lossy(&body)
+    );
+    assert!(
+        service
+            .db
+            .oci_manifest_for_repository(repository.id, &manifest_ref)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        !storage
+            .objects
+            .lock()
+            .unwrap()
+            .contains_key(&admission.staging_object_key),
+        "inline cleanup must still delete staging after catalog admission"
+    );
+
+    // An abandoned completed manifest-hybrid session whose expires_at elapsed
+    // MUST still be swept by background recovery once expires_at <= now.
+    let mut abandoned_bytes = manifest_bytes;
+    abandoned_bytes.push(b' ');
+    let abandoned_digest = Sha256Digest::digest(&abandoned_bytes);
+    let mut abandoned_preflight = preflight(&abandoned_bytes);
+    abandoned_preflight.media_type = MediaType::OciImageManifest;
+    let abandoned_ref = ManifestReference::Digest(abandoned_digest);
+    let abandoned_resp = service
+        .serve_hybrid_manifest(
+            &registry,
+            &repository,
+            storage.owner.clone(),
+            "hub.example.test",
+            abandoned_ref,
+            manifest_headers.clone(),
+            None,
+            Body::from(serde_json::to_vec(&abandoned_preflight).unwrap()),
+            "preflight",
+        )
+        .await;
+    assert_eq!(abandoned_resp.status(), StatusCode::OK);
+    let abandoned_admission: HybridOciManifestAdmission =
+        serde_json::from_slice(&to_bytes(abandoned_resp.into_body(), 4096).await.unwrap()).unwrap();
+    storage.objects.lock().unwrap().insert(
+        abandoned_admission.staging_object_key.clone(),
+        abandoned_bytes.clone(),
+    );
+    let (placement, upload, chunks) = service
+        .load_hybrid_manifest_staging(
+            &repository,
+            &storage.owner,
+            &abandoned_admission.upload_id,
+            abandoned_digest,
+            abandoned_bytes.len(),
+        )
+        .await
+        .unwrap();
+    let abandoned_authority = super::super::authority::HybridManifestAuthority::resolve(
+        &service,
+        &registry,
+        &repository,
+        "hub.example.test",
+        &manifest_headers,
+    )
+    .await
+    .unwrap();
+    let abandoned_cleanup = service
+        .complete_staged_manifest(
+            &storage.owner,
+            &placement,
+            abandoned_digest,
+            upload,
+            &chunks,
+            abandoned_admission.managed_effect.as_ref(),
+            &registry,
+            &repository,
+            Some(&abandoned_authority),
+        )
+        .await
+        .unwrap();
+    let expired_recovery = crate::oci::recover_expired_oci_work(
+        &service.db,
+        service.surface_write.as_ref(),
+        abandoned_cleanup.upload.expires_at,
+        10,
+    )
+    .await
+    .unwrap();
+    assert_eq!(expired_recovery.cleaned_uploads, 1);
+    assert!(
+        !storage
+            .objects
+            .lock()
+            .unwrap()
+            .contains_key(&abandoned_admission.staging_object_key)
+    );
+}
+
+#[tokio::test]
+async fn reused_blob_under_different_descriptor_media_type_succeeds_over_hybrid_manifest_push() {
+    let (service, registry, repository, storage) = fixture_with_staging_cleanup().await;
+    let shared_layer_bytes = b"shared raw tar layer bytes reused across media types";
+    let base_layer = upload_dependency(&service, &repository, &storage, shared_layer_bytes).await;
+    let config_bytes = format!(
+        "{{ \"os\": \"linux\", \"architecture\": \"amd64\", \"rootfs\": {{\"type\":\"layers\",\"diff_ids\":[\"{}\"]}} }}\n",
+        base_layer.digest
+    );
+    let base_config =
+        upload_dependency(&service, &repository, &storage, config_bytes.as_bytes()).await;
+
+    let mut docker_config = base_config.clone();
+    docker_config.media_type = MediaType::DockerImageConfig;
+    let mut docker_layer = base_layer.clone();
+    docker_layer.media_type = MediaType::DockerLayerTar;
+    let manifest1 = aos_oci_types::ImageManifest {
+        schema_version: 2,
+        media_type: Some(MediaType::DockerImageManifest),
+        artifact_type: None,
+        config: docker_config,
+        layers: vec![docker_layer],
+        subject: None,
+        annotations: aos_oci_types::Annotations::new(),
+    };
+    let manifest1_bytes = aos_oci_types::to_canonical_json(&manifest1).unwrap();
+    let manifest1_digest = Sha256Digest::digest(&manifest1_bytes);
+
+    let mut oci_config = base_config;
+    oci_config.media_type = MediaType::OciImageConfig;
+    let mut oci_layer = base_layer;
+    oci_layer.media_type = MediaType::OciLayerTar;
+    let manifest2 = aos_oci_types::ImageManifest {
+        schema_version: 2,
+        media_type: Some(MediaType::OciImageManifest),
+        artifact_type: None,
+        config: oci_config,
+        layers: vec![oci_layer],
+        subject: None,
+        annotations: aos_oci_types::Annotations::new(),
+    };
+    let manifest2_bytes = aos_oci_types::to_canonical_json(&manifest2).unwrap();
+    let manifest2_digest = Sha256Digest::digest(&manifest2_bytes);
+
+    for (tag, media_type, bytes) in [
+        (
+            "docker-layer",
+            MediaType::DockerImageManifest,
+            &manifest1_bytes,
+        ),
+        ("oci-layer", MediaType::OciImageManifest, &manifest2_bytes),
+    ] {
+        let mut manifest_headers = index_headers(&storage);
+        manifest_headers.insert(
+            axum::http::header::CONTENT_TYPE,
+            axum::http::HeaderValue::from_str(media_type.as_str()).unwrap(),
+        );
+        let reference = ManifestReference::Tag(aos_oci_types::Tag::parse(tag).unwrap());
+        let mut req = preflight(bytes);
+        req.media_type = media_type;
+        let pre = service
+            .serve_hybrid_manifest(
+                &registry,
+                &repository,
+                storage.owner.clone(),
+                "hub.example.test",
+                reference.clone(),
+                manifest_headers.clone(),
+                None,
+                Body::from(serde_json::to_vec(&req).unwrap()),
+                "preflight",
+            )
+            .await;
+        assert_eq!(pre.status(), StatusCode::OK);
+        let admission: HybridOciManifestAdmission =
+            serde_json::from_slice(&to_bytes(pre.into_body(), 4096).await.unwrap()).unwrap();
+        storage
+            .objects
+            .lock()
+            .unwrap()
+            .insert(admission.staging_object_key.clone(), bytes.clone());
+        let query = format!("{HYBRID_OCI_MANIFEST_UPLOAD_QUERY}={}", admission.upload_id);
+        let complete = service
+            .serve_hybrid_manifest(
+                &registry,
+                &repository,
+                storage.owner.clone(),
+                "hub.example.test",
+                reference,
+                manifest_headers.clone(),
+                Some(&query),
+                Body::from("{}"),
+                "complete",
+            )
+            .await;
+        let status = complete.status();
+        let body = to_bytes(complete.into_body(), 65536).await.unwrap();
+        assert_eq!(
+            status,
+            StatusCode::CREATED,
+            "tag {tag} failed: {}",
+            String::from_utf8_lossy(&body)
+        );
+    }
+
+    let edges1 = service
+        .db
+        .oci_descriptor_edges(repository.id, manifest1_digest)
+        .await
+        .unwrap();
+    let edges2 = service
+        .db
+        .oci_descriptor_edges(repository.id, manifest2_digest)
+        .await
+        .unwrap();
+    assert_eq!(
+        edges1
+            .iter()
+            .find(|edge| edge.role == "layer")
+            .unwrap()
+            .descriptor
+            .media_type,
+        MediaType::DockerLayerTar
+    );
+    assert_eq!(
+        edges2
+            .iter()
+            .find(|edge| edge.role == "layer")
+            .unwrap()
+            .descriptor
+            .media_type,
+        MediaType::OciLayerTar
+    );
+}
+
 #[cfg(feature = "postgres")]
 #[tokio::test]
 #[ignore = "requires a disposable AOS_HUB_TEST_PG_URL database"]

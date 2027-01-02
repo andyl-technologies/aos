@@ -459,3 +459,336 @@ async fn check_digest_only_and_manual_publications(pool: &sqlx::PgPool) -> Resul
     assert_eq!(manual_tag_ready.target_tag, Some(manual_tag));
     Ok(())
 }
+
+#[tokio::test]
+#[ignore = "requires an isolated PostgreSQL server via AOS_TEST_POSTGRES_SOCKET"]
+async fn nullable_keytext_casts_accept_none_for_cache_presence_and_oci_gc_success() -> Result<()> {
+    let socket = std::env::var("AOS_TEST_POSTGRES_SOCKET")
+        .context("AOS_TEST_POSTGRES_SOCKET is required")?;
+    anyhow::ensure!(socket.starts_with('/'), "a local Unix socket is required");
+
+    let schema = format!("null_casts_{}", uuid::Uuid::new_v4().simple());
+    let options = PgConnectOptions::new()
+        .host(&socket)
+        .username("postgres")
+        .database("postgres")
+        .ssl_mode(PgSslMode::Disable);
+    let admin = PgPoolOptions::new()
+        .max_connections(2)
+        .connect_with(options.clone())
+        .await?;
+    sqlx::raw_sql(&format!("CREATE SCHEMA {schema}"))
+        .execute(&admin)
+        .await?;
+    let pool = PgPoolOptions::new()
+        .max_connections(4)
+        .acquire_timeout(Duration::from_secs(5))
+        .connect_with(options.options([("search_path", schema.as_str())]))
+        .await?;
+
+    let result = check_nullable_keytext_casts(&pool).await;
+    pool.close().await;
+    let cleanup = sqlx::raw_sql(&format!("DROP SCHEMA {schema} CASCADE"))
+        .execute(&admin)
+        .await;
+    admin.close().await;
+    result?;
+    cleanup?;
+    Ok(())
+}
+
+async fn check_nullable_keytext_casts(pool: &sqlx::PgPool) -> Result<()> {
+    use crate::db::{
+        CacheObjectPresenceObservation, NewSurfacePlacementSpec, OciGcDeleteOutcome,
+        RecordOciGcDeletionSuccess, SurfaceTarget,
+    };
+
+    let db = Database::with_backend(Box::new(SqlxBackend::Postgres(pool.clone()))).await?;
+
+    // 1. Exercise stage_cache_object_presence & stage_cache_object_presence_idempotent
+    //    with None for observed_hash, observed_size, etag, and provider_version on PostgreSQL.
+    let org_id = db.create_org("pg-nulls", "PG Nulls").await?;
+    let cache_id = db
+        .create_binary_cache(
+            Some(org_id),
+            "pg-nulls/pg-cache",
+            "PG Cache",
+            "public",
+            40,
+            "zstd",
+            true,
+        )
+        .await?;
+    let cache = db
+        .binary_cache_by_slug("pg-nulls/pg-cache")
+        .await?
+        .context("created binary cache disappeared")?;
+    assert_eq!(cache.id, cache_id);
+    let binding = db
+        .ensure_instance_default_binding("local_fs", Some("/tmp/pg-nulls"), None)
+        .await?;
+    db.grant_consumer_scope(
+        crate::db::GrantResource::Binding {
+            id: binding.id,
+            stable_id: &binding.stable_id,
+        },
+        &cache.owner_scope_key,
+        "instance_default",
+        "system:test",
+        "pg-nulls-cache-grant",
+    )
+    .await?;
+    let cache_placement = db
+        .create_surface_placement(&NewSurfacePlacementSpec {
+            surface: SurfaceTarget::BinaryCache(cache.id),
+            name: "primary".into(),
+            binding_id: binding.id,
+            prefix: "cache".into(),
+            kind: "complete".into(),
+            desired_state: "active".into(),
+            hash_range: None,
+            desired_read_enabled: true,
+            read_order: 0,
+            requires_conditional_writes: false,
+        })
+        .await?;
+    db.observe_surface_placement(cache_placement.id, "ready", "complete", 1)
+        .await?;
+    db.backend
+        .execute(
+            "INSERT INTO cache_gc_state
+               (cache_id, epoch, epoch_owner_token, inventory_generation, resource_version)
+             VALUES (?1, 0, 'init', 1, 1)
+             ON CONFLICT(cache_id) DO NOTHING",
+            &vals![cache.id],
+        )
+        .await?;
+    db.begin_cache_inventory_topology(cache.id, 2, 0, "pg-null-owner", 1_000, 1_600)
+        .await?;
+    db.stage_cache_surface_object_identity(
+        cache.id,
+        2,
+        cache_placement.id,
+        "pg-null-owner",
+        "nar/pg-null-one.nar.zst",
+        &"1".repeat(64),
+        10,
+    )
+    .await?;
+    db.stage_cache_surface_object_identity(
+        cache.id,
+        2,
+        cache_placement.id,
+        "pg-null-owner",
+        "nar/pg-null-two.nar.zst",
+        &"2".repeat(64),
+        20,
+    )
+    .await?;
+    db.stage_cache_object_presence(
+        "pg-null-owner",
+        &CacheObjectPresenceObservation {
+            cache_id: cache.id,
+            inventory_generation: 2,
+            object_key: "nar/pg-null-one.nar.zst".into(),
+            placement_id: cache_placement.id,
+            state: "missing".into(),
+            observed_hash: None,
+            observed_size: None,
+            etag: None,
+            provider_version: None,
+            observed_at: 1_001,
+        },
+    )
+    .await?;
+    let idempotent_obs = CacheObjectPresenceObservation {
+        cache_id: cache.id,
+        inventory_generation: 2,
+        object_key: "nar/pg-null-two.nar.zst".into(),
+        placement_id: cache_placement.id,
+        state: "missing".into(),
+        observed_hash: None,
+        observed_size: None,
+        etag: None,
+        provider_version: None,
+        observed_at: 1_002,
+    };
+    db.stage_cache_object_presence_idempotent("pg-null-owner", &idempotent_obs)
+        .await?;
+    db.stage_cache_object_presence_idempotent("pg-null-owner", &idempotent_obs)
+        .await?;
+
+    // 2. Exercise record_oci_gc_placement_action_success with AlreadyAbsent and
+    //    conditional_etag = None, provider_request_id = None on PostgreSQL.
+    let (db, registry_id, placement_id) = tests::catalog_database_with_backend(db).await;
+    let placement = db.surface_placement(placement_id).await?.unwrap();
+    let reg_binding = db.binding(placement.binding_id).await?.unwrap();
+    let revision = db
+        .placement_publication_write_revision(placement_id)
+        .await?
+        .unwrap();
+    let digest = aos_oci_types::Sha256Digest::digest(b"pg-gc-already-absent");
+    let object_key = super::oci_blob_object_key(digest);
+    let run_digest = aos_oci_types::Sha256Digest::digest(b"pg-gc-run").to_string();
+
+    db.backend
+        .execute(
+            "INSERT INTO oci_registry_state
+               (registry_id, mutation_epoch, charged_bytes, charged_objects, updated_at)
+             VALUES (?1, 1, 0, 0, 100)
+             ON CONFLICT(registry_id) DO UPDATE SET mutation_epoch = 1",
+            &vals![registry_id],
+        )
+        .await?;
+    db.backend
+        .execute(
+            "INSERT INTO oci_gc_runs
+               (id, registry_id, actor_id, plan_idempotency_key,
+                apply_idempotency_key, state, captured_mutation_epoch,
+                applied_mutation_epoch, policy_resource_version, policy_digest,
+                root_set_digest, placement_inventory_digest, topology_digest,
+                plan_digest, confirmation_hash, inventory_object_count,
+                inventory_byte_size, reachable_object_count, planned_bytes,
+                planned_objects, deleted_object_count, deleted_byte_size,
+                placement_action_count, expires_at, created_at, applied_at,
+                finished_at, last_error, resource_version)
+             VALUES ('pg-null-gc-run', ?1, 'op', 'pg-null-plan', 'pg-null-apply',
+                     'applying', 1, 1, 0, ?2, ?2, ?2, ?2, ?2, ?2, 1, 20, 0, 20,
+                     1, 0, 0, 1, 10000, 10, 20, NULL, NULL, 1)",
+            &vals![registry_id, run_digest],
+        )
+        .await?;
+    db.backend
+        .execute(
+            "INSERT INTO oci_gc_registry_locks (registry_id, run_id, acquired_at)
+             VALUES (?1, 'pg-null-gc-run', 20)",
+            &vals![registry_id],
+        )
+        .await?;
+    db.backend
+        .execute(
+            "INSERT INTO oci_provider_inventory_generations
+               (id, registry_id, placement_id, collector_id,
+                collector_claim_token, collector_lease_expires_at,
+                idempotency_key, source_kind, captured_mutation_epoch,
+                placement_resource_version, placement_write_spec_version,
+                placement_observation_version, binding_id,
+                binding_resource_version, binding_write_revision, state,
+                active_slot, inventory_digest, object_count, byte_count,
+                untracked_object_count, checkpoint_ordinal, started_at,
+                observed_at, completed_at, resource_version)
+             VALUES ('pg-null-inv', ?1, ?2, 'collector', 'tok', NULL, 'inv-k',
+                     'provider_enumeration_v1', 1, ?3, ?4, ?5, ?6, ?7, ?8,
+                     'complete', NULL, ?9, 0, 0, 0, 0, 10, 15, 15, 1)",
+            &vals![
+                registry_id,
+                placement.id,
+                placement.resource_version,
+                placement.write_spec_version,
+                placement.observation_version.unwrap(),
+                reg_binding.id,
+                reg_binding.resource_version,
+                revision.revision,
+                run_digest
+            ],
+        )
+        .await?;
+    let delete_cred = db
+        .set_binding_credential_revision(
+            reg_binding.id,
+            "delete",
+            "secret://pg-null-gc/delete/v1",
+            0,
+            &"0".repeat(64),
+            "test",
+        )
+        .await?;
+    let delete_cred = db
+        .validate_binding_credential_revision(
+            reg_binding.id,
+            "delete",
+            delete_cred.generation,
+            "valid",
+            None,
+            delete_cred.head_resource_version,
+        )
+        .await?;
+    let reg_binding = db.binding(placement.binding_id).await?.unwrap();
+    db.backend
+        .execute(
+            "INSERT INTO oci_gc_placement_snapshots
+               (run_id, registry_id, placement_id, placement_name, placement_prefix,
+                placement_resource_version, placement_write_spec_version,
+                placement_observation_version, binding_id, binding_resource_version,
+                binding_write_revision, delete_credential_purpose,
+                delete_credential_generation, delete_capability_fingerprint,
+                delete_capability_resource_version, delete_capability_observed_at,
+                inventory_generation_id, inventory_digest, inventory_observed_at)
+             VALUES ('pg-null-gc-run', ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10,
+                     'delete', ?11, 'r2-if-match', 1, 15, 'pg-null-inv', ?12, 15)",
+            &vals![
+                registry_id,
+                placement.id,
+                placement.name,
+                placement.prefix,
+                placement.resource_version,
+                placement.write_spec_version,
+                placement.observation_version.unwrap(),
+                reg_binding.id,
+                reg_binding.resource_version,
+                revision.revision,
+                delete_cred.generation,
+                run_digest
+            ],
+        )
+        .await?;
+    db.backend
+        .execute(
+            "INSERT INTO oci_gc_credential_holds (run_id, binding_id, purpose, generation)
+             VALUES ('pg-null-gc-run', ?1, 'delete', ?2)",
+            &vals![reg_binding.id, delete_cred.generation],
+        )
+        .await?;
+    db.backend
+        .execute(
+            "INSERT INTO oci_gc_candidates
+               (run_id, registry_id, digest, media_type, byte_size, object_key,
+                surface_object_id, catalog_object_resource_version,
+                repository_count, eligible_at, state, resource_version)
+             VALUES ('pg-null-gc-run', ?1, ?2, 'application/octet-stream', 20, ?3,
+                     1, 1, 0, 1, 'deleting', 1)",
+            &vals![registry_id, digest.to_string(), object_key],
+        )
+        .await?;
+    db.backend
+        .execute(
+            "INSERT INTO oci_gc_placement_actions
+               (id, run_id, registry_id, digest, placement_id, object_key,
+                expected_hash, expected_size, expected_strong_etag,
+                inventory_generation_id, inventory_entry_present, state,
+                attempt_count, max_attempts, next_attempt_at, resource_version)
+             VALUES ('pg-null-action', 'pg-null-gc-run', ?1, ?2, ?3, ?4, ?2, 20,
+                     NULL, 'pg-null-inv', 0, 'pending', 0, 8, 50, 1)",
+            &vals![registry_id, digest.to_string(), placement.id, object_key],
+        )
+        .await?;
+
+    let claim = db
+        .claim_oci_gc_placement_action("pg-worker", "pg-claim", 100, 300)
+        .await?
+        .context("expected claimable PG OCI GC action")?;
+    let success = RecordOciGcDeletionSuccess {
+        action_id: claim.action_id,
+        claim_token: claim.claim_token,
+        response_idempotency_key: "pg-null-already-absent".into(),
+        outcome: OciGcDeleteOutcome::AlreadyAbsent,
+        conditional_etag: None,
+        provider_request_id: None,
+        confirmed_at: 105,
+    };
+    let confirmed = db.record_oci_gc_placement_action_success(&success).await?;
+    assert_eq!(confirmed.state, "confirmed_absent");
+    let replayed = db.record_oci_gc_placement_action_success(&success).await?;
+    assert_eq!(replayed, confirmed);
+    Ok(())
+}

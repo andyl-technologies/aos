@@ -737,10 +737,63 @@ mod postgres {
     fn null_type_oid(sql: &str, parameter_number: usize) -> sqlx::postgres::types::Oid {
         use sqlx::postgres::types::Oid;
 
-        for (name, oid) in [("BIGINT", 20), ("VARCHAR", 1043), ("TEXT", 25)] {
-            let cast = format!("CAST(${parameter_number} AS {name})");
-            if sql.contains(&cast) {
-                return Oid(oid);
+        let needle = format!("${parameter_number}");
+        let bytes = sql.as_bytes();
+        let mut search_from = 0;
+
+        while let Some(offset) = sql[search_from..].find(&needle) {
+            let pos = search_from + offset;
+            let after_param = pos + needle.len();
+            search_from = after_param;
+
+            // Ensure `$1` does not match the prefix of `$10`.
+            if bytes
+                .get(after_param)
+                .is_some_and(|byte| byte.is_ascii_digit())
+            {
+                continue;
+            }
+
+            let before = sql[..pos].trim_end();
+            let Some(before_paren) = before.strip_suffix('(') else {
+                continue;
+            };
+            let before_cast = before_paren.trim_end().as_bytes();
+            if before_cast.len() < 4
+                || !before_cast[before_cast.len() - 4..].eq_ignore_ascii_case(b"CAST")
+            {
+                continue;
+            }
+            if before_cast.len() > 4 {
+                let prev = before_cast[before_cast.len() - 5];
+                if prev.is_ascii_alphanumeric() || prev == b'_' {
+                    continue;
+                }
+            }
+
+            let after = sql[after_param..].trim_start();
+            let after_bytes = after.as_bytes();
+            if after_bytes.len() < 3
+                || !after_bytes[..2].eq_ignore_ascii_case(b"AS")
+                || !after_bytes[2].is_ascii_whitespace()
+            {
+                continue;
+            }
+            let type_part = after[2..].trim_start();
+            let type_len = type_part
+                .bytes()
+                .take_while(|byte| byte.is_ascii_alphanumeric() || *byte == b'_')
+                .count();
+            let type_name = &type_part[..type_len];
+            for (name, oid) in [
+                ("BIGINT", 20),
+                ("VARCHAR", 1043),
+                ("TEXT", 25),
+                ("BYTEA", 17),
+            ] {
+                if type_name.eq_ignore_ascii_case(name) {
+                    return Oid(oid);
+                }
             }
         }
 
@@ -1074,6 +1127,39 @@ mod postgres {
             remaining = tail;
         }
         Ok(())
+    }
+
+    #[cfg(test)]
+    mod null_type_oid_tests {
+        use sqlx::postgres::types::Oid;
+
+        use super::null_type_oid;
+
+        #[test]
+        fn detects_standard_and_bytea_casts_case_and_whitespace_insensitively() {
+            assert_eq!(null_type_oid("SELECT CAST($1 AS BIGINT)", 1), Oid(20));
+            assert_eq!(null_type_oid("SELECT CAST($2 AS VARCHAR)", 2), Oid(1043));
+            assert_eq!(null_type_oid("SELECT CAST($3 AS TEXT)", 3), Oid(25));
+            assert_eq!(null_type_oid("SELECT CAST($4 AS BYTEA)", 4), Oid(17));
+            assert_eq!(
+                null_type_oid("SELECT cast( \n\t$5\t  as   bytea )", 5),
+                Oid(17)
+            );
+            assert_eq!(
+                null_type_oid("WHERE col = cast ( $6 as varchar(128) )", 6),
+                Oid(1043)
+            );
+            assert_eq!(null_type_oid("WHERE col = CaSt($7 As TeXt)", 7), Oid(25));
+        }
+
+        #[test]
+        fn respects_parameter_digit_and_keyword_boundaries() {
+            assert_eq!(null_type_oid("SELECT CAST($10 AS TEXT)", 1), Oid(705));
+            assert_eq!(null_type_oid("SELECT CAST($10 AS TEXT)", 10), Oid(25));
+            assert_eq!(null_type_oid("SELECT RECAST($1 AS TEXT)", 1), Oid(705));
+            assert_eq!(null_type_oid("SELECT $1, $2", 1), Oid(705));
+            assert_eq!(null_type_oid("SELECT $1, CAST($1 AS BIGINT)", 1), Oid(20));
+        }
     }
 
     #[cfg(test)]

@@ -143,10 +143,16 @@ impl RpcService {
             .await
             .map_err(RpcError::internal)?
         {
+            if existing.registry_id != registry.id
+                || existing.deployment_id != authority.deployment_id()
+                || existing.staging_receipt_digest.is_some()
+            {
+                return Err(RpcError::FailedPrecondition(
+                    "release commit retry conflicts with the committed publication".into(),
+                ));
+            }
             if surface_role == SurfaceRole::Production
-                && (existing.publication_id != req.publication_id
-                    || existing.deployment_id != authority.deployment_id()
-                    || existing.staging_receipt_digest.is_some())
+                && existing.publication_id != req.publication_id
             {
                 return Err(RpcError::FailedPrecondition(
                     "direct production release retry conflicts with the committed publication"
@@ -347,7 +353,10 @@ impl RpcService {
             .await
             .map_err(RpcError::internal)?
         {
-            if existing.publication_id != req.publication_id
+            // Allow idempotent promotion replay across a newly uploaded
+            // publication id when bundle_digest, registry_id, deployment_id,
+            // and staging_receipt_digest match the already-committed promotion.
+            if existing.registry_id != registry.id
                 || existing.deployment_id != authority.deployment_id()
                 || existing.staging_receipt_digest.as_deref()
                     != Some(req.staging_receipt_digest.as_str())

@@ -891,15 +891,22 @@ impl RpcService {
         placement: &aos_hub_db::db::SurfacePlacementRecord,
         descriptor: &Descriptor,
     ) -> Result<(), Response> {
+        if descriptor.media_type.is_image_manifest() || descriptor.media_type.is_image_index() {
+            return Err(manifest_blob_unknown());
+        }
         let blob = self
             .db
             .oci_blob_for_repository(repository.id, descriptor.digest)
             .await
             .map_err(|_| unavailable_response("blob catalog is unavailable", false))?
             .ok_or_else(manifest_blob_unknown)?;
+        // Raw blobs are content-addressed by (repository_id, digest); an
+        // already-linked raw blob may be referenced under another layer/config
+        // descriptor media type without conflicting, whereas manifest links
+        // remain strictly typed.
         if blob.byte_size != descriptor.size
-            || !matches!(blob.media_type, MediaType::OctetStream)
-                && blob.media_type != descriptor.media_type
+            || blob.media_type.is_image_manifest()
+            || blob.media_type.is_image_index()
         {
             return Err(manifest_blob_unknown());
         }
@@ -937,29 +944,13 @@ impl RpcService {
         placement: &aos_hub_db::db::SurfacePlacementRecord,
         descriptor: &Descriptor,
     ) -> Result<bool, Response> {
-        let exact = self
-            .db
-            .oci_repository_object_has_placement(
-                repository.id,
-                descriptor.digest,
-                placement.id,
-                descriptor.size,
-                descriptor.media_type,
-            )
-            .await
-            .map_err(|_| {
-                unavailable_response("manifest graph placement evidence is unavailable", false)
-            })?;
-        if exact || descriptor.media_type == MediaType::OctetStream {
-            return Ok(exact);
-        }
         self.db
             .oci_repository_object_has_placement(
                 repository.id,
                 descriptor.digest,
                 placement.id,
                 descriptor.size,
-                MediaType::OctetStream,
+                descriptor.media_type,
             )
             .await
             .map_err(|_| {
@@ -1230,13 +1221,22 @@ fn insert_object(
     objects: &mut BTreeMap<Sha256Digest, OciCatalogObject>,
     object: OciCatalogObject,
 ) -> Result<(), Response> {
-    if let Some(existing) = objects.insert(object.descriptor.digest, object.clone())
-        && existing != object
-    {
-        return Err(manifest_invalid(
-            "manifest graph contains conflicting descriptor identities",
-        ));
+    if let Some(existing) = objects.get(&object.descriptor.digest) {
+        let compatible_raw_blob = existing.projection.is_none()
+            && object.projection.is_none()
+            && !existing.descriptor.media_type.is_image_manifest()
+            && !existing.descriptor.media_type.is_image_index()
+            && !object.descriptor.media_type.is_image_manifest()
+            && !object.descriptor.media_type.is_image_index()
+            && existing.descriptor.size == object.descriptor.size;
+        if existing != &object && !compatible_raw_blob {
+            return Err(manifest_invalid(
+                "manifest graph contains conflicting descriptor identities",
+            ));
+        }
+        return Ok(());
     }
+    objects.insert(object.descriptor.digest, object);
     Ok(())
 }
 

@@ -1657,3 +1657,97 @@ async fn direct_oci_completion_sql_binds_contiguous_postgres_params_and_mysql_sa
         update_stmt.statement.sql
     );
 }
+
+#[tokio::test]
+async fn direct_oci_completion_survives_cleanup_and_replays_cleanly() {
+    let (db, input) = fixture().await;
+    let upload_id = completion_contract(&db, &input, 9, false).await;
+    let mut replay_input = input.clone();
+    replay_input.client_operation_id = hex::encode([9u8; 32]);
+
+    let completed = db
+        .oci_upload(
+            &upload_id,
+            &input.actor.principal_id(&input.deployment_id).unwrap(),
+            &input.actor.principal_id(&input.deployment_id).unwrap(),
+            input.now,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(completed.state, "complete");
+    assert_eq!(completed.cleanup_state, "complete");
+    assert!(completed.authenticated_source_sha256.is_some());
+    let expected_placement_id = completed.materialization_placement_id;
+    let expected_binding_id = completed.materialization_binding_id;
+    assert!(expected_placement_id.is_some());
+    assert!(expected_binding_id.is_some());
+
+    // Direct OCI uploads have no staging chunks and are already cleanup-complete.
+    assert!(
+        db.oci_upload_cleanup_candidates_at(input.now + 100_000, 10)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    // Calling complete_oci_upload_cleanup on an already-complete direct upload
+    // must preserve provenance pins so validate_direct_oci_source stays green.
+    let after_noop_cleanup = db
+        .complete_oci_upload_cleanup(&completed.id, completed.resource_version, input.now + 5)
+        .await
+        .unwrap();
+    assert_eq!(
+        after_noop_cleanup.materialization_placement_id,
+        expected_placement_id
+    );
+    assert_eq!(
+        after_noop_cleanup.materialization_binding_id,
+        expected_binding_id
+    );
+    assert_eq!(
+        after_noop_cleanup.resource_version,
+        completed.resource_version
+    );
+
+    // Even if cleanup_state is forced back to 'pending', complete_oci_upload_cleanup
+    // must still preserve materialization provenance pins for direct uploads.
+    db.backend
+        .execute(
+            "UPDATE oci_upload_sessions
+             SET cleanup_state = 'pending', cleanup_finished_at = NULL
+             WHERE id = ?1",
+            &vals![completed.id],
+        )
+        .await
+        .unwrap();
+    let after_forced_cleanup = db
+        .complete_oci_upload_cleanup(&completed.id, completed.resource_version, input.now + 10)
+        .await
+        .unwrap();
+    assert_eq!(after_forced_cleanup.cleanup_state, "complete");
+    assert_eq!(
+        after_forced_cleanup.materialization_placement_id,
+        expected_placement_id
+    );
+    assert_eq!(
+        after_forced_cleanup.materialization_binding_id,
+        expected_binding_id
+    );
+
+    // Recovery lookup and allocation replay both run validate_direct_oci_source.
+    let recovered = db
+        .direct_oci_upload_for_actor_recovery(&input.deployment_id, &input.actor, &upload_id)
+        .await
+        .unwrap();
+    assert_eq!(recovered.state, "complete");
+    assert_eq!(
+        recovered.materialization_placement_id,
+        expected_placement_id
+    );
+    assert_eq!(recovered.materialization_binding_id, expected_binding_id);
+
+    let replayed = db.begin_direct_oci_upload(&replay_input).await.unwrap();
+    assert_eq!(replayed.id, upload_id);
+    assert_eq!(replayed.state, "complete");
+}
