@@ -232,6 +232,11 @@ impl Driver<'_> {
                     Some(dir.join("signature-input.json")),
                 )
             });
+        let predecessor_trusted_keys = if config.predecessor_bundle.is_some() {
+            keys::trusted(config)?
+        } else {
+            Vec::new()
+        };
         finalize_registry::prepare(
             &ReleasePrepareRegistryArgs {
                 plan: work.plan(),
@@ -250,6 +255,9 @@ impl Driver<'_> {
                 registry_key: keys::spec(&registry),
                 registry_verification_identity: registry.verification_identity,
                 signer_timeout_seconds: config.signer.timeout_seconds,
+                predecessor_bundle: config.predecessor_bundle.clone(),
+                predecessor_trusted_keys,
+                no_delta_reuse: self.session.no_delta_reuse,
             },
             self.printer,
         )

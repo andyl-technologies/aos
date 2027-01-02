@@ -10,9 +10,11 @@ use aos_registry_format::manifest::parse_package_file;
 
 use super::attestation::package_nar_root_digest;
 use super::provenance::{
-    PublishProvenanceArtifact, append_package_provenance_transparency_log, publish_provenance_ref,
+    PendingTransparencyRecord, PublishProvenanceArtifact,
+    append_package_provenance_transparency_log, publish_provenance_ref,
     publish_provenance_statement, validate_external_provenance_signer,
 };
+use super::publish::BatchAuthoringContext;
 use super::store_paths::{StoreQueries, first_letter};
 use crate::provenance::{ProvenanceSigner, sign_statement_dsse_jsonl_external};
 use aos_registry_format::consumer::{AttestationMeta, NativeArtifactMeta};
@@ -122,8 +124,25 @@ pub(crate) struct OutputEvidenceTarget<'a> {
 /// conflicting output identities, and failed statement or catalog writes.
 pub(crate) async fn publish_output_evidence(
     target: &OutputEvidenceTarget<'_>,
-    signer: &mut dyn ProvenanceSigner,
+    signer: &dyn ProvenanceSigner,
     store: &StoreQueries,
+) -> Result<()> {
+    let companion_output = if target.output == "out" {
+        "deploymentArtifact".to_owned()
+    } else {
+        format!("deploymentArtifact.{}", target.output)
+    };
+    publish_output_evidence_with_batch(target, signer, store, &companion_output, None).await
+}
+
+/// Signs an output's exact native binding, deferring transparency-log chaining
+/// into `batch` when authoring concurrently.
+pub(crate) async fn publish_output_evidence_with_batch(
+    target: &OutputEvidenceTarget<'_>,
+    signer: &dyn ProvenanceSigner,
+    store: &StoreQueries,
+    companion_output: &str,
+    batch: Option<&BatchAuthoringContext<'_>>,
 ) -> Result<()> {
     let OutputEvidenceTarget {
         directory,
@@ -136,7 +155,9 @@ pub(crate) async fn publish_output_evidence(
             },
         output,
     } = *target;
-    validate_external_provenance_signer(directory, signer)?;
+    if !batch.is_some_and(|ctx| ctx.signer_prevalidated) {
+        validate_external_provenance_signer(directory, signer)?;
+    }
     let catalog_path = directory
         .join("packages")
         .join(first_letter(name))
@@ -241,14 +262,27 @@ pub(crate) async fn publish_output_evidence(
     })
     .await
     .context("joining provenance statement writer task")??;
-    append_package_provenance_transparency_log(
-        directory,
-        target.coordinate,
-        &info,
-        Some(&source),
-        &artifact,
-        &statement_path,
-    )?;
+    if let Some(batch) = batch {
+        let pending = PendingTransparencyRecord::from_publication(
+            directory,
+            target.coordinate,
+            companion_output,
+            &info,
+            Some(&source),
+            &artifact,
+            &statement_path,
+        )?;
+        batch.transparency_batch.push(pending);
+    } else {
+        append_package_provenance_transparency_log(
+            directory,
+            target.coordinate,
+            &info,
+            Some(&source),
+            &artifact,
+            &statement_path,
+        )?;
+    }
     let updated_catalog = record_output_facts(
         &content,
         name,
@@ -536,7 +570,7 @@ store_path = "/nix/store/22222222222222222222222222222222-example-tools"
             )
             .unwrap();
         }
-        let mut signer = test_provenance_signer();
+        let signer = test_provenance_signer();
         for output in ["out", "tools"] {
             publish_output_evidence(
                 &OutputEvidenceTarget {
@@ -545,7 +579,7 @@ store_path = "/nix/store/22222222222222222222222222222222-example-tools"
                     coordinate,
                     output,
                 },
-                &mut signer.signer,
+                &signer.signer,
                 &StoreQueries::new(),
             )
             .await

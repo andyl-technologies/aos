@@ -261,6 +261,22 @@ pub struct ReleasePrepareRegistryArgs {
     /// Maximum duration of each external signer operation in seconds
     #[cfg_attr(feature = "clap", arg(long, default_value_t = 120))]
     pub signer_timeout_seconds: u64,
+    /// Verified predecessor release bundle whose unchanged packages may be reused
+    #[cfg_attr(feature = "clap", arg(long))]
+    pub predecessor_bundle: Option<PathBuf>,
+    /// Trusted manifest key as KEY_ID=PATH for verifying --predecessor-bundle
+    #[cfg_attr(
+        feature = "clap",
+        arg(
+            long = "predecessor-trusted-key",
+            value_name = "KEY_ID=PATH",
+            requires = "predecessor_bundle"
+        )
+    )]
+    pub predecessor_trusted_keys: Vec<String>,
+    /// Force fresh registry entry authoring even when matching predecessor entries exist
+    #[cfg_attr(feature = "clap", arg(long))]
+    pub no_delta_reuse: bool,
 }
 
 /// Options for committing and signing a reviewed isolated registry release.

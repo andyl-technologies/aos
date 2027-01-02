@@ -12,12 +12,14 @@ use aos_registry_client::config::ApmConfig;
 use aos_registry_format::consumer::{validate_package_name, validate_registry_name};
 
 use crate::provenance::ProvenanceSigner;
+use crate::registry::store::StoreGraphBatch;
 use crate::registry_ops::config::{registry_content_addressed, resolve_registry_name};
 pub(in crate::registry_ops) use crate::registry_ops::lock::RegistryPublishLock;
 use crate::registry_ops::metadata::record_named_output;
+use crate::registry_ops::provenance::TransparencyLogBatch;
 use crate::registry_ops::store_paths::{
     StoreQueries, first_letter, local_deriver, resolve_publish_platform,
-    validate_store_path_release_policy, write_store_files,
+    validate_store_path_release_policy, write_store_files_with_batch,
 };
 
 #[cfg(test)]
@@ -76,6 +78,21 @@ pub struct PublishRequest<'a> {
     pub key_id: Option<&'a str>,
     /// Optional target registry name override.
     pub registry: Option<&'a str>,
+}
+
+/// Shared batch-authoring handles held across concurrent package entries in an
+/// isolated release preparation run.
+///
+/// The caller acquires [`RegistryPublishLock`] once for the whole batch and
+/// pre-validates the external provenance signer against `HEAD:keys.toml`. Shared
+/// `store/` and `transparency/package-provenance.jsonl` mutations accumulate in
+/// memory and flush deterministically after all concurrent entries complete.
+pub(crate) struct BatchAuthoringContext<'a> {
+    pub(crate) store_batch: &'a StoreGraphBatch,
+    pub(crate) transparency_batch: &'a TransparencyLogBatch,
+    pub(crate) content_addressed: bool,
+    pub(crate) signer_prevalidated: bool,
+    pub(crate) lock_held: bool,
 }
 
 /// Registry target and shared store/output handles for authoring into a clone.
@@ -177,12 +194,23 @@ pub async fn publish(
 pub(crate) async fn publish_to_registry_directory(
     target: &RegistryPublishTarget<'_>,
     request: &PublishRequest<'_>,
-    external_provenance_signer: Option<&mut dyn ProvenanceSigner>,
+    external_provenance_signer: Option<&dyn ProvenanceSigner>,
+) -> Result<()> {
+    publish_to_registry_directory_with_batch(target, request, external_provenance_signer, None)
+        .await
+}
+
+async fn publish_to_registry_directory_with_batch(
+    target: &RegistryPublishTarget<'_>,
+    request: &PublishRequest<'_>,
+    external_provenance_signer: Option<&dyn ProvenanceSigner>,
+    batch: Option<&BatchAuthoringContext<'_>>,
 ) -> Result<()> {
     let inputs = metadata::validate_and_introspect_publish_inputs(
         target,
         request,
-        external_provenance_signer.as_deref(),
+        external_provenance_signer,
+        batch.is_some_and(|ctx| ctx.signer_prevalidated),
     )?;
 
     // A preview has completed all derivation and validation work. Stop before
@@ -191,15 +219,26 @@ pub(crate) async fn publish_to_registry_directory(
         return commit::print_publish_dry_run(target, &inputs).await;
     }
 
-    let _publish_lock = RegistryPublishLock::acquire_or_join_current_process(target.dir)?;
+    let _publish_lock = if batch.is_some_and(|ctx| ctx.lock_held) {
+        None
+    } else {
+        Some(RegistryPublishLock::acquire_or_join_current_process(
+            target.dir,
+        )?)
+    };
 
     target.printer.step(2, 4, "Writing package TOML...");
     tokio::fs::create_dir_all(&inputs.pkg_dir).await?;
     metadata::write_package_catalog_toml(&inputs, request).await?;
 
     target.printer.step(3, 4, "Computing realisation graph...");
-    let (store_report, image_store_reports) =
-        commit::write_publication_store_graphs(target, &inputs, request)?;
+    let (store_report, image_store_reports) = commit::write_publication_store_graphs(
+        target,
+        &inputs,
+        request,
+        batch.map(|ctx| ctx.content_addressed),
+        batch.map(|ctx| ctx.store_batch),
+    )?;
 
     commit::commit_and_report_publication(
         target,
@@ -221,10 +260,22 @@ pub(crate) async fn publish_to_registry_directory(
 /// Returns an error when package introspection, metadata validation,
 /// provenance signing, documentation generation, or store-graph authoring
 /// fails.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) async fn publish_canonical_release_entry(
     target: &RegistryPublishTarget<'_>,
     entry: &CanonicalReleaseEntry<'_>,
-    provenance_signer: &mut dyn ProvenanceSigner,
+    provenance_signer: &dyn ProvenanceSigner,
+) -> Result<()> {
+    publish_canonical_release_entry_with_batch(target, entry, provenance_signer, None).await
+}
+
+/// Materializes one canonical package-platform entry using an optional
+/// batch-authoring context.
+pub(crate) async fn publish_canonical_release_entry_with_batch(
+    target: &RegistryPublishTarget<'_>,
+    entry: &CanonicalReleaseEntry<'_>,
+    provenance_signer: &dyn ProvenanceSigner,
+    batch: Option<&BatchAuthoringContext<'_>>,
 ) -> Result<()> {
     let request = PublishRequest {
         store_path: entry.store_path,
@@ -251,7 +302,7 @@ pub(crate) async fn publish_canonical_release_entry(
         key_id: None,
         registry: None,
     };
-    publish_to_registry_directory(target, &request, Some(provenance_signer)).await
+    publish_to_registry_directory_with_batch(target, &request, Some(provenance_signer), batch).await
 }
 
 /// Loads the store metadata that authoring a release's entries will query.
@@ -345,6 +396,16 @@ pub(crate) fn publish_canonical_named_output(
     store: &StoreQueries,
     printer: &Printer,
 ) -> Result<()> {
+    publish_canonical_named_output_with_batch(entry, store, None, printer)
+}
+
+/// Retains one supplemental output using an optional batch-authoring context.
+pub(crate) fn publish_canonical_named_output_with_batch(
+    entry: &CanonicalNamedOutput<'_>,
+    store: &StoreQueries,
+    batch: Option<&BatchAuthoringContext<'_>>,
+    printer: &Printer,
+) -> Result<()> {
     let CanonicalNamedOutput {
         dir,
         registry,
@@ -363,7 +424,11 @@ pub(crate) fn publish_canonical_named_output(
     validate_store_path_release_policy(store, &info)?;
     resolve_publish_platform(&info.path, Some(platform))?;
 
-    let _publish_lock = RegistryPublishLock::acquire_or_join_current_process(dir)?;
+    let _publish_lock = if batch.is_some_and(|ctx| ctx.lock_held) {
+        None
+    } else {
+        Some(RegistryPublishLock::acquire_or_join_current_process(dir)?)
+    };
     let letter = first_letter(package);
     let toml_path = dir
         .join("packages")
@@ -383,10 +448,20 @@ pub(crate) fn publish_canonical_named_output(
     )
     .with_context(|| format!("writing supplemental output to {}", toml_path.display()))?;
 
-    let content_addressed = registry_content_addressed(dir);
-    write_store_files(store, dir, &info.path, content_addressed, false, printer).with_context(
-        || format!("writing store/ realisation graph for named output {store_path}"),
-    )?;
+    let content_addressed = batch.map_or_else(
+        || registry_content_addressed(dir),
+        |ctx| ctx.content_addressed,
+    );
+    write_store_files_with_batch(
+        store,
+        dir,
+        &info.path,
+        content_addressed,
+        false,
+        batch.map(|ctx| ctx.store_batch),
+        printer,
+    )
+    .with_context(|| format!("writing store/ realisation graph for named output {store_path}"))?;
     Ok(())
 }
 

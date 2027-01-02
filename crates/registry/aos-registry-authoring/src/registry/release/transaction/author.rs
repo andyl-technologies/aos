@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::{Context as _, Result, bail};
 use aos_registry_client::config::ApmConfig;
@@ -9,21 +10,37 @@ use aos_registry_format::release::RegistryReleaseEntry;
 use async_trait::async_trait;
 
 use crate::provenance::ProvenanceSigner;
+use crate::registry::store::StoreGraphBatch;
+use crate::registry_ops::{BatchAuthoringContext, TransparencyLogBatch};
 
 use super::{RegistryEntryAuthor, RegistryPackagePublication, is_native_companion};
 
 const MAX_PACKAGE_TOML_BYTES: usize = 4 * 1024 * 1024;
 
-/// Authors planned package entries through externally backed provenance.
+/// Authors planned package entries concurrently through externally backed
+/// provenance, deduplicated store-graph batching, and deterministic
+/// transparency-log chaining.
 pub struct CanonicalRegistryEntryAuthor<'a> {
     config: &'a ApmConfig,
     registry: &'a str,
     publications: &'a BTreeMap<String, RegistryPackagePublication>,
     entries: Vec<RegistryReleaseEntry>,
-    signer: &'a mut dyn ProvenanceSigner,
+    signer: &'a dyn ProvenanceSigner,
     printer: &'a aos_cli_ui::output::Printer,
+    /// Optional exact `(nar_hash, nar_size)` expectations keyed by store path
+    /// (typically derived from the frozen build report) for fail-closed reuse.
+    expected_nars: BTreeMap<String, (String, u64)>,
     /// Store metadata shared by every entry, whose closures overlap heavily.
     store: crate::registry_ops::StoreQueries,
+    /// Race-free in-memory batch for shared `store/<shard>/<ia_hash>` records.
+    store_batch: StoreGraphBatch,
+    /// Deterministic batch for `transparency/package-provenance.jsonl` entries.
+    transparency_batch: TransparencyLogBatch,
+    /// Cached `registry_content_addressed(isolated)` setting loaded once in
+    /// `prepare_entries`.
+    content_addressed: AtomicBool,
+    /// Set once `validate_external_provenance_signer` passes in `prepare_entries`.
+    signer_validated: AtomicBool,
 }
 
 impl<'a> CanonicalRegistryEntryAuthor<'a> {
@@ -34,7 +51,7 @@ impl<'a> CanonicalRegistryEntryAuthor<'a> {
         registry: &'a str,
         publications: &'a BTreeMap<String, RegistryPackagePublication>,
         entries: &[RegistryReleaseEntry],
-        signer: &'a mut dyn ProvenanceSigner,
+        signer: &'a dyn ProvenanceSigner,
         printer: &'a aos_cli_ui::output::Printer,
     ) -> Self {
         Self {
@@ -44,7 +61,31 @@ impl<'a> CanonicalRegistryEntryAuthor<'a> {
             entries: entries.to_vec(),
             signer,
             printer,
+            expected_nars: BTreeMap::new(),
             store: crate::registry_ops::StoreQueries::new(),
+            store_batch: StoreGraphBatch::new(),
+            transparency_batch: TransparencyLogBatch::new(),
+            content_addressed: AtomicBool::new(false),
+            signer_validated: AtomicBool::new(false),
+        }
+    }
+
+    /// Binds expected `(nar_hash, nar_size)` identities per store path so
+    /// incremental and predecessor reuse checks verify exact NAR bytes
+    /// fail-closed without invoking Nix.
+    #[must_use]
+    pub fn with_expected_nars(mut self, expected_nars: BTreeMap<String, (String, u64)>) -> Self {
+        self.expected_nars = expected_nars;
+        self
+    }
+
+    fn batch_context(&self) -> BatchAuthoringContext<'_> {
+        BatchAuthoringContext {
+            store_batch: &self.store_batch,
+            transparency_batch: &self.transparency_batch,
+            content_addressed: self.content_addressed.load(Ordering::Acquire),
+            signer_prevalidated: self.signer_validated.load(Ordering::Acquire),
+            lock_held: true,
         }
     }
 }
@@ -55,11 +96,27 @@ impl RegistryEntryAuthor for CanonicalRegistryEntryAuthor<'_> {
         self.publications.get(package)
     }
 
+    fn provenance_key_id(&self) -> Option<&str> {
+        Some(self.signer.key_id())
+    }
+
+    fn expected_nar_identity(&self, store_path: &str) -> Option<(&str, u64)> {
+        self.expected_nars
+            .get(store_path)
+            .map(|(nar_hash, nar_size)| (nar_hash.as_str(), *nar_size))
+    }
+
     fn prepare_entries(
         &mut self,
         isolated_registry: &Path,
         entries: &[RegistryReleaseEntry],
     ) -> Result<()> {
+        crate::registry_ops::validate_external_provenance_signer(isolated_registry, self.signer)?;
+        self.signer_validated.store(true, Ordering::Release);
+        self.content_addressed.store(
+            crate::registry_ops::registry_content_addressed(isolated_registry),
+            Ordering::Release,
+        );
         crate::registry_ops::preload_canonical_release_entries(
             &self.store,
             isolated_registry,
@@ -69,12 +126,15 @@ impl RegistryEntryAuthor for CanonicalRegistryEntryAuthor<'_> {
     }
 
     async fn author_entry(
-        &mut self,
+        &self,
         isolated_registry: &Path,
         entry: &RegistryReleaseEntry,
     ) -> Result<()> {
+        let batch = self.batch_context();
         if is_native_companion(&entry.output) {
-            return self.author_native_companion(isolated_registry, entry).await;
+            return self
+                .author_native_companion(isolated_registry, entry, &batch)
+                .await;
         }
         if entry.output != "out" {
             let named_output = crate::registry_ops::CanonicalNamedOutput {
@@ -86,9 +146,10 @@ impl RegistryEntryAuthor for CanonicalRegistryEntryAuthor<'_> {
                 platform: &entry.platform,
                 output: &entry.output,
             };
-            return crate::registry_ops::publish_canonical_named_output(
+            return crate::registry_ops::publish_canonical_named_output_with_batch(
                 &named_output,
                 &self.store,
+                Some(&batch),
                 self.printer,
             )
             .with_context(|| format!("authoring release entry '{}'", entry.id));
@@ -117,16 +178,32 @@ impl RegistryEntryAuthor for CanonicalRegistryEntryAuthor<'_> {
             license: &publication.license_expression,
             maintainer: &maintainer,
         };
-        crate::registry_ops::publish_canonical_release_entry(&target, &canonical_entry, self.signer)
-            .await
+        crate::registry_ops::publish_canonical_release_entry_with_batch(
+            &target,
+            &canonical_entry,
+            self.signer,
+            Some(&batch),
+        )
+        .await
+    }
+
+    fn finish_entries(&mut self, isolated_registry: &Path) -> Result<()> {
+        self.store_batch
+            .flush(isolated_registry)
+            .context("flushing batched store/ realisation records")?;
+        self.transparency_batch
+            .flush(isolated_registry)
+            .context("flushing batched package provenance transparency log entries")?;
+        Ok(())
     }
 }
 
 impl CanonicalRegistryEntryAuthor<'_> {
     async fn author_native_companion(
-        &mut self,
+        &self,
         isolated_registry: &Path,
         entry: &RegistryReleaseEntry,
+        batch: &BatchAuthoringContext<'_>,
     ) -> Result<()> {
         let coordinate = self
             .entries
@@ -169,7 +246,7 @@ impl CanonicalRegistryEntryAuthor<'_> {
             version: &entry.version,
             platform: &entry.platform,
         };
-        crate::registry_ops::publish_native_documents(
+        crate::registry_ops::publish_native_documents_with_batch(
             isolated_registry,
             &crate::registry_ops::NativeDocumentsInput {
                 coordinate: package_coordinate,
@@ -179,10 +256,11 @@ impl CanonicalRegistryEntryAuthor<'_> {
                 qualification_path: qualification.map(|candidate| candidate.store_path.as_str()),
             },
             &self.store,
+            Some(batch.store_batch),
             self.printer,
         )?;
         if entry.output.starts_with("deploymentArtifact") {
-            crate::registry_ops::publish_output_evidence(
+            crate::registry_ops::publish_output_evidence_with_batch(
                 &crate::registry_ops::OutputEvidenceTarget {
                     directory: isolated_registry,
                     registry: self.registry,
@@ -191,6 +269,8 @@ impl CanonicalRegistryEntryAuthor<'_> {
                 },
                 self.signer,
                 &self.store,
+                &entry.output,
+                Some(batch),
             )
             .await?;
         }

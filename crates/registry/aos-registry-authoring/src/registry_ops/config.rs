@@ -44,9 +44,10 @@ pub(in crate::registry_ops) fn resolve_registry_name(
             for entry in entries.flatten() {
                 if entry.path().is_dir()
                     && let Some(name) = entry.file_name().to_str()
-                        && validate_registry_name(name).is_ok() {
-                            names.push(name.to_string());
-                        }
+                    && validate_registry_name(name).is_ok()
+                {
+                    names.push(name.to_string());
+                }
             }
         }
         if names.len() == 1 {
@@ -97,7 +98,7 @@ pub fn local_registry_name(dir: &Path) -> Result<String> {
 /// Whether a registry records content addresses in its `store/` graph
 /// (`[registry] content_addressed`). Defaults to `true` when the
 /// file is missing or unparsable.
-pub(in crate::registry_ops) fn registry_content_addressed(dir: &Path) -> bool {
+pub(crate) fn registry_content_addressed(dir: &Path) -> bool {
     match read_registry_toml(dir) {
         Ok(Some(config)) => config.registry.content_addressed,
         _ => true,

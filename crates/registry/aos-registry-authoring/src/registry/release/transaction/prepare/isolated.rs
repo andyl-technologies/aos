@@ -1,13 +1,18 @@
-//! Isolated release clone setup, grouped entry authoring, and atomic directory publication.
+//! Isolated release clone setup, bounded-concurrency grouped entry authoring,
+//! predecessor memoization, and atomic directory publication.
 
 use std::collections::BTreeMap;
+use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use anyhow::{Context as _, Result, bail};
 use aos_registry_format::release::RegistryReleaseEntry;
 use git2::Repository;
+use tokio::sync::Semaphore;
 
 use crate::registry::{support, tuf};
+use crate::registry_ops::RegistryPublishLock;
 
 use super::super::super::RegistryReleaseLifecycle;
 use super::super::super::verify_surface::{
@@ -19,13 +24,21 @@ use super::super::{
     PREPARED_SCHEMA, PreparedRegistryRelease, RegistryEntryAuthor, RegistryReleaseIntent,
     is_native_companion,
 };
-use super::reuse::ReuseIndex;
+use super::reuse::{ReuseDecision, ReuseIndex};
+
+/// Upper bound on concurrent package-authoring workers during isolated release
+/// preparation. Matches `StoreQueries`'s worker cap so external signer
+/// subprocesses scale across cores without exhausting process or descriptor
+/// limits on very wide hosts.
+const MAX_AUTHORING_CONCURRENCY: usize = 16;
 
 pub(super) struct PrepareRegistryRequest<'a> {
     pub intent: &'a RegistryReleaseIntent,
     pub source_registry: &'a Path,
     pub output: &'a Path,
     pub container_release: Option<&'a [u8]>,
+    pub predecessor_registry: Option<&'a Path>,
+    pub authoring_concurrency: Option<usize>,
     pub expected: Option<&'a RegistrySurfaceDigests>,
     pub expected_predecessor: Option<&'a Option<String>>,
 }
@@ -40,6 +53,8 @@ pub(super) async fn prepare_registry(
         source_registry,
         output,
         container_release,
+        predecessor_registry,
+        authoring_concurrency,
         expected,
         expected_predecessor,
     } = request;
@@ -68,7 +83,10 @@ pub(super) async fn prepare_registry(
         expected_predecessor,
     )?;
 
-    author_grouped_entries(&isolated, intent, author).await?;
+    let concurrency = authoring_concurrency
+        .unwrap_or_else(default_authoring_concurrency)
+        .max(1);
+    author_grouped_entries(&isolated, intent, author, predecessor_registry, concurrency).await?;
 
     set_container_release(&isolated, container_release)?;
     require_head(&isolated, &intent.base_commit)
@@ -124,6 +142,12 @@ pub(super) async fn prepare_registry(
     })
 }
 
+fn default_authoring_concurrency() -> usize {
+    std::thread::available_parallelism()
+        .map_or(1, NonZeroUsize::get)
+        .clamp(1, MAX_AUTHORING_CONCURRENCY)
+}
+
 fn clone_isolated_base(
     source_registry: &Path,
     output: &Path,
@@ -174,7 +198,13 @@ async fn author_grouped_entries(
     isolated: &Path,
     intent: &RegistryReleaseIntent,
     author: &mut dyn RegistryEntryAuthor,
+    predecessor_registry: Option<&Path>,
+    concurrency: usize,
 ) -> Result<()> {
+    // Acquire the publish lock once for the whole isolated preparation run
+    // instead of acquiring and releasing it for every entry.
+    let _publish_lock = RegistryPublishLock::acquire(isolated)?;
+
     let mut entry_groups = BTreeMap::<(String, String, String), Vec<RegistryReleaseEntry>>::new();
     for entry in &intent.entries {
         entry_groups
@@ -187,8 +217,9 @@ async fn author_grouped_entries(
             .push(entry.clone());
     }
 
-    let mut reuse = ReuseIndex::load(isolated);
-    let mut pending_groups = Vec::new();
+    let mut reuse = ReuseIndex::load(isolated, predecessor_registry);
+    let mut pending_by_package =
+        BTreeMap::<String, Vec<(String, String, Vec<RegistryReleaseEntry>)>>::new();
     let mut pending_entries = Vec::new();
     for ((name, version, platform), mut entries) in entry_groups {
         entries.sort_by(|left, right| {
@@ -204,20 +235,24 @@ async fn author_grouped_entries(
             (order(&left.output), left.output.as_str())
                 .cmp(&(order(&right.output), right.output.as_str()))
         });
-        if reuse.group_is_reusable(
-            &name,
-            &version,
-            &platform,
-            &entries,
-            author.package_publication(&name),
-        ) {
-            continue;
+        match reuse.evaluate_group(&name, &version, &platform, &entries, author) {
+            ReuseDecision::ReusedInPlace | ReuseDecision::ReusedFromPredecessor => continue,
+            ReuseDecision::FreshRequired => {}
         }
         pending_entries.extend(entries.iter().cloned());
-        pending_groups.push((name, version, platform, entries));
+        pending_by_package
+            .entry(name)
+            .or_default()
+            .push((version, platform, entries));
     }
 
+    reuse
+        .materialize_predecessor_groups()
+        .context("materializing verified predecessor registry entries")?;
+
     if pending_entries.is_empty() {
+        require_head(isolated, &intent.base_commit)
+            .context("predecessor entry reuse moved the isolated registry ref")?;
         return Ok(());
     }
 
@@ -227,19 +262,55 @@ async fn author_grouped_entries(
     require_head(isolated, &intent.base_commit)
         .context("entry preparation moved the isolated registry ref")?;
 
-    for (name, version, platform, entries) in pending_groups {
-        for entry in entries {
-            author
-                .author_entry(isolated, &entry)
-                .await
-                .with_context(|| format!("authoring release entry '{}'", entry.id))?;
-            require_head(isolated, &intent.base_commit).with_context(|| {
-                format!(
-                    "entry author moved the isolated registry ref for {name}/{version}/{platform}"
-                )
-            })?;
+    // Distinct packages own disjoint `packages/<bucket>/<name>.toml` files and
+    // run concurrently under a bounded semaphore. Within a single package,
+    // `(version, platform)` groups execute in canonical sorted order so
+    // `[[versions]]` and platform tables stay byte-for-byte deterministic.
+    let package_units: Vec<(String, Vec<(String, String, Vec<RegistryReleaseEntry>)>)> =
+        pending_by_package.into_iter().collect();
+    if concurrency <= 1 || package_units.len() <= 1 {
+        for (_name, groups) in package_units {
+            for (_version, _platform, entries) in groups {
+                for entry in entries {
+                    author
+                        .author_entry(isolated, &entry)
+                        .await
+                        .with_context(|| format!("authoring release entry '{}'", entry.id))?;
+                }
+            }
+        }
+    } else {
+        let semaphore = Arc::new(Semaphore::new(concurrency));
+        let author_ref: &dyn RegistryEntryAuthor = &*author;
+        let futures = package_units.into_iter().map(|(_name, groups)| {
+            let semaphore = Arc::clone(&semaphore);
+            async move {
+                let _permit = semaphore
+                    .acquire_owned()
+                    .await
+                    .context("registry authoring concurrency semaphore closed")?;
+                for (_version, _platform, entries) in groups {
+                    for entry in entries {
+                        author_ref
+                            .author_entry(isolated, &entry)
+                            .await
+                            .with_context(|| format!("authoring release entry '{}'", entry.id))?;
+                    }
+                }
+                Ok::<(), anyhow::Error>(())
+            }
+        });
+        let outcomes = futures_util::future::join_all(futures).await;
+        for outcome in outcomes {
+            outcome?;
         }
     }
+
+    author
+        .finish_entries(isolated)
+        .context("flushing batched release authoring state")?;
+    require_head(isolated, &intent.base_commit)
+        .context("entry authoring moved the isolated registry ref")?;
     Ok(())
 }
 

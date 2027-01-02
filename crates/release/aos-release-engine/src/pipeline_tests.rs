@@ -138,7 +138,7 @@ struct NativeCompanionTestAuthor {
 #[async_trait::async_trait]
 impl RegistryEntryAuthor for NativeCompanionTestAuthor {
     async fn author_entry(
-        &mut self,
+        &self,
         isolated_registry: &Path,
         entry: &RegistryReleaseEntry,
     ) -> Result<()> {

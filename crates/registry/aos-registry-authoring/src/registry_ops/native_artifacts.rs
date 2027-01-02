@@ -12,12 +12,14 @@ use aos_cli_ui::output::Printer;
 use aos_module_docs::runtime::RuntimeDocument;
 use aos_release_format::inventory::DerivationPackage;
 
+use crate::registry::store::StoreGraphBatch;
+
 use super::PackageCoordinate;
 use super::metadata::{NativeArtifactsRecord, record_native_artifacts};
 use super::sha256_hex;
 use super::store_paths::{
     StoreQueries, first_letter, validate_package_release_policy_for_roots,
-    validate_store_path_release_policy, write_store_files,
+    validate_store_path_release_policy, write_store_files_with_batch,
 };
 use aos_deployment_format::model::Envelope;
 use aos_registry_format::consumer::NativeArtifactMeta;
@@ -171,10 +173,29 @@ pub(crate) fn publish_native_documents(
     store: &StoreQueries,
     printer: &Printer,
 ) -> Result<()> {
+    publish_native_documents_with_batch(directory, input, store, None, printer)
+}
+
+/// Binds built native artifacts to exact frozen release outputs, routing
+/// `store/` graph upserts into `store_batch` when provided.
+pub(crate) fn publish_native_documents_with_batch(
+    directory: &Path,
+    input: &NativeDocumentsInput<'_>,
+    store: &StoreQueries,
+    store_batch: Option<&StoreGraphBatch>,
+    printer: &Printer,
+) -> Result<()> {
     let (deployment_meta, envelope, mut roots) = decode_verified_envelope_and_roots(store, input)?;
     let documentation = inspect_documentation_companion(store, input, &envelope, &mut roots)?;
     let qualification = inspect_qualification_companion(store, input, &envelope, &mut roots)?;
-    retain_native_roots(store, directory, &envelope.package.path, roots, printer)?;
+    retain_native_roots(
+        store,
+        directory,
+        &envelope.package.path,
+        roots,
+        store_batch,
+        printer,
+    )?;
     record_native_catalog_entry(
         directory,
         input,
@@ -322,6 +343,7 @@ fn retain_native_roots(
     directory: &Path,
     publication_root: &str,
     mut roots: Vec<String>,
+    store_batch: Option<&StoreGraphBatch>,
     printer: &Printer,
 ) -> Result<()> {
     roots.push(publication_root.to_owned());
@@ -332,7 +354,7 @@ fn retain_native_roots(
     let publication_root_info = store.introspect(publication_root)?;
     validate_package_release_policy_for_roots(store, &publication_root_info, &roots)?;
     for root in roots {
-        write_store_files(store, directory, &root, false, false, printer)?;
+        write_store_files_with_batch(store, directory, &root, false, false, store_batch, printer)?;
     }
     Ok(())
 }

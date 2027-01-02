@@ -1,6 +1,8 @@
 //! Nix store introspection, release-policy checks, and realisation graph publication.
 
-use crate::registry::store::{self, DepEdge, NarBytes, Realisation, UpsertOutcome};
+use crate::registry::store::{
+    self, DepEdge, NarBytes, Realisation, StoreGraphBatch, UpsertOutcome,
+};
 use anyhow::{Context, Result, bail};
 use aos_cli_ui::output::Printer;
 use aos_nix::{configure_aos_nix_store, run_nix_bounded};
@@ -613,6 +615,28 @@ pub(in crate::registry_ops) fn write_store_files(
     bless: bool,
     printer: &Printer,
 ) -> Result<StoreWriteReport> {
+    write_store_files_with_batch(
+        store,
+        dir,
+        store_path,
+        content_addressed,
+        bless,
+        None,
+        printer,
+    )
+}
+
+/// Writes `store/` realisation records either directly to disk or into a
+/// shared in-memory [`StoreGraphBatch`] for race-free concurrent authoring.
+pub(in crate::registry_ops) fn write_store_files_with_batch(
+    store: &StoreQueries,
+    dir: &Path,
+    store_path: &str,
+    content_addressed: bool,
+    bless: bool,
+    batch: Option<&StoreGraphBatch>,
+    printer: &Printer,
+) -> Result<StoreWriteReport> {
     let closure = store.closure_edges(store_path)?;
     let nars = store.closure_nars(store_path)?;
     let nar_by_hash: HashMap<&str, &ClosureMemberNar> =
@@ -658,7 +682,11 @@ pub(in crate::registry_ops) fn write_store_files(
             deps,
         };
 
-        match store::upsert_realisation(dir, ia_hash, realisation.clone(), bless)? {
+        let outcome = match batch {
+            Some(batch) => batch.upsert_realisation(dir, ia_hash, realisation.clone(), bless)?,
+            None => store::upsert_realisation(dir, ia_hash, realisation.clone(), bless)?,
+        };
+        match outcome {
             UpsertOutcome::Created => report.created += 1,
             UpsertOutcome::AlreadyPresent => report.unchanged += 1,
             UpsertOutcome::Blessed => report.blessed += 1,

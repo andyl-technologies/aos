@@ -89,7 +89,7 @@ async fn native_release_publication_requires_an_active_committed_signer() {
 
     let registry = tempfile::tempdir().unwrap();
     init_authoring_clone(registry.path());
-    let mut signer = test_provenance_signer();
+    let signer = test_provenance_signer();
     write_test_roster(
         registry.path(),
         signer.signer.key_id.as_str(),
@@ -124,7 +124,7 @@ async fn native_release_publication_requires_an_active_committed_signer() {
         license: "Apache-2.0",
         maintainer: "AOS test",
     };
-    let error = super::publish_canonical_release_entry(&target, &entry, &mut signer.signer)
+    let error = super::publish_canonical_release_entry(&target, &entry, &signer.signer)
         .await
         .unwrap_err();
 

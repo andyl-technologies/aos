@@ -3,12 +3,12 @@
 use anyhow::{Context, Result};
 use aos_cli_ui::output::{OutputMode, Printer};
 
-use crate::registry::store;
+use crate::registry::store::{self, StoreGraphBatch};
 use crate::registry_ops::config::{format_size, registry_content_addressed};
 use crate::registry_ops::git::{
     commit_registry_paths, current_git_head, refresh_registry_object_store,
 };
-use crate::registry_ops::store_paths::{StoreWriteReport, write_store_files};
+use crate::registry_ops::store_paths::{StoreWriteReport, write_store_files_with_batch};
 use crate::registry_ops::workflow::{current_git_branch, git_branch_entries};
 
 use super::metadata::ValidatedPublishInputs;
@@ -50,14 +50,19 @@ pub(super) fn write_publication_store_graphs(
     target: &RegistryPublishTarget<'_>,
     inputs: &ValidatedPublishInputs<'_>,
     request: &PublishRequest<'_>,
+    content_addressed_override: Option<bool>,
+    store_batch: Option<&StoreGraphBatch>,
 ) -> Result<(StoreWriteReport, Vec<StoreWriteReport>)> {
-    let content_addressed = registry_content_addressed(target.dir) && !request.no_ca;
-    let store_report = write_store_files(
+    let content_addressed = content_addressed_override
+        .unwrap_or_else(|| registry_content_addressed(target.dir))
+        && !request.no_ca;
+    let store_report = write_store_files_with_batch(
         target.store,
         target.dir,
         &inputs.info.path,
         content_addressed,
         request.bless,
+        store_batch,
         target.printer,
     )
     .with_context(|| format!("writing store/ realisation graph for {}", inputs.info.path))?;
@@ -66,12 +71,13 @@ pub(super) fn write_publication_store_graphs(
     for image in &inputs.image_infos {
         for artifact in [&image.payload, &image.store, &image.info_store] {
             image_store_reports.push(
-                write_store_files(
+                write_store_files_with_batch(
                     target.store,
                     target.dir,
                     &artifact.path,
                     content_addressed,
                     request.bless,
+                    store_batch,
                     target.printer,
                 )
                 .with_context(|| {

@@ -6,7 +6,6 @@
 //! tree to its caller-selected output. It never edits or advances a ref in the
 //! maintainer's authoring clone.
 
-
 pub(crate) mod artifacts;
 mod lineage;
 mod recovery;
@@ -24,8 +23,9 @@ pub use sign::{
 };
 pub use transaction::{
     CanonicalRegistryEntryAuthor, FinalizedRegistryRelease, INTENT_SCHEMA, PREPARED_SCHEMA,
-    PreparedRegistryRelease, RegistryEntryAuthor, RegistryPackagePublication,
-    RegistryReleaseIntent, RegistryReleaseTransaction, TRANSACTION_SCHEMA,
+    PrepareRegistryOptions, PreparedRegistryRelease, RegistryEntryAuthor,
+    RegistryPackagePublication, RegistryReleaseIntent, RegistryReleaseTransaction,
+    TRANSACTION_SCHEMA, extract_predecessor_registry_commit_tree,
 };
 pub use verify_surface::{
     RegistryStaticSurfaceFile, RegistrySurfaceDigests, collect_static_surface,
@@ -178,7 +178,6 @@ impl RegistryReleaseLifecycle {
         .await
     }
 }
-
 
 #[cfg(test)]
 mod tests;

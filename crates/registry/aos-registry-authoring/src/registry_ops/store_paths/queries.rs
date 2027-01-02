@@ -37,7 +37,7 @@ use anyhow::{Context, Result, bail};
 use aos_cli_ui::output::Printer;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::num::NonZeroUsize;
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::thread;
 
 pub(in crate::registry_ops) use validity::PathRecord;
@@ -58,10 +58,12 @@ const ROOTS_PER_INVOCATION: usize = 4096;
 /// Memoized store metadata shared by every entry of one authoring run.
 ///
 /// The cache never expires entries: it is meant to live for one command, over
-/// which a valid store path's metadata cannot change.
+/// which a valid store path's metadata cannot change. Once preloaded, all
+/// lookup methods serve concurrent workers under a shared read lock without
+/// taking an exclusive lock.
 #[derive(Debug, Default)]
 pub(crate) struct StoreQueries {
-    state: Mutex<QueryState>,
+    state: RwLock<QueryState>,
 }
 
 #[derive(Debug, Default)]
@@ -88,26 +90,34 @@ impl StoreQueries {
         content_addresses: HashMap<String, String>,
     ) -> Self {
         Self {
-            state: Mutex::new(QueryState {
+            state: RwLock::new(QueryState {
                 records,
                 content_addresses,
             }),
         }
     }
 
-    /// Locks the cache state.
+    /// Acquires a shared read lock over the memoized store metadata.
+    fn read_state(&self) -> RwLockReadGuard<'_, QueryState> {
+        self.state
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Acquires an exclusive write lock over the memoized store metadata.
     ///
     /// A panic while holding the lock cannot leave a partial record behind,
     /// because records are only inserted after a whole batch validates.
-    fn state(&self) -> MutexGuard<'_, QueryState> {
+    fn write_state(&self) -> RwLockWriteGuard<'_, QueryState> {
         self.state
-            .lock()
+            .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// Loads the complete runtime closures of `roots` with batched queries.
     ///
-    /// Already loaded paths cost nothing. Missing paths are read breadth-first
+    /// Already loaded paths cost nothing and return under a shared read lock
+    /// without blocking other workers. Missing paths are read breadth-first
     /// with concurrent `nix-store --dump-db` invocations, one round per level
     /// of not yet loaded references, so a closure costs as many rounds as it
     /// is deep rather than one query per member.
@@ -118,7 +128,7 @@ impl StoreQueries {
     /// store object, a query fails, or a returned record is malformed.
     pub(in crate::registry_ops) fn load_closures(&self, roots: &[&str]) -> Result<()> {
         let mut frontier = {
-            let state = self.state();
+            let state = self.read_state();
             roots
                 .iter()
                 .copied()
@@ -126,6 +136,9 @@ impl StoreQueries {
                 .map(str::to_string)
                 .collect::<BTreeSet<_>>()
         };
+        if frontier.is_empty() {
+            return Ok(());
+        }
 
         // Records join the shared cache only once their closures are
         // complete, so a failed round never leaves a partial closure behind.
@@ -134,7 +147,7 @@ impl StoreQueries {
             let requested = frontier.into_iter().collect::<Vec<_>>();
             let records = dump_records_concurrently(&requested)?;
 
-            let state = self.state();
+            let state = self.read_state();
             frontier = records
                 .values()
                 .flat_map(|record| &record.references)
@@ -149,7 +162,7 @@ impl StoreQueries {
             loaded.extend(records);
         }
 
-        self.state().records.extend(loaded);
+        self.write_state().records.extend(loaded);
         Ok(())
     }
 
@@ -159,8 +172,11 @@ impl StoreQueries {
     ///
     /// Returns an error when the path's closure cannot be loaded.
     pub(in crate::registry_ops) fn record(&self, path: &str) -> Result<PathRecord> {
+        if let Some(record) = self.read_state().records.get(path).cloned() {
+            return Ok(record);
+        }
         self.load_closures(&[path])?;
-        self.state()
+        self.read_state()
             .records
             .get(path)
             .cloned()
@@ -173,8 +189,17 @@ impl StoreQueries {
     ///
     /// Returns an error when the closure cannot be loaded.
     pub(in crate::registry_ops) fn closure(&self, root: &str) -> Result<Vec<String>> {
+        {
+            let state = self.read_state();
+            if state.records.contains_key(root) {
+                return Ok(closure_of(&state.records, root)?
+                    .into_iter()
+                    .map(str::to_string)
+                    .collect());
+            }
+        }
         self.load_closures(&[root])?;
-        let state = self.state();
+        let state = self.read_state();
         Ok(closure_of(&state.records, root)?
             .into_iter()
             .map(str::to_string)
@@ -191,8 +216,10 @@ impl StoreQueries {
     /// Returns an error when the closure cannot be loaded or its size
     /// overflows.
     pub(in crate::registry_ops) fn introspect(&self, store_path: &str) -> Result<StorePathInfo> {
-        self.load_closures(&[store_path])?;
-        let state = self.state();
+        if !self.read_state().records.contains_key(store_path) {
+            self.load_closures(&[store_path])?;
+        }
+        let state = self.read_state();
         let record = state
             .records
             .get(store_path)
@@ -231,8 +258,10 @@ impl StoreQueries {
         &self,
         root: &str,
     ) -> Result<Vec<(String, Vec<String>)>> {
-        self.load_closures(&[root])?;
-        let state = self.state();
+        if !self.read_state().records.contains_key(root) {
+            self.load_closures(&[root])?;
+        }
+        let state = self.read_state();
         closure_of(&state.records, root)?
             .into_iter()
             .map(|member| {
@@ -253,8 +282,10 @@ impl StoreQueries {
         &self,
         root: &str,
     ) -> Result<Vec<ClosureMemberNar>> {
-        self.load_closures(&[root])?;
-        let state = self.state();
+        if !self.read_state().records.contains_key(root) {
+            self.load_closures(&[root])?;
+        }
+        let state = self.read_state();
         closure_of(&state.records, root)?
             .into_iter()
             .map(|member| {
@@ -290,7 +321,7 @@ impl StoreQueries {
     ) -> Result<()> {
         self.load_closures(roots)?;
         let (groups, pending) = {
-            let state = self.state();
+            let state = self.read_state();
             let pending = roots
                 .iter()
                 .copied()
@@ -307,7 +338,7 @@ impl StoreQueries {
 
         let results = run_concurrently(&groups, |group| make_content_addressed_batch(group));
 
-        let mut state = self.state();
+        let mut state = self.write_state();
         for (group, result) in groups.iter().zip(results) {
             match result {
                 Ok(rewrites) => merge_rewrites(&mut state.content_addresses, rewrites)?,
@@ -324,8 +355,9 @@ impl StoreQueries {
     /// Returns the content-address rewrites Nix reports for `root` alone.
     ///
     /// A root rewritten by [`Self::load_content_addresses`] is answered from
-    /// memory. Otherwise this runs `nix store make-content-addressed` for
-    /// `root` and returns its report unchanged.
+    /// memory under a shared read lock. Otherwise this runs
+    /// `nix store make-content-addressed` for `root` and returns its report
+    /// unchanged.
     ///
     /// # Errors
     ///
@@ -335,7 +367,7 @@ impl StoreQueries {
         root: &str,
     ) -> Result<HashMap<String, String>> {
         let root_hash = extract_hash(root);
-        if let Some(ca) = self.state().content_addresses.get(root_hash) {
+        if let Some(ca) = self.read_state().content_addresses.get(root_hash) {
             return Ok(HashMap::from([(root_hash.to_string(), ca.clone())]));
         }
 
@@ -343,7 +375,7 @@ impl StoreQueries {
         if let Some(ca) = rewrites.get(root_hash)
             && rewrites.len() == 1
         {
-            self.state()
+            self.write_state()
                 .content_addresses
                 .insert(root_hash.to_string(), ca.clone());
         }
