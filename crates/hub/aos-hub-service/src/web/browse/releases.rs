@@ -94,9 +94,11 @@ async fn compare(
     let (Some(from), Some(to)) = (context.resolve(from), context.resolve(to)) else {
         return Rendered::NotFound;
     };
-    let (before, after, session) = futures_util::future::join3(
+    let (before, after, before_docs, after_docs, session) = futures_util::future::join5(
         svc.db.release_browse_packages(registry.id, from),
         svc.db.release_browse_packages(registry.id, to),
+        svc.native_documentation_at_release_cached(registry.id, from),
+        svc.native_documentation_at_release_cached(registry.id, to),
         session_indicator(svc, headers),
     )
     .await;
@@ -106,6 +108,17 @@ async fn compare(
     let changes = before
         .zip(after)
         .map(|(before, after)| release_pages::PackageChanges::between(&before, &after));
+    let surface_chips = match (&changes, before_docs, after_docs) {
+        (Some(changes), Ok(before_docs), Ok(after_docs)) => {
+            let comparable = changes.comparable_packages();
+            release_pages::ContractSurfaceChip::map_between(
+                &before_docs,
+                &after_docs,
+                Some(&comparable),
+            )
+        }
+        _ => std::collections::BTreeMap::new(),
+    };
     Rendered::Html(release_pages::compare_page(
         registry,
         status,
@@ -113,6 +126,7 @@ async fn compare(
         from,
         to,
         changes.as_ref(),
+        &surface_chips,
         started,
         &session,
     ))

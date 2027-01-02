@@ -1427,6 +1427,27 @@ fn pinned_docs_and_abilities_browse_queries_are_edge_cacheable_and_canonicalized
         );
     }
 
+    // Package-level contract comparison routes are admitted with bounded
+    // `from`, `to`, and optional `platform` tokens and canonicalized across
+    // parameter orderings.
+    let cmp_a = url::Url::parse(
+        "https://public.invalid/acme/main/-/docs/nginx/compare?from=2026.8.0&to=2026.9.0&platform=x86_64-linux",
+    )
+    .unwrap();
+    let cmp_b = url::Url::parse(
+        "https://public.invalid/acme/main/-/docs/nginx/compare?platform=x86_64-linux&to=2026.9.0&from=2026.8.0",
+    )
+    .unwrap();
+    assert_eq!(
+        request_key("dep", "assets", rev1, &Method::GET, &cmp_a, &headers),
+        request_key("dep", "assets", rev1, &Method::GET, &cmp_b, &headers)
+    );
+    let cmp_no_plat = url::Url::parse(
+        "https://public.invalid/acme/main/-/docs/nginx/compare?from=1.0.0&to=1.1.0",
+    )
+    .unwrap();
+    assert!(browse_query_cacheable(&cmp_no_plat));
+
     // Authenticated requests to pinned docs/abilities remain strictly uncached.
     let mut authed = HeaderMap::new();
     authed.insert("cookie", "__Host-aos_session=secret".parse().unwrap());
@@ -1459,6 +1480,11 @@ fn pinned_docs_and_abilities_browse_queries_are_edge_cacheable_and_canonicalized
         "https://public.invalid/acme/main/-/docs/nginx/1.30.4/x86_64-linux?release=2026.9.0&extensible=true",
         "https://public.invalid/acme/main/-/docs/nginx/1.30.4/x86_64-linux?release=2026.9.0&writable=true",
         "https://public.invalid/acme/main/-/docs/nginx/1.30.4?release=2026.9.0",
+        "https://public.invalid/acme/main/-/docs/nginx/compare?from=2026.8.0",
+        "https://public.invalid/acme/main/-/docs/nginx/compare?to=2026.9.0",
+        "https://public.invalid/acme/main/-/docs/nginx/compare?from=2026.8.0&to=2026.9.0&q=port",
+        "https://public.invalid/acme/main/-/docs/nginx/compare?from=bad/ver&to=2026.9.0",
+        "https://public.invalid/acme/main/-/docs/a/b/compare?from=2026.8.0&to=2026.9.0",
         "https://public.invalid/acme/main/-/abilities?platform=x86_64-linux",
         "https://public.invalid/acme/main/-/abilities?release=2026.9.0&q=systemd",
         "https://public.invalid/acme/main/-/abilities?release=2026.9.0&q=systemd&page=2",

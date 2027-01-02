@@ -385,6 +385,17 @@ pub async fn documentation(
     .await
 }
 
+/// Package-level contract surface comparison (`/{slug}/-/docs/{pkg}/compare`).
+pub async fn documentation_compare(
+    svc: &RpcService,
+    headers: &HeaderMap,
+    slug: &str,
+    package: &str,
+    query: &BrowseQuery,
+) -> Rendered {
+    crate::web::documentation_browser::package_compare(svc, headers, slug, package, query).await
+}
+
 #[cfg(test)]
 mod package_index_tests {
     use super::*;

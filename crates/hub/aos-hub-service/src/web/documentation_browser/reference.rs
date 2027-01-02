@@ -16,7 +16,7 @@ use maud::{Html, html};
 
 use super::{
     DocSection, MAX_OWNER_FILTER_CHOICES, NIX_SKELETON_MAX_OPTIONS, OPTIONS_PER_PAGE,
-    VisibilityFilter, reference_path,
+    VisibilityFilter, compare_route_path, reference_path,
 };
 use crate::web::assets::asset_version;
 use crate::web::browse::{BrowseQuery, Rendered};
@@ -181,11 +181,31 @@ pub(super) fn render_package_reference_page(
             ("q", Some(package)),
         ])
     );
+    let previous_release = context
+        .releases()
+        .iter()
+        .position(|row| row.semver == release)
+        .and_then(|idx| context.releases().get(idx + 1))
+        .map(|row| row.semver.as_str());
+    let compare_href = format!(
+        "{}?{}",
+        compare_route_path(slug, package),
+        query_string(&[
+            ("from", previous_release),
+            ("to", Some(release)),
+            ("platform", Some(platform)),
+        ])
+    );
     let actions = [
         QuickAction {
             label: "Package page →",
             href: &package_href,
             primary: true,
+        },
+        QuickAction {
+            label: "Compare release",
+            href: &compare_href,
+            primary: false,
         },
         QuickAction {
             label: "View in Abilities →",

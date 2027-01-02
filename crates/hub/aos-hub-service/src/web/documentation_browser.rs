@@ -20,9 +20,11 @@ use super::console_render::urlencode;
 use super::release_browse::{ReleaseContext, unavailable_page};
 use crate::service::RpcService;
 
+mod compare;
 mod index;
 mod reference;
 
+pub(crate) use compare::{compare_route_path, package_compare};
 use index::native_index_page;
 use reference::render_package_reference_page;
 
@@ -753,6 +755,10 @@ mod tests {
         assert!(html.contains("aria-current=\"true\">x86_64-linux</a>"));
         assert!(html.contains("aarch64-linux?release=2026.9.0&amp;digest=sha256%3Abbbb"));
         assert!(html.contains("Package page →"));
+        assert!(html.contains("Compare release"));
+        assert!(
+            html.contains("/andyl/aos/-/docs/nginx/compare?to=2026.9.0&amp;platform=x86_64-linux")
+        );
         assert!(html.contains("View in Abilities →"));
         assert!(html.contains(
             "/andyl/aos/-/abilities?release=2026.9.0&amp;platform=x86_64-linux&amp;q=nginx"

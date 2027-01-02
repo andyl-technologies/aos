@@ -44,6 +44,21 @@ pub static REF_COMPOSER_JS: &str = include_str!("static_assets/ref-composer.js")
 #[cfg(not(feature = "embedded-assets"))]
 pub static REF_COMPOSER_JS: &str = "";
 
+/// "My System" composition tray and local snapshot catalog overlay
+/// (`/_assets/ref-tray.js`).
+#[cfg(feature = "embedded-assets")]
+pub static REF_TRAY_JS: &str = include_str!("static_assets/ref-tray.js");
+/// Empty placeholder when static assets are served by the edge `[assets]` binding.
+#[cfg(not(feature = "embedded-assets"))]
+pub static REF_TRAY_JS: &str = "";
+
+/// Zero-upload local host snapshot inspector (`/_assets/ref-snapshot.js`).
+#[cfg(feature = "embedded-assets")]
+pub static REF_SNAPSHOT_JS: &str = include_str!("static_assets/ref-snapshot.js");
+/// Empty placeholder when static assets are served by the edge `[assets]` binding.
+#[cfg(not(feature = "embedded-assets"))]
+pub static REF_SNAPSHOT_JS: &str = "";
+
 /// The appearance preference bootstrap, loaded before the stylesheet paints.
 #[cfg(feature = "embedded-assets")]
 pub static THEME_JS: &str = include_str!("static_assets/theme.js");
@@ -230,6 +245,16 @@ pub async fn passkey_js() -> Response {
 /// Serves the interactive typed config composer script with a one-hour cache.
 pub async fn ref_composer_js() -> Response {
     page_script(REF_COMPOSER_JS)
+}
+
+/// Serves the "My System" composition tray and overlay script with a one-hour cache.
+pub async fn ref_tray_js() -> Response {
+    page_script(REF_TRAY_JS)
+}
+
+/// Serves the zero-upload local host snapshot script with a one-hour cache.
+pub async fn ref_snapshot_js() -> Response {
+    page_script(REF_SNAPSHOT_JS)
 }
 
 /// Serves the upload panel script with a one-hour cache.
@@ -472,6 +497,8 @@ mod tests {
         hasher.update(STYLESHEET.as_bytes());
         hasher.update(APP_JS.as_bytes());
         hasher.update(REF_COMPOSER_JS.as_bytes());
+        hasher.update(REF_TRAY_JS.as_bytes());
+        hasher.update(REF_SNAPSHOT_JS.as_bytes());
         hasher.update(THEME_JS.as_bytes());
         hasher.update(HUB_CSS.as_bytes());
         hasher.update(HUB_JS.as_bytes());
@@ -527,6 +554,28 @@ mod tests {
         assert!(!body.contains("eval("));
         assert!(!body.contains("new Function"));
         assert!(!body.contains(".innerHTML"));
+    }
+
+    #[tokio::test]
+    async fn ref_tray_and_snapshot_js_assets_are_served_with_strict_csp_invariants() {
+        for (response, expected_marker) in [
+            (ref_tray_js().await, "aos-hub:system-tray:v1:"),
+            (ref_snapshot_js().await, "aos-hub:snapshot-overlay:v1"),
+        ] {
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(
+                response.headers().get(header::CONTENT_TYPE).unwrap(),
+                "text/javascript; charset=utf-8"
+            );
+            let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+                .await
+                .unwrap();
+            let body = String::from_utf8(bytes.to_vec()).unwrap();
+            assert!(body.contains(expected_marker));
+            assert!(!body.contains("eval("));
+            assert!(!body.contains("new Function"));
+            assert!(!body.contains(".innerHTML"));
+        }
     }
 
     #[test]

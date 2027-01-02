@@ -459,13 +459,63 @@ trains as end of life. Without the table, the browser applies the default rule
 alone.
 
 Docs lists the entries of the release's verified package references: packages,
-options, and operations. Search matches whole indexed words, and a page shows at
-most 1,000 entries. Each entry links to an exact package version and platform,
-with the document digest in the address.
+options, and operations. Search matches whole indexed words and paginates
+entries cleanly across pages. Each entry links to an exact package version and
+platform, with the document digest in the address.
+
+### Interactive OS Workbench and Reference UI
+
+The native documentation surfaces (`/-/docs`, `/-/docs/<pkg>/<ver>/<platform>`,
+`/-/docs/<pkg>/compare`, `/-/packages/<pkg>`, `/-/abilities`, and
+`/-/runtime-abilities`) share the typed Maud presentation layer in
+`crates/hub/aos-hub-service/src/web/reference_ui/` and follow four invariants:
+
+1. **Zero-JS functional floor and strict CSP.** Every route renders complete
+   HTML on the server under `default-src 'self'; frame-ancestors 'none'` with
+   zero inline executable `<script>` blocks, zero inline `style=` attributes,
+   and zero unsafe HTML interpolation. Progressive scripts under `/_assets/`
+   enhance existing disclosures and forms without replacing them.
+2. **Bounded JSON schema islands and edge-cache purity.** Public SSR pages stay
+   100% deterministic and anonymous-cacheable (1 MiB edge-cache ceiling, target
+   `< 250 KiB`). Reference pages emit a single passive
+   `<script id="ref-page-data" type="application/json">` island bounded strictly
+   to the currently rendered paginated slice, with deduplicated `OptionType`
+   tables, `</` escaped as `<\/` (plus comment/script-tag escaping), and a hard
+   byte ceiling. Personal client state (composer drafts, "My System" tray
+   contents, and local host snapshot overlays) lives exclusively in
+   `localStorage` or `sessionStorage`, never in URL query parameters.
+3. **Interactive config composition, system tray, and surface diffs.**
+   `/_assets/ref-composer.js` mounts an interactive typed composer for every
+   `OptionType` variant and `ValueConstraint` predicate inside option drawers
+   and a Nix effect stub builder inside ability operation drawers, alongside
+   keyboard navigation (`j`/`k`, `Enter`/`o`, `e`, `c`, `Esc`) in `app.js`.
+   `/_assets/ref-tray.js` provides a per-registry `localStorage` "My System"
+   composition tray (`aos-hub:system-tray:v1:{slug}`) with live ability handler
+   satisfaction checks, `host.nix` / `modules.d/custom.nix` / `apm` / VM and
+   container handoff export, `.nix` file download, and release-diff filtering.
+   `/{slug}/-/docs/{pkg}/compare?from=<A>&to=<B>[&platform=<P>]` (edge-cached in
+   `aos-hub-worker/src/hybrid_front/policy.rs`) compares verified release
+   references via `RuntimeDocument::compare()` and
+   `aos_module_docs::runtime::compatibility::check_compatibility()`, and
+   `/{slug}/-/releases/compare` projects bounded contract-surface diff chips
+   without N+1 artifact fetches.
+4. **Truthfulness and zero-upload local snapshots.** Declared Surfaces
+   (`aos.module.documentation`), Desired Transactions (`aos.package.transaction`),
+   and Reported Outputs (`NativeDeploymentReport`) are never conflated. The
+   composer respects `read_only`, never fabricates unevaluated default values
+   when `has_default` is true, and never accepts raw secrets for
+   `OpaqueReference` (emitting `apm credential encrypt <name> ./secret.txt`).
+   `/_assets/ref-snapshot.js` enhances `/-/runtime-abilities` to parse local
+   `options.json` and `transaction.json` files entirely in browser memory
+   (`Local only · Never uploaded`), visualize topological execution waves and
+   `retire` entries, and optionally overlay a compact `sessionStorage` summary
+   (`aos-hub:snapshot-overlay:v1`) across catalog pages while preserving the
+   server `POST` handler as the zero-JS fallback.
 
 Public pages are rendered on the server and work without JavaScript. Scripts
-only add conveniences such as copy buttons, filter suggestions, and live
-filtering.
+only add conveniences such as copy buttons, filter suggestions, live filtering,
+typed configuration composition, client-side system staging, and local snapshot
+inspection.
 
 `GET /-/search?q=` searches registries, packages, caches, and organizations. It
 answers with a page, or with a JSON list of at most 20 results for the command

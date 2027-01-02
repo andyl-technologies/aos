@@ -407,6 +407,7 @@ fn is_canonical_page_number(value: &str) -> bool {
 /// - `/?page=<N>`
 /// - `/{slug}/-/abilities?release=<R>[&platform=<P>][&view=<operations|packages>][&ability=<A>][&subsystem=<boot|services|networking|storage|identity|orchestration|kernel|other>][&role=<declares|handles|consumes>][&handler=<selected|unselected|multi>][&page=<N>]`
 /// - `/{slug}/-/docs?release=<R>[&kind=<package|option|operation>][&platform=<P>][&page=<N>]`
+/// - `/{slug}/-/docs/{pkg}/compare?from=<A>&to=<B>[&platform=<P>]`
 /// - `/{slug}/-/docs/{pkg}/{ver}/{plat}?release=<R>&digest=sha256:<hex>[&section=<overview|abilities|options|packages>][&page=<N>]` (or either pin)
 /// - `/{slug}/-/packages?release=<R>[&page=<N>]`, `/{slug}/-/packages/{name}?release=<R>`
 /// - `/{slug}/-/images?release=<R>[&page=<N>]`, `/{slug}/-/containers?release=<R>[&page=<N>]`
@@ -475,18 +476,28 @@ pub(crate) fn canonical_browse_url(url: &url::Url) -> Option<url::Url> {
                     _ => false,
                 })
         } else if let Some(doc_coords) = tail.strip_prefix("docs/") {
-            has_exact_path_segments(doc_coords, 3)
-                && (params.contains_key("release") || params.contains_key("digest"))
-                && params.iter().all(|(key, value)| match key.as_str() {
-                    "release" => is_safe_browse_token(value),
-                    "digest" => is_canonical_sha256_token(value),
-                    "section" => matches!(
-                        value.as_str(),
-                        "overview" | "abilities" | "options" | "packages"
-                    ),
-                    "page" => is_canonical_page_number(value),
-                    _ => false,
-                })
+            if let Some(pkg) = doc_coords.strip_suffix("/compare") {
+                has_exact_path_segments(pkg, 1)
+                    && params.contains_key("from")
+                    && params.contains_key("to")
+                    && params.iter().all(|(key, value)| match key.as_str() {
+                        "from" | "to" | "platform" => is_safe_browse_token(value),
+                        _ => false,
+                    })
+            } else {
+                has_exact_path_segments(doc_coords, 3)
+                    && (params.contains_key("release") || params.contains_key("digest"))
+                    && params.iter().all(|(key, value)| match key.as_str() {
+                        "release" => is_safe_browse_token(value),
+                        "digest" => is_canonical_sha256_token(value),
+                        "section" => matches!(
+                            value.as_str(),
+                            "overview" | "abilities" | "options" | "packages"
+                        ),
+                        "page" => is_canonical_page_number(value),
+                        _ => false,
+                    })
+            }
         } else if tail == "packages" || tail == "images" || tail == "containers" {
             params.contains_key("release")
                 && params.iter().all(|(key, value)| match key.as_str() {
