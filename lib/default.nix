@@ -56,6 +56,7 @@
       attrsets
       strings
       types
+      evalSubmoduleForDocs
       ;
   };
 
@@ -189,6 +190,16 @@
 
   evalSubmodule = moduleArgs: loc: defs:
     (evalSubmoduleResult moduleArgs loc defs).config;
+
+  evalSubmoduleForDocs = optionType: loc:
+    if optionType ? _submodule
+    then let
+      evaluated = evalSubmoduleResult optionType._submodule loc [];
+    in {
+      optionDecls = evaluated._optionDecls;
+      options = evaluated.options;
+    }
+    else throw "evalSubmoduleForDocs requires a submodule option type";
 
   submoduleOptionDeclarations = optionType: loc:
     if optionType ? _submodule

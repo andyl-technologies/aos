@@ -13,6 +13,7 @@
   attrsets,
   strings,
   types,
+  evalSubmoduleForDocs ? null,
 }: let
   optionsStage = import ./modules/options.nix {inherit types;};
   documentationStage = import ./modules/documentation.nix;
@@ -190,7 +191,8 @@
         // builtins.removeAttrs args ["modules"]);
 
     _optionDecls = documentationStage.buildOptionDecls {
-      inherit optionMap isNoDefault lib;
+      inherit optionMap isNoDefault lib evalSubmoduleForDocs;
+      inherit (merged) mergedOptions;
       inherit (provenanceStage) ownerForProvenance;
     };
 

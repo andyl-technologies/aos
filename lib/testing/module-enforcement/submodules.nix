@@ -233,6 +233,21 @@
     (lib.submoduleOptionDeclarations
       serviceModuleEvaluation.options.aos.services.type._elementType
       ["aos" "services" "second"]);
+  serviceModulesEmitNamedSubmoduleDecls =
+    builtins.any
+    (declaration:
+      declaration.path == ["aos" "services" "first" "enable"])
+    serviceModuleEvaluation._optionDecls
+    && builtins.any
+    (declaration:
+      declaration.path
+      == ["aos" "services" "second" "command"]
+      && declaration.description == "The second service command.")
+    serviceModuleEvaluation._optionDecls
+    && !(builtins.any
+      (declaration:
+        declaration.path == ["aos" "services" "second" "extensions" "start" "command"])
+      serviceModuleEvaluation._optionDecls);
 in [
   {
     ok =
@@ -249,7 +264,8 @@ in [
       && deferredServiceFeaturesCompose
       && serviceModulesAvoidSiblingCycle
       && serviceModulesCompose
-      && serviceModulesProjectNestedOptions;
+      && serviceModulesProjectNestedOptions
+      && serviceModulesEmitNamedSubmoduleDecls;
     message = "feature modules compose one strict named submodule";
   }
 ]

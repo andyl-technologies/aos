@@ -27,7 +27,13 @@ exposed as the package's `documentationArtifact`. The document has the schema
 
 Descriptions, defaults, and examples have one declaration site: the ordinary
 option and ability declarations in the package module. There is no separate
-documentation map that could override or supplement them. The document
+documentation map that could override or supplement them. When an `attrsOf` or
+`lazyAttrsOf` submodule option has concrete configured keys whose submodule
+evaluates name-specific option declarations (such as package-owned
+`aos.services.<service>.*` options), `lib/modules/documentation.nix` extracts
+those key-specific declarations at their full path with their declaring
+provenance in canonical path order, without duplicating generic `<name>` fields
+already described by the parent option's schema. The document
 retains string context only for the authenticated module source locations it
 cites, so it does not pull the package payload into its closure.
 

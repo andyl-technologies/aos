@@ -10,6 +10,13 @@
     service-management = pkgs.service-management;
     systemd = pkgs.systemd;
     dbus = pkgs.dbus;
+    nginx = pkgs.nginx;
+    docker-engine = pkgs.docker-engine;
+    openssh = pkgs.openssh;
+    tailscale = pkgs.tailscale;
+    chrony = pkgs.chrony;
+    dnsmasq = pkgs.dnsmasq;
+    bind = pkgs.bind;
   };
   validDocumentation = name: package: let
     document = package.documentation;
