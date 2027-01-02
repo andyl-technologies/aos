@@ -635,6 +635,7 @@ pub(crate) fn estimate_doc_index_bytes(documents: &[NativeDocumentationIndex]) -
                 .saturating_add(entry.title.len())
                 .saturating_add(entry.kind.len())
                 .saturating_add(entry.summary.len())
+                .saturating_add(entry.owner.as_ref().map_or(0, String::len))
                 .saturating_add(entry.terms.len().saturating_mul(24));
         }
     }

@@ -30,8 +30,10 @@ pub struct BrowseQuery {
     pub entry: Option<String>,
     /// Exact package guide entry anchoring document-scoped navigation.
     pub package_entry: Option<String>,
-    /// Search scope: release (default) or subtree.
+    /// Ownership scope (`own`, `deps`, or `all`) on package references.
     pub scope: Option<String>,
+    /// Package directory display mode (`configurable` or `all`) on `/-/docs`.
+    pub show: Option<String>,
     /// Opaque cursor for additional variants at the selected node.
     pub variant_cursor: Option<String>,
     /// Documentation result-kind filter.
@@ -149,7 +151,18 @@ impl BrowseQuery {
                 "status" => out.status = Some(value.into_owned()),
                 "entry" => out.entry = Some(value.into_owned()),
                 "package_entry" => out.package_entry = Some(value.into_owned()),
-                "scope" => out.scope = Some(value.into_owned()),
+                "scope" => {
+                    let normalized = value.trim().to_ascii_lowercase();
+                    if matches!(normalized.as_str(), "own" | "deps" | "all") {
+                        out.scope = Some(normalized);
+                    }
+                }
+                "show" => {
+                    let normalized = value.trim().to_ascii_lowercase();
+                    if matches!(normalized.as_str(), "configurable" | "all") {
+                        out.show = Some(normalized);
+                    }
+                }
                 "variant_cursor" => out.variant_cursor = Some(value.into_owned()),
                 "q" => out.q = Some(value.into_owned()),
                 "kind" => out.kind = Some(value.into_owned()),
@@ -290,12 +303,18 @@ mod tests {
         assert_eq!(valid.page, Some(2));
 
         let invalid = BrowseQuery::parse(Some(
-            "section=unknown&visibility=hidden&extensible=maybe&writable=nope",
+            "section=unknown&visibility=hidden&extensible=maybe&writable=nope&scope=secret&show=other",
         ));
         assert!(invalid.section.is_none());
         assert!(invalid.visibility.is_none());
         assert!(invalid.extensible.is_none());
         assert!(invalid.writable.is_none());
+        assert!(invalid.scope.is_none());
+        assert!(invalid.show.is_none());
+
+        let scoped = BrowseQuery::parse(Some("scope=DEPS&show=ALL"));
+        assert_eq!(scoped.scope.as_deref(), Some("deps"));
+        assert_eq!(scoped.show.as_deref(), Some("all"));
     }
 
     #[test]

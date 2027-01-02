@@ -449,6 +449,7 @@ mod tests {
             title: id.into(),
             summary: "x".repeat(body_len),
             terms: std::collections::BTreeMap::from([(id.into(), 1)]),
+            owner: None,
         }
     }
 

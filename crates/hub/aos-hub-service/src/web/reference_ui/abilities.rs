@@ -113,16 +113,52 @@ impl<'a> AbilityOperationRow<'a> {
         let id = self.dom_id.unwrap_or(&canonical_anchor);
         let qualified = format!("{}.{}", self.ability, self.name);
 
-        let declares = role_present(
-            self.focus_owner,
-            self.operation
+        let (declares, handles, consumes, is_transitive) = match self.focus_owner {
+            Some(owner) => {
+                let part = self.operation.participation_for(owner);
+                (
+                    part.declares,
+                    part.handles,
+                    part.consumes,
+                    !part.participates(),
+                )
+            }
+            None => (
+                !self.operation.sources.input.is_empty()
+                    || !self.operation.sources.result.is_empty(),
+                !self.operation.sources.handler.is_empty(),
+                !self.operation.sources.effects.is_empty(),
+                false,
+            ),
+        };
+
+        let other_declarers: Vec<&str> = match self.focus_owner {
+            Some(owner) if !declares => self
+                .operation
                 .sources
                 .input
                 .iter()
-                .chain(&self.operation.sources.result),
-        );
-        let handles = role_present(self.focus_owner, self.operation.sources.handler.iter());
-        let consumes = role_present(self.focus_owner, self.operation.sources.effects.iter());
+                .chain(&self.operation.sources.result)
+                .map(|src| src.owner.as_str())
+                .filter(|src_owner| *src_owner != owner)
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect(),
+            _ => Vec::new(),
+        };
+        let other_handlers: Vec<&str> = match self.focus_owner {
+            Some(owner) if !handles => self
+                .operation
+                .sources
+                .handler
+                .iter()
+                .map(|src| src.owner.as_str())
+                .filter(|src_owner| *src_owner != owner)
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect(),
+            _ => Vec::new(),
+        };
 
         let distinct_handlers: BTreeSet<&str> = self
             .operation
@@ -176,9 +212,34 @@ impl<'a> AbilityOperationRow<'a> {
                             @if declares { span.ref-badge.ref-badge-default { "declares" } }
                             @if handles { span.ref-badge.ref-badge-good { "handles" } }
                             @if consumes { span.ref-badge { "consumes" } }
+                            @if is_transitive {
+                                span.ref-badge.ref-badge-transitive { "transitive" }
+                            }
                             (handler_pill)
                             @if is_multi {
                                 span.ref-badge.ref-badge-default { "multi-provider" }
+                            }
+                        }
+                        @if !other_declarers.is_empty() || !other_handlers.is_empty() {
+                            span.ref-op-provenance {
+                                @if !other_declarers.is_empty() {
+                                    span.ref-prov-chip {
+                                        span.ref-prov-label { "declared by " }
+                                        @for (idx, dec) in other_declarers.iter().enumerate() {
+                                            @if idx > 0 { ", " }
+                                            code { (dec) }
+                                        }
+                                    }
+                                }
+                                @if !other_handlers.is_empty() {
+                                    span.ref-prov-chip {
+                                        span.ref-prov-label { "handled by " }
+                                        @for (idx, handler) in other_handlers.iter().enumerate() {
+                                            @if idx > 0 { ", " }
+                                            code { (handler) }
+                                        }
+                                    }
+                                }
                             }
                         }
                         span.ref-op-stats {
@@ -367,16 +428,6 @@ impl OperationDrawer<'_> {
                 }
             }
         }
-    }
-}
-
-fn role_present<'a>(
-    focus_owner: Option<&str>,
-    mut sources: impl Iterator<Item = &'a DefinitionSource>,
-) -> bool {
-    match focus_owner {
-        Some(owner) => sources.any(|source| source.owner == owner),
-        None => sources.next().is_some(),
     }
 }
 
@@ -635,8 +686,25 @@ mod tests {
         assert!(html.contains("data-ref-handler-state=\"unselected\""));
         assert!(html.contains("1 instance ·"));
         assert!(html.contains("consumes"));
-        assert!(!html.contains("declares"));
-        assert!(!html.contains("handles"));
+        assert!(!html.contains(">declares<"));
+        assert!(!html.contains(">handles<"));
+        // Provenance chips clarify declarer & handler on focused rows without claiming ownership.
+        assert!(html.contains("class=\"ref-op-provenance\""));
+        assert!(html.contains("declared by "));
+        assert!(html.contains("<code>@base</code>"));
+        assert!(html.contains("handled by "));
+        assert!(html.contains("<code>systemd-backend</code>"));
+
+        // Non-participating owner receives a quiet `transitive` badge instead of misleading roles.
+        let transitive_html = AbilityOperationRow::new("service", "reload", &op, &ctx)
+            .focus_owner(Some("unrelated-pkg"))
+            .render()
+            .into_string();
+        assert!(transitive_html.contains("ref-badge-transitive"));
+        assert!(transitive_html.contains(">transitive<"));
+        assert!(!transitive_html.contains(">declares<"));
+        assert!(!transitive_html.contains(">handles<"));
+        assert!(!transitive_html.contains(">consumes<"));
 
         let multi_op = sample_operation(true, 1);
         let multi_html = AbilityOperationRow::new("service", "ensure", &multi_op, &ctx)

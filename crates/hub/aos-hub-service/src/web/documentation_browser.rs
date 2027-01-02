@@ -95,6 +95,51 @@ impl DocSection {
     }
 }
 
+/// Active ownership scope on `/-/docs/<pkg>/<ver>/<platform>`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ReferenceScope {
+    /// Package-owned options and package-participating abilities only (default).
+    Own,
+    /// Package plus non-`@` dependency options and transitive dependency abilities.
+    Deps,
+    /// All visible options and abilities, including `@base` environment declarations.
+    All,
+}
+
+impl ReferenceScope {
+    fn from_query(value: Option<&str>) -> Self {
+        match value.map(str::trim) {
+            Some("deps") => Self::Deps,
+            Some("all") => Self::All,
+            _ => Self::Own,
+        }
+    }
+
+    fn query_token(self) -> Option<&'static str> {
+        match self {
+            Self::Own => None,
+            Self::Deps => Some("deps"),
+            Self::All => Some("all"),
+        }
+    }
+
+    fn includes_option(
+        self,
+        option: &aos_module_docs::runtime::NativeOption,
+        package: &str,
+    ) -> bool {
+        match self {
+            Self::Own => option.owner == package,
+            Self::Deps => !option.owner.starts_with('@'),
+            Self::All => true,
+        }
+    }
+
+    fn includes_transitive_abilities(self) -> bool {
+        !matches!(self, Self::Own)
+    }
+}
+
 /// Active option visibility filter on `/-/docs/<pkg>/<ver>/<platform>`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum VisibilityFilter {
@@ -282,6 +327,7 @@ async fn native_package_reference(
         || query.digest.as_deref() != Some(artifact.document_sha256.as_str())
     {
         let section = DocSection::from_query(query.section.as_deref()).query_token();
+        let scope = ReferenceScope::from_query(query.scope.as_deref()).query_token();
         let visibility = VisibilityFilter::from_query(query.visibility.as_deref()).query_token();
         let page_str = query.page.filter(|p| *p > 1).map(|p| p.to_string());
         let extensible = query.extensible.filter(|v| *v).map(|_| "true");
@@ -303,6 +349,7 @@ async fn native_package_reference(
                 ("release", Some(release.as_str())),
                 ("digest", Some(artifact.document_sha256.as_str())),
                 ("section", section),
+                ("scope", scope),
                 ("q", query.query()),
                 ("visibility", visibility),
                 ("owner", owner),
@@ -426,6 +473,7 @@ mod tests {
                 kind: kind.to_string(),
                 summary: "Network configuration entry".to_string(),
                 terms,
+                owner: None,
             }
         };
         let doc = |pkg: &str, platform: &str, count: usize| {
@@ -792,14 +840,23 @@ mod tests {
         assert!(html.contains(&format!("id=\"{op_anchor}\"")));
         assert!(html.contains(&format!("data-copy-anchor=\"{op_anchor}\"")));
 
-        // Options sorted package-owned first, hidden option excluded.
-        let nginx_pos = html.find("setting_000").unwrap();
-        let base_pos = html.find("hostname").unwrap();
-        assert!(
-            nginx_pos < base_pos,
-            "package-owned options must render before @base inherited options"
-        );
+        // Default scope (`scope=own`) shows package-owned options only,
+        // hiding @base & hidden options, with exact counts in the scope bar.
+        assert!(html.contains("setting_000"));
+        assert!(html.contains("internal_socket"));
+        assert!(!html.contains("hostname"));
         assert!(!html.contains("hidden_secret"));
+        assert!(html.contains("This package<span class=\"ref-count\">(7)</span>"));
+        assert!(html.contains("With dependencies<span class=\"ref-count\">(7)</span>"));
+        assert!(html.contains("All incl. @base<span class=\"ref-count\">(8)</span>"));
+
+        // Focused ability role badges show nginx's own role (`consumes`) with
+        // declarer/handler provenance chips rather than claiming `declares`/`handles`.
+        assert!(html.contains(">consumes<"));
+        assert!(!html.contains(">declares<"));
+        assert!(!html.contains(">handles<"));
+        assert!(html.contains("declared by "));
+        assert!(html.contains("handled by "));
 
         // Participating packages table links non-@ packages and keeps @base unlinked.
         assert!(html.contains("this package"));
@@ -824,12 +881,42 @@ mod tests {
             serde_json::from_str(&html[json_start..json_end]).expect("valid island JSON");
         assert_eq!(island["pageKind"], "docs");
         assert_eq!(island["package"], "nginx");
-        assert_eq!(island["options"].as_array().map(Vec::len), Some(8));
+        // Default scope=own includes the 7 nginx-owned options (6 public + 1 internal), excluding @base.
+        assert_eq!(island["options"].as_array().map(Vec::len), Some(7));
         assert_eq!(island["operations"].as_array().map(Vec::len), Some(1));
         assert!(html.contains("data-ref-composer-slot"));
         assert!(html.contains("/_assets/ref-composer.js?v="));
 
         assert_strict_csp(&html);
+
+        // Explicit `scope=all` renders package-owned options first, followed by @base.
+        let Rendered::Html(all_html) = render_package_reference_page(
+            "andyl/aos",
+            &context,
+            "2026.9.0",
+            "nginx",
+            "1.27.0",
+            "x86_64-linux",
+            &digest_x86,
+            &siblings,
+            &reference,
+            &BrowseQuery {
+                scope: Some("all".into()),
+                ..BrowseQuery::default()
+            },
+            None,
+            Instant::now(),
+            &SessionIndicator::default(),
+        ) else {
+            panic!("expected HTML");
+        };
+        let nginx_pos = all_html.find("setting_000").unwrap();
+        let base_pos = all_html.find("hostname").unwrap();
+        assert!(
+            nginx_pos < base_pos,
+            "package-owned options must render before @base inherited options in scope=all"
+        );
+        assert_strict_csp(&all_html);
     }
 
     #[test]
@@ -839,7 +926,7 @@ mod tests {
         let digest = format!("sha256:{}", "c".repeat(64));
         let siblings = vec![("x86_64-linux".to_string(), digest.clone())];
 
-        // Page 1 of 222 visible options renders exactly 150 options and stays < 250 KiB.
+        // Page 1 of 221 package-owned options renders exactly 150 options and stays < 250 KiB.
         let Rendered::Html(p1) = render_package_reference_page(
             "acme/main",
             &context,
@@ -861,7 +948,7 @@ mod tests {
             panic!("expected HTML");
         };
         assert_eq!(p1.matches("class=\"ref-option\"").count(), OPTIONS_PER_PAGE);
-        assert!(p1.contains("Showing 1–150 of 222 options."));
+        assert!(p1.contains("Showing 1–150 of 221 options."));
         assert!(p1.contains("page 1 of 2"));
         assert!(!p1.contains("<section id=\"overview\""));
         assert!(!p1.contains("<section id=\"abilities\""));
@@ -872,7 +959,7 @@ mod tests {
         );
         assert_strict_csp(&p1);
 
-        // Page 2 renders the remaining 72 options.
+        // Page 2 renders the remaining 71 package-owned options.
         let Rendered::Html(p2) = render_package_reference_page(
             "acme/main",
             &context,
@@ -894,8 +981,8 @@ mod tests {
         ) else {
             panic!("expected HTML");
         };
-        assert_eq!(p2.matches("class=\"ref-option\"").count(), 72);
-        assert!(p2.contains("Showing 151–222 of 222 options."));
+        assert_eq!(p2.matches("class=\"ref-option\"").count(), 71);
+        assert!(p2.contains("Showing 151–221 of 221 options."));
         assert!(p2.len() < 250 * 1024);
 
         // Visibility=internal narrows strictly to internal options.
@@ -1250,5 +1337,957 @@ source_nar_hash = ""
         )
         .await;
         assert!(matches!(missing, Rendered::NotFound));
+    }
+
+    #[test]
+    fn native_index_deduplicates_legacy_base_and_deps_collapses_platforms_and_prioritizes_configurable()
+     {
+        let context = sample_context();
+        let make_row = |kind: &str, key: &str, title: &str, summary: &str| {
+            let mut terms = BTreeMap::new();
+            for token in aos_module_docs::tokenize(title) {
+                terms.insert(token, 100);
+            }
+            for token in aos_module_docs::tokenize(summary) {
+                terms.entry(token).or_insert(20);
+            }
+            SearchDocument {
+                kind: kind.to_string(),
+                key: key.to_string(),
+                title: title.to_string(),
+                summary: summary.to_string(),
+                terms,
+                owner: None, // Simulate legacy already-indexed DB rows without `owner`.
+            }
+        };
+
+        let base_rows = || {
+            vec![
+                make_row(
+                    "option",
+                    "aos.abilities",
+                    "aos.abilities",
+                    "Base abilities.",
+                ),
+                make_row(
+                    "option",
+                    "aos.activation.graph",
+                    "aos.activation.graph",
+                    "Activation graph.",
+                ),
+                make_row("option", "assertions", "assertions", "Assertions list."),
+                make_row("option", "warnings", "warnings", "Warnings list."),
+            ]
+        };
+
+        let platforms = [
+            ("aarch64-darwin", "1"),
+            ("aarch64-linux", "2"),
+            ("x86_64-darwin", "3"),
+            ("x86_64-linux", "4"),
+        ];
+
+        let mut docs = Vec::new();
+        for (plat, hex_char) in platforms {
+            let sha = format!("sha256:{}", hex_char.repeat(64));
+
+            // 1. Pure C++ library (`abseil-cpp`): only @base boilerplate in legacy DB row.
+            let mut abseil_search = vec![make_row(
+                "package",
+                "abseil-cpp",
+                "abseil-cpp",
+                "20240722.0",
+            )];
+            abseil_search.extend(base_rows());
+            docs.push(NativeDocumentationIndex {
+                package: "abseil-cpp".into(),
+                version: "20240722.0".into(),
+                platform: plat.into(),
+                document_sha256: sha.clone(),
+                store_path: format!("/nix/store/{plat}-abseil"),
+                search: abseil_search,
+            });
+
+            // 2. Dependency provider (`aos-filesystem-provider`): owns `aos.directories` + `filesystem.directory`.
+            let mut fs_search = vec![
+                make_row(
+                    "package",
+                    "aos-filesystem-provider",
+                    "aos-filesystem-provider",
+                    "1.0.0",
+                ),
+                make_row(
+                    "option",
+                    "aos.directories",
+                    "aos.directories",
+                    "Managed directories.",
+                ),
+                make_row(
+                    "operation",
+                    "10:filesystemdirectory",
+                    "filesystem.directory",
+                    "Ensure directory.",
+                ),
+            ];
+            fs_search.extend(base_rows());
+            docs.push(NativeDocumentationIndex {
+                package: "aos-filesystem-provider".into(),
+                version: "1.0.0".into(),
+                platform: plat.into(),
+                document_sha256: sha.clone(),
+                store_path: format!("/nix/store/{plat}-fs"),
+                search: fs_search,
+            });
+
+            // 3. Downstream package (`nginx`): depends on `aos-filesystem-provider`, owns `aos.nginx.configuration.enable`.
+            let mut nginx_search = vec![
+                make_row("package", "nginx", "nginx", "1.27.0"),
+                make_row(
+                    "package",
+                    "aos-filesystem-provider",
+                    "aos-filesystem-provider",
+                    "1.0.0",
+                ),
+                make_row(
+                    "option",
+                    "aos.nginx.configuration.enable",
+                    "aos.nginx.configuration.enable",
+                    "Enable nginx.",
+                ),
+                make_row(
+                    "option",
+                    "aos.directories",
+                    "aos.directories",
+                    "Managed directories.",
+                ),
+                make_row(
+                    "operation",
+                    "10:filesystemdirectory",
+                    "filesystem.directory",
+                    "Ensure directory.",
+                ),
+            ];
+            nginx_search.extend(base_rows());
+            docs.push(NativeDocumentationIndex {
+                package: "nginx".into(),
+                version: "1.27.0".into(),
+                platform: plat.into(),
+                document_sha256: sha,
+                store_path: format!("/nix/store/{plat}-nginx"),
+                search: nginx_search,
+            });
+        }
+
+        // Default unfiltered view: configurable packages lead, `abseil-cpp` hidden behind `show=all`,
+        // `@base` options appear once under `@base` (not 12x), and platforms collapse to 1 row per entry.
+        let Rendered::Html(default_html) = native_index_page(
+            "andyl/aos",
+            &context,
+            "2026.9.0",
+            &BrowseQuery::default(),
+            &docs,
+            None,
+            Instant::now(),
+            &SessionIndicator::default(),
+        ) else {
+            panic!("expected HTML");
+        };
+        assert_eq!(default_html.matches("data-ref-kind=\"package\"").count(), 2);
+        assert!(!default_html.contains("data-ref-kind=\"package\"><div class=\"ref-doc-entry-head\"><a class=\"ref-doc-entry-title\" href=\"/andyl/aos/-/docs/abseil-cpp"));
+        assert!(default_html.contains("Configurable<span class=\"ref-count\">(2)</span>"));
+        assert!(default_html.contains("All packages<span class=\"ref-count\">(3)</span>"));
+        assert!(default_html.contains("1 option · 0 abilities"));
+        assert!(default_html.contains("1 option · 1 ability"));
+        // 2 package-owned options (`aos.directories`, `aos.nginx.configuration.enable`) + 4 deduplicated `@base` options = 6 total (not 56!).
+        assert_eq!(default_html.matches("data-ref-kind=\"option\"").count(), 6);
+        assert_eq!(
+            default_html
+                .matches("<span class=\"ref-path-prefix\">aos.</span><strong class=\"ref-path-leaf\">directories</strong>")
+                .count(),
+            1
+        );
+        assert_eq!(
+            default_html
+                .matches("<span class=\"ref-path-prefix\">aos.</span><strong class=\"ref-path-leaf\">abilities</strong>")
+                .count(),
+            1
+        );
+        assert_strict_csp(&default_html);
+
+        // Searching `nginx`: collapses 4 platforms into 1 package row + 1 option row with all 4 platform pills.
+        let Rendered::Html(nginx_html) = native_index_page(
+            "andyl/aos",
+            &context,
+            "2026.9.0",
+            &BrowseQuery {
+                q: Some("nginx".into()),
+                ..BrowseQuery::default()
+            },
+            &docs,
+            None,
+            Instant::now(),
+            &SessionIndicator::default(),
+        ) else {
+            panic!("expected HTML");
+        };
+        assert_eq!(nginx_html.matches("data-ref-kind=\"package\"").count(), 1);
+        assert_eq!(nginx_html.matches("data-ref-kind=\"option\"").count(), 1);
+        assert!(nginx_html.contains("aarch64-darwin"));
+        assert!(nginx_html.contains("aarch64-linux"));
+        assert!(nginx_html.contains("x86_64-darwin"));
+        assert!(nginx_html.contains("x86_64-linux"));
+        assert!(!nginx_html.contains(">directories<"));
+        assert!(!nginx_html.contains(">abilities<"));
+
+        // Searching `abilities`: returns ONE deduplicated `@base` row linking with `scope=all&owner=%40base`.
+        let Rendered::Html(base_html) = native_index_page(
+            "andyl/aos",
+            &context,
+            "2026.9.0",
+            &BrowseQuery {
+                q: Some("abilities".into()),
+                ..BrowseQuery::default()
+            },
+            &docs,
+            None,
+            Instant::now(),
+            &SessionIndicator::default(),
+        ) else {
+            panic!("expected HTML");
+        };
+        assert_eq!(base_html.matches("data-ref-kind=\"option\"").count(), 1);
+        assert!(base_html.contains("@base"));
+        assert!(base_html.contains("scope=all&amp;owner=%40base#"));
+
+        // Searching `abseil` still finds the pure library package immediately (1 collapsed row).
+        let Rendered::Html(abseil_html) = native_index_page(
+            "andyl/aos",
+            &context,
+            "2026.9.0",
+            &BrowseQuery {
+                q: Some("abseil".into()),
+                ..BrowseQuery::default()
+            },
+            &docs,
+            None,
+            Instant::now(),
+            &SessionIndicator::default(),
+        ) else {
+            panic!("expected HTML");
+        };
+        assert_eq!(abseil_html.matches("data-ref-kind=\"package\"").count(), 1);
+        assert_eq!(abseil_html.matches("data-ref-kind=\"option\"").count(), 0);
+        assert!(abseil_html.contains("library · 0 options"));
+
+        // `?show=all` lists all 3 packages including `abseil-cpp`.
+        let Rendered::Html(all_pkgs_html) = native_index_page(
+            "andyl/aos",
+            &context,
+            "2026.9.0",
+            &BrowseQuery {
+                kind: Some("package".into()),
+                show: Some("all".into()),
+                ..BrowseQuery::default()
+            },
+            &docs,
+            None,
+            Instant::now(),
+            &SessionIndicator::default(),
+        ) else {
+            panic!("expected HTML");
+        };
+        assert_eq!(
+            all_pkgs_html.matches("data-ref-kind=\"package\"").count(),
+            3
+        );
+    }
+
+    #[test]
+    fn package_reference_scopes_options_and_transitive_abilities_and_honors_explicit_owner() {
+        let context = sample_context();
+        let src = |owner: &str| DefinitionSource {
+            file: "/module.nix".into(),
+            owner: owner.into(),
+            priority: 100,
+            provenance: "package".into(),
+        };
+        let mut reference = sample_module_reference(2);
+        // Add a dependency-owned option and a non-participating transitive ability.
+        reference.options.push(NativeOption {
+            path: vec!["aos".into(), "directories".into()],
+            owner: "aos-filesystem-provider".into(),
+            description: "Directories option owned by dependency.".into(),
+            option_type: OptionType::Bool,
+            visibility: Visibility::Public,
+            read_only: false,
+            extensible: false,
+            has_default: true,
+        });
+        reference.abilities.insert(
+            "device".into(),
+            BTreeMap::from([(
+                "present".into(),
+                OperationReference {
+                    input: BTreeMap::new(),
+                    result: BTreeMap::new(),
+                    input_type: OptionType::Submodule {
+                        fields: BTreeMap::new(),
+                        open: false,
+                    },
+                    input_defaults: Vec::new(),
+                    result_type: OptionType::Submodule {
+                        fields: BTreeMap::new(),
+                        open: false,
+                    },
+                    handler_available: true,
+                    configured_effects: Vec::new(),
+                    sources: OperationSources {
+                        input: vec![src("device-provider")],
+                        result: vec![src("device-provider")],
+                        handler: vec![src("device-provider")],
+                        effects: Vec::new(),
+                    },
+                },
+            )]),
+        );
+
+        let digest = format!("sha256:{}", "e".repeat(64));
+        let siblings = vec![("x86_64-linux".to_string(), digest.clone())];
+
+        // 1. Default (`scope=own`): shows 3 nginx options, hides `aos.directories` & `@base`,
+        // hides transitive `device.present`, and shows opt-in toggle (+1).
+        let Rendered::Html(own_html) = render_package_reference_page(
+            "andyl/aos",
+            &context,
+            "2026.9.0",
+            "nginx",
+            "1.27.0",
+            "x86_64-linux",
+            &digest,
+            &siblings,
+            &reference,
+            &BrowseQuery::default(),
+            None,
+            Instant::now(),
+            &SessionIndicator::default(),
+        ) else {
+            panic!("expected HTML");
+        };
+        assert_eq!(own_html.matches("class=\"ref-option\"").count(), 3);
+        assert!(!own_html.contains("aos.directories"));
+        assert!(!own_html.contains("hostname"));
+        assert_eq!(own_html.matches("data-ref-kind=\"operation\"").count(), 1);
+        assert!(!own_html.contains("device.present"));
+        assert!(own_html.contains("Include transitive dependency abilities (+1)"));
+        assert!(own_html.contains("This package<span class=\"ref-count\">(3)</span>"));
+        assert!(own_html.contains("With dependencies<span class=\"ref-count\">(4)</span>"));
+        assert!(own_html.contains("All incl. @base<span class=\"ref-count\">(5)</span>"));
+
+        // 2. `scope=deps`: includes `aos.directories` and transitive `device.present` (`transitive` badge),
+        // still excludes `@base` hostname.
+        let Rendered::Html(deps_html) = render_package_reference_page(
+            "andyl/aos",
+            &context,
+            "2026.9.0",
+            "nginx",
+            "1.27.0",
+            "x86_64-linux",
+            &digest,
+            &siblings,
+            &reference,
+            &BrowseQuery {
+                scope: Some("deps".into()),
+                ..BrowseQuery::default()
+            },
+            None,
+            Instant::now(),
+            &SessionIndicator::default(),
+        ) else {
+            panic!("expected HTML");
+        };
+        assert_eq!(deps_html.matches("class=\"ref-option\"").count(), 4);
+        assert!(deps_html.contains("directories"));
+        assert!(!deps_html.contains("hostname"));
+        assert_eq!(deps_html.matches("data-ref-kind=\"operation\"").count(), 2);
+        assert!(deps_html.contains("data-ref-path=\"device.present\""));
+        assert!(deps_html.contains(">transitive<"));
+
+        // 3. Explicit `?owner=aos-filesystem-provider` auto-widens scope without hiding dependency options.
+        let Rendered::Html(dep_owner_html) = render_package_reference_page(
+            "andyl/aos",
+            &context,
+            "2026.9.0",
+            "nginx",
+            "1.27.0",
+            "x86_64-linux",
+            &digest,
+            &siblings,
+            &reference,
+            &BrowseQuery {
+                owner: Some("aos-filesystem-provider".into()),
+                ..BrowseQuery::default()
+            },
+            None,
+            Instant::now(),
+            &SessionIndicator::default(),
+        ) else {
+            panic!("expected HTML");
+        };
+        assert_eq!(dep_owner_html.matches("class=\"ref-option\"").count(), 1);
+        assert!(dep_owner_html.contains("directories"));
+
+        // 4. Pure library with 0 package-owned options and 0 participating abilities shows clear
+        // empty states with 1-click buttons to view inherited options & transitive abilities.
+        let lib_ref = ModuleReference {
+            schema: aos_module_docs::runtime::MODULE_DOCUMENTATION_SCHEMA.into(),
+            scope: vec!["package".into(), "abseil-cpp".into()],
+            system: "x86_64-linux".into(),
+            packages: vec![PackageIdentity {
+                name: "abseil-cpp".into(),
+                version: "20240722.0".into(),
+                version_requirement: None,
+            }],
+            options: vec![NativeOption {
+                path: vec!["aos".into(), "abilities".into()],
+                owner: "@base".into(),
+                description: "Base abilities.".into(),
+                option_type: OptionType::Bool,
+                visibility: Visibility::Public,
+                read_only: false,
+                extensible: false,
+                has_default: false,
+            }],
+            abilities: reference.abilities.clone(),
+            module_requirements: Vec::new(),
+            os_requirements: Vec::new(),
+            os_release: None,
+        };
+        let Rendered::Html(lib_html) = render_package_reference_page(
+            "andyl/aos",
+            &context,
+            "2026.9.0",
+            "abseil-cpp",
+            "20240722.0",
+            "x86_64-linux",
+            &digest,
+            &siblings,
+            &lib_ref,
+            &BrowseQuery::default(),
+            None,
+            Instant::now(),
+            &SessionIndicator::default(),
+        ) else {
+            panic!("expected HTML");
+        };
+        assert_eq!(lib_html.matches("class=\"ref-option\"").count(), 0);
+        assert!(lib_html.contains("abseil-cpp declares no package-owned configuration options."));
+        assert!(lib_html.contains("View inherited &amp; @base options (1)"));
+        assert!(lib_html.contains("scope=all#options"));
+        assert!(lib_html.contains(
+            "abseil-cpp does not directly declare, handle, or consume any ability operations."
+        ));
+        assert!(lib_html.contains("Include transitive dependency abilities (+2)"));
+        assert_strict_csp(&lib_html);
+
+        // 5. `scope=deps` on a pure library with only @base options shows tailored deps empty copy,
+        // and an unknown `?scope=bogus` falls back safely to `scope=own`.
+        let Rendered::Html(lib_deps_html) = render_package_reference_page(
+            "andyl/aos",
+            &context,
+            "2026.9.0",
+            "abseil-cpp",
+            "20240722.0",
+            "x86_64-linux",
+            &digest,
+            &siblings,
+            &lib_ref,
+            &BrowseQuery {
+                scope: Some("deps".into()),
+                ..BrowseQuery::default()
+            },
+            None,
+            Instant::now(),
+            &SessionIndicator::default(),
+        ) else {
+            panic!("expected HTML");
+        };
+        assert!(lib_deps_html.contains(
+            "abseil-cpp and its dependencies declare no non-@base configuration options."
+        ));
+        assert!(lib_deps_html.contains("View inherited &amp; @base options (1)"));
+
+        let Rendered::Html(lib_unknown_scope_html) = render_package_reference_page(
+            "andyl/aos",
+            &context,
+            "2026.9.0",
+            "abseil-cpp",
+            "20240722.0",
+            "x86_64-linux",
+            &digest,
+            &siblings,
+            &lib_ref,
+            &BrowseQuery {
+                scope: Some("bogus".into()),
+                ..BrowseQuery::default()
+            },
+            None,
+            Instant::now(),
+            &SessionIndicator::default(),
+        ) else {
+            panic!("expected HTML");
+        };
+        assert!(
+            lib_unknown_scope_html
+                .contains("abseil-cpp declares no package-owned configuration options.")
+        );
+    }
+
+    #[test]
+    fn native_index_show_configurable_matches_omitted_show_byte_for_byte_including_library_only_releases()
+     {
+        let context = sample_context();
+        let make_row = |kind: &str, key: &str, title: &str, summary: &str, owner: Option<&str>| {
+            let mut terms = BTreeMap::new();
+            for token in aos_module_docs::tokenize(title) {
+                terms.insert(token, 100);
+            }
+            SearchDocument {
+                kind: kind.into(),
+                key: key.into(),
+                title: title.into(),
+                summary: summary.into(),
+                terms,
+                owner: owner.map(str::to_owned),
+            }
+        };
+        let strip_footer = |html: &str| html.split("<footer").next().unwrap_or(html).to_owned();
+
+        let sha = format!("sha256:{}", "a".repeat(64));
+        // Mixed release with 1 configurable package and 1 library package.
+        let mixed_docs = vec![
+            NativeDocumentationIndex {
+                package: "abseil-cpp".into(),
+                version: "20240722.0".into(),
+                platform: "x86_64-linux".into(),
+                document_sha256: sha.clone(),
+                store_path: "/nix/store/abseil".into(),
+                search: vec![make_row(
+                    "package",
+                    "abseil-cpp",
+                    "abseil-cpp",
+                    "20240722.0",
+                    Some("abseil-cpp"),
+                )],
+            },
+            NativeDocumentationIndex {
+                package: "nginx".into(),
+                version: "1.27.0".into(),
+                platform: "x86_64-linux".into(),
+                document_sha256: sha.clone(),
+                store_path: "/nix/store/nginx".into(),
+                search: vec![
+                    make_row("package", "nginx", "nginx", "1.27.0", Some("nginx")),
+                    make_row(
+                        "option",
+                        "aos.nginx.enable",
+                        "aos.nginx.enable",
+                        "Enable nginx.",
+                        Some("nginx"),
+                    ),
+                ],
+            },
+        ];
+
+        let Rendered::Html(omitted_mixed) = native_index_page(
+            "andyl/aos",
+            &context,
+            "2026.9.0",
+            &BrowseQuery::default(),
+            &mixed_docs,
+            None,
+            Instant::now(),
+            &SessionIndicator::default(),
+        ) else {
+            panic!("expected HTML");
+        };
+        let Rendered::Html(explicit_mixed) = native_index_page(
+            "andyl/aos",
+            &context,
+            "2026.9.0",
+            &BrowseQuery {
+                show: Some("configurable".into()),
+                ..BrowseQuery::default()
+            },
+            &mixed_docs,
+            None,
+            Instant::now(),
+            &SessionIndicator::default(),
+        ) else {
+            panic!("expected HTML");
+        };
+        let Rendered::Html(unknown_show_mixed) = native_index_page(
+            "andyl/aos",
+            &context,
+            "2026.9.0",
+            &BrowseQuery {
+                show: Some("unknown-mode".into()),
+                ..BrowseQuery::default()
+            },
+            &mixed_docs,
+            None,
+            Instant::now(),
+            &SessionIndicator::default(),
+        ) else {
+            panic!("expected HTML");
+        };
+        assert_eq!(
+            strip_footer(&omitted_mixed),
+            strip_footer(&explicit_mixed),
+            "show=configurable without q must render byte-for-byte identical HTML to omitted show"
+        );
+        assert_eq!(
+            strip_footer(&omitted_mixed),
+            strip_footer(&unknown_show_mixed),
+            "unknown show value must fall back identically to default"
+        );
+        assert!(!explicit_mixed.contains("show=configurable"));
+
+        // Library-only release (`configurable_package_count == 0`): both omitted show and
+        // explicit `show=configurable` must fall back identically to showing all packages.
+        let lib_only_docs = vec![NativeDocumentationIndex {
+            package: "zlib".into(),
+            version: "1.3.1".into(),
+            platform: "x86_64-linux".into(),
+            document_sha256: sha,
+            store_path: "/nix/store/zlib".into(),
+            search: vec![make_row("package", "zlib", "zlib", "1.3.1", Some("zlib"))],
+        }];
+        let Rendered::Html(omitted_lib) = native_index_page(
+            "andyl/aos",
+            &context,
+            "2026.9.0",
+            &BrowseQuery::default(),
+            &lib_only_docs,
+            None,
+            Instant::now(),
+            &SessionIndicator::default(),
+        ) else {
+            panic!("expected HTML");
+        };
+        let Rendered::Html(explicit_lib) = native_index_page(
+            "andyl/aos",
+            &context,
+            "2026.9.0",
+            &BrowseQuery {
+                show: Some("configurable".into()),
+                ..BrowseQuery::default()
+            },
+            &lib_only_docs,
+            None,
+            Instant::now(),
+            &SessionIndicator::default(),
+        ) else {
+            panic!("expected HTML");
+        };
+        assert_eq!(
+            strip_footer(&omitted_lib),
+            strip_footer(&explicit_lib),
+            "library-only release must render identically for omitted show and show=configurable"
+        );
+        assert_eq!(omitted_lib.matches("data-ref-kind=\"package\"").count(), 1);
+        assert!(omitted_lib.contains("zlib"));
+
+        // Single-platform package renders one platform pill and empty search renders no-match state.
+        assert_eq!(
+            omitted_lib.matches("class=\"ref-platform-pill\"").count(),
+            1
+        );
+        let Rendered::Html(no_match) = native_index_page(
+            "andyl/aos",
+            &context,
+            "2026.9.0",
+            &BrowseQuery {
+                q: Some("definitelynotpresent".into()),
+                ..BrowseQuery::default()
+            },
+            &lib_only_docs,
+            None,
+            Instant::now(),
+            &SessionIndicator::default(),
+        ) else {
+            panic!("expected HTML");
+        };
+        assert!(no_match.contains("No matching entries"));
+        assert!(no_match.contains("Show all"));
+        assert_strict_csp(&no_match);
+    }
+
+    #[test]
+    fn native_index_handles_mixed_legacy_and_owned_rows_empty_owners_cycles_and_exact_env_targets()
+    {
+        let context = sample_context();
+        let make_row = |kind: &str, key: &str, title: &str, summary: &str, owner: Option<&str>| {
+            let mut terms = BTreeMap::new();
+            for token in aos_module_docs::tokenize(title) {
+                terms.insert(token, 100);
+            }
+            for token in aos_module_docs::tokenize(summary) {
+                terms.entry(token).or_insert(20);
+            }
+            SearchDocument {
+                kind: kind.into(),
+                key: key.into(),
+                title: title.into(),
+                summary: summary.into(),
+                terms,
+                owner: owner.map(str::to_owned),
+            }
+        };
+
+        let sha_dep = format!("sha256:{}", "1".repeat(64));
+        let sha_app = format!("sha256:{}", "2".repeat(64));
+        let sha_sys = format!("sha256:{}", "3".repeat(64));
+
+        // 1. Mixed newly indexed dependency (`owner: Some("dep")`) + reused legacy dependent (`owner: None`),
+        //    plus empty/whitespace owner (`Some("")` / `Some("  ")`) and an `@custom` env option that exists
+        //    ONLY on `z-env-carrier` (NOT on `aos-system`).
+        let mixed_docs = vec![
+            NativeDocumentationIndex {
+                package: "aos-system".into(),
+                version: "2026.9.0".into(),
+                platform: "x86_64-linux".into(),
+                document_sha256: sha_sys.clone(),
+                store_path: "/nix/store/aos-system".into(),
+                search: vec![make_row(
+                    "package",
+                    "aos-system",
+                    "aos-system",
+                    "2026.9.0",
+                    Some("aos-system"),
+                )],
+            },
+            NativeDocumentationIndex {
+                package: "dep-provider".into(),
+                version: "1.0.0".into(),
+                platform: "x86_64-linux".into(),
+                document_sha256: sha_dep.clone(),
+                store_path: "/nix/store/dep-provider".into(),
+                search: vec![
+                    make_row(
+                        "package",
+                        "dep-provider",
+                        "dep-provider",
+                        "1.0.0",
+                        Some("dep-provider"),
+                    ),
+                    make_row(
+                        "option",
+                        "aos.dep.dir",
+                        "aos.dep.dir",
+                        "Owned by newly indexed dep.",
+                        Some("dep-provider"),
+                    ),
+                    make_row(
+                        "operation",
+                        "3:depop",
+                        "dep.op",
+                        "Operation owned by newly indexed dep.",
+                        Some("dep-provider"),
+                    ),
+                ],
+            },
+            NativeDocumentationIndex {
+                package: "legacy-app".into(),
+                version: "2.0.0".into(),
+                platform: "x86_64-linux".into(),
+                document_sha256: sha_app.clone(),
+                store_path: "/nix/store/legacy-app".into(),
+                search: vec![
+                    make_row("package", "legacy-app", "legacy-app", "2.0.0", None),
+                    make_row("package", "dep-provider", "dep-provider", "1.0.0", None),
+                    // Inherited from newly indexed `dep-provider` — must NOT duplicate under `legacy-app`.
+                    make_row(
+                        "option",
+                        "aos.dep.dir",
+                        "aos.dep.dir",
+                        "Inherited dir.",
+                        None,
+                    ),
+                    make_row("operation", "3:depop", "dep.op", "Inherited op.", None),
+                    // Empty / whitespace owner must normalize to `None` rather than silently dropping.
+                    make_row(
+                        "option",
+                        "aos.legacy.own",
+                        "aos.legacy.own",
+                        "Owned by legacy-app.",
+                        Some("  "),
+                    ),
+                    // Legacy copy of `@custom` env option must merge into `@custom`, not attribute to `legacy-app`.
+                    make_row(
+                        "option",
+                        "aos.custom.env",
+                        "aos.custom.env",
+                        "Custom env option.",
+                        None,
+                    ),
+                ],
+            },
+            NativeDocumentationIndex {
+                package: "z-env-carrier".into(),
+                version: "1.0.0".into(),
+                platform: "x86_64-linux".into(),
+                document_sha256: sha_app.clone(),
+                store_path: "/nix/store/z-env-carrier".into(),
+                search: vec![
+                    make_row(
+                        "package",
+                        "z-env-carrier",
+                        "z-env-carrier",
+                        "1.0.0",
+                        Some("z-env-carrier"),
+                    ),
+                    make_row(
+                        "option",
+                        "aos.custom.env",
+                        "aos.custom.env",
+                        "Custom env option.",
+                        Some("@custom"),
+                    ),
+                    make_row(
+                        "option",
+                        "aos.only.carrier",
+                        "aos.only.carrier",
+                        "Env option present only on z-env-carrier.",
+                        Some("@envonly"),
+                    ),
+                ],
+            },
+        ];
+
+        let Rendered::Html(mixed_html) = native_index_page(
+            "andyl/aos",
+            &context,
+            "2026.9.0",
+            &BrowseQuery {
+                kind: Some("option".into()),
+                ..BrowseQuery::default()
+            },
+            &mixed_docs,
+            None,
+            Instant::now(),
+            &SessionIndicator::default(),
+        ) else {
+            panic!("expected HTML");
+        };
+        // Expect 4 unique options: `aos.dep.dir` (dep-provider), `aos.legacy.own` (legacy-app),
+        // `aos.custom.env` (@custom), `aos.only.carrier` (@envonly).
+        assert_eq!(mixed_html.matches("data-ref-kind=\"option\"").count(), 4);
+        assert_eq!(
+            mixed_html
+                .matches("<span class=\"ref-path-prefix\">aos.dep.</span><strong class=\"ref-path-leaf\">dir</strong>")
+                .count(),
+            1,
+            "legacy dependent must not duplicate option owned by newly indexed dependency"
+        );
+        assert!(
+            mixed_html.contains("<span class=\"ref-path-prefix\">aos.legacy.</span><strong class=\"ref-path-leaf\">own</strong>"),
+            "empty/whitespace owner must normalize to None instead of silently dropping the option"
+        );
+        assert_eq!(
+            mixed_html
+                .matches("<span class=\"ref-path-prefix\">aos.custom.</span><strong class=\"ref-path-leaf\">env</strong>")
+                .count(),
+            1,
+            "legacy row for explicitly @-owned option must merge into @custom"
+        );
+        // `@envonly` option exists ONLY on `z-env-carrier`, never on `aos-system`:
+        // its link MUST target `z-env-carrier`, NOT `aos-system`.
+        assert!(
+            mixed_html.contains("/andyl/aos/-/docs/z-env-carrier/1.0.0/x86_64-linux?release=2026.9.0&amp;digest=sha256%3A2222222222222222222222222222222222222222222222222222222222222222&amp;scope=all&amp;owner=%40envonly#"),
+            "@-owner option deep link must target a document that actually contains the option"
+        );
+        assert!(!mixed_html.contains("/andyl/aos/-/docs/aos-system/"));
+
+        // Verify newly indexed dependency operation is not duplicated under legacy dependent.
+        let Rendered::Html(ops_html) = native_index_page(
+            "andyl/aos",
+            &context,
+            "2026.9.0",
+            &BrowseQuery {
+                kind: Some("operation".into()),
+                ..BrowseQuery::default()
+            },
+            &mixed_docs,
+            None,
+            Instant::now(),
+            &SessionIndicator::default(),
+        ) else {
+            panic!("expected HTML");
+        };
+        assert_eq!(ops_html.matches("data-ref-kind=\"operation\"").count(), 1);
+        assert!(ops_html.contains("/andyl/aos/-/docs/dep-provider/"));
+        assert!(!ops_html.contains("/andyl/aos/-/docs/legacy-app/"));
+
+        // 2. 3-node dependency cycle (`cycle-a -> cycle-b -> cycle-c -> cycle-a`):
+        //    shared entries must NOT be silently dropped by all three packages.
+        let cycle_docs = vec![
+            NativeDocumentationIndex {
+                package: "cycle-a".into(),
+                version: "1.0.0".into(),
+                platform: "x86_64-linux".into(),
+                document_sha256: sha_dep.clone(),
+                store_path: "/nix/store/cycle-a".into(),
+                search: vec![
+                    make_row("package", "cycle-a", "cycle-a", "1.0.0", None),
+                    make_row("package", "cycle-b", "cycle-b", "1.0.0", None),
+                    make_row("operation", "5:cycleop", "cycle.op", "Cyclic op.", None),
+                ],
+            },
+            NativeDocumentationIndex {
+                package: "cycle-b".into(),
+                version: "1.0.0".into(),
+                platform: "x86_64-linux".into(),
+                document_sha256: sha_dep.clone(),
+                store_path: "/nix/store/cycle-b".into(),
+                search: vec![
+                    make_row("package", "cycle-b", "cycle-b", "1.0.0", None),
+                    make_row("package", "cycle-c", "cycle-c", "1.0.0", None),
+                    make_row("operation", "5:cycleop", "cycle.op", "Cyclic op.", None),
+                ],
+            },
+            NativeDocumentationIndex {
+                package: "cycle-c".into(),
+                version: "1.0.0".into(),
+                platform: "x86_64-linux".into(),
+                document_sha256: sha_dep,
+                store_path: "/nix/store/cycle-c".into(),
+                search: vec![
+                    make_row("package", "cycle-c", "cycle-c", "1.0.0", None),
+                    make_row("package", "cycle-a", "cycle-a", "1.0.0", None),
+                    make_row("operation", "5:cycleop", "cycle.op", "Cyclic op.", None),
+                ],
+            },
+        ];
+        let Rendered::Html(cycle_html) = native_index_page(
+            "andyl/aos",
+            &context,
+            "2026.9.0",
+            &BrowseQuery {
+                kind: Some("operation".into()),
+                ..BrowseQuery::default()
+            },
+            &cycle_docs,
+            None,
+            Instant::now(),
+            &SessionIndicator::default(),
+        ) else {
+            panic!("expected HTML");
+        };
+        assert_eq!(
+            cycle_html.matches("data-ref-kind=\"operation\"").count(),
+            3,
+            "3-node dependency cycle must not silently drop shared operations"
+        );
+        assert_strict_csp(&cycle_html);
     }
 }

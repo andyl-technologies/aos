@@ -1251,8 +1251,21 @@ fn pinned_docs_and_abilities_browse_queries_are_edge_cacheable_and_canonicalized
             .to_string(),
         "https://public.invalid/acme/main/-/docs?release=2026.9.0&kind=option&platform=aarch64-linux&page=3"
             .to_string(),
+        "https://public.invalid/acme/main/-/docs?release=2026.9.0&show=all".to_string(),
+        "https://public.invalid/acme/main/-/docs?release=2026.9.0&show=configurable".to_string(),
+        "https://public.invalid/acme/main/-/docs?release=2026.9.0&kind=package&show=all&page=2"
+            .to_string(),
         format!(
             "https://public.invalid/acme/main/-/docs/nginx/1.30.4/x86_64-linux?release=2026.9.0&digest={digest}"
+        ),
+        format!(
+            "https://public.invalid/acme/main/-/docs/nginx/1.30.4/x86_64-linux?release=2026.9.0&digest={digest}&scope=own"
+        ),
+        format!(
+            "https://public.invalid/acme/main/-/docs/nginx/1.30.4/x86_64-linux?release=2026.9.0&digest={digest}&scope=deps"
+        ),
+        format!(
+            "https://public.invalid/acme/main/-/docs/nginx/1.30.4/x86_64-linux?release=2026.9.0&digest={digest}&scope=all&section=options&page=2"
         ),
         format!(
             "https://public.invalid/acme/main/-/docs/nginx/1.30.4/x86_64-linux?release=2026.9.0&digest={digest}&section=overview"
@@ -1407,6 +1420,19 @@ fn pinned_docs_and_abilities_browse_queries_are_edge_cacheable_and_canonicalized
                 "a".repeat(64)
             ),
         ),
+        (
+            &format!(
+                "https://public.invalid/acme/main/-/docs/nginx/1.30.4/x86_64-linux?digest={digest}&release=2026.9.0&scope=own"
+            ),
+            &format!(
+                "https://public.invalid/acme/main/-/docs/nginx/1.30.4/x86_64-linux?digest=sha256%3A{}&release=2026.9.0",
+                "a".repeat(64)
+            ),
+        ),
+        (
+            "https://public.invalid/acme/main/-/docs?release=2026.9.0&show=configurable",
+            "https://public.invalid/acme/main/-/docs?release=2026.9.0",
+        ),
     ] {
         let p1_url = url::Url::parse(with_page_one).unwrap();
         let base_url = url::Url::parse(base).unwrap();
@@ -1464,15 +1490,19 @@ fn pinned_docs_and_abilities_browse_queries_are_edge_cacheable_and_canonicalized
         "https://public.invalid/acme/main/-/docs?release=2026.9.0&q=nginx",
         "https://public.invalid/acme/main/-/docs?release=2026.9.0&q=nginx&page=2",
         "https://public.invalid/acme/main/-/docs?release=2026.9.0&kind=secret",
+        "https://public.invalid/acme/main/-/docs?release=2026.9.0&show=secret",
+        "https://public.invalid/acme/main/-/docs?show=all",
         "https://public.invalid/acme/main/-/docs?release=2026.9.0&platform=bad/platform",
         "https://public.invalid/acme/main/-/docs?kind=option",
         "https://public.invalid/acme/main/-/docs?platform=x86_64-linux",
         "https://public.invalid/acme/main/-/docs?page=2",
         "https://public.invalid/acme/main/-/docs/nginx/1.30.4/x86_64-linux?digest=sha256:nothex",
         "https://public.invalid/acme/main/-/docs/nginx/1.30.4/x86_64-linux?section=options",
+        "https://public.invalid/acme/main/-/docs/nginx/1.30.4/x86_64-linux?scope=all",
         "https://public.invalid/acme/main/-/docs/nginx/1.30.4/x86_64-linux?page=2",
         "https://public.invalid/acme/main/-/docs/nginx/1.30.4/x86_64-linux?release=2026.9.0&section=all",
         "https://public.invalid/acme/main/-/docs/nginx/1.30.4/x86_64-linux?release=2026.9.0&section=secret",
+        "https://public.invalid/acme/main/-/docs/nginx/1.30.4/x86_64-linux?release=2026.9.0&scope=secret",
         "https://public.invalid/acme/main/-/docs/nginx/1.30.4/x86_64-linux?release=2026.9.0&q=firewall",
         "https://public.invalid/acme/main/-/docs/nginx/1.30.4/x86_64-linux?release=2026.9.0&owner=@base",
         "https://public.invalid/acme/main/-/docs/nginx/1.30.4/x86_64-linux?release=2026.9.0&prefix=aos.network",

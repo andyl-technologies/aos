@@ -2,8 +2,10 @@
 //!
 //! Renders signed [`ModuleReference`] declarations with `ReleaseContext::bar`,
 //! [`CoordinateHeader`] with sibling platform switcher pills, sticky quick-filter
-//! and namespace rail, section tabs, structured ability operation drawers,
-//! paginated configuration option drawers, and participating package links.
+//! and namespace rail, section tabs, ownership-scoped configuration option
+//! drawers (defaulting to package-owned options with a zero-JS `own` / `deps` /
+//! `all` switcher), package-participating ability operation drawers with
+//! focused role badges and provenance chips, and participating package links.
 
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
@@ -16,7 +18,7 @@ use maud::{Html, html};
 
 use super::{
     DocSection, MAX_OWNER_FILTER_CHOICES, NIX_SKELETON_MAX_OPTIONS, OPTIONS_PER_PAGE,
-    VisibilityFilter, compare_route_path, reference_path,
+    ReferenceScope, VisibilityFilter, compare_route_path, reference_path,
 };
 use crate::web::assets::asset_version;
 use crate::web::browse::{BrowseQuery, Rendered};
@@ -53,6 +55,7 @@ pub(super) fn render_package_reference_page(
 ) -> Rendered {
     let doc_path = reference_path(slug, package, version, platform);
     let active_section = DocSection::from_query(query.section.as_deref());
+    let requested_scope = ReferenceScope::from_query(query.scope.as_deref());
     let visibility_filter = VisibilityFilter::from_query(query.visibility.as_deref());
     let search_term = query.query().unwrap_or_default();
     let non_empty_term = (!search_term.is_empty()).then_some(search_term);
@@ -69,22 +72,79 @@ pub(super) fn render_package_reference_page(
     let extensible_only = query.extensible == Some(true);
     let writable_only = query.writable == Some(true);
 
+    // Automatically widen the effective scope when an explicit `?owner=` targets
+    // a dependency or `@base` / `@inherited`, so explicit owner links never
+    // silently hide the requested options.
+    let active_scope = match selected_owner {
+        Some("@inherited") => ReferenceScope::All,
+        Some(owner) if owner.starts_with('@') => ReferenceScope::All,
+        Some(owner) if owner != package && requested_scope == ReferenceScope::Own => {
+            ReferenceScope::Deps
+        }
+        _ => requested_scope,
+    };
+
     // Owner-linked context without coordinate self-links on inline operation drawers.
     let ref_ctx = ReferenceContext::new(slug).with_release(Some(release));
 
-    // Visible options sorted package-owned first, then other packages, then @-prefixed env.
-    let mut visible_options: Vec<&NativeOption> = reference
+    // All visible options sorted package-owned first, then other packages, then @-prefixed env.
+    let mut all_visible_options: Vec<&NativeOption> = reference
         .options
         .iter()
         .filter(|option| option.visibility != Visibility::Hidden)
         .collect();
-    visible_options.sort_by(|left, right| {
+    all_visible_options.sort_by(|left, right| {
         option_sort_key(left, package).cmp(&option_sort_key(right, package))
     });
 
-    let total_visible_options = visible_options.len();
-    let ability_family_count = reference.abilities.len();
-    let total_operation_count: usize = reference.abilities.values().map(|ops| ops.len()).sum();
+    let own_option_count = all_visible_options
+        .iter()
+        .filter(|opt| opt.owner == package)
+        .count();
+    let deps_option_count = all_visible_options
+        .iter()
+        .filter(|opt| !opt.owner.starts_with('@'))
+        .count();
+    let all_option_count = all_visible_options.len();
+
+    let scoped_options: Vec<&NativeOption> = all_visible_options
+        .iter()
+        .copied()
+        .filter(|opt| active_scope.includes_option(opt, package))
+        .collect();
+    let scoped_option_count = scoped_options.len();
+
+    // Partition ability operations into package-participating vs transitive
+    // dependency operations.
+    let mut own_operation_count = 0usize;
+    let mut own_ability_families = 0usize;
+    let mut total_operation_count = 0usize;
+    for operations in reference.abilities.values() {
+        let mut family_has_own = false;
+        for op_ref in operations.values() {
+            total_operation_count += 1;
+            if op_ref.participation_for(package).participates() {
+                own_operation_count += 1;
+                family_has_own = true;
+            }
+        }
+        if family_has_own {
+            own_ability_families += 1;
+        }
+    }
+    let transitive_operation_count = total_operation_count.saturating_sub(own_operation_count);
+    let include_transitive_abilities = active_scope.includes_transitive_abilities();
+    let active_operation_count = if include_transitive_abilities {
+        total_operation_count
+    } else {
+        own_operation_count
+    };
+    let active_ability_family_count = if include_transitive_abilities {
+        reference.abilities.len()
+    } else {
+        own_ability_families
+    };
+
     let module_req_count = reference.module_requirements.len();
     let package_count = reference.packages.len();
 
@@ -93,7 +153,7 @@ pub(super) fn render_package_reference_page(
         .map(str::to_lowercase)
         .collect();
 
-    let filtered_options: Vec<&NativeOption> = visible_options
+    let filtered_options: Vec<&NativeOption> = scoped_options
         .iter()
         .copied()
         .filter(|option| {
@@ -113,18 +173,20 @@ pub(super) fn render_package_reference_page(
     );
     let is_options_paginated = options_pager.pages() > 1;
 
-    let make_doc_href = |section: DocSection| {
+    let make_doc_href = |section: DocSection, scope: ReferenceScope| {
         format!(
             "{doc_path}?{}",
             query_string(&[
                 ("release", Some(release)),
                 ("digest", Some(digest)),
                 ("section", section.query_token()),
+                ("scope", scope.query_token()),
             ])
         )
     };
 
-    let make_option_filter_href = |q: Option<&str>,
+    let make_option_filter_href = |scope: ReferenceScope,
+                                   q: Option<&str>,
                                    vis: VisibilityFilter,
                                    owner: Option<&str>,
                                    prefix: Option<&str>,
@@ -141,6 +203,7 @@ pub(super) fn render_package_reference_page(
                 ("release", Some(release)),
                 ("digest", Some(digest)),
                 ("section", target_section),
+                ("scope", scope.query_token()),
                 ("q", q),
                 ("visibility", vis.query_token()),
                 ("owner", owner),
@@ -162,6 +225,7 @@ pub(super) fn render_package_reference_page(
                     ("release", Some(release)),
                     ("digest", Some(sibling_digest.as_str())),
                     ("section", active_section.query_token()),
+                    ("scope", active_scope.query_token()),
                 ])
             );
             PlatformLink {
@@ -234,11 +298,11 @@ pub(super) fn render_package_reference_page(
     let install_cmd = format!("apm install {package}");
 
     // Section tabs for the right reader pane.
-    let href_all = make_doc_href(DocSection::All);
-    let href_overview = make_doc_href(DocSection::Overview);
-    let href_abilities = make_doc_href(DocSection::Abilities);
-    let href_options = make_doc_href(DocSection::Options);
-    let href_packages = make_doc_href(DocSection::Packages);
+    let href_all = make_doc_href(DocSection::All, active_scope);
+    let href_overview = make_doc_href(DocSection::Overview, active_scope);
+    let href_abilities = make_doc_href(DocSection::Abilities, active_scope);
+    let href_options = make_doc_href(DocSection::Options, active_scope);
+    let href_packages = make_doc_href(DocSection::Packages, active_scope);
     let section_tabs = [
         SectionTab {
             id: "all",
@@ -258,14 +322,14 @@ pub(super) fn render_package_reference_page(
             id: "abilities",
             label: "Abilities",
             href: &href_abilities,
-            count: Some(total_operation_count),
+            count: Some(active_operation_count),
             active: active_section == DocSection::Abilities,
         },
         SectionTab {
             id: "options",
             label: "Options",
             href: &href_options,
-            count: Some(total_visible_options),
+            count: Some(scoped_option_count),
             active: active_section == DocSection::Options,
         },
         SectionTab {
@@ -277,7 +341,8 @@ pub(super) fn render_package_reference_page(
         },
     ];
 
-    let tree = OptionPrefixTree::from_options(&reference.options, selected_prefix);
+    // Namespace prefix tree strictly tracks the active ownership scope.
+    let tree = OptionPrefixTree::from_option_refs(scoped_options.iter().copied(), selected_prefix);
     let use_tree_links =
         is_options_paginated || selected_prefix.is_some() || !active_section.includes_options();
     let tree_html = if tree.total == 0 {
@@ -285,6 +350,7 @@ pub(super) fn render_package_reference_page(
     } else if use_tree_links {
         tree.render_with_links(|prefix| {
             make_option_filter_href(
+                active_scope,
                 non_empty_term,
                 visibility_filter,
                 selected_owner,
@@ -302,6 +368,7 @@ pub(super) fn render_package_reference_page(
         release,
         digest,
         active_section,
+        active_scope,
         search_term,
         visibility_filter,
         selected_owner,
@@ -312,8 +379,8 @@ pub(super) fn render_package_reference_page(
         &href_abilities,
         &href_options,
         &href_packages,
-        total_operation_count,
-        total_visible_options,
+        active_operation_count,
+        scoped_option_count,
         package_count,
         tree_html,
     );
@@ -325,21 +392,39 @@ pub(super) fn render_package_reference_page(
         &href_abilities,
         &href_overview,
         &href_packages,
-        total_visible_options,
-        ability_family_count,
-        total_operation_count,
+        scoped_option_count,
+        active_ability_family_count,
+        active_operation_count,
         module_req_count,
         package_count,
     );
 
     let overview_html = if active_section.includes_overview() {
-        render_overview_section(package, reference, &visible_options, &ref_ctx)
+        render_overview_section(package, reference, &scoped_options, active_scope, &ref_ctx)
     } else {
         html! {}
     };
 
     let abilities_html = if active_section.includes_abilities() {
-        render_abilities_section(reference, &query_tokens, &ref_ctx)
+        let toggle_deps_href = format!(
+            "{}#abilities",
+            make_doc_href(active_section, ReferenceScope::Deps)
+        );
+        let toggle_own_href = format!(
+            "{}#abilities",
+            make_doc_href(active_section, ReferenceScope::Own)
+        );
+        render_abilities_section(
+            package,
+            reference,
+            active_scope,
+            own_operation_count,
+            transitive_operation_count,
+            &toggle_deps_href,
+            &toggle_own_href,
+            &query_tokens,
+            &ref_ctx,
+        )
     } else {
         html! {}
     };
@@ -351,7 +436,11 @@ pub(super) fn render_package_reference_page(
             digest,
             package,
             active_section,
-            &visible_options,
+            active_scope,
+            own_option_count,
+            deps_option_count,
+            all_option_count,
+            &scoped_options,
             &filtered_options,
             options_pager,
             search_term,
@@ -394,6 +483,11 @@ pub(super) fn render_package_reference_page(
     if active_section.includes_abilities() {
         for (ability, operations) in &reference.abilities {
             for (op_name, op_ref) in operations {
+                if !include_transitive_abilities
+                    && !op_ref.participation_for(package).participates()
+                {
+                    continue;
+                }
                 if matches_operation_query(ability, op_name, op_ref, &query_tokens) {
                     page_data.push_operation(
                         None,
@@ -510,6 +604,7 @@ fn render_left_rail(
     release: &str,
     digest: &str,
     active_section: DocSection,
+    active_scope: ReferenceScope,
     search_term: &str,
     visibility_filter: VisibilityFilter,
     selected_owner: Option<&str>,
@@ -535,6 +630,9 @@ fn render_left_rail(
     // Packages jumps to `All` so the query filters options and operations.
     if has_filterable_section && let Some(sec) = active_section.query_token() {
         rail_hidden.push(("section", sec));
+    }
+    if let Some(scope) = active_scope.query_token() {
+        rail_hidden.push(("scope", scope));
     }
     if let Some(vis) = visibility_filter.query_token() {
         rail_hidden.push(("visibility", vis));
@@ -613,10 +711,11 @@ fn render_left_rail(
 fn render_overview_section(
     package: &str,
     reference: &ModuleReference,
-    visible_options: &[&NativeOption],
+    scoped_options: &[&NativeOption],
+    active_scope: ReferenceScope,
     ctx: &ReferenceContext<'_>,
 ) -> Html {
-    let skeleton = nix_config_skeleton(package, visible_options);
+    let skeleton = nix_config_skeleton(package, scoped_options, active_scope);
     let has_compat = reference.os_release.is_some()
         || !reference.os_requirements.is_empty()
         || !reference.module_requirements.is_empty();
@@ -629,7 +728,10 @@ fn render_overview_section(
             @if let Some(skeleton) = skeleton {
                 (command("Nix configuration skeleton", &skeleton))
             } @else {
-                p.dim { "No configurable options declared by this reference." }
+                p.dim {
+                    code { (package) }
+                    " declares no package-owned configurable options."
+                }
             }
 
             h3.ref-doc-subhead { "OS release & compatibility" }
@@ -701,15 +803,26 @@ fn render_overview_section(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_abilities_section(
+    package: &str,
     reference: &ModuleReference,
+    active_scope: ReferenceScope,
+    own_operation_count: usize,
+    transitive_operation_count: usize,
+    toggle_deps_href: &str,
+    toggle_own_href: &str,
     query_tokens: &[String],
     ctx: &ReferenceContext<'_>,
 ) -> Html {
+    let include_transitive = active_scope.includes_transitive_abilities();
     let mut matching_families: Vec<(&str, Vec<(&str, &OperationReference)>)> = Vec::new();
     for (ability, operations) in &reference.abilities {
         let matched: Vec<(&str, &OperationReference)> = operations
             .iter()
+            .filter(|(_, op_ref)| {
+                include_transitive || op_ref.participation_for(package).participates()
+            })
             .filter(|(op_name, op_ref)| {
                 matches_operation_query(ability, op_name, op_ref, query_tokens)
             })
@@ -720,22 +833,74 @@ fn render_abilities_section(
         }
     }
 
+    let toggle_banner = if transitive_operation_count > 0 {
+        if include_transitive {
+            html! {
+                div.ref-abilities-toggle {
+                    span.dim {
+                        "Showing " (own_operation_count) " participating and "
+                        (transitive_operation_count)
+                        @if transitive_operation_count == 1 {
+                            " transitive dependency ability."
+                        } @else {
+                            " transitive dependency abilities."
+                        }
+                    }
+                    a.ref-scope-pill href=(toggle_own_href) {
+                        "Show only " (package) " abilities"
+                    }
+                }
+            }
+        } else {
+            html! {
+                div.ref-abilities-toggle {
+                    span.dim {
+                        "Showing abilities declared, handled, or consumed by "
+                        code { (package) } "."
+                    }
+                    a.ref-scope-pill href=(toggle_deps_href) {
+                        "Include transitive dependency abilities (+" (transitive_operation_count) ")"
+                    }
+                }
+            }
+        }
+    } else {
+        html! {}
+    };
+
     html! {
         section #abilities .ref-doc-section {
             h2 { "Abilities & operations" }
             @if reference.abilities.is_empty() {
                 (ui::empty("No ability operations declared in this reference.", None))
-            } @else if matching_families.is_empty() {
-                (ui::empty("No ability operations match the active filter.", None))
-            } @else {
-                @for (ability, operations) in &matching_families {
-                    div.ref-ability-group id=(ability_anchor(ability)) data-ref-group {
-                        h3 {
-                            code { (ability) }
-                            span.ref-count { "(" (operations.len()) ")" }
+            } @else if !include_transitive && own_operation_count == 0 {
+                (ui::empty(
+                    &format!("{package} does not directly declare, handle, or consume any ability operations."),
+                    Some(html! {
+                        div.ref-empty-action {
+                            (ui::button_secondary(
+                                &format!("Include transitive dependency abilities (+{transitive_operation_count})"),
+                                toggle_deps_href,
+                            ))
                         }
-                        @for (op_name, op_ref) in operations {
-                            (AbilityOperationRow::new(ability, op_name, op_ref, ctx).render())
+                    }),
+                ))
+            } @else {
+                (toggle_banner)
+                @if matching_families.is_empty() {
+                    (ui::empty("No ability operations match the active filter.", None))
+                } @else {
+                    @for (ability, operations) in &matching_families {
+                        div.ref-ability-group id=(ability_anchor(ability)) data-ref-group {
+                            h3 {
+                                code { (ability) }
+                                span.ref-count { "(" (operations.len()) ")" }
+                            }
+                            @for (op_name, op_ref) in operations {
+                                (AbilityOperationRow::new(ability, op_name, op_ref, ctx)
+                                    .focus_owner(Some(package))
+                                    .render())
+                            }
                         }
                     }
                 }
@@ -751,7 +916,11 @@ fn render_options_section<F>(
     digest: &str,
     package: &str,
     active_section: DocSection,
-    visible_options: &[&NativeOption],
+    active_scope: ReferenceScope,
+    own_option_count: usize,
+    deps_option_count: usize,
+    all_option_count: usize,
+    scoped_options: &[&NativeOption],
     filtered_options: &[&NativeOption],
     pager: Pager,
     search_term: &str,
@@ -765,8 +934,67 @@ fn render_options_section<F>(
     ctx: &ReferenceContext<'_>,
 ) -> Html
 where
-    F: Fn(Option<&str>, VisibilityFilter, Option<&str>, Option<&str>, bool, bool) -> String,
+    F: Fn(
+        ReferenceScope,
+        Option<&str>,
+        VisibilityFilter,
+        Option<&str>,
+        Option<&str>,
+        bool,
+        bool,
+    ) -> String,
 {
+    let scope_own_href = make_filter_href(
+        ReferenceScope::Own,
+        non_empty_term,
+        visibility_filter,
+        None,
+        None,
+        extensible_only,
+        writable_only,
+    );
+    let scope_deps_href = make_filter_href(
+        ReferenceScope::Deps,
+        non_empty_term,
+        visibility_filter,
+        None,
+        None,
+        extensible_only,
+        writable_only,
+    );
+    let scope_all_href = make_filter_href(
+        ReferenceScope::All,
+        non_empty_term,
+        visibility_filter,
+        None,
+        None,
+        extensible_only,
+        writable_only,
+    );
+
+    let scope_switcher = html! {
+        nav.ref-scope-bar aria-label="Option ownership scope" {
+            a.ref-scope-pill
+                href=(scope_own_href)
+                aria-current=[(active_scope == ReferenceScope::Own).then_some("true")] {
+                "This package"
+                span.ref-count { "(" (own_option_count) ")" }
+            }
+            a.ref-scope-pill
+                href=(scope_deps_href)
+                aria-current=[(active_scope == ReferenceScope::Deps).then_some("true")] {
+                "With dependencies"
+                span.ref-count { "(" (deps_option_count) ")" }
+            }
+            a.ref-scope-pill
+                href=(scope_all_href)
+                aria-current=[(active_scope == ReferenceScope::All).then_some("true")] {
+                "All incl. @base"
+                span.ref-count { "(" (all_option_count) ")" }
+            }
+        }
+    };
+
     let vis_choices = [
         FacetOption {
             value: "public",
@@ -778,8 +1006,8 @@ where
         },
     ];
 
-    let has_package_owned = visible_options.iter().any(|opt| opt.owner == package);
-    let inherited_owners: Vec<&str> = visible_options
+    let has_package_owned = scoped_options.iter().any(|opt| opt.owner == package);
+    let inherited_owners: Vec<&str> = scoped_options
         .iter()
         .map(|opt| opt.owner.as_str())
         .filter(|owner| *owner != package)
@@ -827,11 +1055,11 @@ where
         options: &vis_choices,
         selected: visibility_filter.query_token(),
     }];
-    if !owner_choices.is_empty() {
+    if owner_choices.len() > 1 || selected_owner.is_some() {
         facets.push(FacetSelect {
             name: "owner",
             label: "Owner",
-            all_label: "All (package-owned first)",
+            all_label: "All in scope",
             options: &owner_choices,
             selected: selected_owner,
         });
@@ -857,6 +1085,7 @@ where
             label: "Search",
             value: q,
             remove_href: make_filter_href(
+                active_scope,
                 None,
                 visibility_filter,
                 selected_owner,
@@ -871,6 +1100,7 @@ where
             label: "Visibility",
             value: vis,
             remove_href: make_filter_href(
+                active_scope,
                 non_empty_term,
                 VisibilityFilter::All,
                 selected_owner,
@@ -885,6 +1115,7 @@ where
             label: "Owner",
             value: owner,
             remove_href: make_filter_href(
+                active_scope,
                 non_empty_term,
                 visibility_filter,
                 None,
@@ -899,6 +1130,7 @@ where
             label: "Namespace",
             value: prefix,
             remove_href: make_filter_href(
+                active_scope,
                 non_empty_term,
                 visibility_filter,
                 selected_owner,
@@ -913,6 +1145,7 @@ where
             label: "Extensible",
             value: "true",
             remove_href: make_filter_href(
+                active_scope,
                 non_empty_term,
                 visibility_filter,
                 selected_owner,
@@ -927,6 +1160,7 @@ where
             label: "Writable",
             value: "true",
             remove_href: make_filter_href(
+                active_scope,
                 non_empty_term,
                 visibility_filter,
                 selected_owner,
@@ -938,29 +1172,40 @@ where
     }
 
     let has_active_filters = !active_chips.is_empty();
-    let clear_href = make_filter_href(None, VisibilityFilter::All, None, None, false, false);
+    let clear_href = make_filter_href(
+        active_scope,
+        None,
+        VisibilityFilter::All,
+        None,
+        None,
+        false,
+        false,
+    );
 
     let mut form_hidden: Vec<(&str, &str)> = vec![("release", release), ("digest", digest)];
     if let Some(sec) = active_section.query_token() {
         form_hidden.push(("section", sec));
+    }
+    if let Some(scope) = active_scope.query_token() {
+        form_hidden.push(("scope", scope));
     }
     if let Some(prefix) = selected_prefix {
         form_hidden.push(("prefix", prefix));
     }
 
     let page_slice = pager.slice(filtered_options);
-    let summary = if filtered_options.len() == visible_options.len() {
-        if visible_options.len() == 1 {
+    let summary = if filtered_options.len() == scoped_options.len() {
+        if scoped_options.len() == 1 {
             "Showing 1 option.".to_owned()
         } else {
-            format!("Showing {} options.", visible_options.len())
+            format!("Showing {} options.", scoped_options.len())
         }
     } else {
         format!(
-            "Showing {} of {} matching options ({} total).",
+            "Showing {} of {} matching options ({} in scope).",
             page_slice.len(),
             filtered_options.len(),
-            visible_options.len()
+            scoped_options.len()
         )
     };
 
@@ -984,6 +1229,7 @@ where
         ("release", Some(release)),
         ("digest", Some(digest)),
         ("section", active_section.query_token()),
+        ("scope", active_scope.query_token()),
         ("q", non_empty_term),
         ("visibility", visibility_filter.query_token()),
         ("owner", selected_owner),
@@ -996,32 +1242,55 @@ where
         path: doc_path,
         query: &pager_query,
         total: filtered_options.len(),
-        unfiltered_total: has_active_filters.then_some(visible_options.len()),
+        unfiltered_total: has_active_filters.then_some(scoped_options.len()),
         noun_singular: "option",
         noun_plural: "options",
     };
 
+    let view_all_options_href = format!("{scope_all_href}#options");
+
     html! {
         section #options .ref-doc-section {
             h2 { "Configuration options" }
-            @if visible_options.is_empty() {
+            @if all_option_count == 0 {
                 (ui::empty("No configuration options declared in this reference.", None))
             } @else {
-                (facet_bar.render())
-                @if page_slice.is_empty() {
+                (scope_switcher)
+                @if scoped_options.is_empty() {
+                    @let empty_msg = match active_scope {
+                        ReferenceScope::Deps => format!(
+                            "{package} and its dependencies declare no non-@base configuration options."
+                        ),
+                        _ => format!("{package} declares no package-owned configuration options."),
+                    };
                     (ui::empty(
-                        "No configuration options match the active filters.",
-                        Some(html! { a href=(clear_href) { "Reset filters" } }),
+                        &empty_msg,
+                        Some(html! {
+                            div.ref-empty-action {
+                                (ui::button_secondary(
+                                    &format!("View inherited & @base options ({all_option_count})"),
+                                    &view_all_options_href,
+                                ))
+                            }
+                        }),
                     ))
                 } @else {
-                    @if pager.pages() > 1 {
-                        (pagination.render())
-                    }
-                    @for option in page_slice {
-                        (OptionRow::new(option, ctx).render())
-                    }
-                    @if pager.pages() > 1 {
-                        (pagination.render())
+                    (facet_bar.render())
+                    @if page_slice.is_empty() {
+                        (ui::empty(
+                            "No configuration options match the active filters.",
+                            Some(html! { a href=(clear_href) { "Reset filters" } }),
+                        ))
+                    } @else {
+                        @if pager.pages() > 1 {
+                            (pagination.render())
+                        }
+                        @for option in page_slice {
+                            (OptionRow::new(option, ctx).render())
+                        }
+                        @if pager.pages() > 1 {
+                            (pagination.render())
+                        }
                     }
                 }
             }
@@ -1078,9 +1347,13 @@ fn render_packages_section(
     }
 }
 
-/// Builds a copyable Nix module skeleton from the package's primary options.
-fn nix_config_skeleton(package: &str, visible_options: &[&NativeOption]) -> Option<String> {
-    let mut selected: Vec<&NativeOption> = visible_options
+/// Builds a copyable Nix module skeleton from the active scope's primary options.
+fn nix_config_skeleton(
+    package: &str,
+    scoped_options: &[&NativeOption],
+    active_scope: ReferenceScope,
+) -> Option<String> {
+    let mut selected: Vec<&NativeOption> = scoped_options
         .iter()
         .copied()
         .filter(|opt| {
@@ -1088,8 +1361,8 @@ fn nix_config_skeleton(package: &str, visible_options: &[&NativeOption]) -> Opti
         })
         .take(NIX_SKELETON_MAX_OPTIONS)
         .collect();
-    if selected.is_empty() {
-        selected = visible_options
+    if selected.is_empty() && active_scope != ReferenceScope::Own {
+        selected = scoped_options
             .iter()
             .copied()
             .filter(|opt| opt.visibility == Visibility::Public && !opt.read_only)

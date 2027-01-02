@@ -133,6 +133,25 @@ pub struct OperationSources {
     pub effects: Vec<DefinitionSource>,
 }
 
+/// Describes how a specific owner participates in an [`OperationReference`].
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct OperationParticipation {
+    /// The owner declares input or result contract fields for this operation.
+    pub declares: bool,
+    /// The owner provides a handler selection definition for this operation.
+    pub handles: bool,
+    /// The owner configures effect instances consuming this operation.
+    pub consumes: bool,
+}
+
+impl OperationParticipation {
+    /// Returns `true` when the owner declares, handles, or consumes this operation.
+    #[must_use]
+    pub const fn participates(self) -> bool {
+        self.declares || self.handles || self.consumes
+    }
+}
+
 /// Describes one merged ability operation without executing it.
 #[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -158,6 +177,20 @@ pub struct OperationReference {
     pub configured_effects: Vec<String>,
     /// Links declarations, implementations, and configured uses to their owners.
     pub sources: OperationSources,
+}
+
+impl OperationReference {
+    /// Computes how `owner` participates in this operation across its input,
+    /// result, handler, and effect provenance sources.
+    #[must_use]
+    pub fn participation_for(&self, owner: &str) -> OperationParticipation {
+        OperationParticipation {
+            declares: self.sources.input.iter().any(|src| src.owner == owner)
+                || self.sources.result.iter().any(|src| src.owner == owner),
+            handles: self.sources.handler.iter().any(|src| src.owner == owner),
+            consumes: self.sources.effects.iter().any(|src| src.owner == owner),
+        }
+    }
 }
 
 /// Carries generated package and operation reference data for one scope.
@@ -390,17 +423,32 @@ impl RuntimeDocument {
     /// Derives deterministic search rows from package, option, and operation declarations.
     ///
     /// Transaction documents have no static reference rows. Hidden options are omitted.
+    ///
+    /// For package-scoped references (`scope == ["package", pkg]`), rows are
+    /// scoped to `pkg` so dependency packages, transitive dependency options,
+    /// and non-participating transitive operations are never misattributed to
+    /// `pkg`. Environment options (`@`-prefixed owners such as `@base`) retain
+    /// their explicit `owner` so release-wide directories can deduplicate them
+    /// once across the release while keeping them searchable.
     pub fn search_documents(&self) -> Vec<crate::SearchDocument> {
         let Some(reference) = self.reference() else {
             return Vec::new();
         };
+        let scoped_package = match reference.scope.as_slice() {
+            [kind, name] if kind == "package" => Some(name.as_str()),
+            _ => None,
+        };
         let mut rows = Vec::new();
         for package in &reference.packages {
+            if scoped_package.is_some_and(|pkg| package.name != pkg) {
+                continue;
+            }
             rows.push(crate::search_row(
                 "package",
                 &package.name,
                 &package.name,
                 &package.version,
+                Some(&package.name),
                 [(&package.name, 100), (&package.version, 20)],
             ));
         }
@@ -409,6 +457,11 @@ impl RuntimeDocument {
             .iter()
             .filter(|option| option.visibility != crate::Visibility::Hidden)
         {
+            if scoped_package
+                .is_some_and(|pkg| option.owner != pkg && !option.owner.starts_with('@'))
+            {
+                continue;
+            }
             let path = option.path.join(".");
             let kind = render::type_label(&option.option_type);
             rows.push(crate::search_row(
@@ -416,6 +469,7 @@ impl RuntimeDocument {
                 &path,
                 &path,
                 &option.description,
+                Some(&option.owner),
                 [
                     (path.as_str(), 100),
                     (kind.as_str(), 40),
@@ -425,6 +479,11 @@ impl RuntimeDocument {
         }
         for (ability, operations) in &reference.abilities {
             for (name, operation) in operations {
+                if scoped_package
+                    .is_some_and(|pkg| !operation.participation_for(pkg).participates())
+                {
+                    continue;
+                }
                 let title = format!("{ability}.{name}");
                 let key = format!("{}:{ability}{name}", ability.len());
                 let description = operation
@@ -439,6 +498,7 @@ impl RuntimeDocument {
                     &key,
                     &title,
                     &description,
+                    scoped_package,
                     [(title.as_str(), 100), (description.as_str(), 20)],
                 ));
             }
@@ -565,5 +625,134 @@ mod tests {
         assert!(RuntimeDocument::from_json(&serde_json::to_vec(&transaction).unwrap()).is_err());
         transaction.as_object_mut().unwrap().remove("retire");
         assert!(RuntimeDocument::from_json(&serde_json::to_vec(&transaction).unwrap()).is_err());
+    }
+
+    #[test]
+    fn package_scoped_search_documents_exclude_transitive_deps_and_tag_owners() {
+        let src = |owner: &str| {
+            serde_json::json!({
+                "owner": owner, "file": "module.nix", "priority": 100, "provenance": "package"
+            })
+        };
+        let field = serde_json::json!({"description": "Path", "type": {"kind": "string"}});
+        let doc_json = serde_json::json!({
+            "schema": MODULE_DOCUMENTATION_SCHEMA,
+            "scope": ["package", "nginx"],
+            "system": "x86_64-linux",
+            "packages": [
+                {"name": "nginx", "version": "1.27.0"},
+                {"name": "aos-filesystem-provider", "version": "1.0.0"}
+            ],
+            "options": [
+                {
+                    "path": ["aos", "nginx", "enable"],
+                    "owner": "nginx",
+                    "description": "Enable nginx.",
+                    "type": {"kind": "bool"},
+                    "visibility": "public",
+                    "readOnly": false,
+                    "extensible": false,
+                    "hasDefault": true
+                },
+                {
+                    "path": ["aos", "directories"],
+                    "owner": "aos-filesystem-provider",
+                    "description": "Dependency option.",
+                    "type": {"kind": "string"},
+                    "visibility": "public",
+                    "readOnly": false,
+                    "extensible": false,
+                    "hasDefault": false
+                },
+                {
+                    "path": ["aos", "abilities"],
+                    "owner": "@base",
+                    "description": "Base abilities.",
+                    "type": {"kind": "string"},
+                    "visibility": "public",
+                    "readOnly": false,
+                    "extensible": false,
+                    "hasDefault": false
+                }
+            ],
+            "abilities": {
+                "filesystem": {
+                    "directory": {
+                        "input": {"path": field},
+                        "result": {},
+                        "inputType": {"kind": "submodule", "fields": {"path": {"kind": "string"}}, "open": false},
+                        "resultType": {"kind": "submodule", "fields": {}, "open": false},
+                        "handlerAvailable": true,
+                        "configuredEffects": ["nginx-state"],
+                        "sources": {
+                            "input": [src("aos-filesystem-provider")],
+                            "result": [src("aos-filesystem-provider")],
+                            "handler": [src("aos-filesystem-provider")],
+                            "effects": [src("nginx")]
+                        }
+                    },
+                    "allocate": {
+                        "input": {"path": field},
+                        "result": {},
+                        "inputType": {"kind": "submodule", "fields": {"path": {"kind": "string"}}, "open": false},
+                        "resultType": {"kind": "submodule", "fields": {}, "open": false},
+                        "handlerAvailable": true,
+                        "configuredEffects": [],
+                        "sources": {
+                            "input": [src("aos-filesystem-provider")],
+                            "result": [src("aos-filesystem-provider")],
+                            "handler": [src("aos-filesystem-provider")],
+                            "effects": []
+                        }
+                    }
+                }
+            }
+        });
+
+        let document = RuntimeDocument::from_json(&serde_json::to_vec(&doc_json).unwrap()).unwrap();
+        let reference = document.reference().unwrap();
+        let dir_part = reference.abilities["filesystem"]["directory"].participation_for("nginx");
+        assert!(!dir_part.declares && !dir_part.handles && dir_part.consumes);
+        assert!(dir_part.participates());
+        let alloc_part = reference.abilities["filesystem"]["allocate"].participation_for("nginx");
+        assert!(!alloc_part.participates());
+
+        let rows = document.search_documents();
+        // Only nginx package row (not aos-filesystem-provider).
+        let pkg_keys: Vec<_> = rows
+            .iter()
+            .filter(|r| r.kind == "package")
+            .map(|r| (r.key.as_str(), r.owner.as_deref()))
+            .collect();
+        assert_eq!(pkg_keys, vec![("nginx", Some("nginx"))]);
+
+        // Only nginx-owned option + @base option (not dependency option aos.directories).
+        let opt_keys: Vec<_> = rows
+            .iter()
+            .filter(|r| r.kind == "option")
+            .map(|r| (r.key.as_str(), r.owner.as_deref()))
+            .collect();
+        assert_eq!(
+            opt_keys,
+            vec![
+                ("aos.nginx.enable", Some("nginx")),
+                ("aos.abilities", Some("@base")),
+            ]
+        );
+
+        // Only participating operation (filesystem.directory), not transitive filesystem.allocate.
+        let op_titles: Vec<_> = rows
+            .iter()
+            .filter(|r| r.kind == "operation")
+            .map(|r| (r.title.as_str(), r.owner.as_deref()))
+            .collect();
+        assert_eq!(op_titles, vec![("filesystem.directory", Some("nginx"))]);
+
+        // Legacy SearchDocument JSON without `owner` still deserializes cleanly.
+        let legacy: crate::SearchDocument = serde_json::from_str(
+            r#"{"kind":"option","key":"aos.abilities","title":"aos.abilities","summary":"Base","terms":{"aos":100}}"#,
+        )
+        .unwrap();
+        assert_eq!(legacy.owner, None);
     }
 }

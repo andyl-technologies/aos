@@ -1123,6 +1123,7 @@ source_nar_hash = ""
                 title: name.clone(),
                 summary: "1.0.0".into(),
                 terms: std::collections::BTreeMap::new(),
+                owner: None,
             }];
             if matches!(index, 3 | 17 | 29) {
                 search.push(SearchDocument {
@@ -1131,6 +1132,7 @@ source_nar_hash = ""
                     title: "demo.run".into(),
                     summary: "Run demo operation".into(),
                     terms: std::collections::BTreeMap::new(),
+                    owner: None,
                 });
             } else if index == 5 {
                 search.push(SearchDocument {
@@ -1139,6 +1141,7 @@ source_nar_hash = ""
                     title: "service.note".into(),
                     summary: "Describes an \"operation\" without declaring one".into(),
                     terms: std::collections::BTreeMap::new(),
+                    owner: None,
                 });
             }
             documents.push(NativeDocumentationIndex {

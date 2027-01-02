@@ -406,9 +406,9 @@ fn is_canonical_page_number(value: &str) -> bool {
 ///
 /// - `/?page=<N>`
 /// - `/{slug}/-/abilities?release=<R>[&platform=<P>][&view=<operations|packages>][&ability=<A>][&subsystem=<boot|services|networking|storage|identity|orchestration|kernel|other>][&role=<declares|handles|consumes>][&handler=<selected|unselected|multi>][&page=<N>]`
-/// - `/{slug}/-/docs?release=<R>[&kind=<package|option|operation>][&platform=<P>][&page=<N>]`
+/// - `/{slug}/-/docs?release=<R>[&kind=<package|option|operation>][&platform=<P>][&show=<configurable|all>][&page=<N>]`
 /// - `/{slug}/-/docs/{pkg}/compare?from=<A>&to=<B>[&platform=<P>]`
-/// - `/{slug}/-/docs/{pkg}/{ver}/{plat}?release=<R>&digest=sha256:<hex>[&section=<overview|abilities|options|packages>][&page=<N>]` (or either pin)
+/// - `/{slug}/-/docs/{pkg}/{ver}/{plat}?release=<R>&digest=sha256:<hex>[&section=<overview|abilities|options|packages>][&scope=<own|deps|all>][&page=<N>]` (or either pin)
 /// - `/{slug}/-/packages?release=<R>[&page=<N>]`, `/{slug}/-/packages/{name}?release=<R>`
 /// - `/{slug}/-/images?release=<R>[&page=<N>]`, `/{slug}/-/containers?release=<R>[&page=<N>]`
 /// - `/{slug}/-/releases[?page=<N>]`, `/{slug}/-/channels[?page=<N>]`
@@ -439,6 +439,8 @@ pub(crate) fn canonical_browse_url(url: &url::Url) -> Option<url::Url> {
     }
 
     let mut is_abilities = false;
+    let mut is_docs_index = false;
+    let mut is_docs_detail = false;
     let allowed = if url.path() == "/" {
         params.len() == 1
             && params
@@ -468,10 +470,12 @@ pub(crate) fn canonical_browse_url(url: &url::Url) -> Option<url::Url> {
                     _ => false,
                 })
         } else if tail == "docs" {
+            is_docs_index = true;
             params.contains_key("release")
                 && params.iter().all(|(key, value)| match key.as_str() {
                     "release" | "platform" => is_safe_browse_token(value),
                     "kind" => matches!(value.as_str(), "package" | "option" | "operation"),
+                    "show" => matches!(value.as_str(), "configurable" | "all"),
                     "page" => is_canonical_page_number(value),
                     _ => false,
                 })
@@ -485,6 +489,7 @@ pub(crate) fn canonical_browse_url(url: &url::Url) -> Option<url::Url> {
                         _ => false,
                     })
             } else {
+                is_docs_detail = true;
                 has_exact_path_segments(doc_coords, 3)
                     && (params.contains_key("release") || params.contains_key("digest"))
                     && params.iter().all(|(key, value)| match key.as_str() {
@@ -494,6 +499,7 @@ pub(crate) fn canonical_browse_url(url: &url::Url) -> Option<url::Url> {
                             value.as_str(),
                             "overview" | "abilities" | "options" | "packages"
                         ),
+                        "scope" => matches!(value.as_str(), "own" | "deps" | "all"),
                         "page" => is_canonical_page_number(value),
                         _ => false,
                     })
@@ -543,6 +549,19 @@ pub(crate) fn canonical_browse_url(url: &url::Url) -> Option<url::Url> {
             .is_some_and(|value| value == "operations")
     {
         params.remove("view");
+    }
+
+    // Normalize default `show=configurable` on `/-/docs` and `scope=own` on
+    // `/-/docs/<pkg>/<ver>/<plat>` so explicit defaults share one cache entry.
+    if is_docs_index
+        && params
+            .get("show")
+            .is_some_and(|value| value == "configurable")
+    {
+        params.remove("show");
+    }
+    if is_docs_detail && params.get("scope").is_some_and(|value| value == "own") {
+        params.remove("scope");
     }
 
     let mut canonical = url.clone();

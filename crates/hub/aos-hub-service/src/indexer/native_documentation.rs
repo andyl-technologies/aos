@@ -279,6 +279,7 @@ fn estimate_search_documents_bytes(docs: &[aos_module_docs::SearchDocument]) -> 
                 + doc.key.len()
                 + doc.title.len()
                 + doc.summary.len()
+                + doc.owner.as_ref().map_or(0, String::len)
                 + doc.terms.len()
         })
         .sum()

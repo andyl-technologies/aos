@@ -512,6 +512,7 @@ mod tests {
             kind: kind.into(),
             summary: String::new(),
             terms: BTreeMap::new(),
+            owner: None,
         };
         let before = vec![NativeDocumentationIndex {
             package: "nginx".into(),
@@ -564,6 +565,7 @@ mod tests {
                 kind: "option".into(),
                 summary: String::new(),
                 terms: BTreeMap::new(),
+                owner: None,
             }],
         };
 

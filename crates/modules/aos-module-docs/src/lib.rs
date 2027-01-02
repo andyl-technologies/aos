@@ -51,6 +51,11 @@ pub struct SearchDocument {
     pub summary: String,
     /// Normalized deterministic terms with integer weights.
     pub terms: BTreeMap<String, u16>,
+    /// Declaring package or environment owner (for example `"nginx"` or
+    /// `"@base"`), when recorded by the indexer. `None` for legacy projections
+    /// stored before ownership metadata was emitted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<String>,
 }
 
 /// Returns a stable, collision-free HTML anchor for a kind and literal key.
@@ -99,6 +104,7 @@ fn search_row<const N: usize>(
     key: &str,
     title: &str,
     summary: &str,
+    owner: Option<&str>,
     sources: [(&str, u16); N],
 ) -> SearchDocument {
     let mut terms: BTreeMap<String, u16> = BTreeMap::new();
@@ -116,5 +122,6 @@ fn search_row<const N: usize>(
         title: title.to_string(),
         summary: summary.chars().take(1024).collect(),
         terms,
+        owner: owner.map(str::to_owned),
     }
 }

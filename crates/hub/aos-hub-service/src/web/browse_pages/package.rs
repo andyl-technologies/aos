@@ -116,8 +116,12 @@ pub fn package_page(
     let has_images = artifacts(detail).any(|(_, artifact)| !artifact.images.is_empty());
 
     let module_ref = ability_reference.and_then(RuntimeDocument::reference);
-    let total_operations = module_ref.map_or(0, count_operations);
-    let total_visible_options = module_ref.map_or(0, count_visible_options);
+    let total_operations = module_ref.map_or(0, |reference| {
+        count_participating_operations(reference, &detail.name)
+    });
+    let total_visible_options = module_ref.map_or(0, |reference| {
+        count_package_owned_options(reference, &detail.name)
+    });
 
     let show_docs = documentation.is_some() || documentation_unavailable;
     let show_abilities = module_ref.is_some() || ability_reference_unavailable;
@@ -150,7 +154,7 @@ pub fn package_page(
             scope_platform,
             reference,
         ));
-        let (preview_ops, _) = select_inline_operations(reference, &detail.name);
+        let (preview_ops, _, _) = select_inline_operations(reference, &detail.name);
         for (ability, op_name, op_ref) in preview_ops {
             page_data.push_operation(
                 None,
@@ -162,7 +166,7 @@ pub fn package_page(
                 false,
             );
         }
-        let (preview_opts, _, _, _) = select_inline_options(reference, &detail.name);
+        let (preview_opts, _, _) = select_inline_options(reference, &detail.name);
         for option in preview_opts {
             page_data.push_option(option);
         }
@@ -483,6 +487,7 @@ fn package_docs_href(
     release: Option<&str>,
     digest: &str,
     section: Option<&str>,
+    scope: Option<&str>,
     anchor: Option<&str>,
 ) -> String {
     let path = package_docs_path(slug, package, version, platform);
@@ -490,6 +495,7 @@ fn package_docs_href(
         ("release", release.filter(|value| !value.is_empty())),
         ("digest", Some(digest)),
         ("section", section),
+        ("scope", scope),
     ]);
     let mut href = if query.is_empty() {
         path
@@ -503,27 +509,21 @@ fn package_docs_href(
     href
 }
 
-fn count_operations(reference: &ModuleReference) -> usize {
-    reference.abilities.values().map(BTreeMap::len).sum()
-}
-
-fn count_visible_options(reference: &ModuleReference) -> usize {
+fn count_participating_operations(reference: &ModuleReference, package: &str) -> usize {
     reference
-        .options
-        .iter()
-        .filter(|option| option.visibility != Visibility::Hidden)
+        .abilities
+        .values()
+        .flat_map(BTreeMap::values)
+        .filter(|op_ref| op_ref.participation_for(package).participates())
         .count()
 }
 
-fn operation_involves_package(operation: &OperationReference, package: &str) -> bool {
-    operation
-        .sources
-        .input
+fn count_package_owned_options(reference: &ModuleReference, package: &str) -> usize {
+    reference
+        .options
         .iter()
-        .chain(&operation.sources.result)
-        .chain(&operation.sources.handler)
-        .chain(&operation.sources.effects)
-        .any(|source| source.owner == package)
+        .filter(|option| option.visibility != Visibility::Hidden && option.owner == package)
+        .count()
 }
 
 fn visibility_rank(visibility: Visibility) -> u8 {
@@ -555,6 +555,7 @@ fn documentation_section(
                     &doc.document_sha256,
                     None,
                     None,
+                    None,
                 );
                 @let options_ref_href = package_docs_href(
                     slug,
@@ -564,6 +565,7 @@ fn documentation_section(
                     release,
                     &doc.document_sha256,
                     Some("options"),
+                    None,
                     Some("options"),
                 );
                 @let browse_options_href = if has_inline_options {
@@ -602,6 +604,7 @@ fn documentation_section(
                                 digest,
                                 None,
                                 None,
+                                None,
                             );
                             a.ref-platform-pill
                                 href=(plat_href)
@@ -615,9 +618,11 @@ fn documentation_section(
                         @let public_count = reference
                             .options
                             .iter()
-                            .filter(|option| option.visibility == Visibility::Public)
+                            .filter(|option| {
+                                option.owner == doc.package && option.visibility == Visibility::Public
+                            })
                             .count();
-                        @let op_count = count_operations(reference);
+                        @let op_count = count_participating_operations(reference, &doc.package);
                         @let req_count = reference.module_requirements.len();
                         @let has_compat = reference.os_release.is_some()
                             || !reference.os_requirements.is_empty()
@@ -685,31 +690,34 @@ fn documentation_section(
 fn select_inline_operations<'a>(
     reference: &'a ModuleReference,
     package_name: &str,
-) -> (Vec<(&'a str, &'a str, &'a OperationReference)>, usize) {
-    let mut all_ops: Vec<(&str, &str, &OperationReference)> = reference
-        .abilities
-        .iter()
-        .flat_map(|(ability, ops)| {
-            ops.iter()
-                .map(move |(op_name, op_ref)| (ability.as_str(), op_name.as_str(), op_ref))
-        })
-        .collect();
-    // Package-owned operations lead the inline preview while preserving lexical order.
-    all_ops.sort_by_key(|(ability, op_name, op_ref)| {
-        let tier = u8::from(!operation_involves_package(op_ref, package_name));
-        (tier, *ability, *op_name)
-    });
-    let total = all_ops.len();
-    all_ops.truncate(INLINE_ABILITY_LIMIT);
-    (all_ops, total)
+) -> (
+    Vec<(&'a str, &'a str, &'a OperationReference)>,
+    usize,
+    usize,
+) {
+    let mut participating: Vec<(&str, &str, &OperationReference)> = Vec::new();
+    let mut transitive_count = 0usize;
+    for (ability, ops) in &reference.abilities {
+        for (op_name, op_ref) in ops {
+            if op_ref.participation_for(package_name).participates() {
+                participating.push((ability.as_str(), op_name.as_str(), op_ref));
+            } else {
+                transitive_count += 1;
+            }
+        }
+    }
+    participating.sort_by_key(|(ability, op_name, _)| (*ability, *op_name));
+    let own_total = participating.len();
+    participating.truncate(INLINE_ABILITY_LIMIT);
+    (participating, own_total, transitive_count)
 }
 
 fn select_inline_options<'a>(
     reference: &'a ModuleReference,
     package_name: &str,
-) -> (Vec<&'a NativeOption>, usize, usize, bool) {
+) -> (Vec<&'a NativeOption>, usize, usize) {
     let mut package_owned: Vec<&NativeOption> = Vec::new();
-    let mut inherited: Vec<&NativeOption> = Vec::new();
+    let mut inherited_count = 0usize;
     for option in &reference.options {
         if option.visibility == Visibility::Hidden {
             continue;
@@ -717,34 +725,16 @@ fn select_inline_options<'a>(
         if option.owner == package_name {
             package_owned.push(option);
         } else {
-            inherited.push(option);
+            inherited_count += 1;
         }
     }
 
     package_owned
         .sort_by_key(|option| (visibility_rank(option.visibility), option.path.as_slice()));
-    inherited.sort_by_key(|option| {
-        let env_tier = u8::from(option.owner.starts_with('@'));
-        (
-            env_tier,
-            visibility_rank(option.visibility),
-            option.owner.as_str(),
-            option.path.as_slice(),
-        )
-    });
 
-    let total_visible = package_owned.len() + inherited.len();
-    let has_pkg_owned = !package_owned.is_empty();
-    let (inline, inherited_extra) = if has_pkg_owned {
-        package_owned.truncate(INLINE_OPTION_LIMIT);
-        (package_owned, inherited.len())
-    } else {
-        let total_inherited = inherited.len();
-        inherited.truncate(INLINE_OPTION_LIMIT);
-        let extra = total_inherited.saturating_sub(inherited.len());
-        (inherited, extra)
-    };
-    (inline, total_visible, inherited_extra, has_pkg_owned)
+    let total_own = package_owned.len();
+    package_owned.truncate(INLINE_OPTION_LIMIT);
+    (package_owned, total_own, inherited_count)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -760,7 +750,7 @@ fn abilities_section(
     unavailable: bool,
     ref_ctx: &ReferenceContext<'_>,
 ) -> Html {
-    let (inline_ops, total_ops) = module_ref
+    let (inline_ops, own_ops, transitive_ops) = module_ref
         .map(|reference| select_inline_operations(reference, package_name))
         .unwrap_or_default();
     let inline_ops = inline_ops.as_slice();
@@ -774,6 +764,20 @@ fn abilities_section(
             release,
             &doc.document_sha256,
             Some("abilities"),
+            None,
+            Some("abilities"),
+        )
+    });
+    let transitive_abilities_href = documentation.map(|doc| {
+        package_docs_href(
+            slug,
+            &doc.package,
+            &doc.version,
+            &doc.platform,
+            release,
+            &doc.document_sha256,
+            Some("abilities"),
+            Some("deps"),
             Some("abilities"),
         )
     });
@@ -795,7 +799,7 @@ fn abilities_section(
         section #abilities .ref-doc-section
             data-ref-scope
             data-ref-noun="operations"
-            data-ref-total=[module_ref.map(|_| total_ops)]
+            data-ref-total=[module_ref.map(|_| own_ops)]
             data-ref-slug=(slug)
             data-ref-release=[release.filter(|value| !value.is_empty())]
             data-ref-platform=[scope_platform]
@@ -806,18 +810,43 @@ fn abilities_section(
                     "Abilities"
                     @if module_ref.is_some() {
                         " "
-                        span.ref-count { "(" (total_ops) ")" }
+                        span.ref-count { "(" (own_ops) ")" }
+                    }
+                }
+                @if transitive_ops > 0 {
+                    @let pill_text = format!(
+                        "+{transitive_ops} transitive dependency {} in full reference",
+                        if transitive_ops == 1 { "ability" } else { "abilities" },
+                    );
+                    @if let Some(href) = transitive_abilities_href.as_deref() {
+                        a.ref-inherited-pill href=(href) { (pill_text) }
+                    } @else {
+                        span.ref-inherited-pill { (pill_text) }
                     }
                 }
             }
             @if module_ref.is_some() {
-                @if total_ops == 0 {
-                    (ui::empty("Declares no runtime ability operations.", None))
+                @if own_ops == 0 {
+                    @if transitive_ops > 0 {
+                        (ui::empty(
+                            &format!("{package_name} does not directly declare, handle, or consume any ability operations."),
+                            transitive_abilities_href.as_deref().map(|href| html! {
+                                div.ref-empty-action {
+                                    (ui::button_secondary(
+                                        &format!("Include transitive dependency abilities (+{transitive_ops})"),
+                                        href,
+                                    ))
+                                }
+                            }),
+                        ))
+                    } @else {
+                        (ui::empty("Declares no runtime ability operations.", None))
+                    }
                 } @else {
                     @if inline_ops.len() > INLINE_ABILITY_FILTER_THRESHOLD {
-                        @let summary = if total_ops > inline_ops.len() {
+                        @let summary = if own_ops > inline_ops.len() {
                             format!(
-                                "Showing {} of {total_ops} operations (preview).",
+                                "Showing {} of {own_ops} operations (preview).",
                                 inline_ops.len(),
                             )
                         } else {
@@ -844,12 +873,14 @@ fn abilities_section(
                         }.render())
                     }
                     @for (ability, op_name, op_ref) in inline_ops {
-                        (AbilityOperationRow::new(ability, op_name, op_ref, ref_ctx).render())
+                        (AbilityOperationRow::new(ability, op_name, op_ref, ref_ctx)
+                            .focus_owner(Some(package_name))
+                            .render())
                     }
-                    @if total_ops > INLINE_ABILITY_LIMIT {
+                    @if own_ops > INLINE_ABILITY_LIMIT {
                         div.ref-inline-footer {
                             @let cta_text = format!(
-                                "Showing {} of {total_ops} operations — View all in Package Reference →",
+                                "Showing {} of {own_ops} operations — View all in Package Reference →",
                                 inline_ops.len(),
                             );
                             @if let Some(href) = abilities_ref_href.as_deref() {
@@ -882,7 +913,7 @@ fn options_section(
     unavailable: bool,
     ref_ctx: &ReferenceContext<'_>,
 ) -> Html {
-    let (inline_options, total_visible, inherited_extra, has_package_owned) = module_ref
+    let (inline_options, total_own, inherited_count) = module_ref
         .map(|reference| select_inline_options(reference, package_name))
         .unwrap_or_default();
     let inline_options = inline_options.as_slice();
@@ -896,6 +927,20 @@ fn options_section(
             release,
             &doc.document_sha256,
             Some("options"),
+            None,
+            Some("options"),
+        )
+    });
+    let all_options_ref_href = documentation.map(|doc| {
+        package_docs_href(
+            slug,
+            &doc.package,
+            &doc.version,
+            &doc.platform,
+            release,
+            &doc.document_sha256,
+            Some("options"),
+            Some("all"),
             Some("options"),
         )
     });
@@ -917,7 +962,7 @@ fn options_section(
         section #options .ref-doc-section
             data-ref-scope
             data-ref-noun="options"
-            data-ref-total=[module_ref.map(|_| total_visible)]
+            data-ref-total=[module_ref.map(|_| total_own)]
             data-ref-slug=(slug)
             data-ref-release=[release.filter(|value| !value.is_empty())]
             data-ref-platform=[scope_platform]
@@ -928,34 +973,42 @@ fn options_section(
                     "Options"
                     @if module_ref.is_some() {
                         " "
-                        span.ref-count { "(" (total_visible) ")" }
+                        span.ref-count { "(" (total_own) ")" }
                     }
                 }
-                @if inherited_extra > 0 {
+                @if inherited_count > 0 {
                     @let pill_text = format!(
-                        "+{inherited_extra} inherited / @base {} in full reference",
-                        if inherited_extra == 1 { "option" } else { "options" },
+                        "+{inherited_count} inherited / @base {} in full reference",
+                        if inherited_count == 1 { "option" } else { "options" },
                     );
-                    @if let Some(href) = options_ref_href.as_deref() {
+                    @if let Some(href) = all_options_ref_href.as_deref() {
                         a.ref-inherited-pill href=(href) { (pill_text) }
                     } @else {
                         span.ref-inherited-pill { (pill_text) }
                     }
-                } @else if !has_package_owned && total_visible > 0 {
-                    @let pill_text = format!(
-                        "{total_visible} inherited / @base {}",
-                        if total_visible == 1 { "option" } else { "options" },
-                    );
-                    span.ref-inherited-pill { (pill_text) }
                 }
             }
             @if module_ref.is_some() {
-                @if total_visible == 0 {
-                    (ui::empty("Declares no configurable options.", None))
+                @if total_own == 0 {
+                    @if inherited_count > 0 {
+                        (ui::empty(
+                            &format!("{package_name} declares no package-owned configuration options."),
+                            all_options_ref_href.as_deref().map(|href| html! {
+                                div.ref-empty-action {
+                                    (ui::button_secondary(
+                                        &format!("View inherited & @base options ({inherited_count})"),
+                                        href,
+                                    ))
+                                }
+                            }),
+                        ))
+                    } @else {
+                        (ui::empty("Declares no configurable options.", None))
+                    }
                 } @else {
-                    @let summary = if total_visible > inline_options.len() {
+                    @let summary = if total_own > inline_options.len() {
                         format!(
-                            "Showing {} of {total_visible} options (preview).",
+                            "Showing {} of {total_own} options (preview).",
                             inline_options.len(),
                         )
                     } else {
@@ -983,10 +1036,10 @@ fn options_section(
                     @for option in inline_options {
                         (OptionRow::new(option, ref_ctx).render())
                     }
-                    @if total_visible > inline_options.len() {
+                    @if total_own > inline_options.len() {
                         div.ref-inline-footer {
                             @let cta_text = format!(
-                                "Showing {} of {total_visible} options — Browse all options & configuration tree in Reference →",
+                                "Showing {} of {total_own} options — Browse all options & configuration tree in Reference →",
                                 inline_options.len(),
                             );
                             @if let Some(href) = options_ref_href.as_deref() {
@@ -1612,17 +1665,17 @@ mod tests {
             .expect("package page must emit #ref-page-data island");
         assert!(!html[..island_start].contains("{\"kind\":\"integer\""));
 
-        // Nav exposes Documentation, Abilities (N), Options (M).
+        // Nav exposes Documentation, Abilities (N), Options (M) scoped to package-owned/participating.
         assert!(html.contains("href=\"#configure\">Documentation</a>"));
         assert!(html.contains("href=\"#abilities\">Abilities (1)</a>"));
-        assert!(html.contains("href=\"#options\">Options (3)</a>"));
+        assert!(html.contains("href=\"#options\">Options (2)</a>"));
 
-        // Documentation summary card with sibling platform pills, counts, compat, and CTAs.
+        // Documentation summary card with sibling platform pills, package-owned counts, compat, and CTAs.
         assert!(html.contains("class=\"ref-doc-card\""));
         assert!(html.contains("Verified reference"));
         assert!(html.contains("aarch64-linux"));
         assert!(html.contains("x86_64-linux"));
-        assert!(html.contains("<strong>2</strong> public options"));
+        assert!(html.contains("<strong>1</strong> public option"));
         assert!(html.contains("<strong>1</strong> operation"));
         assert!(html.contains("<strong>1</strong> module requirement"));
         assert!(html.contains("OS AOS 2026.9.0"));
@@ -1633,14 +1686,19 @@ mod tests {
             html.contains("/demo/-/abilities?release=1.0.0&amp;platform=x86_64-linux&amp;q=nginx")
         );
 
-        // Shared AbilityOperationRow with clickable non-@ owner links and unlinked @base chip.
+        // Shared AbilityOperationRow focused on nginx: shows `consumes` + provenance chips (not `declares`/`handles`).
         assert_eq!(html.matches("data-ref-kind=\"operation\"").count(), 1);
+        assert!(html.contains(">consumes<"));
+        assert!(!html.contains(">declares<"));
+        assert!(!html.contains(">handles<"));
+        assert!(html.contains("declared by "));
+        assert!(html.contains("handled by "));
         assert!(html.contains("href=\"/demo/-/packages/systemd-backend?release=1.0.0\""));
         assert!(html.contains("href=\"/demo/-/packages/nginx?release=1.0.0\""));
         assert!(!html.contains("/packages/@base"));
         assert!(html.contains("class=\"ref-owner ref-owner-env\""));
 
-        // Dedicated #options section: hidden skipped, package-owned public first, inherited pill.
+        // Dedicated #options section: hidden skipped, package-owned public first, inherited pill links to scope=all.
         assert_eq!(html.matches("data-ref-kind=\"option\"").count(), 2);
         assert!(!html.contains("secret_key"));
         assert!(
@@ -1652,14 +1710,13 @@ mod tests {
         );
         assert!(html.contains("int [1..65535]"));
         assert!(html.contains("+1 inherited / @base option in full reference"));
-        assert!(html.contains("Showing 2 of 3 options (preview)."));
-        assert!(html.contains(
-            "Showing 2 of 3 options — Browse all options &amp; configuration tree in Reference →"
-        ));
+        assert!(html.contains("scope=all#options"));
+        assert!(html.contains("Showing 2 of 2 options."));
+        assert!(html.contains("Browse all options &amp; configuration tree in Reference →"));
 
-        // Forward-compatible data-ref-* scope attributes including uncapped totals.
+        // Forward-compatible data-ref-* scope attributes match package-owned totals.
         assert!(html.contains("data-ref-total=\"1\""));
-        assert!(html.contains("data-ref-total=\"3\""));
+        assert!(html.contains("data-ref-total=\"2\""));
         assert!(html.contains("data-ref-slug=\"demo\""));
         assert!(html.contains("data-ref-release=\"1.0.0\""));
         assert!(html.contains("data-ref-platform=\"x86_64-linux\""));
@@ -1845,7 +1902,7 @@ mod tests {
             html.len()
         );
         assert!(html.contains("Abilities (30)"));
-        assert!(html.contains("Options (250)"));
+        assert!(html.contains("Options (200)"));
 
         // Abilities capped at 10 inline, with instant client-side filter (> 5), preview count, and CTA.
         assert_eq!(html.matches("data-ref-kind=\"operation\"").count(), 10);
@@ -1856,15 +1913,15 @@ mod tests {
 
         // Options capped at 20 inline (package-owned public first), inherited pill, preview count, and CTA.
         assert_eq!(html.matches("data-ref-kind=\"option\"").count(), 20);
-        assert!(html.contains("data-ref-total=\"250\""));
-        assert!(html.contains("Showing 20 of 250 options (preview)."));
+        assert!(html.contains("data-ref-total=\"200\""));
+        assert!(html.contains("Showing 20 of 200 options (preview)."));
         assert!(html.contains("data-ref-path=\"aos.services.nginx.opt_000\""));
         assert!(html.contains("data-ref-path=\"aos.services.nginx.opt_019\""));
         assert!(!html.contains("data-ref-path=\"aos.services.nginx.opt_020\""));
         assert!(!html.contains("data-ref-path=\"aos.services.nginx.internal_00\""));
         assert!(html.contains("+50 inherited / @base options in full reference"));
         assert!(html.contains(
-            "Showing 20 of 250 options — Browse all options &amp; configuration tree in Reference →"
+            "Showing 20 of 200 options — Browse all options &amp; configuration tree in Reference →"
         ));
         assert!(html.contains("section=options#options"));
 
@@ -1889,6 +1946,99 @@ mod tests {
         assert!(!html.contains("Imported configuration document; not live runtime state."));
         assert!(!html.contains("<h2>Runtime abilities</h2>"));
         assert!(!html.contains("<summary>Full text reference</summary>"));
+        assert_strict_csp(&html);
+    }
+
+    #[test]
+    fn pure_library_package_hides_base_options_and_transitive_abilities_with_opt_in_links() {
+        let registry = registry();
+        let mut reference = documentation_reference();
+        reference.package = "abseil-cpp".into();
+        let doc_json = serde_json::to_vec(&serde_json::json!({
+            "schema": "aos.module.documentation",
+            "scope": ["package", "abseil-cpp"],
+            "system": "x86_64-linux",
+            "packages": [{"name": "abseil-cpp", "version": "20240722.0"}],
+            "options": [
+                {
+                    "path": ["aos", "abilities"],
+                    "owner": "@base",
+                    "description": "Base abilities.",
+                    "type": {"kind": "string"},
+                    "visibility": "public",
+                    "readOnly": false,
+                    "extensible": false,
+                    "hasDefault": false
+                },
+                {
+                    "path": ["assertions"],
+                    "owner": "@base",
+                    "description": "Assertions.",
+                    "type": {"kind": "string"},
+                    "visibility": "public",
+                    "readOnly": false,
+                    "extensible": false,
+                    "hasDefault": false
+                }
+            ],
+            "abilities": {
+                "device": {
+                    "present": {
+                        "input": {},
+                        "result": {},
+                        "inputType": {"kind": "record", "fields": {}, "optional_fields": []},
+                        "resultType": {"kind": "record", "fields": {}, "optional_fields": []},
+                        "handlerAvailable": true,
+                        "configuredEffects": [],
+                        "sources": {
+                            "input": [{"file": "/dev.nix", "owner": "device-provider", "priority": 100, "provenance": "package"}],
+                            "result": [{"file": "/dev.nix", "owner": "device-provider", "priority": 100, "provenance": "package"}],
+                            "handler": [{"file": "/dev.nix", "owner": "device-provider", "priority": 100, "provenance": "package"}],
+                            "effects": []
+                        }
+                    }
+                }
+            }
+        }))
+        .unwrap();
+        let runtime_doc = RuntimeDocument::from_json(&doc_json).unwrap();
+        let detail = PackageDetail {
+            name: "abseil-cpp".into(),
+            description: "C++ library".into(),
+            homepage: None,
+            license: "Apache-2.0".into(),
+            maintainer: "aos".into(),
+            sysroot: false,
+            versions: Vec::new(),
+        };
+        let setup = setup(&registry, "https://hub.example/demo", &[]);
+        let html = package_page(
+            &registry,
+            None,
+            &detail,
+            &[],
+            &setup,
+            &release_context("1.0.0"),
+            Some(&reference),
+            false,
+            Some(&runtime_doc),
+            false,
+            Instant::now(),
+            &anon(),
+        );
+
+        assert!(html.contains("Abilities (0)"));
+        assert!(html.contains("Options (0)"));
+        assert_eq!(html.matches("data-ref-kind=\"option\"").count(), 0);
+        assert_eq!(html.matches("data-ref-kind=\"operation\"").count(), 0);
+        assert!(html.contains("abseil-cpp declares no package-owned configuration options."));
+        assert!(html.contains("View inherited &amp; @base options (2)"));
+        assert!(html.contains("scope=all#options"));
+        assert!(html.contains(
+            "abseil-cpp does not directly declare, handle, or consume any ability operations."
+        ));
+        assert!(html.contains("Include transitive dependency abilities (+1)"));
+        assert!(html.contains("scope=deps#abilities"));
         assert_strict_csp(&html);
     }
 }

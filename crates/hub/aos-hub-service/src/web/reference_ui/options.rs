@@ -91,6 +91,16 @@ impl OptionPrefixTree {
     /// leaf option. Single-segment paths contribute their sole segment.
     #[must_use]
     pub fn from_options(options: &[NativeOption], active_prefix: Option<&str>) -> Self {
+        Self::from_option_refs(options.iter(), active_prefix)
+    }
+
+    /// Builds a prefix tree from an iterator of [`NativeOption`] references,
+    /// skipping [`Visibility::Hidden`] rows.
+    #[must_use]
+    pub fn from_option_refs<'a, I>(options: I, active_prefix: Option<&str>) -> Self
+    where
+        I: IntoIterator<Item = &'a NativeOption>,
+    {
         let mut root = TrieBuilder::default();
         let mut total = 0usize;
 
