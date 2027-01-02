@@ -398,13 +398,15 @@ impl OptionDrawer<'_> {
                     }
                 }
 
+                div data-ref-composer-slot hidden {}
+
                 div.ref-drawer-section {
                     h4 { "Nix snippet" }
                     div.ref-snippet {
                         pre.ref-snippet-code tabindex="0" { code { (snippet) } }
                         button.copy
                             type="button"
-                            data-copy=(snippet)
+                            data-copy-snippet
                             aria-label="Copy Nix snippet" {
                             "Copy"
                         }
@@ -422,15 +424,13 @@ impl OptionDrawer<'_> {
                     }
                 }
 
-                div.ref-drawer-footer {
-                    span.ref-drawer-actions {
-                        a.ref-anchor-link href=(format!("#{anchor}")) { "#" }
-                        button.copy.ref-permalink-btn
-                            type="button"
-                            data-copy-anchor=(anchor)
-                            aria-label="Copy permalink" {
-                            "Copy link"
-                        }
+                div.ref-drawer-footer.ref-drawer-actions {
+                    a.ref-anchor-link href=(format!("#{anchor}")) { "#" }
+                    button.copy.ref-permalink-btn
+                        type="button"
+                        data-copy-anchor=(anchor)
+                        aria-label="Copy permalink" {
+                        "Copy link"
                     }
                 }
             }

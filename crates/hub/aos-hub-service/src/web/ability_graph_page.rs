@@ -29,6 +29,7 @@ use aos_module_docs::runtime::RuntimeDocument;
 use aos_module_docs::runtime::deployment::NativeReleaseGraph;
 use maud::{Html, html};
 
+use super::assets::asset_version;
 use super::browse::BrowseQuery;
 use super::browse_pages::{
     crumb, document, hash, pager_nav, query_string, registry_crumbs, state_line,
@@ -37,8 +38,8 @@ use super::console::manage::ui;
 use super::console_render::{Pager, SessionIndicator};
 use super::reference_ui::{
     AbilityOperationRow, ActiveFilterChip, CoordinateHeader, FacetOption, FacetSelect,
-    PaginationBar, PlatformLink, QuickAction, ReferenceContext, ReferenceFacetBar, SectionTab,
-    SectionTabs, ability_anchor,
+    PageDataKind, PaginationBar, PlatformLink, QuickAction, ReferenceContext, ReferenceFacetBar,
+    ReferencePageData, SectionTab, SectionTabs, ability_anchor,
 };
 use super::release_browse::ReleaseContext;
 use crate::service::native_doc_cache::{
@@ -378,14 +379,25 @@ pub fn page(
 
     let facet_bar_html = render_facet_bar(&path, summary, state, pagination.summary_text());
     let clear_href = state.cleared().href(&path);
+    let mut page_data = ReferencePageData::new(PageDataKind::Abilities, slug);
+    page_data.release = Some(graph.release.clone());
+    page_data.platform = Some(graph.platform.clone());
+    page_data.digest = Some(digest.to_owned());
     let main_list_html = match view {
-        AbilityView::Operations => {
-            render_operations_page(slug, graph, pager.slice(&matched_operations))?
-        }
-        AbilityView::Packages => {
-            render_packages_page(slug, graph, pager.slice(&matched_package_groups))?
-        }
+        AbilityView::Operations => render_operations_page(
+            slug,
+            graph,
+            pager.slice(&matched_operations),
+            &mut page_data,
+        )?,
+        AbilityView::Packages => render_packages_page(
+            slug,
+            graph,
+            pager.slice(&matched_package_groups),
+            &mut page_data,
+        )?,
     };
+    let composer_src = format!("/_assets/ref-composer.js?v={}", asset_version());
 
     let top_pager = pager_nav(pager, &path, &pager_query);
     let bottom_pager = if pager.pages() > 1 {
@@ -419,6 +431,8 @@ pub fn page(
             }
         }
         (render_source_footer(graph, digest))
+        (page_data.render_island())
+        script src=(composer_src) defer {}
     };
 
     Ok(frame(
@@ -842,6 +856,7 @@ fn render_operations_page(
     slug: &str,
     graph: &NativeReleaseGraph,
     page_records: &[&AbilityOperationRecord],
+    page_data: &mut ReferencePageData,
 ) -> Result<Html> {
     let mut decoded_docs: HashMap<usize, RuntimeDocument> = HashMap::new();
     for record in page_records {
@@ -889,6 +904,15 @@ fn render_operations_page(
                 .with_digest(Some(&record.document_sha256));
             let dom_id = format!("op-r{}-{row_seq}", record.reference_index);
             row_seq += 1;
+            page_data.push_operation(
+                Some(dom_id.clone()),
+                &record.ability,
+                &record.operation,
+                operation,
+                Some(&record.package),
+                Some(&record.version),
+                record.multi_provider,
+            );
             rows.push(
                 AbilityOperationRow::new(&record.ability, &record.operation, operation, &row_ctx)
                     .dom_id(Some(&dom_id))
@@ -925,6 +949,7 @@ fn render_packages_page(
     slug: &str,
     graph: &NativeReleaseGraph,
     page_groups: &[(usize, Vec<&AbilityOperationRecord>)],
+    page_data: &mut ReferencePageData,
 ) -> Result<Html> {
     let mut rendered_cards: Vec<Html> = Vec::with_capacity(page_groups.len());
 
@@ -958,6 +983,15 @@ fn render_packages_page(
                     anyhow::anyhow!("ability summary operation missing from document")
                 })?;
             let dom_id = format!("op-r{}-{op_idx}", record.reference_index);
+            page_data.push_operation(
+                Some(dom_id.clone()),
+                &record.ability,
+                &record.operation,
+                operation,
+                Some(&identity.package),
+                Some(&identity.version),
+                record.multi_provider,
+            );
             rows.push(
                 AbilityOperationRow::new(&record.ability, &record.operation, operation, &pkg_ctx)
                     .dom_id(Some(&dom_id))
@@ -1526,6 +1560,22 @@ mod tests {
         assert!(unselected_html.contains("data-ref-package=\"firewall\""));
         assert!(unselected_html.contains("data-ref-handler-state=\"unselected\""));
         assert!(!unselected_html.contains("data-ref-package=\"nginx\""));
+
+        // Verify #ref-page-data JSON island is emitted, valid, and bounded to the current page slice.
+        let island_prefix = "<script id=\"ref-page-data\" type=\"application/json\">";
+        let start = base_html
+            .find(island_prefix)
+            .expect("abilities page must emit #ref-page-data island")
+            + island_prefix.len();
+        let end = base_html[start..]
+            .find("</script>")
+            .expect("closing island tag");
+        let parsed: serde_json::Value =
+            serde_json::from_str(&base_html[start..start + end]).expect("valid island JSON");
+        assert_eq!(parsed["pageKind"], "abilities");
+        assert_eq!(parsed["operations"].as_array().map(Vec::len), Some(4));
+        assert!(base_html.contains("data-ref-composer-slot"));
+        assert!(base_html.contains("/_assets/ref-composer.js?v="));
     }
 
     #[test]

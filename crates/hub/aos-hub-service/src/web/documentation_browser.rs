@@ -799,10 +799,29 @@ mod tests {
         assert!(html.contains("this package"));
         assert!(!html.contains("/packages/@base"));
 
-        // Zero raw RuntimeDocument::render_html() leftovers.
+        // Zero raw RuntimeDocument::render_html() leftovers outside the bounded JSON data island.
         assert!(!html.contains("Imported configuration document; not live runtime state."));
         assert!(!html.contains("Full text reference"));
-        assert!(!html.contains("{\"kind\":\"integer\""));
+        let island_prefix = "<script id=\"ref-page-data\" type=\"application/json\">";
+        let island_start = html
+            .find(island_prefix)
+            .expect("package reference must emit #ref-page-data island");
+        let before_island = &html[..island_start];
+        assert!(!before_island.contains("{\"kind\":\"integer\""));
+
+        let json_start = island_start + island_prefix.len();
+        let json_end = json_start
+            + html[json_start..]
+                .find("</script>")
+                .expect("closing island tag");
+        let island: serde_json::Value =
+            serde_json::from_str(&html[json_start..json_end]).expect("valid island JSON");
+        assert_eq!(island["pageKind"], "docs");
+        assert_eq!(island["package"], "nginx");
+        assert_eq!(island["options"].as_array().map(Vec::len), Some(8));
+        assert_eq!(island["operations"].as_array().map(Vec::len), Some(1));
+        assert!(html.contains("data-ref-composer-slot"));
+        assert!(html.contains("/_assets/ref-composer.js?v="));
 
         assert_strict_csp(&html);
     }
