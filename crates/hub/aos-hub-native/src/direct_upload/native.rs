@@ -427,7 +427,7 @@ impl NativeDirectUpload {
                 DirectAdvertisedTransferMode::DirectRequired
             },
             config_generation: integer(resolved.config_generation)?,
-            valid_until: WireInteger::new(u64::try_from(now)? + 30),
+            valid_until: WireInteger::new(u64::try_from(now)? + 120),
             maximum_control_bytes: MAX_DIRECT_CONTROL_BYTES as u32,
             maximum_batch_items: MAX_DIRECT_BATCH_ITEMS as u32,
             maximum_batch_parts: MAX_DIRECT_BATCH_PARTS as u32,

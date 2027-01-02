@@ -3,7 +3,9 @@
 use std::collections::BTreeMap;
 
 use anyhow::{Context, Result, bail};
-use aos_hub_db::db::{ChannelSummary, Database, RegistryRecord, ReleaseRow};
+use aos_hub_db::db::{
+    ChannelSummary, Database, RegistryIndexInstallFence, RegistryRecord, ReleaseRow,
+};
 use aos_registry_format::manifest::RegistryRootConfig;
 use aos_registry_format::refs::Refs;
 use aos_registry_format::sshsig;
@@ -34,6 +36,7 @@ pub(super) async fn index_incremental(
     refs: &Refs,
     default_channel: Option<&str>,
     indexed_placement_id: Option<i64>,
+    install_fence: &RegistryIndexInstallFence,
 ) -> Result<Option<IndexOutcome>> {
     let Some(previous_selection) = db.public_catalog_head(registry.id).await? else {
         return Ok(None);
@@ -81,8 +84,17 @@ pub(super) async fn index_incremental(
     if selection != previous_selection {
         return Ok(None);
     }
-    db.update_channels_from_placement(registry.id, &channels, indexed_placement_id)
-        .await?;
+    let mut commit_fence = install_fence.clone();
+    if let Some(owner) = commit_fence.build_owner.as_mut() {
+        owner.now = aos_hub_model::clock::now_unix_secs().max(owner.now);
+    }
+    db.update_channels_from_placement_fenced(
+        registry.id,
+        &channels,
+        indexed_placement_id,
+        &commit_fence,
+    )
+    .await?;
     let commit = db
         .index_status(registry.id)
         .await?

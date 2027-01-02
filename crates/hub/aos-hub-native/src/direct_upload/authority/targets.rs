@@ -561,11 +561,20 @@ impl NativeDirectUploadAuthority {
         );
         self.trust.ensure_deployment(&self.deployment)?;
         let issue = WireInteger::new(u64::try_from(now)?);
-        let expiry = WireInteger::new(
+        let context_expiry = WireInteger::new(
             issue
                 .get()
                 .checked_add(25)
                 .context("direct capability clock overflow")?,
+        );
+        // Public discovery stays fresh well beyond local SQLite checkpoint
+        // queueing and the transfer engine's 10-second clock allowance, while
+        // every actual mutation still re-verifies live IAM and topology in SQL.
+        let capability_expiry = WireInteger::new(
+            issue
+                .get()
+                .checked_add(120)
+                .context("direct capability expiry overflow")?,
         );
         let context = DirectRequestContext {
             deployment_id: self.deployment.clone(),
@@ -577,14 +586,14 @@ impl NativeDirectUploadAuthority {
             foreground: DirectForegroundBudget {
                 invocation_id: "00".repeat(32),
                 issued_at: issue,
-                expires_at: expiry,
+                expires_at: context_expiry,
             },
             request_nonce: "00".repeat(32),
             request_body_sha256: "00".repeat(32),
             public_method: "POST".into(),
             public_path: "/aos.hub.v1.DirectUploadService/GetCapabilities".into(),
             issued_at: issue,
-            expires_at: expiry,
+            expires_at: context_expiry,
         };
         let profiles = self.current_profiles(&context, now).await?;
         let probe = DirectUploadIntent {
@@ -685,7 +694,7 @@ impl NativeDirectUploadAuthority {
             capability: DIRECT_UPLOAD_CAPABILITY.into(),
             transfer_mode: DirectAdvertisedTransferMode::DirectRequired,
             config_generation: WireInteger::new(u64::try_from(config_generation)?),
-            valid_until: expiry,
+            valid_until: capability_expiry,
             maximum_control_bytes: MAX_DIRECT_CONTROL_BYTES as u32,
             maximum_batch_items: reply_budget.maximum_items()?,
             maximum_batch_parts: MAX_DIRECT_BATCH_PARTS as u32,

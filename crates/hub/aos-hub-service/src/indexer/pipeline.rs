@@ -284,6 +284,7 @@ pub(super) async fn index_registry_inner(
                 &refs,
                 default_channel.as_deref(),
                 indexed_placement_id,
+                &make_install_fence(starting_generation),
             )
             .await?
         {

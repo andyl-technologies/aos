@@ -225,16 +225,17 @@ async fn assert_one_barrier(
         "object parent locks must be sorted: {locked_object_ids:?}"
     );
 
-    // In exclusive pointer-commit mode, immutable dependency locks still use
-    // FOR SHARE while mutable owner/parent locks stay FOR UPDATE.
+    // In exclusive pointer-commit mode, read-only authority, parent, and
+    // immutable dependency locks stay FOR SHARE while actually mutated rows
+    // (`org_usage` and target `surface_objects`) stay FOR UPDATE.
     if !shared {
         let orgs_lock = plan
             .iter()
             .find(|s| s.statement.sql == "UPDATE orgs SET updated_at = updated_at WHERE id = ?1")
             .unwrap();
         assert!(
-            format!("{:?}", orgs_lock.postgres_lock_sql).contains("shared_read: false"),
-            "orgs lock must stay exclusive in commit mode"
+            format!("{:?}", orgs_lock.postgres_lock_sql).contains("shared_read: true"),
+            "orgs lock must use FOR SHARE in commit mode to avoid lock convoys"
         );
         let pub_lock = plan
             .iter()
@@ -244,8 +245,29 @@ async fn assert_one_barrier(
             })
             .unwrap();
         assert!(
-            format!("{:?}", pub_lock.postgres_lock_sql).contains("shared_read: false"),
-            "registry_publications parent lock must stay exclusive in commit mode"
+            format!("{:?}", pub_lock.postgres_lock_sql).contains("shared_read: true"),
+            "registry_publications parent lock must use FOR SHARE in commit mode"
+        );
+        let usage_lock = plan
+            .iter()
+            .find(|s| {
+                s.statement.sql == "UPDATE org_usage SET used_bytes = used_bytes WHERE org_id = ?1"
+            })
+            .unwrap();
+        assert!(
+            format!("{:?}", usage_lock.postgres_lock_sql).contains("shared_read: false"),
+            "org_usage lock must stay exclusive in commit mode"
+        );
+        let target_object_lock = plan
+            .iter()
+            .find(|s| {
+                s.statement.sql
+                    == "UPDATE surface_objects SET updated_at = updated_at WHERE id = ?1 AND registry_id = ?2"
+            })
+            .unwrap();
+        assert!(
+            format!("{:?}", target_object_lock.postgres_lock_sql).contains("shared_read: false"),
+            "mutated target surface_objects lock must stay exclusive in commit mode"
         );
         let imm_lock = plan
             .iter()
@@ -258,6 +280,15 @@ async fn assert_one_barrier(
         assert!(
             format!("{:?}", imm_lock.postgres_lock_sql).contains("shared_read: true"),
             "immutable dependency locks must use FOR SHARE even in commit mode"
+        );
+    } else {
+        assert_eq!(
+            occurrences(
+                &plan,
+                "UPDATE org_usage SET used_bytes = used_bytes WHERE org_id = ?1"
+            ),
+            0,
+            "shared session/authorize plans must not lock org_usage"
         );
     }
 }

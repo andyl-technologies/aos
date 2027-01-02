@@ -4,7 +4,6 @@ use anyhow::{Context as _, Result};
 
 use super::{Database, SurfacePlacementRecord};
 use crate::backend::CheckedStatement;
-use crate::backend::Statement;
 use crate::direct_upload::DirectPlacement;
 use crate::value::Value;
 
@@ -78,7 +77,7 @@ impl Database {
             values.push(Value::Text(credential.secret_version_ref.clone()));
             values.push(Value::Text(credential.credential_fingerprint.clone()));
         }
-        Ok(CheckedStatement::row_lock(
+        let mut fence = CheckedStatement::row_lock(
             "surface_placements",
             "resource_version",
             "id = ?1 AND resource_version = ?2 AND write_spec_version = ?3
@@ -114,7 +113,9 @@ impl Database {
                    AND credential.secret_version_ref = ?18 AND credential.credential_fingerprint = ?19))",
             values,
             1,
-        ))
+        );
+        fence.share_postgres_authority();
+        Ok(fence)
     }
 
     /// Checks whether exact cache content has an authenticated committed direct source.
@@ -172,9 +173,10 @@ impl Database {
             cache_id > 0 && byte_size >= 0,
             "invalid direct cache dependency"
         );
-        Ok(Statement::new(
-            "UPDATE binary_caches SET resource_version = resource_version
-             WHERE id = ?1 AND deleted_at IS NULL
+        let mut fence = CheckedStatement::row_lock(
+            "binary_caches",
+            "resource_version",
+            "id = ?1 AND deleted_at IS NULL
                AND (EXISTS (SELECT 1 FROM direct_upload_sessions session
                  JOIN cache_write_tickets ticket ON ticket.ticket_id = session.cache_ticket_id
                  JOIN direct_upload_completion_receipts receipt ON receipt.session_id = session.session_id
@@ -217,7 +219,10 @@ impl Database {
                      AND generation.state = 'active' AND generation.retired_at IS NULL))",
             vals![cache_id, path, sha256, byte_size, signing.map(|key| key.stable_id.as_str()),
                 signing.map(|key| key.generation), signing.map(|key| key.public_key_fingerprint.as_str())],
-        ).expecting(1))
+            1,
+        );
+        fence.share_postgres_authority();
+        Ok(fence)
     }
 
     /// Builds a publication phase, immutable dependency and pointer-watermark fence.
@@ -232,7 +237,7 @@ impl Database {
             !publication.is_empty(),
             "direct publication identity absent"
         );
-        Ok(CheckedStatement::row_lock(
+        let mut fence = CheckedStatement::row_lock(
             "registry_publications",
             "state",
             format!("publication_id = ?1
@@ -245,7 +250,9 @@ impl Database {
                          AND watermark.pending_publication_id = ?1 AND watermark.mutable_publication_id IS NULL))))", barrier = super::registry_accounting::IMMUTABLE_BARRIER),
             vals![publication, i64::from(pointer)],
             1,
-        ))
+        );
+        fence.share_postgres_authority();
+        Ok(fence)
     }
 
     /// Builds an atomic fence for the exact live credential, account and IAM grant.
@@ -348,7 +355,7 @@ impl Database {
                    WHERE session.id_hash = ?9 AND session.user_id = ?3 AND session.owner_incarnation = ?4
                      AND session.expires_at > ?6 AND session.last_seen_at >= ?12 AND session.created_at >= ?13)))"
         );
-        Ok(CheckedStatement::row_lock(
+        let mut fence = CheckedStatement::row_lock(
             "authorization_scopes",
             "retired_at",
             sql,
@@ -368,7 +375,9 @@ impl Database {
                 now.saturating_sub(aos_hub_model::auth::session::ABSOLUTE_LIFETIME_SECS)
             ],
             1,
-        ))
+        );
+        fence.share_postgres_authority();
+        Ok(fence)
     }
 }
 

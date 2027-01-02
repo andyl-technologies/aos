@@ -641,15 +641,20 @@ impl Database {
         let Some(org_id) = org_id else {
             return Vec::new();
         };
+        let mut orgs = CheckedStatement::point_lock("orgs", "updated_at", "id = ?1", vals![org_id]);
+        orgs.share_postgres_authority();
+        let mut org_quotas =
+            CheckedStatement::point_lock("org_quotas", "max_bytes", "org_id = ?1", vals![org_id]);
+        org_quotas.share_postgres_authority();
         vec![
-            CheckedStatement::point_lock("orgs", "updated_at", "id = ?1", vals![org_id]),
+            orgs,
             // Materializing an unlimited cap row makes a concurrent first cap
             // insertion serialize with verification instead of racing absence.
             CheckedStatement::unchecked(
                 "INSERT INTO org_quotas(org_id) VALUES (?1) ON CONFLICT(org_id) DO NOTHING",
                 vals![org_id],
             ),
-            CheckedStatement::point_lock("org_quotas", "max_bytes", "org_id = ?1", vals![org_id]),
+            org_quotas,
             CheckedStatement::point_lock("org_usage", "used_bytes", "org_id = ?1", vals![org_id]),
         ]
     }

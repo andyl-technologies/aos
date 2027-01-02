@@ -197,26 +197,77 @@ impl Database {
                    frontier = excluded.frontier, active = 1",
                 vals![channel_id, registry_id, channel.name, channel.frontier].to_vec(),
             ));
-            stmts.push(Statement::new(
-                "DELETE FROM channel_partitions WHERE channel_id = ?1",
-                vals![channel_id].to_vec(),
-            ));
-            let partition_rows = channel
-                .partitions
-                .iter()
-                .enumerate()
-                .filter_map(|(bucket, release)| {
-                    release
-                        .as_ref()
-                        .map(|release| vals![channel_id, bucket as i64, release])
-                })
-                .collect::<Vec<_>>();
-            extend_multirow_insert_owned(
-                &mut stmts,
-                "INSERT INTO channel_partitions (channel_id, bucket, release)",
-                partition_rows,
-                "",
-            )?;
+            let mut partition_rows = Vec::with_capacity(channel.partitions.len());
+            let mut present_buckets = Vec::with_capacity(channel.partitions.len());
+            let mut absent_buckets = Vec::new();
+            for (bucket, release) in channel.partitions.iter().enumerate() {
+                let bucket_i64 =
+                    i64::try_from(bucket).context("channel partition bucket overflow")?;
+                if let Some(release) = release.as_ref() {
+                    present_buckets.push(bucket_i64);
+                    partition_rows.push(vals![channel_id, bucket_i64, release]);
+                } else {
+                    absent_buckets.push(bucket_i64);
+                }
+            }
+            if partition_rows.is_empty() {
+                stmts.push(Statement::new(
+                    "DELETE FROM channel_partitions WHERE channel_id = ?1",
+                    vals![channel_id].to_vec(),
+                ));
+            } else {
+                // Upsert present buckets in bounded multi-row batches instead of
+                // wiping and reinserting all 256 rows on every index pass.
+                extend_multirow_insert_owned(
+                    &mut stmts,
+                    "INSERT INTO channel_partitions (channel_id, bucket, release)",
+                    partition_rows,
+                    " ON CONFLICT(channel_id, bucket) DO UPDATE SET release = excluded.release",
+                )?;
+                if present_buckets.len() <= SNAPSHOT_MAX_BOUND_PARAMETERS - 1 {
+                    let placeholders = (0..present_buckets.len())
+                        .map(|index| format!("?{}", index + 2))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    let mut params = Vec::with_capacity(present_buckets.len() + 1);
+                    params.push(Value::Int(channel_id));
+                    params.extend(present_buckets.into_iter().map(Value::Int));
+                    stmts.push(Statement::new(
+                        format!(
+                            "DELETE FROM channel_partitions
+                             WHERE channel_id = ?1 AND bucket NOT IN ({placeholders})"
+                        ),
+                        params,
+                    ));
+                } else {
+                    // More than 95 buckets are present (typically all 256).
+                    // Delete only explicitly absent buckets plus any out-of-range
+                    // rows while staying within the portable parameter bound.
+                    for chunk in absent_buckets.chunks(SNAPSHOT_MAX_BOUND_PARAMETERS - 1) {
+                        let placeholders = (0..chunk.len())
+                            .map(|index| format!("?{}", index + 2))
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        let mut params = Vec::with_capacity(chunk.len() + 1);
+                        params.push(Value::Int(channel_id));
+                        params.extend(chunk.iter().copied().map(Value::Int));
+                        stmts.push(Statement::new(
+                            format!(
+                                "DELETE FROM channel_partitions
+                                 WHERE channel_id = ?1 AND bucket IN ({placeholders})"
+                            ),
+                            params,
+                        ));
+                    }
+                    let max_bucket = i64::try_from(channel.partitions.len())
+                        .context("channel partition count overflow")?;
+                    stmts.push(Statement::new(
+                        "DELETE FROM channel_partitions
+                         WHERE channel_id = ?1 AND (bucket < 0 OR bucket >= ?2)",
+                        vals![channel_id, max_bucket].to_vec(),
+                    ));
+                }
+            }
         }
         Ok(stmts)
     }
@@ -393,5 +444,199 @@ mod tests {
                 .expect("read floor"),
             Some("release-2026.9.0-rc.2".to_owned())
         );
+    }
+
+    #[tokio::test]
+    async fn channel_snapshot_statements_upserts_partitions_and_enforces_incremental_install_fence()
+    {
+        use crate::db::{
+            ChannelSummary, IndexSnapshot, RegistryIndexBuildOwnerFence, RegistryIndexInstallFence,
+            ReleaseRow,
+        };
+
+        let db = Database::open_in_memory().await.expect("in-memory db");
+        let registry_id = db
+            .register_registry("batched-channels", &[], false)
+            .await
+            .expect("register registry");
+
+        let full_partitions = vec![Some("1.0.0".to_owned()); 256];
+        let initial_channel = ChannelSummary {
+            name: "stable".to_owned(),
+            frontier: Some("1.0.0".to_owned()),
+            partitions: full_partitions,
+        };
+        let snapshot = IndexSnapshot {
+            commit: "a".repeat(64),
+            name: "batched".to_owned(),
+            description: None,
+            readme: None,
+            refs_digest: Some("b".repeat(64)),
+            packages: Vec::new(),
+            releases: vec![ReleaseRow {
+                semver: "1.0.0".to_owned(),
+                tag_oid: "c".repeat(64),
+                commit_oid: "a".repeat(64),
+                signer: None,
+                tagged_at: Some(100),
+                pack_present: false,
+            }],
+            release_artifact_snapshots: Vec::new(),
+            release_images: Vec::new(),
+            channels: vec![initial_channel.clone()],
+            roster: Vec::new(),
+            roster_version: None,
+            caches: Vec::new(),
+            cache_stack: None,
+            public_catalog_commit: None,
+            public_catalog_release: None,
+            support: None,
+        };
+        db.apply_snapshot(registry_id, &snapshot)
+            .await
+            .expect("apply initial snapshot");
+
+        // Verify batched upsert statements for a full 256-partition channel do
+        // not wipe all rows via `DELETE FROM channel_partitions WHERE channel_id = ?1`.
+        let stmts = db
+            .channel_snapshot_statements(registry_id, &[initial_channel])
+            .await
+            .expect("build channel snapshot statements");
+        assert!(
+            stmts
+                .iter()
+                .any(|s| s.sql.contains("INSERT INTO channel_partitions")
+                    && s.sql.contains("ON CONFLICT(channel_id, bucket) DO UPDATE")),
+            "expected batched ON CONFLICT DO UPDATE for channel_partitions"
+        );
+        assert!(
+            !stmts
+                .iter()
+                .any(|s| s.sql == "DELETE FROM channel_partitions WHERE channel_id = ?1"),
+            "full 256-bucket channel must not wipe all channel_partitions rows"
+        );
+
+        // Shrinking a channel to 2 buckets removes stale buckets cleanly.
+        let mut partial_partitions = vec![None; 256];
+        partial_partitions[0] = Some("1.0.0".to_owned());
+        partial_partitions[42] = Some("1.0.0".to_owned());
+        let partial_channel = ChannelSummary {
+            name: "stable".to_owned(),
+            frontier: Some("1.0.0".to_owned()),
+            partitions: partial_partitions,
+        };
+
+        let status = db
+            .index_status(registry_id)
+            .await
+            .expect("status")
+            .expect("existing status");
+        assert_eq!(status.generation, 1);
+
+        // Wrong expected_generation fails atomically.
+        let stale_gen_fence = RegistryIndexInstallFence {
+            expected_generation: Some(Some(999)),
+            expected_publication_id: None,
+            build_owner: None,
+        };
+        assert!(
+            db.update_channels_from_placement_fenced(
+                registry_id,
+                &[partial_channel.clone()],
+                None,
+                &stale_gen_fence,
+            )
+            .await
+            .is_err(),
+            "stale expected_generation must be rejected"
+        );
+
+        // Active build lease blocks unfenced incremental commit and allows the
+        // matching build owner with fresh lease and matching generation.
+        let now = crate::db::unix_now();
+        let build_id = "1".repeat(64);
+        let owner_token = "2".repeat(32);
+        db.backend
+            .execute(
+                "INSERT INTO registry_index_build_heads
+                 (registry_id, build_id, owner_token, base_generation, target_generation,
+                  state, lease_expires_at, started_at, resource_version)
+                 VALUES (?1, ?2, ?3, ?4, ?5, 'building', ?6, ?7, 1)",
+                &vals![
+                    registry_id,
+                    &build_id,
+                    &owner_token,
+                    status.generation,
+                    status.generation + 1,
+                    now + 300,
+                    now
+                ],
+            )
+            .await
+            .expect("seed build lease");
+
+        assert!(
+            db.update_channels_from_placement(registry_id, &[partial_channel.clone()], None)
+                .await
+                .is_err(),
+            "unfenced incremental update must be blocked while a build lease is active"
+        );
+
+        let wrong_owner_fence = RegistryIndexInstallFence {
+            expected_generation: Some(Some(status.generation)),
+            expected_publication_id: None,
+            build_owner: Some(RegistryIndexBuildOwnerFence {
+                build_id: build_id.clone(),
+                owner_token: "3".repeat(32),
+                now,
+            }),
+        };
+        assert!(
+            db.update_channels_from_placement_fenced(
+                registry_id,
+                &[partial_channel.clone()],
+                None,
+                &wrong_owner_fence,
+            )
+            .await
+            .is_err(),
+            "wrong build owner token must be rejected"
+        );
+
+        let valid_fence = RegistryIndexInstallFence {
+            expected_generation: Some(Some(status.generation)),
+            expected_publication_id: None,
+            build_owner: Some(RegistryIndexBuildOwnerFence {
+                build_id,
+                owner_token,
+                now,
+            }),
+        };
+        db.update_channels_from_placement_fenced(
+            registry_id,
+            &[partial_channel],
+            None,
+            &valid_fence,
+        )
+        .await
+        .expect("matching lease and generation must commit");
+
+        let updated = db
+            .index_status(registry_id)
+            .await
+            .expect("status")
+            .expect("existing status");
+        assert_eq!(updated.generation, 2);
+        let rows = db
+            .backend
+            .query(
+                "SELECT bucket, release FROM channel_partitions ORDER BY bucket",
+                &[],
+            )
+            .await
+            .expect("query partitions");
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].get::<i64>(0).expect("b0"), 0);
+        assert_eq!(rows[1].get::<i64>(0).expect("b1"), 42);
     }
 }

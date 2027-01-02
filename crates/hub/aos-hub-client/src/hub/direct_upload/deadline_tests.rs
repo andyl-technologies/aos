@@ -6,7 +6,8 @@ use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 
 use super::{
-    COMPLETE_TIMEOUT, CONTROL_TIMEOUT, DirectClientError, DirectHubControl, Duration, HubClient,
+    COMPLETE_TIMEOUT, CONTROL_TIMEOUT, DirectClientError, DirectHubControl, Duration,
+    FOREGROUND_CONTROL_TIMEOUT, HubClient,
 };
 
 struct HeldControl {
@@ -154,4 +155,38 @@ async fn heavy_publication_controls_receive_complete_timeout_deadline() {
         assert_eq!(held.result.await.unwrap().unwrap(), b"{}");
         held.server.await.unwrap();
     }
+}
+
+#[tokio::test]
+async fn inline_and_begin_controls_outlive_worker_foreground_budget() {
+    for method in ["PublishInlineBatch", "BeginBatch"] {
+        let held = held_control(method).await;
+        held.received.await.unwrap();
+
+        tokio::time::pause();
+        tokio::time::advance(CONTROL_TIMEOUT + Duration::from_secs(1)).await;
+        tokio::task::yield_now().await;
+        assert!(
+            !held.result.is_finished(),
+            "{method} must outlive 30s Worker foreground budget"
+        );
+        tokio::time::resume();
+
+        held.release.send(()).unwrap();
+        assert_eq!(held.result.await.unwrap().unwrap(), b"{}");
+        held.server.await.unwrap();
+    }
+
+    let stalled = held_control("PublishInlineBatch").await;
+    stalled.received.await.unwrap();
+    tokio::time::pause();
+    tokio::time::advance(FOREGROUND_CONTROL_TIMEOUT + Duration::from_secs(1)).await;
+    let result = tokio::time::timeout(Duration::from_secs(1), stalled.result)
+        .await
+        .expect("stalled inline control must release at FOREGROUND_CONTROL_TIMEOUT")
+        .unwrap();
+    assert_eq!(result, Err(DirectClientError::ControlUnavailable));
+    tokio::time::resume();
+    stalled.release.send(()).unwrap();
+    stalled.server.await.unwrap();
 }

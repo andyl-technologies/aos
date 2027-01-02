@@ -11,22 +11,30 @@ use crate::direct_upload::WireInteger;
 use crate::value::Value;
 
 /// Locks shared publication parents (`registries`, state, publication) by key.
+///
+/// Direct object commits never mutate these parent rows; sharing their
+/// PostgreSQL locks lets concurrent authorizations and commits overlap while
+/// still blocking registry/publication phase transitions, deletion, and index
+/// mutations.
 pub(super) fn shared_parent_locks(publication: &str, registry: i64) -> Vec<CheckedStatement> {
-    vec![
-        CheckedStatement::point_lock("registries", "updated_at", "id = ?1", vals![registry]),
-        CheckedStatement::point_lock(
-            "registry_publication_state",
-            "resource_version",
-            "registry_id = ?1",
-            vals![registry],
-        ),
-        CheckedStatement::point_lock(
-            "registry_publications",
-            "mutation_version",
-            "publication_id = ?1 AND registry_id = ?2",
-            vals![publication, registry],
-        ),
-    ]
+    let mut registries =
+        CheckedStatement::point_lock("registries", "updated_at", "id = ?1", vals![registry]);
+    registries.share_postgres_authority();
+    let mut state = CheckedStatement::point_lock(
+        "registry_publication_state",
+        "resource_version",
+        "registry_id = ?1",
+        vals![registry],
+    );
+    state.share_postgres_authority();
+    let mut pub_row = CheckedStatement::point_lock(
+        "registry_publications",
+        "mutation_version",
+        "publication_id = ?1 AND registry_id = ?2",
+        vals![publication, registry],
+    );
+    pub_row.share_postgres_authority();
+    vec![registries, state, pub_row]
 }
 
 /// Locks one publication object's catalogue row by primary key.

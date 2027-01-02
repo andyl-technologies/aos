@@ -79,18 +79,61 @@ impl Database {
         channels: &[ChannelSummary],
         indexed_placement_id: Option<i64>,
     ) -> Result<()> {
+        self.update_channels_from_placement_fenced(
+            registry_id,
+            channels,
+            indexed_placement_id,
+            &RegistryIndexInstallFence::default(),
+        )
+        .await
+    }
+
+    /// Replaces channels from one exact authoritative placement while atomically
+    /// enforcing the registry index build lease, publication head pin, and
+    /// expected generation CAS inside the commit transaction.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for a non-authoritative source, missing parent index,
+    /// expired/superseded build lease, changed publication head, stale
+    /// generation, or database failure.
+    pub async fn update_channels_from_placement_fenced(
+        &self,
+        registry_id: i64,
+        channels: &[ChannelSummary],
+        indexed_placement_id: Option<i64>,
+        install_fence: &RegistryIndexInstallFence,
+    ) -> Result<()> {
         self.assert_registry_index_mutation_source(registry_id, indexed_placement_id)
             .await?;
         let current = self
             .backend
             .query_opt(
-                "SELECT content_digest FROM registry_index
+                "SELECT content_digest, generation, refs_digest, last_indexed_commit
+                 FROM registry_index
                  WHERE registry_id = ?1 AND generation > 0 AND content_digest IS NOT NULL",
                 &vals![registry_id],
             )
             .await?
             .context("incremental index has no immutable parent generation")?;
         let previous_digest: String = current.get(0)?;
+        let current_generation: i64 = current.get(1)?;
+        let current_refs_digest: Option<String> = current.get(2)?;
+        let current_commit: Option<String> = current.get(3)?;
+        let expected_generation = match install_fence.expected_generation {
+            Some(Some(expected)) => expected,
+            Some(None) => bail!("incremental index requires an existing parent generation"),
+            None => current_generation,
+        };
+        let (install_pre_guards, install_post_pins) =
+            Self::registry_index_install_fence_statements(
+                registry_id,
+                Some(expected_generation),
+                install_fence,
+                current_refs_digest.as_deref(),
+                current_commit.as_deref(),
+                true,
+            )?;
         let content_digest = incremental_index_digest(&previous_digest, channels)?;
         let registry = self
             .registry_by_id(registry_id)
@@ -101,31 +144,35 @@ impl Database {
             registry_id,
             indexed_placement_id,
         )];
+        stmts.extend(install_pre_guards);
+        stmts.push(
+            Statement::new(
+                "UPDATE registry_index
+             SET indexed_at = ?2, generation = generation + 1, content_digest = ?3
+             WHERE registry_id = ?1 AND generation = ?5 AND generation > 0 AND content_digest = ?4",
+                vals![
+                    registry_id,
+                    indexed_at,
+                    content_digest,
+                    previous_digest,
+                    expected_generation
+                ]
+                .to_vec(),
+            )
+            .expecting(1),
+        );
+        stmts.extend(install_post_pins);
         stmts.extend(
             self.channel_snapshot_statements(registry_id, channels)
                 .await?
                 .into_iter()
                 .map(Statement::unchecked),
         );
-        stmts.push(
-            Statement::new(
-                "UPDATE registry_index
-             SET indexed_at = ?2, generation = generation + 1, content_digest = ?3
-             WHERE registry_id = ?1 AND generation > 0 AND content_digest = ?4",
-                vals![registry_id, indexed_at, content_digest, previous_digest].to_vec(),
-            )
-            .expecting(1),
-        );
         if registry.org_id.is_some() {
-            let status = self
-                .index_status(registry_id)
-                .await?
-                .context("incremental index status does not exist")?;
+            let commit = current_commit.context("incremental index has no indexed commit")?;
             let event = aos_hub_model::webhook::WebhookEvent::IndexCompleted {
                 registry: registry.slug.clone(),
-                commit: status
-                    .last_indexed_commit
-                    .context("incremental index has no indexed commit")?,
+                commit,
                 packages: self.count_packages(registry_id).await?,
                 releases: self.list_releases(registry_id).await?.len(),
                 channels: channels.len(),

@@ -191,6 +191,21 @@ impl PublicationPlanCache {
             entry.statements.invalidate();
         }
     }
+
+    fn invalidate_publication(&self, publication: &str) {
+        let Ok(mut selected) = self.selected.lock() else {
+            return;
+        };
+        let mut retained = Vec::with_capacity(selected.len());
+        for entry in selected.drain(..) {
+            if entry.publication == publication {
+                entry.statements.invalidate();
+            } else {
+                retained.push(entry);
+            }
+        }
+        *selected = retained;
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -210,6 +225,16 @@ impl Database {
     pub(crate) fn invalidate_direct_dependency_plan(&self) {
         #[cfg(not(target_arch = "wasm32"))]
         self.direct_dependency_plans.invalidate();
+    }
+
+    /// Discards derived SQL for one specific publication without disturbing
+    /// unrelated concurrent publications.
+    pub(crate) fn invalidate_direct_dependency_plan_for(&self, publication: &str) {
+        #[cfg(not(target_arch = "wasm32"))]
+        self.direct_dependency_plans
+            .invalidate_publication(publication);
+        #[cfg(target_arch = "wasm32")]
+        let _ = publication;
     }
 
     /// Shares one bounded derived publication dependency plan during a request.

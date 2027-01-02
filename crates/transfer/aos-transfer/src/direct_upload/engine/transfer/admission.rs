@@ -146,13 +146,19 @@ pub(super) async fn begin_and_reconcile_batch<C: DirectUploadControl, S: DirectC
         .collect();
 
     // Local journal persistence can wait independently of the network. The
-    // original discovery must still be fresh at the first Begin dispatch.
+    // original discovery was validated on entry; if it aged past `latest_now`
+    // while waiting on SQLite or session rotation, return retryable
+    // `ControlUnavailable` so the coordinator refreshes discovery and replays
+    // without aborting the publication. Structural mismatches stay `Invalid`.
     let dispatch_now = latest_now()?;
     for (_, object) in &objects {
         object
             .discovery
-            .validate_at_for(&helpers::discovery_target(&object.discovery), dispatch_now)
+            .validate_for(&helpers::discovery_target(&object.discovery))
             .map_err(|_| DirectClientError::Invalid)?;
+        if dispatch_now >= object.discovery.valid_until.get() {
+            return Err(DirectClientError::ControlUnavailable);
+        }
     }
 
     let response = helpers::control_allowing_expired(

@@ -253,10 +253,22 @@ impl DirectUploadAuthority for NativeDirectUploadAuthority {
             });
         }
 
-        self.ensure_new_effect_accounting(intent).await?;
-        let mut target = self
-            .resolve_target(claims, &actor, intent, false, now)
-            .await?;
+        let is_nonempty_publication =
+            matches!(intent.target, DirectUploadTarget::PublicationObject { .. })
+                && intent.byte_size.get() > 0;
+        let mut target = if is_nonempty_publication {
+            // Non-empty publication objects cannot fail the external empty-put
+            // refusal below, so prepare directly in a single `resolve_target`
+            // pass (which also checks object accounting eligibility and shares
+            // publication-wide phase/lease preparation once per invocation)
+            // before making any Worker discovery call.
+            self.resolve_target(claims, &actor, intent, true, now)
+                .await?
+        } else {
+            self.ensure_new_effect_accounting(intent).await?;
+            self.resolve_target(claims, &actor, intent, false, now)
+                .await?
+        };
         let profiles = self.current_profiles(context, now).await?;
         let mut placements = Vec::new();
         for row in &target.placements {
@@ -279,9 +291,9 @@ impl DirectUploadAuthority for NativeDirectUploadAuthority {
                 code: DirectItemErrorCode::Unsupported
             }
         );
-        // Pointer preparation and quota reservation follow the complete physical
-        // plan check. External empty puts cannot yet be independently aborted.
-        if matches!(target.owner, targets::TargetOwner::Publication) {
+        // Empty publication objects run pointer preparation only after the
+        // physical plan proves no external empty put is requested.
+        if !is_nonempty_publication && matches!(target.owner, targets::TargetOwner::Publication) {
             self.current_profiles(context, self.current_time()?).await?;
             let original_plan = placements.clone();
             target = self
@@ -384,9 +396,13 @@ impl DirectUploadAuthority for NativeDirectUploadAuthority {
                 DirectSqlOwner::Oci
             }
         };
-        // Revalidate signed owner and IAM after storage discovery/reservation awaits.
-        self.resolve_target(claims, &admission.actor_slot, intent, false, now)
-            .await?;
+        // Revalidate signed owner and IAM after reservation awaits; publication
+        // targets perform no reservation await and immediately build live SQL
+        // IAM fences below.
+        if !matches!(owner, DirectSqlOwner::Publication) {
+            self.resolve_target(claims, &admission.actor_slot, intent, false, now)
+                .await?;
+        }
         let permission = if matches!(owner, DirectSqlOwner::Cache { .. }) {
             aos_hub_model::domain::Permission::RegistryConfigure
         } else {

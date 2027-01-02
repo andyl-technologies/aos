@@ -530,10 +530,15 @@ impl DirectUploadCoordinator {
     ) -> Result<Vec<DirectSessionStatus>, DirectClientError> {
         let mut replays = 0;
         loop {
-            let discovery = self.control.snapshot().await?;
             let mut objects = wave.clone();
             for object in &mut objects {
                 object.intent = self.store.active_attempt_intent(&object.intent).await?;
+            }
+            // Acquire discovery after local SQLite lookups so checkpoint
+            // queueing under parallel batches cannot age the snapshot before
+            // entering `upload_direct_batch`.
+            let discovery = self.control.snapshot().await?;
+            for object in &mut objects {
                 object.discovery = discovery.clone();
             }
 

@@ -55,6 +55,11 @@ use serde::{Serialize, de::DeserializeOwned};
 use super::HubClient;
 
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(30);
+// Inline batches and BeginBatch execute inside the Worker's 30-second
+// foreground budget. Keep their client HTTP deadline cleanly above that
+// ceiling so the client receives the Worker's structured response (including
+// 503 backpressure) instead of racing a local timeout at 30 seconds.
+const FOREGROUND_CONTROL_TIMEOUT: Duration = Duration::from_secs(45);
 // Complete performs authorization, destination copies, and Native commit in
 // separate bounded phases. Its HTTP deadline must cover that whole operation;
 // the server still checks every phase's original authority and expiry.
@@ -388,6 +393,8 @@ impl DirectHubControl {
                 | Kind::MetadataRead
         ) {
             request = request.timeout(COMPLETE_TIMEOUT);
+        } else if matches!(kind, Kind::Inline | Kind::Begin) {
+            request = request.timeout(FOREGROUND_CONTROL_TIMEOUT);
         }
 
         self.metrics.record_control_attempt(kind);

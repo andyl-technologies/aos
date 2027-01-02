@@ -123,12 +123,14 @@ impl RpcService {
         registry: &aos_hub_db::db::RegistryRecord,
         object_kind: &str,
     ) -> Result<(), RpcError> {
-        if let Some(state) = self
+        let staged_state = self
             .db
             .staged_publication_state(&publication.publication_id)
             .await
-            .map_err(RpcError::internal)?
-            && matches!(state.as_str(), "discarded" | "superseded")
+            .map_err(RpcError::internal)?;
+        if staged_state
+            .as_deref()
+            .is_some_and(|state| matches!(state, "discarded" | "superseded"))
         {
             return Err(RpcError::FailedPrecondition(
                 "staged release inventory is retired".into(),
@@ -142,12 +144,9 @@ impl RpcService {
         if object_kind != "mutable_pointer" {
             return Ok(());
         }
-        if let Some(state) = self
-            .db
-            .staged_publication_state(&publication.publication_id)
-            .await
-            .map_err(RpcError::internal)?
-            && state != "releasing"
+        if staged_state
+            .as_deref()
+            .is_some_and(|state| state != "releasing")
         {
             return Err(RpcError::FailedPrecondition(
                 "staged release pointers require explicit finalization".into(),

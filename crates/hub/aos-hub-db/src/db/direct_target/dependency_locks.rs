@@ -53,26 +53,36 @@ impl Database {
         path: &str,
         signing: Option<&super::super::SigningKeyRecord>,
     ) -> Result<Vec<CheckedStatement>> {
+        let optional_shared = |table: &str, column: &str, predicate: &str, params: Vec<Value>| {
+            let mut lock = shared_dependency_lock(table, column, predicate, params, 0);
+            lock.expected_rows = None;
+            lock
+        };
         let mut statements = vec![
-            CheckedStatement::unchecked(
-                "UPDATE surface_objects SET updated_at = updated_at WHERE cache_id = ?1 AND object_key = ?2",
+            optional_shared(
+                "surface_objects",
+                "updated_at",
+                "cache_id = ?1 AND object_key = ?2",
                 vals![cache_id, path],
             ),
-            CheckedStatement::unchecked(
-                "UPDATE object_placements SET observed_at = observed_at WHERE surface_object_id IN
-                  (SELECT id FROM surface_objects WHERE cache_id = ?1 AND object_key = ?2)",
+            optional_shared(
+                "object_placements",
+                "observed_at",
+                "surface_object_id IN (SELECT id FROM surface_objects WHERE cache_id = ?1 AND object_key = ?2)",
                 vals![cache_id, path],
             ),
-            CheckedStatement::unchecked(
-                "UPDATE signing_key_usages SET updated_at = updated_at WHERE purpose = 'narinfo'
-                  AND consumer_stable_id = (SELECT stable_id FROM binary_caches WHERE id = ?1)",
+            optional_shared(
+                "signing_key_usages",
+                "updated_at",
+                "purpose = 'narinfo' AND consumer_stable_id = (SELECT stable_id FROM binary_caches WHERE id = ?1)",
                 vals![cache_id],
             ),
         ];
         if let Some(key) = signing {
-            statements.push(CheckedStatement::exact(
-                "UPDATE signing_key_generations SET created_at = created_at
-                  WHERE signing_key_id = ?1 AND generation = ?2 AND public_key_fingerprint = ?3",
+            statements.push(shared_dependency_lock(
+                "signing_key_generations",
+                "created_at",
+                "signing_key_id = ?1 AND generation = ?2 AND public_key_fingerprint = ?3",
                 vals![key.stable_id, key.generation, key.public_key_fingerprint],
                 1,
             ));
@@ -84,21 +94,25 @@ impl Database {
         &self,
         record: &DirectUploadSessionRecord,
     ) -> Result<Vec<CheckedStatement>> {
-        let exact = CheckedStatement::exact;
         Ok(match (&record.owner, &record.admission.intent.target) {
             (DirectSqlOwner::Cache { cache_id, .. }, DirectUploadTarget::CacheObject { .. }) => {
-                vec![
-                    exact(
-                        "UPDATE binary_caches SET updated_at = updated_at WHERE id = ?1",
-                        vals![cache_id],
-                        1,
-                    ),
-                    exact(
-                        "UPDATE cache_gc_state SET epoch = epoch WHERE cache_id = ?1",
-                        vals![cache_id],
-                        1,
-                    ),
-                ]
+                let mut cache = CheckedStatement::point_lock(
+                    "binary_caches",
+                    "updated_at",
+                    "id = ?1",
+                    vals![cache_id],
+                );
+                cache.share_postgres_authority();
+                // `cache_gc_state` is mutated during cache commits (`epoch = epoch + 1`),
+                // so it stays FOR UPDATE in commit/settlement mode and shares only
+                // in read-only session progress batches.
+                let gc_state = CheckedStatement::point_lock(
+                    "cache_gc_state",
+                    "epoch",
+                    "cache_id = ?1",
+                    vals![cache_id],
+                );
+                vec![cache, gc_state]
             }
             (
                 DirectSqlOwner::Publication,
@@ -124,11 +138,14 @@ impl Database {
                     )
                     .await?
                     .context("direct OCI parent disappeared")?;
-                vec![exact(
-                    "UPDATE registries SET updated_at = updated_at WHERE id = ?1",
+                let mut registry = CheckedStatement::point_lock(
+                    "registries",
+                    "updated_at",
+                    "id = ?1",
                     vals![row.get::<i64>(0)?],
-                    1,
-                )]
+                );
+                registry.share_postgres_authority();
+                vec![registry]
             }
             _ => anyhow::bail!("direct original target owner differs"),
         })

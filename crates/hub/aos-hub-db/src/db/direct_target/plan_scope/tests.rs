@@ -218,6 +218,32 @@ async fn interleaved_publications_share_independent_plans_and_evict_the_least_re
 }
 
 #[tokio::test]
+async fn targeted_invalidation_only_evicts_named_publication() {
+    let db = database().await;
+    let calls = Arc::new(AtomicUsize::new(0));
+
+    Database::with_direct_dependency_plan_scope(plan_for(&db, "first", &calls))
+        .await
+        .unwrap();
+    Database::with_direct_dependency_plan_scope(plan_for(&db, "second", &calls))
+        .await
+        .unwrap();
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+    db.invalidate_direct_dependency_plan_for("first");
+
+    // "second" stays cached while "first" rebuilds cleanly.
+    Database::with_direct_dependency_plan_scope(plan_for(&db, "second", &calls))
+        .await
+        .unwrap();
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    Database::with_direct_dependency_plan_scope(plan_for(&db, "first", &calls))
+        .await
+        .unwrap();
+    assert_eq!(calls.load(Ordering::SeqCst), 3);
+}
+
+#[tokio::test]
 async fn failed_builds_are_not_retained_as_successful_plans() {
     let db = database().await;
     let calls = Arc::new(AtomicUsize::new(0));

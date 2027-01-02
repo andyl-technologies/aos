@@ -18,17 +18,28 @@
 //! replay of an unresolved item names the same client operation, Native
 //! returns its retained original and the guard replays its receipt.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, VecDeque};
 use std::time::Duration;
 
 use aos_hub_api::direct_upload::*;
 use aos_transfer::direct_upload::DirectClientError;
-use futures_util::{StreamExt as _, TryStreamExt as _};
+use futures_util::StreamExt as _;
+use futures_util::stream::FuturesUnordered;
 
 use super::{DirectUploadCoordinator, before_deadline, commitment, target_matches};
 
 /// Maximum inline batches in flight at once.
 const MAX_PARALLEL_INLINE_BATCHES: usize = 4;
+
+/// Minimum batch item count reached under repeated `503` backpressure.
+const MIN_ADAPTIVE_INLINE_BATCH_ITEMS: usize = 4;
+
+/// Minimum inline batch concurrency under repeated `503` backpressure.
+const MIN_ADAPTIVE_INLINE_CONCURRENCY: usize = 1;
+
+/// Consecutive healthy inline replies required before stepping adaptive batch
+/// size or concurrency back up toward the advertised maximum.
+const ADAPTIVE_RECOVERY_SUCCESSES: usize = 4;
 
 /// Request bytes reserved below the inline control bound.
 ///
@@ -74,6 +85,65 @@ enum Disposition {
 /// One packed inline request member: caller position and declared object.
 type Member = (usize, DirectInlineObject);
 
+/// One queued member together with its replay attempt count.
+struct PendingMember {
+    member: Member,
+    attempts: u32,
+}
+
+/// Adaptive inline batch-size and concurrency controller.
+///
+/// Reacts to `ControlUnavailable` (HTTP 503) or full-batch `Unavailable`
+/// responses by halving batch size (down to [`MIN_ADAPTIVE_INLINE_BATCH_ITEMS`])
+/// and lowering concurrency (down to [`MIN_ADAPTIVE_INLINE_CONCURRENCY`]) so
+/// retries shed Worker/DB load instead of replaying full-size batches at full
+/// parallelism. After [`ADAPTIVE_RECOVERY_SUCCESSES`] consecutive healthy
+/// replies, limits step back up toward the advertised maximum.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct AdaptiveInlineController {
+    max_items: usize,
+    min_items: usize,
+    current_items: usize,
+    max_concurrency: usize,
+    current_concurrency: usize,
+    consecutive_successes: usize,
+}
+
+impl AdaptiveInlineController {
+    fn new(maximum_items: usize) -> Self {
+        let max_items = maximum_items.clamp(1, MAX_DIRECT_INLINE_ITEMS);
+        let min_items = MIN_ADAPTIVE_INLINE_BATCH_ITEMS.min(max_items).max(1);
+        Self {
+            max_items,
+            min_items,
+            current_items: max_items,
+            max_concurrency: MAX_PARALLEL_INLINE_BATCHES,
+            current_concurrency: MAX_PARALLEL_INLINE_BATCHES,
+            consecutive_successes: 0,
+        }
+    }
+
+    fn on_unavailable(&mut self) {
+        self.consecutive_successes = 0;
+        self.current_items = (self.current_items / 2).max(self.min_items);
+        self.current_concurrency =
+            (self.current_concurrency / 2).max(MIN_ADAPTIVE_INLINE_CONCURRENCY);
+    }
+
+    fn on_success(&mut self) {
+        self.consecutive_successes += 1;
+        if self.consecutive_successes < ADAPTIVE_RECOVERY_SUCCESSES {
+            return;
+        }
+        self.consecutive_successes = 0;
+        if self.current_items < self.max_items {
+            self.current_items = (self.current_items * 2).min(self.max_items);
+        } else if self.current_concurrency < self.max_concurrency {
+            self.current_concurrency = (self.current_concurrency + 1).min(self.max_concurrency);
+        }
+    }
+}
+
 impl DirectUploadCoordinator {
     /// Returns the advertised inline item count and per-object byte limit.
     ///
@@ -95,7 +165,8 @@ impl DirectUploadCoordinator {
     /// advertised item limit and an encoded-size budget below the inline
     /// control bound, with at most four batches in flight. Unavailable or
     /// unresolved items, and batches whose control was unavailable, replay the
-    /// same originals with backoff until `timeout` elapses.
+    /// same originals with backoff until `timeout` elapses, adaptively halving
+    /// batch size and reducing concurrency on `ControlUnavailable` (`503`).
     ///
     /// Call this only after every Content dependency has committed; Native
     /// refuses a pointer whose dependencies are not yet visible.
@@ -118,28 +189,195 @@ impl DirectUploadCoordinator {
         }
         let (maximum_items, _) = self.inline_limits().ok_or(DirectClientError::Invalid)?;
         let deadline = tokio::time::Instant::now() + timeout;
+        let max_bytes = MAX_DIRECT_INLINE_CONTROL_BYTES - INLINE_CONTROL_HEADROOM;
 
         let objects = self.inline_objects(files)?;
         let count = objects.len();
-        let batches = pack_inline(
-            objects.into_iter().enumerate().collect(),
-            maximum_items,
-            MAX_DIRECT_INLINE_CONTROL_BYTES - INLINE_CONTROL_HEADROOM,
-        )?;
-
-        let settled: Vec<Vec<(usize, DirectInlineOutcome)>> = futures_util::stream::iter(batches)
-            .map(|members| self.settle_inline_batch(members, deadline))
-            .buffer_unordered(MAX_PARALLEL_INLINE_BATCHES)
-            .try_collect()
-            .await?;
-
-        let mut outcomes = vec![None; count];
-        for (position, outcome) in settled.into_iter().flatten() {
-            let slot = outcomes
-                .get_mut(position)
-                .ok_or(DirectClientError::Invalid)?;
-            *slot = Some(outcome);
+        let envelope = inline_envelope_bytes()?;
+        let mut ready = VecDeque::with_capacity(count);
+        for (position, object) in objects.into_iter().enumerate() {
+            let item_bytes = encode_direct_inline_control(&object)
+                .map_err(|_| DirectClientError::Invalid)?
+                .len();
+            if envelope + item_bytes > max_bytes {
+                return Err(DirectClientError::Invalid);
+            }
+            ready.push_back(PendingMember {
+                member: (position, object),
+                attempts: 0,
+            });
         }
+
+        let mut controller = AdaptiveInlineController::new(maximum_items);
+        let mut outcomes = vec![None; count];
+        let mut delayed: Vec<(tokio::time::Instant, PendingMember)> = Vec::new();
+        let mut cooldown_until: Option<tokio::time::Instant> = None;
+        let mut in_flight = FuturesUnordered::new();
+
+        while !ready.is_empty() || !delayed.is_empty() || !in_flight.is_empty() {
+            let now = tokio::time::Instant::now();
+            if !delayed.is_empty() {
+                let mut due = Vec::new();
+                let mut still_waiting = Vec::new();
+                for (ready_at, pending) in delayed.drain(..) {
+                    if ready_at <= now {
+                        due.push(pending);
+                    } else {
+                        still_waiting.push((ready_at, pending));
+                    }
+                }
+                delayed = still_waiting;
+                due.sort_by_key(|pending| pending.member.0);
+                // Re-queue due retries ahead of untouched work so stragglers
+                // settle without starving behind fresh items.
+                for pending in due.into_iter().rev() {
+                    ready.push_front(pending);
+                }
+            }
+
+            let cooling_down = cooldown_until.is_some_and(|until| until > now);
+            while !cooling_down
+                && !ready.is_empty()
+                && in_flight.len() < controller.current_concurrency
+            {
+                let batch_members =
+                    pop_inline_batch(&mut ready, controller.current_items, max_bytes, envelope)?;
+                if batch_members.is_empty() {
+                    break;
+                }
+                let raw_members: Vec<Member> = batch_members
+                    .iter()
+                    .map(|pending| pending.member.clone())
+                    .collect();
+                let batch = inline_batch(&raw_members);
+                in_flight.push(async move {
+                    let result =
+                        before_deadline(deadline, self.control.publish_inline(&batch)).await;
+                    let dispositions = match result {
+                        Ok(reply) => classify_inline_reply(&batch, &reply),
+                        Err(error) => Err(error),
+                    };
+                    (batch_members, dispositions)
+                });
+            }
+
+            let next_wake = if in_flight.len() < controller.current_concurrency {
+                let cooldown_wake =
+                    cooldown_until.filter(|&until| until > now && !ready.is_empty());
+                let delayed_wake = delayed.iter().map(|(ready_at, _)| *ready_at).min();
+                match (cooldown_wake, delayed_wake) {
+                    (Some(left), Some(right)) => Some(left.min(right)),
+                    (Some(left), None) => Some(left),
+                    (None, Some(right)) => Some(right),
+                    (None, None) => None,
+                }
+            } else {
+                None
+            };
+
+            let completed = if in_flight.is_empty() {
+                let Some(wake) = next_wake else {
+                    break;
+                };
+                if wake >= deadline {
+                    return Err(DirectClientError::ControlUnavailable);
+                }
+                tokio::time::sleep_until(wake).await;
+                continue;
+            } else {
+                match next_wake {
+                    Some(wake) => {
+                        tokio::select! {
+                            completed = in_flight.next() => completed,
+                            () = tokio::time::sleep_until(wake) => continue,
+                        }
+                    }
+                    None => in_flight.next().await,
+                }
+            };
+
+            let Some((sent, result)) = completed else {
+                continue;
+            };
+            match result {
+                Ok(dispositions) => {
+                    let mut unresolved = Vec::new();
+                    let mut committed = 0u64;
+                    let mut settled_any = false;
+                    for (pending, disposition) in sent.into_iter().zip(dispositions) {
+                        match disposition {
+                            Disposition::Settled(outcome) => {
+                                settled_any = true;
+                                if outcome == DirectInlineOutcome::Committed {
+                                    self.record_verified_intent(&pending.member.1.intent);
+                                    committed += 1;
+                                }
+                                let slot = outcomes
+                                    .get_mut(pending.member.0)
+                                    .ok_or(DirectClientError::Invalid)?;
+                                *slot = Some(outcome);
+                            }
+                            Disposition::Retry => unresolved.push(pending),
+                        }
+                    }
+                    if committed > 0 {
+                        self.inline_committed
+                            .fetch_add(committed, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    if unresolved.is_empty() {
+                        controller.on_success();
+                        continue;
+                    }
+                    let now = tokio::time::Instant::now();
+                    if settled_any {
+                        controller.on_success();
+                    } else {
+                        // A full batch of `Unavailable` items signals server
+                        // saturation just like an HTTP 503; shed load before
+                        // replaying.
+                        controller.on_unavailable();
+                    }
+                    for mut pending in unresolved {
+                        pending.attempts = pending.attempts.saturating_add(1);
+                        let pause = inline_retry_delay(pending.attempts);
+                        let ready_at = now + pause;
+                        if ready_at >= deadline {
+                            return Err(DirectClientError::ControlUnavailable);
+                        }
+                        if !settled_any {
+                            cooldown_until =
+                                Some(cooldown_until.map_or(ready_at, |prev| prev.max(ready_at)));
+                        }
+                        delayed.push((ready_at, pending));
+                    }
+                }
+                // The whole request may not have reached the Worker or hit its
+                // foreground deadline; halve batch size and concurrency so the
+                // next attempt splits this work into smaller, safer batches.
+                Err(DirectClientError::ControlUnavailable) => {
+                    controller.on_unavailable();
+                    let now = tokio::time::Instant::now();
+                    let next_attempt = sent
+                        .iter()
+                        .map(|pending| pending.attempts.saturating_add(1))
+                        .max()
+                        .unwrap_or(1);
+                    let pause = inline_retry_delay(next_attempt);
+                    let ready_at = now + pause;
+                    if ready_at >= deadline {
+                        return Err(DirectClientError::ControlUnavailable);
+                    }
+                    cooldown_until =
+                        Some(cooldown_until.map_or(ready_at, |prev| prev.max(ready_at)));
+                    for mut pending in sent {
+                        pending.attempts = next_attempt;
+                        delayed.push((ready_at, pending));
+                    }
+                }
+                Err(error) => return Err(error),
+            }
+        }
+
         outcomes
             .into_iter()
             .map(|outcome| outcome.ok_or(DirectClientError::Invalid))
@@ -192,61 +430,50 @@ impl DirectUploadCoordinator {
         }
         Ok(objects)
     }
+}
 
-    /// Replays one packed batch's unresolved members until all settle.
-    async fn settle_inline_batch(
-        &self,
-        mut members: Vec<Member>,
-        deadline: tokio::time::Instant,
-    ) -> Result<Vec<(usize, DirectInlineOutcome)>, DirectClientError> {
-        let mut settled = Vec::with_capacity(members.len());
-        let mut attempt = 0u32;
-        loop {
-            let batch = inline_batch(&members);
-            let result = before_deadline(deadline, self.control.publish_inline(&batch)).await;
+fn inline_envelope_bytes() -> Result<usize, DirectClientError> {
+    Ok(encode_direct_inline_control(&DirectInlineBatch {
+        operation_id: "0".repeat(64),
+        items: Vec::new(),
+    })
+    .map_err(|_| DirectClientError::Invalid)?
+    .len())
+}
 
-            let dispositions = match result {
-                Ok(reply) => classify_inline_reply(&batch, &reply)?,
-                // The whole request may not have reached the Worker; replaying
-                // the same originals is safe because every effect is keyed by
-                // its stable client operation.
-                Err(DirectClientError::ControlUnavailable) => {
-                    vec![Disposition::Retry; members.len()]
-                }
-                Err(error) => return Err(error),
-            };
-
-            let mut unresolved = Vec::new();
-            for (member, disposition) in members.into_iter().zip(dispositions) {
-                match disposition {
-                    Disposition::Settled(outcome) => {
-                        if outcome == DirectInlineOutcome::Committed {
-                            self.record_verified_intent(&member.1.intent);
-                        }
-                        settled.push((member.0, outcome));
-                    }
-                    Disposition::Retry => unresolved.push(member),
-                }
-            }
-            if unresolved.is_empty() {
-                let committed = settled
-                    .iter()
-                    .filter(|(_, outcome)| *outcome == DirectInlineOutcome::Committed)
-                    .count();
-                self.inline_committed
-                    .fetch_add(committed as u64, std::sync::atomic::Ordering::Relaxed);
-                return Ok(settled);
-            }
-
-            attempt = attempt.saturating_add(1);
-            let pause = inline_retry_delay(attempt);
-            if tokio::time::Instant::now() + pause >= deadline {
-                return Err(DirectClientError::ControlUnavailable);
-            }
-            tokio::time::sleep(pause).await;
-            members = unresolved;
+/// Pops one packed batch from `ready` within item and encoded-byte budgets.
+fn pop_inline_batch(
+    ready: &mut VecDeque<PendingMember>,
+    maximum_items: usize,
+    maximum_bytes: usize,
+    envelope: usize,
+) -> Result<Vec<PendingMember>, DirectClientError> {
+    let maximum_items = maximum_items.min(MAX_DIRECT_INLINE_ITEMS);
+    if maximum_items == 0 {
+        return Err(DirectClientError::Invalid);
+    }
+    let mut batch = Vec::with_capacity(maximum_items.min(ready.len()));
+    let mut current_bytes = envelope;
+    while batch.len() < maximum_items {
+        let Some(front) = ready.front() else {
+            break;
+        };
+        let item_bytes = encode_direct_inline_control(&front.member.1)
+            .map_err(|_| DirectClientError::Invalid)?
+            .len();
+        if envelope + item_bytes > maximum_bytes {
+            return Err(DirectClientError::Invalid);
+        }
+        let separator = usize::from(!batch.is_empty());
+        if !batch.is_empty() && current_bytes + separator + item_bytes > maximum_bytes {
+            break;
+        }
+        current_bytes += separator + item_bytes;
+        if let Some(pending) = ready.pop_front() {
+            batch.push(pending);
         }
     }
+    Ok(batch)
 }
 
 /// Packs members in order into batches within item and encoded-byte budgets.
@@ -257,6 +484,7 @@ impl DirectUploadCoordinator {
 /// # Errors
 /// Returns [`DirectClientError::Invalid`] for a zero item limit or a member
 /// that alone exceeds the byte budget.
+#[cfg(test)]
 fn pack_inline(
     members: Vec<Member>,
     maximum_items: usize,
@@ -266,12 +494,7 @@ fn pack_inline(
     if maximum_items == 0 {
         return Err(DirectClientError::Invalid);
     }
-    let envelope = encode_direct_inline_control(&DirectInlineBatch {
-        operation_id: "0".repeat(64),
-        items: Vec::new(),
-    })
-    .map_err(|_| DirectClientError::Invalid)?
-    .len();
+    let envelope = inline_envelope_bytes()?;
 
     let mut batches = Vec::new();
     let mut current: Vec<Member> = Vec::new();

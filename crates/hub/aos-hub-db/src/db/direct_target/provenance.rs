@@ -429,17 +429,22 @@ impl Database {
         }
         statements.extend(copy_checks);
         // New links appearing after preflight cannot bypass typed validation.
-        // Kept FOR UPDATE by default so exclusive pointer commits match
-        // `parent_locks`'s exclusive `registry_publications` lock (zero
-        // lock-upgrade deadlock); shared-mode transactions convert both to
-        // FOR SHARE together.
-        statements.push(CheckedStatement::row_lock("registry_publications", "mutation_version", "publication_id = ?1
+        // Shared on PostgreSQL so it matches `shared_parent_locks`'s FOR SHARE
+        // lock on `registry_publications` (zero lock-upgrade deadlock) while
+        // still blocking every concurrent publication phase or manifest writer.
+        let mut cardinality_fence = CheckedStatement::row_lock(
+            "registry_publications",
+            "mutation_version",
+            "publication_id = ?1
                AND (SELECT COUNT(*) FROM registry_publication_objects object
                  JOIN registry_publication_placements required ON required.publication_id = object.publication_id AND required.required = 1
                  JOIN object_placements presence ON presence.surface_object_id = object.surface_object_id AND presence.placement_id = required.placement_id
                  WHERE object.publication_id = ?1 AND object.object_kind = 'immutable' AND presence.direct_upload_session_id IS NOT NULL) = ?2",
-            vals![publication, count], 1,
-        ));
+            vals![publication, count],
+            1,
+        );
+        cardinality_fence.share_postgres_authority();
+        statements.push(cardinality_fence);
         ensure!(
             statements.len() <= MAX_STATEMENTS,
             "direct provenance SQL plan exceeds bound"

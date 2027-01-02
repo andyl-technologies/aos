@@ -14,9 +14,10 @@ use async_trait::async_trait;
 
 use super::{super::HubClient, DirectHubControl};
 
-// Hybrid discovery lasts 25 seconds. Preserve five seconds of dispatch margin
-// above the transfer engine's ten-second conservative clock allowance.
-const DISCOVERY_RENEWAL_MARGIN_SECONDS: u64 = 15;
+// Renew discovery with at least 10 seconds of dispatch headroom above the
+// transfer engine's 10-second conservative clock allowance (`latest_now`), while
+// still reusing legacy 25-second discovery snapshots before expiry.
+const DISCOVERY_RENEWAL_MARGIN_SECONDS: u64 = 20;
 
 /// Original credential authority for renewal on the already pinned Hub origin.
 #[async_trait]

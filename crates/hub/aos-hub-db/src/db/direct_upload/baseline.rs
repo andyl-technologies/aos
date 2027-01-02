@@ -165,8 +165,6 @@ impl Database {
                 "direct baseline original destination mismatch"
             );
         }
-        let publication = matches!(record.owner, DirectSqlOwner::Publication);
-
         // An exact replay re-checks current authority without writing.
         if !record.baselines.is_empty() {
             ensure!(
@@ -177,7 +175,7 @@ impl Database {
             statements.extend(authority_statements.iter().cloned());
             return Ok(BaselinePlan {
                 statements,
-                shared: publication,
+                shared: true,
             });
         }
 
@@ -252,13 +250,14 @@ impl Database {
             );
         }
 
-        // Session-only progress shares publication authority reads; target
-        // accounting activation takes exclusive locks from the outset.
+        // Session-only progress shares read-only authority rows across
+        // publication, cache, and OCI owners; target accounting activation
+        // takes exclusive locks on mutated usage/parent rows from the outset.
         let session_only = activation_statements.is_empty();
         statements.extend(activation_statements.iter().cloned());
         Ok(BaselinePlan {
             statements,
-            shared: session_only && publication,
+            shared: session_only,
         })
     }
 

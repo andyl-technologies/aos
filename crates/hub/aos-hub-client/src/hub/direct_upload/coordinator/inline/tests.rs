@@ -443,3 +443,126 @@ async fn inline_publication_requires_advertised_limits() {
     drop(coordinator);
     std::fs::remove_dir_all(directory).unwrap();
 }
+
+#[test]
+fn adaptive_controller_halves_on_unavailable_and_recovers_after_healthy_streak() {
+    let mut controller = AdaptiveInlineController::new(48);
+    assert_eq!(controller.current_items, 48);
+    assert_eq!(controller.current_concurrency, MAX_PARALLEL_INLINE_BATCHES);
+
+    controller.on_unavailable();
+    assert_eq!(controller.current_items, 24);
+    assert_eq!(controller.current_concurrency, 2);
+
+    controller.on_unavailable();
+    assert_eq!(controller.current_items, 12);
+    assert_eq!(controller.current_concurrency, 1);
+
+    controller.on_unavailable();
+    assert_eq!(controller.current_items, 6);
+    assert_eq!(controller.current_concurrency, 1);
+
+    controller.on_unavailable();
+    assert_eq!(controller.current_items, MIN_ADAPTIVE_INLINE_BATCH_ITEMS);
+    assert_eq!(controller.current_concurrency, 1);
+
+    // Floor holds under further 503s.
+    controller.on_unavailable();
+    assert_eq!(controller.current_items, MIN_ADAPTIVE_INLINE_BATCH_ITEMS);
+    assert_eq!(controller.current_concurrency, 1);
+
+    // Consecutive healthy replies step batch size back up, then concurrency.
+    for _ in 0..ADAPTIVE_RECOVERY_SUCCESSES {
+        controller.on_success();
+    }
+    assert_eq!(controller.current_items, 8);
+    assert_eq!(controller.current_concurrency, 1);
+
+    for _ in 0..(ADAPTIVE_RECOVERY_SUCCESSES * 3) {
+        controller.on_success();
+    }
+    assert_eq!(controller.current_items, 48);
+    assert_eq!(controller.current_concurrency, 1);
+
+    for _ in 0..ADAPTIVE_RECOVERY_SUCCESSES {
+        controller.on_success();
+    }
+    assert_eq!(controller.current_concurrency, 2);
+}
+
+#[tokio::test]
+async fn inline_503_halves_batch_size_before_replaying() {
+    let Fixture {
+        directory,
+        checkpoint,
+        listener,
+        hub,
+        mut capabilities,
+        ..
+    } = fixture();
+    capabilities.maximum_inline_items = 16;
+    capabilities.maximum_inline_object_bytes = WireInteger::new(MAX_DIRECT_INLINE_OBJECT_BYTES);
+    let coordinator =
+        DirectUploadCoordinator::open(&hub, capabilities, &checkpoint, ProviderOptions::default())
+            .await
+            .unwrap();
+
+    let files: Vec<_> = (0u8..16)
+        .map(|index| {
+            let letter = (b'a' + index) as char;
+            pointer(
+                &format!("refs/{letter}"),
+                format!("ref {letter}\n").as_bytes(),
+            )
+        })
+        .collect();
+
+    let worker = std::thread::spawn(move || {
+        let mut sizes = Vec::new();
+        // First request arrives at full 16 items; respond HTTP 503.
+        let (mut first_stream, first_batch) = inline_request(&listener);
+        sizes.push(first_batch.items.len());
+        write!(
+            first_stream,
+            "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        )
+        .unwrap();
+        drop(first_stream);
+
+        // Next requests must arrive halved to 8 items each and commit all 16.
+        let mut committed_count = 0usize;
+        while committed_count < 16 {
+            let (mut stream, batch) = inline_request(&listener);
+            sizes.push(batch.items.len());
+            let sessions: Vec<_> = batch
+                .items
+                .iter()
+                .map(|item| {
+                    committed(
+                        &item.intent,
+                        &format!("s-{}", item.intent.client_operation_id),
+                    )
+                })
+                .collect();
+            committed_count += sessions.len();
+            respond(&mut stream, &reply(&batch, sessions, Vec::new()));
+        }
+        sizes
+    });
+
+    let outcomes = coordinator
+        .publish_inline(files, Duration::from_secs(30))
+        .await
+        .unwrap();
+    let sizes = worker.join().unwrap();
+
+    assert_eq!(outcomes, vec![DirectInlineOutcome::Committed; 16]);
+    assert_eq!(
+        sizes,
+        vec![16, 8, 8],
+        "HTTP 503 must halve the 16-item batch into two 8-item retries"
+    );
+
+    drop(coordinator);
+    std::fs::remove_dir_all(directory).unwrap();
+}

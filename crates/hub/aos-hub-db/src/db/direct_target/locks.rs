@@ -20,14 +20,16 @@ use crate::direct_upload::DirectPlacement;
 use crate::direct_upload::DirectUploadTarget;
 use crate::value::Value;
 
-fn lock(table: &str, column: &str, predicate: &str, values: Vec<Value>) -> CheckedStatement {
+fn shared_lock(table: &str, column: &str, predicate: &str, values: Vec<Value>) -> CheckedStatement {
     // Most selectors bind a complete primary key. The authority selector uses
     // desired topology instead, so retain its independent set-lock snapshot.
-    if table == "surface_write_authorities" {
+    let mut statement = if table == "surface_write_authorities" {
         CheckedStatement::row_lock(table, column, predicate, values, 1)
     } else {
         CheckedStatement::point_lock(table, column, predicate, values)
-    }
+    };
+    statement.share_postgres_authority();
+    statement
 }
 
 /// Locks an optional authority row without inventing an existence requirement.
@@ -39,6 +41,17 @@ fn optional_lock(
 ) -> CheckedStatement {
     let mut statement = CheckedStatement::row_lock(table, column, predicate, values, 0);
     statement.expected_rows = None;
+    statement
+}
+
+fn shared_optional_lock(
+    table: &str,
+    column: &str,
+    predicate: &str,
+    values: Vec<Value>,
+) -> CheckedStatement {
+    let mut statement = optional_lock(table, column, predicate, values);
+    statement.share_postgres_authority();
     statement
 }
 
@@ -77,14 +90,14 @@ impl Database {
         };
         let mut result = self.direct_owner_locks(scope, &actor).await?;
         if let Some(session) = &claims.browser_session_id_hash {
-            result.push(lock(
+            result.push(shared_lock(
                 "sessions",
                 "last_seen_at",
                 "id_hash = ?1 AND user_id = ?2 AND owner_incarnation = ?3",
                 vals![session, claims.owner_id, &actor.incarnation],
             ));
         } else {
-            result.push(lock(
+            result.push(shared_lock(
                 "tokens",
                 "last_used_at",
                 "id = ?1 AND owner_kind = ?2 AND owner_id = ?3 AND owner_incarnation = ?4",
@@ -117,7 +130,7 @@ impl Database {
                AND membership.role IN ({roles}) AND granted.retired_at IS NULL AND (granted.org_id IS NULL OR org.deleted_at IS NULL)
              ORDER BY membership.id LIMIT 1"), &vals![scope, &claims.owner_kind, claims.owner_id],
         ).await?.context("direct current granting membership absent")?;
-        result.push(lock("memberships", "role", "id = ?1 AND principal_kind = ?2 AND principal_id = ?3 AND scope_key = ?4 AND role = ?5",
+        result.push(shared_lock("memberships", "role", "id = ?1 AND principal_kind = ?2 AND principal_id = ?3 AND scope_key = ?4 AND role = ?5",
             vals![grant.get::<i64>(0)?, &claims.owner_kind, claims.owner_id, grant.get::<String>(1)?, grant.get::<String>(2)?]));
         result.push(eligibility);
         Ok(result)
@@ -128,7 +141,8 @@ impl Database {
         scope: &str,
         actor: &DirectActorSlot,
     ) -> Result<Vec<CheckedStatement>> {
-        self.direct_owner_locks_inner(scope, actor, true).await
+        self.direct_owner_locks_inner(scope, actor, true, false)
+            .await
     }
 
     async fn direct_owner_locks_inner(
@@ -136,6 +150,7 @@ impl Database {
         scope: &str,
         actor: &DirectActorSlot,
         pin_incarnation: bool,
+        lock_usage: bool,
     ) -> Result<Vec<CheckedStatement>> {
         let rows = self.backend.query(
             "SELECT scope.scope_key, scope.org_id FROM authorization_scopes scope
@@ -170,25 +185,68 @@ impl Database {
                 "service_accounts"
             }
         };
+        // Check which orgs already have `org_quotas` and `org_usage` rows so
+        // steady-state transactions skip the unconditional `INSERT INTO
+        // org_quotas` statement that breaks PostgreSQL CTE lock grouping.
+        let mut org_state: HashMap<i64, (bool, bool)> = HashMap::with_capacity(orgs.len());
+        if !orgs.is_empty() {
+            let placeholders = (0..orgs.len())
+                .map(|index| format!("?{}", index + 1))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let params: Vec<Value> = orgs.iter().copied().map(Value::Int).collect();
+            let sql = format!(
+                "SELECT o.id, q.org_id, u.org_id
+                   FROM orgs o
+                   LEFT JOIN org_quotas q ON q.org_id = o.id
+                   LEFT JOIN org_usage u ON u.org_id = o.id
+                  WHERE o.id IN ({placeholders})"
+            );
+            for row in self.backend.query(&sql, &params).await? {
+                let id: i64 = row.get(0)?;
+                let has_quota = row.get::<Option<i64>>(1)?.is_some();
+                let has_usage = row.get::<Option<i64>>(2)?.is_some();
+                org_state.insert(id, (has_quota, has_usage));
+            }
+        }
         let mut result = Vec::new();
         for id in orgs {
-            result.push(lock("orgs", "updated_at", "id = ?1", vals![id]));
+            result.push(shared_lock("orgs", "updated_at", "id = ?1", vals![id]));
             // Absence means unlimited, but must not permit a concurrent cap
-            // insertion to race a successful reservation.
-            result.push(CheckedStatement::unchecked(
-                "INSERT INTO org_quotas(org_id) VALUES (?1) ON CONFLICT(org_id) DO NOTHING",
-                vals![id],
-            ));
-            result.push(lock("org_quotas", "max_bytes", "org_id = ?1", vals![id]));
-            result.push(optional_lock(
-                "org_usage",
-                "used_bytes",
+            // insertion to race a successful reservation. Materialize only when
+            // the quota row does not yet exist.
+            if matches!(org_state.get(&id), Some((false, _))) {
+                result.push(CheckedStatement::unchecked(
+                    "INSERT INTO org_quotas(org_id) VALUES (?1) ON CONFLICT(org_id) DO NOTHING",
+                    vals![id],
+                ));
+            }
+            result.push(shared_lock(
+                "org_quotas",
+                "max_bytes",
                 "org_id = ?1",
                 vals![id],
             ));
+            if lock_usage {
+                if matches!(org_state.get(&id), Some((_, true))) {
+                    result.push(CheckedStatement::point_lock(
+                        "org_usage",
+                        "used_bytes",
+                        "org_id = ?1",
+                        vals![id],
+                    ));
+                } else {
+                    result.push(optional_lock(
+                        "org_usage",
+                        "used_bytes",
+                        "org_id = ?1",
+                        vals![id],
+                    ));
+                }
+            }
         }
         for scope in scopes {
-            result.push(lock(
+            result.push(shared_lock(
                 "authorization_scopes",
                 "retired_at",
                 "scope_key = ?1",
@@ -196,14 +254,14 @@ impl Database {
             ));
         }
         if pin_incarnation {
-            result.push(lock(
+            result.push(shared_lock(
                 table,
                 "principal_incarnation",
                 "id = ?1 AND principal_incarnation = ?2",
                 vals![actor_id, &actor.incarnation],
             ));
         } else {
-            result.push(lock(
+            result.push(shared_lock(
                 table,
                 "principal_incarnation",
                 "id = ?1",
@@ -279,7 +337,7 @@ impl Database {
         }
         let mut result = Vec::new();
         for (id, version) in bindings {
-            result.push(lock(
+            result.push(shared_lock(
                 "bindings",
                 "updated_at",
                 "id = ?1 AND resource_version = ?2",
@@ -287,7 +345,7 @@ impl Database {
             ));
         }
         for ((binding, purpose), generation) in heads {
-            result.push(lock(
+            result.push(shared_lock(
                 "binding_credential_heads",
                 "updated_at",
                 "binding_id = ?1 AND purpose = ?2 AND current_generation = ?3",
@@ -295,7 +353,7 @@ impl Database {
             ));
         }
         for (binding, purpose, generation) in credentials {
-            result.push(lock(
+            result.push(shared_lock(
                 "binding_credential_revisions",
                 "validated_at",
                 "binding_id = ?1 AND purpose = ?2 AND generation = ?3",
@@ -307,7 +365,7 @@ impl Database {
             .map(|(binding, _)| *binding)
             .collect::<BTreeSet<_>>()
         {
-            result.push(optional_lock(
+            result.push(shared_optional_lock(
                 "binding_write_state",
                 "updated_at",
                 "binding_id = ?1",
@@ -315,8 +373,8 @@ impl Database {
             ));
         }
         for (binding, revision, purpose, generation) in writer_rows {
-            result.push(lock("binding_write_revisions", "created_at", "binding_id = ?1 AND revision = ?2 AND write_credential_purpose = ?3 AND write_credential_generation = ?4", vals![binding, revision, purpose, generation]));
-            result.push(lock(
+            result.push(shared_lock("binding_write_revisions", "created_at", "binding_id = ?1 AND revision = ?2 AND write_credential_purpose = ?3 AND write_credential_generation = ?4", vals![binding, revision, purpose, generation]));
+            result.push(shared_lock(
                 "binding_write_observations",
                 "validated_at",
                 "binding_id = ?1 AND revision = ?2",
@@ -324,7 +382,7 @@ impl Database {
             ));
         }
         for (&id, placement) in &selected {
-            result.push(lock(
+            result.push(shared_lock(
                 "surface_write_authorities",
                 "updated_at",
                 "desired_placement_id = ?1 AND desired_binding_write_revision = ?2",
@@ -332,7 +390,7 @@ impl Database {
             ));
         }
         for (id, placement) in selected {
-            result.push(lock(
+            result.push(shared_lock(
                 "surface_placements",
                 "updated_at",
                 "id = ?1 AND resource_version = ?2",
@@ -341,13 +399,13 @@ impl Database {
                     i64::try_from(placement.placement_resource_version.get())?
                 ],
             ));
-            result.push(lock(
+            result.push(shared_lock(
                 "surface_placement_observations",
                 "observed_at",
                 "placement_id = ?1",
                 vals![id],
             ));
-            result.push(lock("surface_placement_write_capabilities", "created_at", "placement_id = ?1 AND placement_write_spec_version = ?2 AND binding_write_revision = ?3", vals![id, i64::try_from(placement.write_spec_version.get())?, i64::try_from(placement.binding_write_revision.get())?]));
+            result.push(shared_lock("surface_placement_write_capabilities", "created_at", "placement_id = ?1 AND placement_write_spec_version = ?2 AND binding_write_revision = ?3", vals![id, i64::try_from(placement.write_spec_version.get())?, i64::try_from(placement.binding_write_revision.get())?]));
         }
         Ok(result)
     }
@@ -373,10 +431,10 @@ impl Database {
         }
         let mut result = Vec::new();
         for id in binding_ids {
-            result.push(lock("bindings", "updated_at", "id = ?1", vals![id]));
+            result.push(shared_lock("bindings", "updated_at", "id = ?1", vals![id]));
         }
         for id in placement_ids {
-            result.push(lock(
+            result.push(shared_lock(
                 "surface_placements",
                 "updated_at",
                 "id = ?1",
@@ -400,18 +458,17 @@ pub(crate) struct DirectAuthorityBatch<'a> {
 }
 
 impl DirectAuthorityBatch<'_> {
-    /// Retains per-session progress while sharing publication authority reads.
+    /// Retains per-session progress while sharing read-only authority rows.
     ///
-    /// No target or accounting mutation may be supplied. A publication's rows
-    /// remain protected against every writer through commit; independent upload
-    /// sessions can hold the same read authority concurrently. Other target
-    /// adapters retain their existing exclusive transaction path.
+    /// No target or accounting mutation may be supplied. Referenced authority
+    /// rows remain protected against every writer through commit; independent
+    /// upload sessions for publications, caches, and OCI blobs hold shared
+    /// authority concurrently without serializing on `orgs` or parent rows.
     pub(crate) async fn checked_session_batch(
         &self,
         statements: &[CheckedStatement],
     ) -> Result<()> {
-        let shared = matches!(self.record.owner, super::super::DirectSqlOwner::Publication);
-        self.run(statements, shared, false).await
+        self.run(statements, true, false).await
     }
 
     pub(crate) async fn checked_batch(&self, statements: &[CheckedStatement]) -> Result<()> {
@@ -439,7 +496,7 @@ impl DirectAuthorityBatch<'_> {
             .build_direct_group_plan(&group, shared, settlement)
             .await?;
         self.db
-            .run_direct_plan(&built.plan, built.uses_provenance)
+            .run_direct_plan(&built.plan, &built.provenance_publications)
             .await
     }
 }
@@ -565,6 +622,9 @@ fn is_deduplicable_read_fence(statement: &CheckedStatement) -> bool {
 /// barrier already passed in that transaction, so discarding the shared
 /// provenance plan would only trigger redundant full rebuilds during bisection.
 fn should_invalidate_provenance_plan(error: &anyhow::Error) -> bool {
+    if crate::backend::is_temporary_connection_error(error) {
+        return false;
+    }
     let message = error.to_string();
     if !message.starts_with("checked batch expected ") {
         return true;
@@ -654,6 +714,16 @@ impl DirectTransaction {
             if self.locks.contains(&self.plan, &statement) {
                 continue;
             }
+            if statement.statement.sql
+                == "INSERT INTO org_quotas(org_id) VALUES (?1) ON CONFLICT(org_id) DO NOTHING"
+                && let [Value::Int(org_id)] = statement.statement.params.as_slice()
+            {
+                let held_quota_lock =
+                    shared_lock("org_quotas", "max_bytes", "org_id = ?1", vals![*org_id]);
+                if self.locks.contains(&self.plan, &held_quota_lock) {
+                    continue;
+                }
+            }
             if is_deduplicable_read_fence(&statement) {
                 self.fences.push_unique(&mut self.plan, statement);
                 continue;
@@ -722,10 +792,10 @@ impl StatementSet {
     }
 }
 
-/// Compiled transaction plan and whether it consumed cached provenance locks.
+/// Compiled transaction plan and which publications consumed cached provenance locks.
 struct BuiltGroupPlan {
     plan: Vec<CheckedStatement>,
-    uses_provenance: bool,
+    provenance_publications: BTreeSet<String>,
 }
 
 /// Reports whether two statements are the same exact lock or fence.
@@ -779,14 +849,16 @@ impl Database {
     async fn run_direct_plan(
         &self,
         plan: &[CheckedStatement],
-        uses_provenance: bool,
+        provenance_publications: &BTreeSet<String>,
     ) -> Result<()> {
         let result = self.backend.checked_batch(plan).await;
         if let Err(error) = &result
-            && uses_provenance
+            && !provenance_publications.is_empty()
             && should_invalidate_provenance_plan(error)
         {
-            self.invalidate_direct_dependency_plan();
+            for publication in provenance_publications {
+                self.invalidate_direct_dependency_plan_for(publication);
+            }
         }
         result
     }
@@ -822,7 +894,7 @@ impl Database {
         if group.is_empty() {
             return Ok(BuiltGroupPlan {
                 plan: Vec::new(),
-                uses_provenance: false,
+                provenance_publications: BTreeSet::new(),
             });
         }
 
@@ -863,7 +935,7 @@ impl Database {
         }
 
         let mut transaction = DirectTransaction::default();
-        let mut uses_provenance = false;
+        let mut provenance_publications: BTreeSet<String> = BTreeSet::new();
 
         // Phase 1a: deduplicate owner lock construction per distinct
         // `(owner_scope_key, actor)` so N items with one actor run 1 query.
@@ -882,7 +954,7 @@ impl Database {
             );
             if seen_owners.insert(key) {
                 for mut lock in self
-                    .direct_owner_locks_inner(&record.owner_scope_key, actor, !settlement)
+                    .direct_owner_locks_inner(&record.owner_scope_key, actor, !settlement, !shared)
                     .await?
                 {
                     if shared {
@@ -992,7 +1064,7 @@ impl Database {
             if !is_pointer || !seen_dependencies.insert(publication_id.as_str()) {
                 continue;
             }
-            uses_provenance = true;
+            provenance_publications.insert(publication_id.clone());
             let parts = self
                 .direct_publication_dependency_locks_parts(publication_id)
                 .await?;
@@ -1033,7 +1105,7 @@ impl Database {
 
         Ok(BuiltGroupPlan {
             plan: transaction.plan,
-            uses_provenance,
+            provenance_publications,
         })
     }
 
@@ -1056,7 +1128,7 @@ impl Database {
         shared: bool,
     ) -> Result<()> {
         let built = self.build_direct_group_plan(group, shared, false).await?;
-        self.run_direct_plan(&built.plan, built.uses_provenance)
+        self.run_direct_plan(&built.plan, &built.provenance_publications)
             .await
     }
 
@@ -1067,7 +1139,7 @@ impl Database {
         group: &[(&DirectUploadSessionRecord, Vec<CheckedStatement>)],
     ) -> Result<()> {
         let built = self.build_direct_group_plan(group, false, true).await?;
-        self.run_direct_plan(&built.plan, built.uses_provenance)
+        self.run_direct_plan(&built.plan, &built.provenance_publications)
             .await
     }
 }
@@ -1302,5 +1374,87 @@ mod tests {
 
         let db_err = anyhow::anyhow!("connection reset by peer");
         assert!(should_invalidate_provenance_plan(&db_err));
+
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let pool_timeout = anyhow::Error::new(sqlx::Error::PoolTimedOut);
+            assert!(
+                !should_invalidate_provenance_plan(&pool_timeout),
+                "temporary pool timeout must not discard a valid cached provenance plan"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn direct_owner_locks_skips_org_quotas_insert_once_present_and_shares_authority() {
+        use aos_hub_model::domain::Principal;
+
+        let db = Database::open_in_memory().await.unwrap();
+        let org_id = db.create_org("lock-org", "Lock Org").await.unwrap();
+        let user_id = db.create_user("owner@example.test", None).await.unwrap();
+        let incarnation = db
+            .principal_incarnation(Principal::user(user_id))
+            .await
+            .unwrap()
+            .unwrap();
+        let org = db.org_by_id(org_id).await.unwrap().unwrap();
+        let actor = DirectActorSlot {
+            kind: DirectActorKind::User,
+            numeric_id: crate::direct_upload::WireInteger::new(user_id as u64),
+            incarnation,
+        };
+
+        // Ensure an org_quotas row exists; steady-state owner locks must NOT
+        // emit `INSERT INTO org_quotas` so PostgreSQL groups the point locks
+        // into one CTE.
+        db.set_org_quota(org_id, &crate::db::OrgQuota::default())
+            .await
+            .unwrap();
+
+        let shared_locks = db
+            .direct_owner_locks_inner(&org.stable_id, &actor, true, false)
+            .await
+            .unwrap();
+        assert!(
+            !shared_locks
+                .iter()
+                .any(|s| s.statement.sql.starts_with("INSERT INTO org_quotas")),
+            "existing org_quotas row must not emit redundant INSERT"
+        );
+        assert!(
+            !shared_locks
+                .iter()
+                .any(|s| s.statement.sql.starts_with("UPDATE org_usage")),
+            "lock_usage=false must omit org_usage lock"
+        );
+        for stmt in &shared_locks {
+            assert!(
+                format!("{:?}", stmt.postgres_lock_sql).contains("shared_read: true"),
+                "read-only owner lock must use FOR SHARE: {}",
+                stmt.statement.sql
+            );
+            assert!(
+                format!("{:?}", stmt.postgres_lock_sql).contains("groupable_point: true"),
+                "owner lock must stay CTE-groupable: {}",
+                stmt.statement.sql
+            );
+        }
+
+        let commit_locks = db
+            .direct_owner_locks_inner(&org.stable_id, &actor, true, true)
+            .await
+            .unwrap();
+        let usage_lock = commit_locks
+            .iter()
+            .find(|s| s.statement.sql.starts_with("UPDATE org_usage"))
+            .expect("lock_usage=true must include org_usage lock");
+        assert!(
+            format!("{:?}", usage_lock.postgres_lock_sql).contains("shared_read: false"),
+            "org_usage must stay FOR UPDATE when lock_usage=true"
+        );
+        assert!(
+            format!("{:?}", usage_lock.postgres_lock_sql).contains("groupable_point: true"),
+            "existing org_usage row must be CTE-groupable point lock"
+        );
     }
 }
