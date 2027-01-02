@@ -50,7 +50,7 @@ mod transport;
 
 #[cfg(target_arch = "wasm32")]
 pub(crate) use inline::{
-    physical_fetch as inline_physical_fetch, publish as publish_inline, INLINE_TURN_PATH,
+    INLINE_TURN_PATH, physical_fetch as inline_physical_fetch, publish as publish_inline,
 };
 #[cfg(target_arch = "wasm32")]
 pub(crate) use lookup::{elapsed_millis, fetch, lookup_route_label, physical_lookup};
@@ -63,6 +63,9 @@ pub(crate) use transport::{
     acknowledge_native_commit, promote_external, promote_managed, read_publication,
     release_aborted_reservation, reserve_baseline,
 };
+
+#[cfg(test)]
+pub(crate) use state::authenticate_native_commit_for_originals;
 
 #[cfg(test)]
 mod tests;

@@ -273,6 +273,7 @@ async fn exercise(request: &mut Request, env: &Env) -> Result<()> {
     let Reply::Original {
         admission: retained,
         complete,
+        ..
     } = call(env, admission, Operation::ReadOriginal).await?
     else {
         anyhow::bail!("direct journal original lookup differs");

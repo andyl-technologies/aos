@@ -118,6 +118,8 @@ pub(crate) enum Reply {
     Original {
         admission: DirectUploadAdmission,
         complete: Option<DirectCompleteRequest>,
+        #[serde(default)]
+        settled: Option<journal::JournalOutcome>,
     },
     CreateStages {
         statuses: Vec<journal::CreateStageInspection>,
@@ -439,6 +441,7 @@ impl HybridDirectUpload {
             Operation::ReadOriginal => Ok(Reply::Original {
                 admission: admission.clone(),
                 complete: pending.read("complete/v1").await?,
+                settled: pending.read(SETTLED).await?,
             }),
             Operation::RetainAbort { abort } => {
                 ensure!(

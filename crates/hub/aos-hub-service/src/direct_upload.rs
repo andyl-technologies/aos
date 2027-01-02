@@ -432,15 +432,28 @@ impl DirectUploadService {
                 for (session, result) in results {
                     match result {
                         Ok((record, permissions)) => {
-                            // A Complete request targeting a terminally Aborted
-                            // session returns its authoritative Aborted status
-                            // in `reply.sessions` without emitting an
-                            // authorization or session summary (which requires
-                            // a paired Complete authorization).
-                            let aborted_complete = *action == DirectLogicalAction::Complete
-                                && record.state == DirectSessionState::Aborted;
-                            if aborted_complete {
+                            // A Complete request targeting a terminally settled
+                            // session (`Aborted` or `Committed`) returns its
+                            // authoritative status directly in `reply.sessions`
+                            // without issuing a Complete authorization or
+                            // session summary (which requires a paired Complete
+                            // authorization). For `Committed` at Freeze, include
+                            // the original admission so the Worker can finish
+                            // idempotent post-commit guard/stage settlement if
+                            // an earlier Commit reply was lost before
+                            // acknowledgement.
+                            if *action == DirectLogicalAction::Complete
+                                && matches!(
+                                    record.state,
+                                    DirectSessionState::Aborted | DirectSessionState::Committed
+                                )
+                            {
                                 reply.sessions.push(record.status(&context.deployment_id)?);
+                                if record.state == DirectSessionState::Committed
+                                    && *complete_step == Some(DirectCompleteStep::Freeze)
+                                {
+                                    reply.admissions.push(record.admission);
+                                }
                                 continue;
                             }
                             // Freeze returns retained originals. Later complete phases

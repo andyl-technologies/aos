@@ -698,9 +698,62 @@ pub(crate) fn refusal_category(error: &anyhow::Error) -> &'static str {
         "direct settlement markers conflict" => "marker_conflict",
         "direct settled outcome changed" => "outcome_changed",
         "direct stage create outcome unknown" => "create_stage_unknown",
+        "direct stage close receipt malformed" => "close_receipt_malformed",
+        "direct stage close outcome unknown" => "close_stage_unknown",
         "direct staging leak sweep requires settled session" => "leak_sweep_live",
         "direct staging leak sweep window not elapsed" => "leak_sweep_wait",
         _ => "other",
+    }
+}
+
+/// Decoded terminal receipt from a journaled `"close-stage"` effect.
+///
+/// Managed R2 stage closure (`verification::close_checked_with_signal`) stores
+/// a bare [`DirectHostedSdkObjectReceipt`] as the `"close-stage"` effect
+/// terminal, whereas tagged `{"kind": "managed", "object": ...}` or
+/// `{"kind": "external", "result": ...}` receipts may also appear.
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) enum DecodedClosedStage {
+    /// Closed deployment-managed R2 staging object receipt.
+    Managed {
+        /// Provider receipt of the materialized staging object.
+        object: DirectHostedSdkObjectReceipt,
+    },
+    /// Closed external S3 staging object receipt.
+    External {
+        /// Verified external stage closure result.
+        result: aos_hub_db::storage_authority::external_object::stage::ExternalStageResult,
+    },
+}
+
+/// Decodes a `"close-stage"` effect terminal from either the bare managed
+/// [`DirectHostedSdkObjectReceipt`] format written by `close_checked_with_signal`
+/// or a tagged `{"kind": "managed" | "external", ...}` receipt.
+///
+/// # Errors
+///
+/// Returns `"direct stage close receipt malformed"` if `terminal` matches
+/// neither format.
+pub(crate) fn decode_closed_stage_terminal(
+    terminal: serde_json::Value,
+) -> Result<DecodedClosedStage> {
+    if let Ok(object) = serde_json::from_value::<DirectHostedSdkObjectReceipt>(terminal.clone()) {
+        return Ok(DecodedClosedStage::Managed { object });
+    }
+    #[derive(Deserialize)]
+    #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+    enum TaggedClosedStage {
+        Managed {
+            object: DirectHostedSdkObjectReceipt,
+        },
+        External {
+            result: aos_hub_db::storage_authority::external_object::stage::ExternalStageResult,
+        },
+    }
+    match serde_json::from_value::<TaggedClosedStage>(terminal) {
+        Ok(TaggedClosedStage::Managed { object }) => Ok(DecodedClosedStage::Managed { object }),
+        Ok(TaggedClosedStage::External { result }) => Ok(DecodedClosedStage::External { result }),
+        Err(_) => anyhow::bail!("direct stage close receipt malformed"),
     }
 }
 
@@ -2046,5 +2099,40 @@ mod tests {
             .unwrap();
         assert!(finished.pending_attempt.is_none());
         assert!(finished.terminal.is_some());
+    }
+
+    #[test]
+    fn decode_closed_stage_terminal_accepts_bare_managed_receipt_and_tagged_receipts() {
+        let receipt = DirectHostedSdkObjectReceipt {
+            version: "r2-version-1".into(),
+            etag: "\"etag-1\"".into(),
+            byte_size: WireInteger::new(4096),
+        };
+
+        // Exact format stored by `verification::close_checked_with_signal`.
+        let bare = serde_json::to_value(&receipt).unwrap();
+        assert!(
+            decode_closed_stage_terminal(bare).unwrap()
+                == DecodedClosedStage::Managed {
+                    object: receipt.clone()
+                }
+        );
+
+        // Tagged `ClosedStage::Managed` format remains accepted as well.
+        let tagged = serde_json::json!({
+            "kind": "managed",
+            "object": receipt,
+        });
+        assert!(
+            decode_closed_stage_terminal(tagged).unwrap()
+                == DecodedClosedStage::Managed { object: receipt }
+        );
+
+        // Malformed terminal JSON fails closed with a classified refusal category.
+        let err = match decode_closed_stage_terminal(serde_json::json!({ "unexpected": true })) {
+            Ok(_) => panic!("malformed close receipt must fail"),
+            Err(error) => error,
+        };
+        assert_eq!(refusal_category(&err), "close_receipt_malformed");
     }
 }

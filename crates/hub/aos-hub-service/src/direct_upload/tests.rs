@@ -1275,3 +1275,283 @@ async fn begin_batch_replay_omits_admissions_for_committed_and_aborted_sessions(
         creating_record.admission.session_id
     );
 }
+
+#[tokio::test]
+async fn complete_authorize_replay_on_committed_session_returns_committed_without_authorization() {
+    let db = Arc::new(Database::open_in_memory().await.unwrap());
+    let record = original(&db).await;
+    let user = i64::try_from(record.admission.actor_slot.numeric_id.get()).unwrap();
+    db.grant_membership("user", user, "instance", "owner")
+        .await
+        .unwrap();
+    let (_, secret) = db
+        .create_token(
+            Principal::user(user),
+            "instance",
+            &[Permission::Publish],
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    let token = db.validate_token(&secret).await.unwrap().unwrap();
+    let keys = JwtKeys::from_secret(b"complete-committed-replay-key");
+    let mut claims = keys.verify(&keys.mint(&token, 300).unwrap()).unwrap();
+    claims.iat = 10;
+
+    // Transition the session all the way to Committed.
+    let intent = complete(&record);
+    let record = db
+        .retain_direct_complete("deployment", &record.admission.session_id, &intent, 10)
+        .await
+        .unwrap();
+    let verified_stage = stage(&record, &intent);
+    db.retain_direct_verified_stage(
+        "deployment",
+        &record,
+        &verified_stage,
+        DirectDependencyPhase::Content,
+        10,
+    )
+    .await
+    .unwrap();
+    let record = db
+        .direct_upload_session("deployment", &record.admission.session_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let placement = &record.admission.placements[0];
+    let promotion = direct_destination_promotion_operation_id(
+        &intent.session,
+        placement.placement_id,
+        &intent.operation_id,
+    )
+    .unwrap();
+    let binding = DirectDestinationBaselineBinding {
+        deployment_id: "deployment".into(),
+        session: intent.session.clone(),
+        admission_expires_at: record.admission.expires_at,
+        complete_operation_id: intent.operation_id.clone(),
+        complete_intent_digest: intent.fingerprint().unwrap(),
+        placement: intent.manifests[0].placement.clone(),
+        protected_profile_digest: placement.protected_profile_digest.clone(),
+        final_key_digest: direct_destination_key_digest(&placement.final_key).unwrap(),
+        scope: DirectDestinationReservationScope::Managed {
+            bucket_namespace: "bucket".into(),
+        },
+        reservation_operation_id: promotion.clone(),
+        reservation_nonce: "c".repeat(64),
+        reservation_revision: WireInteger::new(1),
+    };
+    let baseline = DirectDestinationBaselineEvidence {
+        binding: binding.clone(),
+        observation_operation_id: "a".repeat(64),
+        issued_at: WireInteger::new(10),
+        expires_at: WireInteger::new(30),
+        state: DirectDestinationBaselineState::Missing {},
+    };
+    let witness = DirectDestinationBaselineWitness {
+        binding: binding.clone(),
+        baseline_digest: baseline.fingerprint().unwrap(),
+        observation_operation_id: "b".repeat(64),
+        issued_at: WireInteger::new(10),
+        expires_at: WireInteger::new(30),
+    };
+    let baseline_witness_ref = DirectBaselineWitnessRef::from_witness(&witness).unwrap();
+    let noop_stmt = CheckedStatement::exact(
+        "UPDATE direct_upload_sessions SET updated_at = updated_at
+         WHERE deployment_id = ?1 AND session_id = ?2",
+        vec![
+            aos_hub_db::value::Value::Text("deployment".into()),
+            aos_hub_db::value::Value::Text(record.admission.session_id.clone()),
+        ],
+        1,
+    );
+    db.retain_direct_baselines(
+        "deployment",
+        &record,
+        std::slice::from_ref(&baseline),
+        Vec::new(),
+        vec![noop_stmt.clone()],
+        10,
+    )
+    .await
+    .unwrap();
+    let record = db
+        .direct_upload_session("deployment", &record.admission.session_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let placement = &record.admission.placements[0];
+    let evidence = DirectCompletionEvidence {
+        session_id: record.admission.session_id.clone(),
+        logical_fingerprint: record.admission.logical_fingerprint.clone(),
+        operation_id: intent.operation_id.clone(),
+        part_count: verified_stage.part_count,
+        sha256: verified_stage.sha256.clone(),
+        byte_size: verified_stage.byte_size,
+        projection: None,
+        placements: vec![DirectPlacementEvidence {
+            placement_id: placement.placement_id,
+            placement_resource_version: placement.placement_resource_version,
+            write_spec_version: placement.write_spec_version,
+            binding_id: placement.binding_id,
+            binding_resource_version: placement.binding_resource_version,
+            binding_write_revision: placement.binding_write_revision,
+            manifest: intent.manifests[0].clone(),
+            promotion_operation_id: promotion,
+            staging_incarnation: verified_stage.placements[0].staging_incarnation.clone(),
+            final_incarnation: DirectObjectIncarnation::ProviderVersion {
+                version: "final-v1".into(),
+            },
+            final_etag: "\"final-etag\"".into(),
+        }],
+    };
+    let guard = DirectFinalGuardRecord {
+        version: 1,
+        reservation: binding,
+        selected: DirectSelectedCompleteCommitment {
+            version: 1,
+            session: intent.session.clone(),
+            operation_id: intent.operation_id.clone(),
+            expected_resource_version: intent.expected_resource_version,
+            complete_intent_digest: intent.fingerprint().unwrap(),
+            manifest: intent.manifests[0].clone(),
+            protected_profile_digest: placement.protected_profile_digest.clone(),
+        },
+        sha256: evidence.sha256.clone(),
+        byte_size: evidence.byte_size,
+        source_incarnation: evidence.placements[0].staging_incarnation.clone(),
+        final_incarnation: evidence.placements[0].final_incarnation.clone(),
+        final_etag: evidence.placements[0].final_etag.clone(),
+    };
+    db.commit_direct_upload(
+        "deployment",
+        &record,
+        &evidence,
+        &[guard],
+        vec![noop_stmt],
+        10,
+    )
+    .await
+    .unwrap();
+
+    let authority = Arc::new(RefusedStorageAuthority::new(11));
+    let service = DirectUploadService::new(Arc::clone(&db), authority);
+    let retained_stage_digest = DirectRetainedStageDigest::from_evidence(&verified_stage).unwrap();
+    let make_complete_auth = |step: DirectCompleteStep, complete_intent: DirectCompleteRequest| {
+        let stage_evidence = if step == DirectCompleteStep::Baseline {
+            vec![verified_stage.clone()]
+        } else {
+            Vec::new()
+        };
+        let retained_stage_digests = if step == DirectCompleteStep::Promote {
+            vec![retained_stage_digest.clone()]
+        } else {
+            Vec::new()
+        };
+        let baseline_evidence = if step == DirectCompleteStep::Promote {
+            vec![baseline.clone()]
+        } else {
+            Vec::new()
+        };
+        let baseline_witness_refs = if step == DirectCompleteStep::Promote {
+            vec![baseline_witness_ref.clone()]
+        } else {
+            Vec::new()
+        };
+        DirectLogicalRequestEnvelope {
+            context: DirectRequestContext {
+                deployment_id: "deployment".into(),
+                executor_public_origin: "https://executor.test".into(),
+                public_authority: "hub.test".into(),
+                foreground: DirectForegroundBudget {
+                    invocation_id: "7".repeat(64),
+                    issued_at: WireInteger::new(10),
+                    expires_at: WireInteger::new(30),
+                },
+                request_nonce: "8".repeat(64),
+                request_body_sha256: "9".repeat(64),
+                public_method: "POST".into(),
+                public_path: "/aos.hub.v1.DirectUploadService/CompleteBatch".into(),
+                issued_at: WireInteger::new(10),
+                expires_at: WireInteger::new(30),
+            },
+            request: DirectUploadLogicalRequest::Authorize {
+                action: DirectLogicalAction::Complete,
+                complete_step: Some(step),
+                stage_evidence,
+                retained_stage_digests,
+                baseline_evidence,
+                baseline_witnesses: Vec::new(),
+                baseline_witness_refs,
+                settled_placements: Vec::new(),
+                sessions: vec![DirectSessionAuthorization {
+                    session: complete_intent.session.clone(),
+                    expected_resource_version: Some(complete_intent.expected_resource_version),
+                    operation_id: complete_intent.operation_id.clone(),
+                    complete_intent: Some(complete_intent),
+                }],
+            },
+        }
+    };
+
+    // 1. Freeze replay on Committed returns authoritative status in `sessions`
+    //    plus `admissions` (for idempotent guard settlement if a prior Commit
+    //    reply was lost), with zero authorizations, summaries, or errors.
+    let freeze_reply = service
+        .dispatch(
+            &claims,
+            &make_complete_auth(DirectCompleteStep::Freeze, intent.clone()),
+            11,
+        )
+        .await
+        .unwrap();
+    freeze_reply.validate("deployment").unwrap();
+    assert!(freeze_reply.errors.is_empty());
+    assert!(freeze_reply.authorizations.is_empty());
+    assert!(freeze_reply.session_summaries.is_empty());
+    assert_eq!(freeze_reply.admissions.len(), 1);
+    assert_eq!(freeze_reply.sessions.len(), 1);
+    assert_eq!(
+        freeze_reply.sessions[0].state,
+        DirectSessionState::Committed
+    );
+    assert!(
+        freeze_reply.sessions[0].resource_version.get() > intent.expected_resource_version.get()
+    );
+
+    // 2. Baseline and Promote replays on Committed also short-circuit with
+    //    authoritative `Committed` in `sessions` and zero authorizations/errors.
+    for step in [DirectCompleteStep::Baseline, DirectCompleteStep::Promote] {
+        let reply = service
+            .dispatch(&claims, &make_complete_auth(step, intent.clone()), 11)
+            .await
+            .unwrap();
+        reply.validate("deployment").unwrap();
+        assert!(reply.errors.is_empty());
+        assert!(reply.authorizations.is_empty());
+        assert!(reply.session_summaries.is_empty());
+        assert!(reply.admissions.is_empty());
+        assert_eq!(reply.sessions.len(), 1);
+        assert_eq!(reply.sessions[0].state, DirectSessionState::Committed);
+    }
+
+    // 3. A tampered Complete intent against a Committed session still fails
+    //    closed with Conflict and never returns Committed.
+    let mut tampered = intent;
+    tampered.expected_resource_version = WireInteger::new(99);
+    let refused = service
+        .dispatch(
+            &claims,
+            &make_complete_auth(DirectCompleteStep::Freeze, tampered),
+            11,
+        )
+        .await
+        .unwrap();
+    refused.validate("deployment").unwrap();
+    assert!(refused.sessions.is_empty());
+    assert!(refused.authorizations.is_empty());
+    assert_eq!(refused.errors.len(), 1);
+    assert_eq!(refused.errors[0].code, DirectItemErrorCode::Conflict);
+}

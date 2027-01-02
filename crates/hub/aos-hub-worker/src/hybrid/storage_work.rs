@@ -379,11 +379,12 @@ pub(super) async fn execute_storage_work(
     };
     let result = match execution {
         Ok(result) => result,
-        Err(_error) => {
+        Err(error) => {
             worker::console_error!(
-                "storage_work_failed plan={} operation={}",
+                "storage_work_failed plan={} operation={} reason={}",
                 plan.plan_id,
                 operation_kind,
+                crate::direct_upload::journal::refusal_category(&error),
             );
             return Response::error("storage work failed", 503);
         }

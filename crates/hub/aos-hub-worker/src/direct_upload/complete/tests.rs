@@ -1166,3 +1166,210 @@ async fn committed_session_at_freeze_returns_committed_without_unavailable_error
     assert_eq!(output.sessions[0].session, item.complete.session);
     assert_eq!(output.sessions[0].state, DirectSessionState::Committed);
 }
+
+#[tokio::test]
+async fn committed_freeze_with_legacy_authorization_never_prepares_or_emits_unavailable() {
+    struct LegacyCommittedFreezeRuntime {
+        fixture: Fixture,
+        prepared: std::cell::Cell<usize>,
+        settled_calls: std::cell::Cell<usize>,
+        fail_settlement: bool,
+        failures: std::cell::RefCell<Vec<FailurePhase>>,
+    }
+
+    #[async_trait::async_trait(?Send)]
+    impl Runtime for LegacyCommittedFreezeRuntime {
+        fn maximum(&self) -> usize {
+            1
+        }
+
+        fn failed(&self, phase: FailurePhase, _context: &DirectRequestContext) {
+            self.failures.borrow_mut().push(phase);
+        }
+
+        fn fresh_context(&self, original: &DirectRequestContext) -> Result<DirectRequestContext> {
+            Ok(original.clone())
+        }
+
+        async fn logical(
+            &self,
+            context: &DirectRequestContext,
+            value: DirectUploadLogicalRequest,
+        ) -> Result<LogicalReply> {
+            assert!(matches!(
+                value,
+                DirectUploadLogicalRequest::Authorize {
+                    action: DirectLogicalAction::Complete,
+                    complete_step: Some(DirectCompleteStep::Freeze),
+                    ..
+                }
+            ));
+            let status = DirectSessionStatus {
+                session: self.fixture.complete.session.clone(),
+                resource_version: WireInteger::new(
+                    self.fixture.complete.expected_resource_version.get() + 1,
+                ),
+                intent: self.fixture.admission.intent.clone(),
+                placements: self
+                    .fixture
+                    .complete
+                    .manifests
+                    .iter()
+                    .map(|manifest| manifest.placement.clone())
+                    .collect(),
+                state: DirectSessionState::Committed,
+                parts: Vec::new(),
+                next_cursor: None,
+                outstanding_grants: false,
+            };
+            // Simulate an older Native that still emitted `authorizations`
+            // alongside `state: Committed` (via expanded session_summaries).
+            let authorization = DirectSessionAuthorization {
+                session: self.fixture.complete.session.clone(),
+                operation_id: self.fixture.complete.operation_id.clone(),
+                expected_resource_version: Some(self.fixture.complete.expected_resource_version),
+                complete_intent: Some(self.fixture.complete.clone()),
+            };
+            let reply = DirectUploadLogicalReply {
+                admissions: vec![self.fixture.admission.clone()],
+                sessions: vec![status],
+                session_summaries: Vec::new(),
+                authorizations: vec![authorization],
+                baseline_permissions: Vec::new(),
+                errors: Vec::new(),
+            };
+            let signed = sign_direct_logical_reply(
+                &StorageWorkKey::new([21; 32]).unwrap(),
+                &DirectLogicalReplyEnvelope {
+                    context: context.clone(),
+                    reply: reply.clone(),
+                },
+            )
+            .unwrap();
+            Ok(LogicalReply {
+                reply,
+                signed,
+                context: context.clone(),
+            })
+        }
+
+        async fn prepare(
+            &self,
+            _context: &DirectRequestContext,
+            _admission: DirectUploadAdmission,
+            _complete: DirectCompleteRequest,
+        ) -> Result<Option<Ready>> {
+            self.prepared.set(self.prepared.get() + 1);
+            anyhow::bail!("direct original admission absent")
+        }
+
+        async fn reserve(
+            &self,
+            _context: &DirectRequestContext,
+            _ready: Ready,
+        ) -> Result<Reserved> {
+            anyhow::bail!("reserve must not run for an already-Committed session")
+        }
+
+        async fn promote(
+            &self,
+            _reserved: Reserved,
+            _permission: &LogicalReply,
+        ) -> Result<Option<Published>> {
+            anyhow::bail!("promote must not run for an already-Committed session")
+        }
+
+        async fn acknowledge(
+            &self,
+            _item: &Published,
+            _committed: &LogicalReply,
+            _public_bytes: &[u8],
+        ) -> Result<()> {
+            anyhow::bail!("acknowledge must not run for an already-Committed session")
+        }
+
+        async fn settle_committed(
+            &self,
+            _context: &DirectRequestContext,
+            admission: &DirectUploadAdmission,
+            complete: &DirectCompleteRequest,
+            committed: &LogicalReply,
+            public_bytes: &[u8],
+        ) -> Result<()> {
+            self.settled_calls.set(self.settled_calls.get() + 1);
+            // Prove that Native's signed Freeze `Committed` reply satisfies
+            // `direct_guard`'s cryptographic commit verifier directly.
+            crate::direct_guard::authenticate_native_commit_for_originals(
+                &StorageWorkKey::new([21; 32]).unwrap(),
+                admission,
+                complete,
+                &committed.context,
+                public_bytes,
+                &committed.signed.body,
+                &committed.signed.signature,
+                111,
+            )?;
+            if self.fail_settlement {
+                anyhow::bail!("simulated post-commit DO settlement transient failure");
+            }
+            Ok(())
+        }
+    }
+
+    let item = fixture(0);
+    let (context, public_bytes) = public(std::slice::from_ref(&item));
+
+    // 1. Even if Native included `authorizations` alongside `Committed`, Worker
+    //    skips `prepare`, invokes `settle_committed`, and returns Committed with
+    //    zero errors.
+    let runtime = LegacyCommittedFreezeRuntime {
+        fixture: item.clone(),
+        prepared: std::cell::Cell::new(0),
+        settled_calls: std::cell::Cell::new(0),
+        fail_settlement: false,
+        failures: std::cell::RefCell::new(Vec::new()),
+    };
+    let mut output = response();
+    run(
+        &runtime,
+        &context,
+        &public_bytes,
+        vec![item.complete.clone()],
+        &mut output,
+    )
+    .await;
+    output.validate().unwrap();
+    assert!(output.errors.is_empty(), "{:?}", output.errors);
+    assert!(runtime.failures.borrow().is_empty());
+    assert_eq!(runtime.prepared.get(), 0);
+    assert_eq!(runtime.settled_calls.get(), 1);
+    assert_eq!(output.sessions.len(), 1);
+    assert_eq!(output.sessions[0].state, DirectSessionState::Committed);
+
+    // 2. Even if `settle_committed` fails transiently, Worker records a
+    //    diagnostic failure phase but NEVER emits `errors: [Unavailable]`
+    //    alongside the authoritative `Committed` status.
+    let failing = LegacyCommittedFreezeRuntime {
+        fixture: item.clone(),
+        prepared: std::cell::Cell::new(0),
+        settled_calls: std::cell::Cell::new(0),
+        fail_settlement: true,
+        failures: std::cell::RefCell::new(Vec::new()),
+    };
+    let mut output_fail = response();
+    run(
+        &failing,
+        &context,
+        &public_bytes,
+        vec![item.complete.clone()],
+        &mut output_fail,
+    )
+    .await;
+    output_fail.validate().unwrap();
+    assert!(output_fail.errors.is_empty(), "{:?}", output_fail.errors);
+    assert_eq!(*failing.failures.borrow(), [FailurePhase::Acknowledge]);
+    assert_eq!(failing.prepared.get(), 0);
+    assert_eq!(failing.settled_calls.get(), 1);
+    assert_eq!(output_fail.sessions.len(), 1);
+    assert_eq!(output_fail.sessions[0].state, DirectSessionState::Committed);
+}
