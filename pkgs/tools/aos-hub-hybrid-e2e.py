@@ -1711,6 +1711,34 @@ def scenario_h_resume_and_index_recovery(env: HybridEnv, rc2: dict):
         "idempotent CompleteBatch replay on already-Committed session returned committed with zero errors",
     )
 
+    # Simulate post-settlement 24h DO eviction (deleting HybridDirectUpload DO
+    # storage after MarkSettled + staging cleanup) and verify that replaying
+    # CompleteBatch on the already-Committed session STILL returns committed
+    # with zero errors (never state=committed alongside errors=[unavailable]).
+    worker_state = env.work / "worker-state"
+    evicted_dirs = [
+        p for p in worker_state.rglob("*HybridDirectUpload*") if p.is_dir()
+    ] if worker_state.exists() else []
+    assert evicted_dirs, (
+        f"expected HybridDirectUpload DO persistence dir under {worker_state}; "
+        f"found {[str(p.relative_to(worker_state)) for p in worker_state.rglob('*')][:20]}"
+    )
+    stop_proc(env.worker_proc); env.worker_proc = None
+    for d in evicted_dirs:
+        shutil.rmtree(d)
+    env.start_worker(direct=True, local_s3=True)
+    env.wait_ready()
+    evicted_replay = env.rpc("DirectUploadService", "CompleteBatch", {
+        "operationId": secrets.token_hex(32),
+        "items": [complete_item],
+    })
+    env.ok(
+        not evicted_replay.get("errors")
+        and len(evicted_replay.get("sessions", [])) == 1
+        and evicted_replay["sessions"][0].get("state") == "committed",
+        "CompleteBatch replay on already-Committed session after DO eviction returned committed with zero errors",
+    )
+
     # Sub-scenario (h2): Idempotent CommitRegistryPublication replay after a failed index job.
     prior_jobs = int(env.psql(
         f"SELECT COUNT(*) FROM registry_index_jobs WHERE target_publication_id = '{rc3_pub_id}';"

@@ -5,7 +5,7 @@
 //! and provider effects remain ordered within each object. Positive guard
 //! receipts support commit retries without repeating settled provider effects.
 
-use anyhow::{ensure, Result};
+use anyhow::{Result, ensure};
 use aos_hub_db::direct_upload::*;
 
 use super::{
@@ -66,6 +66,21 @@ trait Runtime {
         committed: &LogicalReply,
         public_bytes: &[u8],
     ) -> Result<()>;
+
+    /// Finishes idempotent post-commit guard acknowledgement, staging cleanup,
+    /// and DO settlement when Freeze observes an already-`Committed` session
+    /// (for example, if a prior `Commit` reply was lost before `acknowledge`
+    /// ran). Already-settled or evicted journals are a no-op.
+    async fn settle_committed(
+        &self,
+        _context: &DirectRequestContext,
+        _admission: &DirectUploadAdmission,
+        _complete: &DirectCompleteRequest,
+        _committed: &LogicalReply,
+        _public_bytes: &[u8],
+    ) -> Result<()> {
+        Ok(())
+    }
 }
 
 async fn fresh_logical<R: Runtime>(
@@ -238,6 +253,7 @@ async fn run<R: Runtime>(
             return;
         }
     };
+    let mut already_committed = Vec::new();
     let items = items
         .into_iter()
         .filter_map(|complete| {
@@ -247,11 +263,20 @@ async fn run<R: Runtime>(
                 expected_resource_version: Some(complete.expected_resource_version),
                 complete_intent: Some(complete.clone()),
             };
-            if !frozen.reply.authorizations.contains(&expected) {
-                if !is_settled_terminal(&complete, &frozen.reply) {
-                    runtime.failed(FailurePhase::FreezeAuthorization, context);
-                    missing_authorization(response, &complete, &frozen.reply);
+            if is_settled_terminal(&complete, &frozen.reply) {
+                if is_committed_complete(&complete, &frozen.reply)
+                    && let Some(admission) = frozen.reply.admissions.iter().find(|admission| {
+                        admission.session_id == complete.session.session_id
+                            && admission.logical_fingerprint == complete.session.logical_fingerprint
+                    })
+                {
+                    already_committed.push((admission.clone(), complete));
                 }
+                return None;
+            }
+            if !frozen.reply.authorizations.contains(&expected) {
+                runtime.failed(FailurePhase::FreezeAuthorization, context);
+                missing_authorization(response, &complete, &frozen.reply);
                 return None;
             }
             let admitted = frozen.reply.admissions.iter().find(|admission| {
@@ -265,9 +290,33 @@ async fn run<R: Runtime>(
             admitted.map(|admission| (admission.clone(), complete))
         })
         .collect::<Vec<_>>();
-    merge_reply(response, frozen.reply);
 
     let maximum = runtime.maximum();
+    if !already_committed.is_empty() {
+        // Finish any pending post-commit guard/stage settlement using Native's
+        // signed Freeze `Committed` reply. Already-settled or evicted journals
+        // return immediately, and errors never emit `Unavailable` alongside an
+        // authoritative validated `Committed` status.
+        let frozen_ref = &frozen;
+        let settled = bounded(
+            already_committed
+                .iter()
+                .map(|(admission, complete)| async move {
+                    runtime
+                        .settle_committed(context, admission, complete, frozen_ref, public_bytes)
+                        .await
+                }),
+            maximum,
+        )
+        .await;
+        for result in settled {
+            if result.is_err() {
+                runtime.failed(FailurePhase::Acknowledge, context);
+            }
+        }
+    }
+    merge_reply(response, frozen.reply);
+
     let prepared = bounded(
         items.into_iter().map(|(admission, complete)| async move {
             let identity = complete.operation_id.clone();
@@ -364,8 +413,11 @@ async fn run<R: Runtime>(
         match fresh_logical(runtime, context, value).await {
             Ok(reply) => {
                 pending.retain(|item| {
+                    if is_settled_terminal(&item.complete, &reply.reply) {
+                        return false;
+                    }
                     let allowed = authorized(item, &reply.reply);
-                    if !allowed && !is_settled_terminal(&item.complete, &reply.reply) {
+                    if !allowed {
                         runtime.failed(FailurePhase::BaselineAuthorization, context);
                         missing_authorization(response, &item.complete, &reply.reply);
                     }
@@ -422,8 +474,11 @@ async fn run<R: Runtime>(
         match permission {
             Ok(reply) => {
                 reserved.retain(|item| {
+                    if is_settled_terminal(&item.ready.complete, &reply.reply) {
+                        return false;
+                    }
                     let allowed = authorized(&item.ready, &reply.reply);
-                    if !allowed && !is_settled_terminal(&item.ready.complete, &reply.reply) {
+                    if !allowed {
                         runtime.failed(FailurePhase::PromotionAuthorization, context);
                         missing_authorization(response, &item.ready.complete, &reply.reply);
                     }
@@ -498,18 +553,28 @@ async fn run<R: Runtime>(
             .filter(|item| is_committed(item, &committed.reply))
             .map(|item| async {
                 let result = runtime.acknowledge(item, &committed, public_bytes).await;
-                (&item.ready.complete.operation_id, result)
+                (
+                    &item.ready.complete.operation_id,
+                    &item.ready.complete.session,
+                    result,
+                )
             }),
         maximum,
     )
     .await;
-    merge_reply(response, committed.reply);
-    for (identity, result) in acknowledged {
+    let mut committed_reply = committed.reply;
+    for (identity, session, result) in acknowledged {
         if let Err(error) = result {
             runtime.failed(FailurePhase::Acknowledge, context);
+            // Never surface an authoritative `Committed` status alongside a
+            // retryable `Unavailable` refusal for the same session.
+            committed_reply
+                .sessions
+                .retain(|status| &status.session != session);
             response.errors.push(item_error(identity, &error));
         }
     }
+    merge_reply(response, committed_reply);
 }
 
 fn phase(
@@ -643,19 +708,38 @@ fn fail_ready(response: &mut DirectUploadResponse, ready: &[Ready], error: &anyh
     }
 }
 
-fn is_settled_terminal(complete: &DirectCompleteRequest, reply: &DirectUploadLogicalReply) -> bool {
-    reply.sessions.iter().any(|status| {
-        status.session == complete.session
-            && (status.state == DirectSessionState::Aborted
-                || (status.state == DirectSessionState::Committed
-                    && status.resource_version.get() > complete.expected_resource_version.get()
-                    && status.placements
-                        == complete
-                            .manifests
-                            .iter()
-                            .map(|value| value.placement.clone())
-                            .collect::<Vec<_>>()))
+fn has_item_error(complete: &DirectCompleteRequest, reply: &DirectUploadLogicalReply) -> bool {
+    reply.errors.iter().any(|error| {
+        error.item_id == complete.operation_id || error.item_id == complete.session.session_id
     })
+}
+
+fn is_committed_complete(
+    complete: &DirectCompleteRequest,
+    reply: &DirectUploadLogicalReply,
+) -> bool {
+    !has_item_error(complete, reply)
+        && reply.sessions.iter().any(|status| {
+            status.session == complete.session
+                && status.state == DirectSessionState::Committed
+                && status.resource_version.get() > complete.expected_resource_version.get()
+                && status.placements
+                    == complete
+                        .manifests
+                        .iter()
+                        .map(|value| value.placement.clone())
+                        .collect::<Vec<_>>()
+        })
+}
+
+fn is_settled_terminal(complete: &DirectCompleteRequest, reply: &DirectUploadLogicalReply) -> bool {
+    if has_item_error(complete, reply) {
+        return false;
+    }
+    is_committed_complete(complete, reply)
+        || reply.sessions.iter().any(|status| {
+            status.session == complete.session && status.state == DirectSessionState::Aborted
+        })
 }
 
 fn missing_authorization(
@@ -663,9 +747,7 @@ fn missing_authorization(
     complete: &DirectCompleteRequest,
     reply: &DirectUploadLogicalReply,
 ) {
-    if !reply.errors.iter().any(|error| {
-        error.item_id == complete.operation_id || error.item_id == complete.session.session_id
-    }) {
+    if !has_item_error(complete, reply) {
         response.errors.push(DirectItemError {
             item_id: complete.operation_id.clone(),
             code: DirectItemErrorCode::Unavailable,

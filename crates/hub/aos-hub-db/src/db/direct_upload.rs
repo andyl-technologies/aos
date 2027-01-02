@@ -387,8 +387,13 @@ impl Database {
                     code: DirectItemErrorCode::Conflict
                 }
             );
+            let guard = if record.state == DirectSessionState::Committed {
+                session_identity_guard(&record, now)?
+            } else {
+                current_guard(&record, now)?
+            };
             self.direct_batch(&record)
-                .checked_session_batch(&[current_guard(&record, now)?])
+                .checked_session_batch(&[guard])
                 .await?;
             return Ok(record);
         }

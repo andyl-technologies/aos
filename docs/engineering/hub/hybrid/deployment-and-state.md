@@ -97,7 +97,8 @@ channel promotion across all 256 partitions, OCI tag promotion, `aos image list`
 and `ImageService/ResolveImage`, and public browse-route cache hits), and
 failure-recovery resume checks (reconstructed sealed manifest sessions, stale
 verified and aborted local SQLite checkpoint journal entries, idempotent
-`CompleteBatch` replay on already-committed sessions, and idempotent
+`CompleteBatch` replay on already-committed sessions both before and after
+post-settlement Durable Object eviction, and idempotent
 `CommitRegistryPublication` replay after a failed index job).
 
 The suite runs hermetically inside the Nix build sandbox with no network or KVM

@@ -166,6 +166,103 @@ impl Runtime for WorkerRuntime<'_> {
         )
         .await
     }
+
+    async fn settle_committed(
+        &self,
+        context: &DirectRequestContext,
+        admission: &DirectUploadAdmission,
+        complete: &DirectCompleteRequest,
+        committed: &LogicalReply,
+        public_bytes: &[u8],
+    ) -> Result<()> {
+        let Reply::Original {
+            admission: retained_admission,
+            complete: retained_complete,
+            settled,
+        } = (match storage::call(self.env, admission, Operation::ReadOriginal).await {
+            Ok(reply) => reply,
+            Err(_) => {
+                // Once the 24h post-settlement cleanup alarm deletes DO storage,
+                // `ReadOriginal` returns `"direct original admission absent"`.
+                // Alarm deletion is strictly gated on `settled == true`, so
+                // guard acknowledgement and staging cleanup already succeeded.
+                return Ok(());
+            }
+        })
+        else {
+            anyhow::bail!("direct committed replay original reply invalid");
+        };
+        if settled.is_some() {
+            // Already settled (`Committed` -> guards acknowledged, staging
+            // disposed, and `MarkSettled` recorded); nothing left to do.
+            return Ok(());
+        }
+        require_historical_original(
+            admission,
+            complete,
+            &retained_admission,
+            retained_complete.as_ref(),
+        )?;
+
+        let mut guards = Vec::new();
+        for placement in &admission.placements {
+            if let Some((evidence, guard)) = crate::direct_guard::read_publication(
+                self.env,
+                admission,
+                complete,
+                placement.placement_id,
+                context,
+            )
+            .await?
+            {
+                guard.validate_placement_for(
+                    admission,
+                    complete,
+                    &evidence,
+                    &context.deployment_id,
+                )?;
+                guards.push(guard);
+            }
+        }
+
+        let placement_ids = admission
+            .placements
+            .iter()
+            .map(|placement| placement.placement_id)
+            .collect::<Vec<_>>();
+        journal::settle_committed_session(
+            &placement_ids,
+            || async {
+                for guard in &guards {
+                    committed
+                        .context
+                        .foreground
+                        .validate_at(guard_latest_now(self.env)?)?;
+                    crate::direct_guard::acknowledge_native_commit(
+                        self.env,
+                        admission,
+                        complete,
+                        guard,
+                        &committed.context,
+                        public_bytes,
+                        &committed.signed.body,
+                        &committed.signed.signature,
+                    )
+                    .await?;
+                }
+                Ok(())
+            },
+            |placement_id| async move {
+                cleanup_committed_stage(self.env, admission, complete, placement_id).await
+            },
+            || async {
+                storage::call(self.env, admission, Operation::MarkSettled)
+                    .await
+                    .map(|_| ())
+            },
+        )
+        .await
+    }
 }
 
 async fn prepare(
@@ -191,6 +288,7 @@ async fn prepare(
         let Reply::Original {
             admission: retained_admission,
             complete: retained_complete,
+            ..
         } = storage::call(env, &admission, Operation::ReadOriginal).await?
         else {
             anyhow::bail!("direct historical original absent");

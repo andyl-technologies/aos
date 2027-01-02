@@ -538,6 +538,7 @@ async fn retained_created_state(
     let Reply::Original {
         admission: retained,
         complete,
+        ..
     } = storage::call(env, admission, Operation::ReadOriginal).await?
     else {
         anyhow::bail!("direct retained creation original absent");

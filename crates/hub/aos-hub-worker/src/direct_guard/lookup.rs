@@ -1,6 +1,6 @@
 //! Fresh independently keyed readback of canonical durable producer originals.
 
-use anyhow::{ensure, Result};
+use anyhow::{Result, ensure};
 use aos_hub_db::direct_upload::*;
 use futures_util::StreamExt as _;
 use worker::{Env, Headers, Method, Request, RequestInit, Response, State};
@@ -397,6 +397,7 @@ pub(super) async fn validate_originals(
     let storage::Reply::Original {
         admission: original,
         complete: frozen,
+        ..
     } = storage::call(env, admission, storage::Operation::ReadOriginal).await?
     else {
         anyhow::bail!("direct producer original lookup differs");

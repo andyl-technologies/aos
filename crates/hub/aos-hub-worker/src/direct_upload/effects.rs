@@ -392,8 +392,14 @@ async fn closed_stage_receipt(
     let Some(terminal) = effect.terminal else {
         return Ok(None);
     };
-    let closed: verification::ClosedStage = serde_json::from_value(terminal)
-        .map_err(|_| anyhow::anyhow!("direct stage close receipt malformed"))?;
+    let closed = match journal::decode_closed_stage_terminal(terminal)? {
+        journal::DecodedClosedStage::Managed { object } => {
+            verification::ClosedStage::Managed { object }
+        }
+        journal::DecodedClosedStage::External { result } => {
+            verification::ClosedStage::External { result }
+        }
+    };
     Ok(Some(closed))
 }
 
