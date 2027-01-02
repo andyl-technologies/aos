@@ -1,8 +1,10 @@
 //! Append-only package provenance transparency log validation and extension.
 
+use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
@@ -34,42 +36,261 @@ pub(in crate::registry_ops) struct PackageProvenanceTransparencyLogEntry {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(in crate::registry_ops) struct PackageProvenanceTransparencyLogBody {
-    pub(in crate::registry_ops) schema: String,
-    pub(in crate::registry_ops) sequence: u64,
+pub(crate) struct PackageProvenanceTransparencyLogBody {
+    pub(crate) schema: String,
+    pub(crate) sequence: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(in crate::registry_ops) previous_entry_hash: Option<String>,
-    pub(in crate::registry_ops) package: String,
-    pub(in crate::registry_ops) version: String,
-    pub(in crate::registry_ops) platform: String,
-    pub(in crate::registry_ops) store_path: String,
-    pub(in crate::registry_ops) nar_hash: String,
-    pub(in crate::registry_ops) nar_size: u64,
+    pub(crate) previous_entry_hash: Option<String>,
+    pub(crate) package: String,
+    pub(crate) version: String,
+    pub(crate) platform: String,
+    pub(crate) store_path: String,
+    pub(crate) nar_hash: String,
+    pub(crate) nar_size: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(in crate::registry_ops) root_digest: Option<String>,
+    pub(crate) root_digest: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(in crate::registry_ops) root_hash: Option<String>,
+    pub(crate) root_hash: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(in crate::registry_ops) root_hash_sig: Option<String>,
-    pub(in crate::registry_ops) provenance: String,
-    pub(in crate::registry_ops) measurement: String,
+    pub(crate) root_hash_sig: Option<String>,
+    pub(crate) provenance: String,
+    pub(crate) measurement: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) source: Option<PackageProvenanceTransparencySource>,
-    pub(super) statement: PackageProvenanceTransparencyStatement,
+    pub(crate) source: Option<PackageProvenanceTransparencySource>,
+    pub(crate) statement: PackageProvenanceTransparencyStatement,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct PackageProvenanceTransparencySource {
-    pub(super) store_path: String,
-    pub(super) nar_hash: String,
+pub(crate) struct PackageProvenanceTransparencySource {
+    pub(crate) store_path: String,
+    pub(crate) nar_hash: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct PackageProvenanceTransparencyStatement {
-    pub(super) path: String,
-    pub(super) jsonl_sha256: String,
+pub(crate) struct PackageProvenanceTransparencyStatement {
+    pub(crate) path: String,
+    pub(crate) jsonl_sha256: String,
+}
+
+/// Deterministic pending transparency-log record queued by concurrent entry
+/// authoring or predecessor reuse before hash-chained emission.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PendingTransparencyRecord {
+    /// Output companion sort key matching sequential group-entry ordering
+    /// (for example `"deploymentArtifact"` before `"deploymentArtifact.dev"`).
+    pub(crate) companion_output: String,
+    /// Unchained entry metadata (`sequence` and `previous_entry_hash` are
+    /// assigned deterministically when the batch flushes).
+    pub(crate) body: PackageProvenanceTransparencyLogBody,
+}
+
+impl PendingTransparencyRecord {
+    /// Builds a validated pending record from freshly signed publication
+    /// evidence without reading or writing `transparency/package-provenance.jsonl`.
+    pub(in crate::registry_ops) fn from_publication(
+        dir: &Path,
+        coordinate: crate::registry_ops::PackageCoordinate<'_>,
+        companion_output: &str,
+        info: &StorePathInfo,
+        source_info: Option<&StorePathInfo>,
+        artifact: &PublishProvenanceArtifact,
+        provenance_file_path: &Path,
+    ) -> Result<Self> {
+        let crate::registry_ops::PackageCoordinate {
+            name,
+            version,
+            platform,
+        } = coordinate;
+        let root_digest = artifact
+            .attestation
+            .root_digest
+            .as_deref()
+            .context("package transparency entry missing root_digest")?;
+        let root_hash = artifact.attestation.root_hash.clone();
+        let root_hash_sig = artifact.attestation.root_hash_sig.clone();
+        if root_hash.is_some() != root_hash_sig.is_some() {
+            bail!(
+                "package transparency entry root_hash and root_hash_sig must be declared together"
+            );
+        }
+        let provenance = artifact
+            .attestation
+            .provenance
+            .as_deref()
+            .context("package transparency entry missing provenance")?;
+        if artifact.path != provenance {
+            bail!(
+                "package transparency entry provenance path mismatch: expected '{}', got '{}'",
+                provenance,
+                artifact.path
+            );
+        }
+        let provenance_file_ref = registry_relative_path(dir, provenance_file_path)?;
+        if provenance_file_ref != artifact.path {
+            bail!(
+                "package transparency entry provenance file mismatch: expected '{}', got '{}'",
+                artifact.path,
+                provenance_file_ref
+            );
+        }
+        ensure_safe_package_provenance_statement_path(&provenance_file_ref)?;
+        let measurement = artifact
+            .attestation
+            .measurement
+            .as_deref()
+            .context("package transparency entry missing measurement")?;
+
+        Ok(Self {
+            companion_output: companion_output.to_owned(),
+            body: PackageProvenanceTransparencyLogBody {
+                schema: PACKAGE_PROVENANCE_TRANSPARENCY_SCHEMA.to_string(),
+                sequence: 0,
+                previous_entry_hash: None,
+                package: name.to_string(),
+                version: version.to_string(),
+                platform: platform.to_string(),
+                store_path: info.path.clone(),
+                nar_hash: info.nar_hash.clone(),
+                nar_size: info.nar_size,
+                root_digest: Some(root_digest.to_string()),
+                root_hash,
+                root_hash_sig,
+                provenance: provenance.to_string(),
+                measurement: measurement.to_string(),
+                source: source_info.map(|source| PackageProvenanceTransparencySource {
+                    store_path: source.path.clone(),
+                    nar_hash: source.nar_hash.clone(),
+                }),
+                statement: PackageProvenanceTransparencyStatement {
+                    path: artifact.path.clone(),
+                    jsonl_sha256: format!("sha256:{}", sha256_hex(artifact.jsonl.as_bytes())),
+                },
+            },
+        })
+    }
+
+    fn sort_key(&self) -> (&str, &str, &str, &str, &str) {
+        (
+            self.body.package.as_str(),
+            self.body.version.as_str(),
+            self.body.platform.as_str(),
+            self.companion_output.as_str(),
+            self.body.provenance.as_str(),
+        )
+    }
+}
+
+/// Thread-safe batch collector that emits package provenance transparency-log
+/// entries in canonical deterministic order in a single O(N) pass.
+#[derive(Debug, Default)]
+pub(crate) struct TransparencyLogBatch {
+    pending: Mutex<Vec<PendingTransparencyRecord>>,
+}
+
+impl TransparencyLogBatch {
+    /// Creates an empty transparency-log batch.
+    #[must_use]
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    /// Queues one validated transparency record for deterministic emission.
+    pub(crate) fn push(&self, record: PendingTransparencyRecord) {
+        self.pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(record);
+    }
+
+    /// Sorts all queued records deterministically, verifies `HEAD` continuity
+    /// once, chains sequence numbers and entry hashes in a single pass, and
+    /// appends the newly chained lines to `transparency/package-provenance.jsonl`.
+    pub(crate) fn flush(&self, dir: &Path) -> Result<usize> {
+        let mut records = {
+            let mut pending = self
+                .pending
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            std::mem::take(&mut *pending)
+        };
+        if records.is_empty() {
+            return Ok(0);
+        }
+        records.sort_by(|left, right| left.sort_key().cmp(&right.sort_key()));
+
+        let path = dir.join(PACKAGE_PROVENANCE_TRANSPARENCY_LOG);
+        ensure_transparency_log_extends_head(dir, &path)?;
+
+        let (mut next_sequence, mut previous_entry_hash, existing_entries) = if let Some(content) =
+            crate::fs_io::read_bounded_utf8_optional(&path, MAX_TRANSPARENCY_LOG_BYTES)?
+        {
+            parse_package_provenance_transparency_log(&content, &path.display().to_string())?
+        } else {
+            (0, None, Vec::new())
+        };
+
+        let mut by_provenance: HashMap<String, PackageProvenanceTransparencyLogBody> =
+            existing_entries
+                .into_iter()
+                .map(|entry| (entry.body.provenance.clone(), entry.body))
+                .collect();
+
+        let mut new_lines = String::new();
+        let mut appended = 0usize;
+        for record in records {
+            let mut body = record.body;
+            if let Some(existing) = by_provenance.get(&body.provenance) {
+                let mut expected = body.clone();
+                expected.sequence = existing.sequence;
+                expected.previous_entry_hash = existing.previous_entry_hash.clone();
+                if *existing == expected {
+                    continue;
+                }
+                bail!(
+                    "package transparency provenance '{}' is already bound to different publication metadata",
+                    body.provenance
+                );
+            }
+
+            body.sequence = next_sequence;
+            body.previous_entry_hash = previous_entry_hash.clone();
+            let entry_hash = package_provenance_transparency_entry_hash(&body)?;
+            let entry = PackageProvenanceTransparencyLogEntry {
+                body: body.clone(),
+                entry_hash: entry_hash.clone(),
+            };
+            let line = serde_json::to_string(&entry)
+                .context("serializing package transparency log entry")?;
+            new_lines.push_str(&line);
+            new_lines.push('\n');
+
+            by_provenance.insert(body.provenance.clone(), body);
+            previous_entry_hash = Some(entry_hash);
+            next_sequence = next_sequence
+                .checked_add(1)
+                .context("package transparency log sequence overflow")?;
+            appended += 1;
+        }
+
+        if appended == 0 {
+            return Ok(0);
+        }
+
+        let parent = path
+            .parent()
+            .with_context(|| format!("transparency log path has no parent: {}", path.display()))?;
+        fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
+        let mut file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .with_context(|| format!("opening {}", path.display()))?;
+        file.write_all(new_lines.as_bytes())
+            .with_context(|| format!("writing {}", path.display()))?;
+        Ok(appended)
+    }
 }
 
 pub(in crate::registry_ops) fn append_package_provenance_transparency_log(

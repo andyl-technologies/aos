@@ -30,8 +30,9 @@ pub fn sign_statement_dsse_jsonl(
     let payload =
         serde_json::to_vec(statement).context("serializing package provenance statement")?;
     let pae = dsse_pae(DSSE_PAYLOAD_TYPE, &payload);
-    let signature = crate::security::sign_payload_signature(key_path, DSSE_SIGNATURE_NAMESPACE, &pae)
-        .with_context(|| format!("signing package provenance DSSE envelope with '{key_id}'"))?;
+    let signature =
+        crate::security::sign_payload_signature(key_path, DSSE_SIGNATURE_NAMESPACE, &pae)
+            .with_context(|| format!("signing package provenance DSSE envelope with '{key_id}'"))?;
     let envelope = DsseEnvelope {
         payload_type: DSSE_PAYLOAD_TYPE.to_string(),
         payload: base64::engine::general_purpose::STANDARD.encode(&payload),
@@ -59,7 +60,7 @@ pub struct ProvenanceSignature {
 
 /// Signs exact DSSE pre-authentication encoding bytes without exposing keys.
 #[async_trait]
-pub trait ProvenanceSigner: Send {
+pub trait ProvenanceSigner: Send + Sync {
     /// Returns the preauthenticated roster key id used in statement metadata.
     fn key_id(&self) -> &str;
 
@@ -70,14 +71,15 @@ pub trait ProvenanceSigner: Send {
 
     /// Signs `payload` in the package-provenance SSHSIG namespace.
     ///
-    /// Implementations must independently verify the returned signature and
-    /// all provider-policy bindings before returning it.
+    /// Implementations must be safe for concurrent signing across independent
+    /// package entries and must independently verify the returned signature
+    /// and all provider-policy bindings before returning it.
     ///
     /// # Errors
     ///
     /// Returns an error when provider policy, request binding, or signature
     /// verification fails.
-    async fn sign_provenance(&mut self, payload: &[u8]) -> Result<ProvenanceSignature>;
+    async fn sign_provenance(&self, payload: &[u8]) -> Result<ProvenanceSignature>;
 }
 
 /// Signs a statement through a keyless provenance adapter and emits DSSE JSONL.
@@ -92,7 +94,7 @@ pub trait ProvenanceSigner: Send {
 /// or envelope serialization fails.
 pub async fn sign_statement_dsse_jsonl_external(
     statement: &serde_json::Value,
-    signer: &mut dyn ProvenanceSigner,
+    signer: &dyn ProvenanceSigner,
 ) -> Result<String> {
     let key_id = signer.key_id().to_string();
     if key_id.is_empty() {
@@ -150,7 +152,7 @@ mod tests {
             Some(&self.trusted_key)
         }
 
-        async fn sign_provenance(&mut self, payload: &[u8]) -> Result<ProvenanceSignature> {
+        async fn sign_provenance(&self, payload: &[u8]) -> Result<ProvenanceSignature> {
             Ok(ProvenanceSignature {
                 key_id: self.key_id.clone(),
                 provider_operation_id: "test-operation".to_string(),
@@ -172,13 +174,13 @@ mod tests {
         let trusted_key = key.trust_key_line("registry");
         let key_id = "builder-key";
         let statement = serde_json::json!({"_type": "https://in-toto.io/Statement/v1"});
-        let mut signer = ExternalTestSigner {
+        let signer = ExternalTestSigner {
             private_key,
             trusted_key: trusted_key.clone(),
             key_id: key_id.to_string(),
         };
 
-        let jsonl = sign_statement_dsse_jsonl_external(&statement, &mut signer)
+        let jsonl = sign_statement_dsse_jsonl_external(&statement, &signer)
             .await
             .unwrap();
         let (verified, verified_key_id) = verify_statement_dsse_jsonl(

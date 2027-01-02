@@ -45,6 +45,7 @@ pub(super) fn validate_and_introspect_publish_inputs<'a>(
     target: &RegistryPublishTarget<'_>,
     request: &PublishRequest<'a>,
     external_provenance_signer: Option<&dyn ProvenanceSigner>,
+    signer_prevalidated: bool,
 ) -> Result<ValidatedPublishInputs<'a>> {
     let RegistryPublishTarget {
         config,
@@ -79,7 +80,9 @@ pub(super) fn validate_and_introspect_publish_inputs<'a>(
 
     validate_registry_name(name)?;
     ensure_writable_registry_clone(name, dir)?;
-    if let Some(signer) = external_provenance_signer {
+    if let Some(signer) = external_provenance_signer
+        && !signer_prevalidated
+    {
         validate_external_provenance_signer(dir, signer)?;
     }
     if let Some(name) = name_override {

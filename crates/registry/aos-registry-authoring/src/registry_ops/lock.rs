@@ -138,13 +138,13 @@ impl Drop for RepoLock {
 
 /// Exclusive advisory lock (`.git/apr-publish.lock`) serializing publication
 /// critical sections that update append-only registry state.
-pub(in crate::registry_ops) struct RegistryPublishLock {
+pub(crate) struct RegistryPublishLock {
     _lock: RepoLock,
 }
 
 impl RegistryPublishLock {
     /// Acquires an exclusive publish lock, failing if already held.
-    pub(in crate::registry_ops) fn acquire(dir: &Path) -> Result<Self> {
+    pub(crate) fn acquire(dir: &Path) -> Result<Self> {
         Ok(Self {
             _lock: RepoLock::acquire(dir, PUBLISH_LOCK_FILE, "publish")?,
         })

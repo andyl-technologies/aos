@@ -2,7 +2,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::time::Duration;
 
 use anyhow::{Context as _, Result, bail};
@@ -10,10 +11,11 @@ use aos_oci_types::CONTAINER_RELEASE_SIDECAR_PATH;
 use aos_registry_authoring::provenance::{ProvenanceSignature, ProvenanceSigner};
 use aos_registry_authoring::registry::container_stage::prepare_container_stage;
 use aos_registry_authoring::registry::release::{
-    CanonicalRegistryEntryAuthor, INTENT_SCHEMA, RegistryCommitIdentity, RegistryGitObjectKind,
-    RegistryGitSignature, RegistryGitSigningRequest, RegistryObjectSigner,
-    RegistryPackagePublication, RegistryReleaseIntent, RegistryReleaseLifecycle,
-    RegistryReleaseTransaction, require_active_signing_key,
+    CanonicalRegistryEntryAuthor, FinalizedRegistryRelease, INTENT_SCHEMA, PrepareRegistryOptions,
+    RegistryCommitIdentity, RegistryGitObjectKind, RegistryGitSignature, RegistryGitSigningRequest,
+    RegistryObjectSigner, RegistryPackagePublication, RegistryReleaseIntent,
+    RegistryReleaseLifecycle, RegistryReleaseTransaction, extract_predecessor_registry_commit_tree,
+    require_active_signing_key,
 };
 use aos_registry_authoring::registry::tuf::{
     MetadataSigningIdentity, MetadataSigningRequest, RegistryMetadataSigner,
@@ -85,7 +87,7 @@ pub(super) async fn prepare(
         args.signer_config.as_deref(),
         Duration::from_secs(args.signer_timeout_seconds),
     )?;
-    let mut signer = ReleaseRegistrySigner {
+    let signer = ReleaseRegistrySigner {
         external,
         plan: &plan,
         plan_digest,
@@ -93,7 +95,7 @@ pub(super) async fn prepare(
         requirement: provenance_requirement,
         key: provenance_key,
         verification_identity: &args.provenance_verification_identity,
-        seen_nonces: BTreeSet::new(),
+        seen_nonces: Mutex::new(BTreeSet::new()),
     };
 
     let registry_key = read_key_spec(&args.registry_key, "registry catalog metadata")?;
@@ -111,11 +113,12 @@ pub(super) async fn prepare(
         requirement: registry_requirement,
         key: registry_key,
         verification_identity: &args.registry_verification_identity,
-        seen_nonces: BTreeSet::new(),
+        seen_nonces: Mutex::new(BTreeSet::new()),
     };
 
     let intent = registry_intent(&plan, &report, plan_digest)?;
     let publications = publication_map(&plan)?;
+    let expected_nars = expected_nar_map(&report);
     let config = ApmConfig::load(ProfileScope::User)?;
     // Hub destinations are owner/name pairs; local authoring uses the name
     // committed in the source registry's manifest.
@@ -132,25 +135,43 @@ pub(super) async fn prepare(
         .tempdir_in(output_parent)?;
     let staged_output = staging.path().join("prepared");
 
+    let predecessor_registry = if !args.no_delta_reuse
+        && let Some(bundle) = args.predecessor_bundle.as_deref()
+    {
+        Some(materialize_verified_predecessor_registry(
+            &plan,
+            bundle,
+            &args.predecessor_trusted_keys,
+            staging.path(),
+        )?)
+    } else {
+        None
+    };
+
     let (transaction, prepared) = {
         let mut author = CanonicalRegistryEntryAuthor::new(
             &config,
             &authoring_registry,
             &publications,
             &intent.entries,
-            &mut signer,
+            &signer,
             printer,
-        );
+        )
+        .with_expected_nars(expected_nars);
         intent
-            .prepare_with_metadata_signer_and_container_graph(
+            .prepare_with_options(
                 &args.source_registry,
                 &staged_output,
                 &mut author,
-                container_release
-                    .as_ref()
-                    .map(|attachment| attachment.canonical_bytes.as_slice()),
-                &mut metadata_signer,
-                container_graph.as_ref(),
+                Some(&mut metadata_signer),
+                PrepareRegistryOptions {
+                    container_release: container_release
+                        .as_ref()
+                        .map(|attachment| attachment.canonical_bytes.as_slice()),
+                    container_graph: container_graph.as_ref(),
+                    predecessor_registry: predecessor_registry.as_deref(),
+                    authoring_concurrency: None,
+                },
             )
             .await?
     };
@@ -427,6 +448,118 @@ fn read_key_spec(spec: &str, role: &str) -> Result<(String, String)> {
     Ok((key_id.to_string(), trust_line))
 }
 
+fn expected_nar_map(report: &BuildReportV1) -> BTreeMap<String, (String, u64)> {
+    report
+        .outputs
+        .iter()
+        .map(|output| {
+            (
+                output.store_path.clone(),
+                (output.nar_hash.clone(), output.nar_size),
+            )
+        })
+        .collect()
+}
+
+/// Cryptographically verifies a predecessor release bundle offline and
+/// materializes its finalized registry commit tree into a temporary directory
+/// under `staging_dir` for fail-closed reuse during `prepare-registry`.
+///
+/// Unverified bare directories without a valid signed `release-manifest.json`
+/// are rejected fail-closed. Only regular Git blobs under the registry
+/// metadata, catalog, store graph, provenance, and transparency trees are
+/// extracted.
+fn materialize_verified_predecessor_registry(
+    plan: &ReleasePlan,
+    bundle: &Path,
+    trusted_key_specs: &[String],
+    staging_dir: &Path,
+) -> Result<PathBuf> {
+    if trusted_key_specs.is_empty() {
+        bail!(
+            "verifying predecessor bundle {} requires --predecessor-trusted-key",
+            bundle.display()
+        );
+    }
+    let manifest_path = bundle.join("release-manifest.json");
+    let manifest_meta = fs::symlink_metadata(&manifest_path).with_context(|| {
+        format!(
+            "predecessor bundle {} lacks release-manifest.json; unverified bare directories are rejected",
+            bundle.display()
+        )
+    })?;
+    if !manifest_meta.file_type().is_file() {
+        bail!(
+            "predecessor bundle manifest {} must be a regular file",
+            manifest_path.display()
+        );
+    }
+
+    let captured = capture::bundle(bundle)
+        .with_context(|| format!("capturing predecessor bundle {}", bundle.display()))?;
+    let trusted = super::verify::load_trusted_keys(trusted_key_specs)?;
+    let summary = aos_release_format::verify::verify_release(
+        &captured.plan_bytes,
+        &captured.manifest_bytes,
+        &captured.files,
+        &trusted,
+    )
+    .with_context(|| format!("verifying predecessor bundle {}", bundle.display()))?;
+    let pred_plan: ReleasePlan =
+        canonical::from_slice(&captured.plan_bytes, "predecessor release plan")?;
+    if pred_plan.registry != plan.registry {
+        bail!(
+            "predecessor bundle belongs to registry {}, not {}",
+            pred_plan.registry,
+            plan.registry
+        );
+    }
+    if let Some(expected) = &plan.qualification_predecessor
+        && (expected.registry != pred_plan.registry
+            || expected.release_id != summary.release_id
+            || expected.manifest_digest != summary.manifest_digest)
+    {
+        bail!(
+            "predecessor bundle {} does not match planned qualification_predecessor {}",
+            summary.release_id,
+            expected.release_id
+        );
+    }
+
+    let verified_files: BTreeMap<&str, (u64, Sha256Digest)> = captured
+        .files
+        .iter()
+        .map(|file| (file.path.as_str(), (file.size_bytes, file.sha256)))
+        .collect();
+    let finalization_rel = "evidence/registry-finalization.json";
+    let &(expected_size, expected_sha256) = verified_files
+        .get(finalization_rel)
+        .with_context(|| format!("verified predecessor bundle lacks {finalization_rel}"))?;
+    let finalization_path = bundle.join(finalization_rel);
+    let finalization_bytes =
+        capture::control_file(&finalization_path, "predecessor registry finalization")?;
+    if u64::try_from(finalization_bytes.len())? != expected_size
+        || Sha256Digest::of_bytes(&finalization_bytes) != expected_sha256
+    {
+        bail!("predecessor {finalization_rel} changed after manifest verification");
+    }
+    canonical::require_canonical(&finalization_bytes, "predecessor registry finalization")?;
+    let finalized: FinalizedRegistryRelease =
+        canonical::from_slice(&finalization_bytes, "predecessor registry finalization")?;
+    if finalized.registry != plan.registry {
+        bail!(
+            "predecessor registry finalization belongs to {}, not {}",
+            finalized.registry,
+            plan.registry
+        );
+    }
+
+    let objects_dir = bundle.join("registry").join("objects");
+    let tree_dir = staging_dir.join("predecessor-tree");
+    extract_predecessor_registry_commit_tree(&objects_dir, &finalized.commit, &tree_dir)?;
+    Ok(tree_dir)
+}
+
 struct ReleaseRegistrySigner<'a> {
     external: ExternalSigner,
     plan: &'a ReleasePlan,
@@ -435,7 +568,7 @@ struct ReleaseRegistrySigner<'a> {
     requirement: &'a SignerRequirement,
     key: (String, String),
     verification_identity: &'a str,
-    seen_nonces: BTreeSet<String>,
+    seen_nonces: Mutex<BTreeSet<String>>,
 }
 
 fn resolve_registry_signer<'a>(
@@ -459,7 +592,7 @@ fn resolve_registry_signer<'a>(
         requirement: registry_requirement,
         key: registry_key,
         verification_identity: &args.registry_verification_identity,
-        seen_nonces: BTreeSet::new(),
+        seen_nonces: Mutex::new(BTreeSet::new()),
     })
 }
 
@@ -533,13 +666,17 @@ impl ReleaseRegistrySigner<'_> {
         Ok(armored_signature)
     }
 
-    fn fresh_nonce(&mut self) -> Result<String> {
-        aos_crypto::nonce::try_unique_random_hex::<32>(&mut self.seen_nonces)
+    fn fresh_nonce(&self) -> Result<String> {
+        let mut seen = self
+            .seen_nonces
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        aos_crypto::nonce::try_unique_random_hex::<32>(&mut seen)
             .context("could not allocate a unique registry signer nonce")
     }
 
     fn request(
-        &mut self,
+        &self,
         role: SignerRole,
         payload: &[u8],
         operation: SigningOperation,
@@ -579,7 +716,7 @@ impl ProvenanceSigner for ReleaseRegistrySigner<'_> {
         Some(&self.key.1)
     }
 
-    async fn sign_provenance(&mut self, payload: &[u8]) -> Result<ProvenanceSignature> {
+    async fn sign_provenance(&self, payload: &[u8]) -> Result<ProvenanceSignature> {
         let request = self.request(
             SignerRole::Provenance,
             payload,
@@ -691,5 +828,652 @@ impl RegistryObjectSigner for ReleaseRegistrySigner<'_> {
             provider_operation_id: response.provider_operation_id,
             armored_signature,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::process::Command;
+
+    use aos_registry_authoring::registry::release::RegistrySurfaceDigests;
+    use aos_release_format::artifact::{
+        ArtifactKind, ArtifactRecord, ArtifactRelation, ArtifactRelationship, BundlePath,
+        Compression, ImageArtifactIdentity,
+    };
+    use aos_release_format::manifest::{
+        FinalArtifactSet, ImageResult, MANIFEST_DOMAIN, MANIFEST_ENVELOPE_V1, ManifestEnvelopeV1,
+        ManifestSignature, PackageResult, ReleaseManifestV1,
+    };
+    use aos_release_format::plan::PlatformCell;
+    use aos_release_format::platform::MatrixCell;
+    use aos_release_format::release_tests::QualificationPredecessor;
+    use aos_release_format::signing::SignatureResponse;
+    use base64::Engine as _;
+    use ed25519_dalek::{Signer as _, SigningKey};
+
+    fn git_stdout(dir: &Path, args: &[&str]) -> Result<String> {
+        let output = Command::new("git")
+            .current_dir(dir)
+            .args(args)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .output()
+            .with_context(|| format!("running git {:?}", args))?;
+        if !output.status.success() {
+            bail!(
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        Ok(String::from_utf8(output.stdout)?.trim().to_owned())
+    }
+
+    fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<()> {
+        fs::create_dir_all(dst)?;
+        for entry in fs::read_dir(src)? {
+            let entry = entry?;
+            let path = entry.path();
+            let target = dst.join(entry.file_name());
+            if path.is_dir() {
+                copy_dir_recursive(&path, &target)?;
+            } else {
+                fs::copy(&path, &target)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn collect_bundle_records(
+        bundle_dir: &Path,
+        dir: &Path,
+        kind: ArtifactKind,
+        records: &mut Vec<ArtifactRecord>,
+    ) -> Result<()> {
+        let mut entries: Vec<_> = fs::read_dir(dir)?.collect::<std::io::Result<Vec<_>>>()?;
+        entries.sort_by_key(|e| e.file_name());
+        for entry in entries {
+            let path = entry.path();
+            if path.is_dir() {
+                collect_bundle_records(bundle_dir, &path, kind, records)?;
+            } else {
+                let rel = path
+                    .strip_prefix(bundle_dir)?
+                    .to_string_lossy()
+                    .into_owned();
+                let bytes = fs::read(&path)?;
+                records.push(ArtifactRecord {
+                    id: format!("registry/{}", Sha256Digest::of_bytes(rel.as_bytes()).hex()),
+                    kind,
+                    platform: None,
+                    system_variant: None,
+                    image: None,
+                    path: BundlePath::parse(rel)?,
+                    size_bytes: u64::try_from(bytes.len())?,
+                    sha256: Sha256Digest::of_bytes(&bytes),
+                    media_type: "application/octet-stream".to_owned(),
+                    compression: Compression::None,
+                    derivation: None,
+                    output: None,
+                    store_path: None,
+                    nar_hash: None,
+                    relationships: Vec::new(),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn materialize_verified_predecessor_registry_extracts_verified_bundle_and_fails_closed()
+    -> Result<()> {
+        let temp = tempfile::tempdir()?;
+
+        // 1. Build a real SHA-256 Git registry commit representing the predecessor release.
+        let pred_repo_dir = temp.path().join("pred-repo");
+        fs::create_dir(&pred_repo_dir)?;
+        git_stdout(
+            &pred_repo_dir,
+            &["init", "--object-format=sha256", "-b", "master"],
+        )?;
+        git_stdout(&pred_repo_dir, &["config", "user.name", "AOS Test"])?;
+        git_stdout(
+            &pred_repo_dir,
+            &["config", "user.email", "test@example.invalid"],
+        )?;
+        git_stdout(&pred_repo_dir, &["config", "commit.gpgsign", "false"])?;
+        fs::write(
+            pred_repo_dir.join("registry.toml"),
+            b"[registry]\nname = \"main\"\n",
+        )?;
+        fs::write(pred_repo_dir.join("keys.toml"), b"active = []\n")?;
+        fs::create_dir_all(pred_repo_dir.join("packages/a"))?;
+        fs::write(
+            pred_repo_dir.join("packages/a/alpha.toml"),
+            b"[package]\nname = \"alpha\"\n",
+        )?;
+        fs::create_dir_all(pred_repo_dir.join("store/00"))?;
+        fs::write(
+            pred_repo_dir.join("store/00/00000000000000000000000000000000"),
+            b"nar:sha256:1b8m6vizwgzrbq6ks7yk3pnjnj91xbcrz0v6dyqgxqkj3ka2lkfy:128\n",
+        )?;
+        fs::create_dir_all(pred_repo_dir.join("provenance/a/alpha/x86_64-linux"))?;
+        fs::write(
+            pred_repo_dir.join("provenance/a/alpha/x86_64-linux/test.intoto.jsonl"),
+            b"{}\n",
+        )?;
+        fs::create_dir_all(pred_repo_dir.join("transparency"))?;
+        fs::write(
+            pred_repo_dir.join("transparency/package-provenance.jsonl"),
+            b"{}\n",
+        )?;
+        git_stdout(&pred_repo_dir, &["add", "."])?;
+        git_stdout(&pred_repo_dir, &["commit", "-m", "predecessor release"])?;
+        let commit_hex = git_stdout(&pred_repo_dir, &["rev-parse", "HEAD"])?;
+
+        // 2. Assemble a signed predecessor bundle with `evidence/registry-finalization.json`
+        //    and `registry/objects/`.
+        let pred_plan = crate::workflow::testing::sample_plan("release-2026.9.0-dev.20260929.1")?;
+        let pred_plan_bytes = canonical::to_vec(&pred_plan)?;
+        let pred_plan_digest = Sha256Digest::of_bytes(&pred_plan_bytes);
+
+        let bundle_dir = temp.path().join("predecessor-bundle");
+        fs::create_dir_all(bundle_dir.join("evidence"))?;
+        fs::write(bundle_dir.join("release-plan.json"), &pred_plan_bytes)?;
+
+        let write_bundle_file =
+            |rel: &str, bytes: &[u8]| -> Result<(BundlePath, u64, Sha256Digest)> {
+                let path = BundlePath::parse(rel)?;
+                let full = bundle_dir.join(path.as_str());
+                if let Some(parent) = full.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                fs::write(&full, bytes)?;
+                Ok((
+                    path,
+                    u64::try_from(bytes.len())?,
+                    Sha256Digest::of_bytes(bytes),
+                ))
+            };
+
+        let empty_digest = format!("sha256:{}", "0".repeat(64));
+        let finalized = FinalizedRegistryRelease {
+            registry: pred_plan.registry.clone(),
+            release: pred_plan.version.clone(),
+            plan_digest: pred_plan_digest.to_string(),
+            commit: commit_hex.clone(),
+            tag_object: commit_hex,
+            signer_key_ids: vec!["registry-1".to_owned()],
+            provider_operation_ids: vec!["op-1".to_owned()],
+            surfaces: RegistrySurfaceDigests {
+                catalog: empty_digest.clone(),
+                store_graph: empty_digest.clone(),
+                policy: empty_digest,
+            },
+            static_surface: Vec::new(),
+            source_branch: "maintainer/release-2026.9.0-dev.20260929.1".to_owned(),
+            container: None,
+            full_pack: None,
+            full_packs: Vec::new(),
+            deltas: Vec::new(),
+        };
+        let finalization_bytes = canonical::to_vec(&finalized)?;
+        fs::write(
+            bundle_dir.join("evidence/registry-finalization.json"),
+            &finalization_bytes,
+        )?;
+        copy_dir_recursive(
+            &pred_repo_dir.join(".git/objects"),
+            &bundle_dir.join("registry/objects"),
+        )?;
+
+        let mut records = vec![
+            ArtifactRecord {
+                id: "control/release-plan".to_owned(),
+                kind: ArtifactKind::ReleasePlan,
+                platform: None,
+                system_variant: None,
+                image: None,
+                path: BundlePath::parse("release-plan.json")?,
+                size_bytes: u64::try_from(pred_plan_bytes.len())?,
+                sha256: pred_plan_digest,
+                media_type: "application/json".to_owned(),
+                compression: Compression::None,
+                derivation: None,
+                output: None,
+                store_path: None,
+                nar_hash: None,
+                relationships: Vec::new(),
+            },
+            ArtifactRecord {
+                id: "provenance/registry-finalization".to_owned(),
+                kind: ArtifactKind::Provenance,
+                platform: None,
+                system_variant: None,
+                image: None,
+                path: BundlePath::parse("evidence/registry-finalization.json")?,
+                size_bytes: u64::try_from(finalization_bytes.len())?,
+                sha256: Sha256Digest::of_bytes(&finalization_bytes),
+                media_type: "application/vnd.aos.registry-finalization.v1+json".to_owned(),
+                compression: Compression::None,
+                derivation: None,
+                output: None,
+                store_path: None,
+                nar_hash: None,
+                relationships: Vec::new(),
+            },
+        ];
+
+        // Populate planned image matrix cells and OCI records to satisfy `verify_release`.
+        let mut image_results = Vec::new();
+        for planned_image in &pred_plan.images {
+            let mut result_cells = Vec::new();
+            for cell in &planned_image.platforms {
+                match &cell.decision {
+                    MatrixCell::Artifact {
+                        artifact: planned_set,
+                    } => {
+                        let planned_art = &planned_set.artifacts[0];
+                        let contract_id = format!(
+                            "evidence:images:{}:{}:finalized-set",
+                            planned_image.system_variant, cell.platform
+                        );
+                        let (cp, cs, ch) = write_bundle_file(
+                            &format!(
+                                "evidence/images/{}/{}/finalized-image-set.json",
+                                planned_image.system_variant, cell.platform
+                            ),
+                            b"{}\n",
+                        )?;
+                        records.push(ArtifactRecord {
+                            id: contract_id.clone(),
+                            kind: ArtifactKind::Provenance,
+                            platform: Some(cell.platform),
+                            system_variant: None,
+                            image: None,
+                            path: cp,
+                            size_bytes: cs,
+                            sha256: ch,
+                            media_type: "application/json".to_owned(),
+                            compression: Compression::None,
+                            derivation: None,
+                            output: None,
+                            store_path: None,
+                            nar_hash: None,
+                            relationships: Vec::new(),
+                        });
+                        let (p, s, h) = write_bundle_file(
+                            &format!(
+                                "images/{}/{}/logical-disk",
+                                planned_image.system_variant, cell.platform
+                            ),
+                            b"logical-disk-bytes",
+                        )?;
+                        records.push(ArtifactRecord {
+                            id: planned_art.id.clone(),
+                            kind: ArtifactKind::Image,
+                            platform: Some(cell.platform),
+                            system_variant: Some(planned_image.system_variant.clone()),
+                            image: Some(ImageArtifactIdentity {
+                                contract_schema:
+                                    aos_image_finalizer::result::FINALIZED_IMAGE_SET_V1.to_owned(),
+                                contract_artifact: contract_id.clone(),
+                                role: aos_image_finalizer::result::FinalizedImageKind::LogicalDisk
+                                    .publication()
+                                    .role,
+                            }),
+                            path: p,
+                            size_bytes: s,
+                            sha256: h,
+                            media_type: "application/octet-stream".to_owned(),
+                            compression: Compression::None,
+                            derivation: planned_art.derivation.clone(),
+                            output: planned_art.output.clone(),
+                            store_path: planned_art.store_path.clone(),
+                            nar_hash: Some(Sha256Digest::of_bytes(planned_art.id.as_bytes())),
+                            relationships: vec![ArtifactRelationship {
+                                relation: ArtifactRelation::Documents,
+                                target: contract_id,
+                            }],
+                        });
+                        result_cells.push(PlatformCell {
+                            platform: cell.platform,
+                            decision: MatrixCell::Artifact {
+                                artifact: FinalArtifactSet {
+                                    artifact_ids: vec![planned_art.id.clone()],
+                                },
+                            },
+                        });
+                    }
+                    MatrixCell::NotApplicable { rule, reason } => {
+                        result_cells.push(PlatformCell {
+                            platform: cell.platform,
+                            decision: MatrixCell::NotApplicable {
+                                rule: rule.clone(),
+                                reason: reason.clone(),
+                            },
+                        });
+                    }
+                    MatrixCell::Blocked {
+                        required_work,
+                        failure_evidence,
+                    } => {
+                        result_cells.push(PlatformCell {
+                            platform: cell.platform,
+                            decision: MatrixCell::Blocked {
+                                required_work: required_work.clone(),
+                                failure_evidence: failure_evidence.clone(),
+                            },
+                        });
+                    }
+                }
+            }
+            image_results.push(ImageResult {
+                system_variant: planned_image.system_variant.clone(),
+                platforms: result_cells,
+            });
+        }
+
+        for linux_platform in aos_release_format::platform::Platform::LINUX {
+            let (oci_path, oci_size, oci_sha) = write_bundle_file(
+                &format!("oci/{linux_platform}.json"),
+                b"{\"schemaVersion\":2}\n",
+            )?;
+            records.push(ArtifactRecord {
+                id: format!("oci/{linux_platform}"),
+                kind: ArtifactKind::OciManifest,
+                platform: Some(linux_platform),
+                system_variant: None,
+                image: None,
+                path: oci_path,
+                size_bytes: oci_size,
+                sha256: oci_sha,
+                media_type: "application/vnd.oci.image.manifest.v1+json".to_owned(),
+                compression: Compression::None,
+                derivation: None,
+                output: None,
+                store_path: None,
+                nar_hash: None,
+                relationships: Vec::new(),
+            });
+        }
+        let (idx_path, idx_size, idx_sha) = write_bundle_file(
+            "oci/index.json",
+            b"{\"schemaVersion\":2,\"manifests\":[]}\n",
+        )?;
+        records.push(ArtifactRecord {
+            id: "oci/index".to_owned(),
+            kind: ArtifactKind::OciIndex,
+            platform: None,
+            system_variant: None,
+            image: None,
+            path: idx_path,
+            size_bytes: idx_size,
+            sha256: idx_sha,
+            media_type: "application/vnd.oci.image.index.v1+json".to_owned(),
+            compression: Compression::None,
+            derivation: None,
+            output: None,
+            store_path: None,
+            nar_hash: None,
+            relationships: Vec::new(),
+        });
+
+        collect_bundle_records(
+            &bundle_dir,
+            &bundle_dir.join("registry/objects"),
+            ArtifactKind::RegistryObject,
+            &mut records,
+        )?;
+        records.sort_by(|left, right| left.id.cmp(&right.id));
+
+        let packages = pred_plan
+            .packages
+            .iter()
+            .map(|pkg| PackageResult {
+                name: pkg.name.clone(),
+                platforms: pkg
+                    .platforms
+                    .iter()
+                    .map(|cell| match &cell.decision {
+                        MatrixCell::NotApplicable { rule, reason } => PlatformCell {
+                            platform: cell.platform,
+                            decision: MatrixCell::NotApplicable {
+                                rule: rule.clone(),
+                                reason: reason.clone(),
+                            },
+                        },
+                        _ => unreachable!("sample_plan packages are NotApplicable"),
+                    })
+                    .collect(),
+            })
+            .collect();
+
+        let manifest = ReleaseManifestV1 {
+            schema_version: aos_release_format::RELEASE_MANIFEST_V2.to_owned(),
+            release_id: pred_plan.release_id.clone(),
+            version: pred_plan.version.clone(),
+            release_class: pred_plan.release_class,
+            registry: pred_plan.registry.clone(),
+            plan_digest: pred_plan_digest,
+            source_commit: pred_plan.source.commit.clone(),
+            packages,
+            images: image_results,
+            artifacts: records,
+        };
+        let manifest_digest = Sha256Digest::of_canonical(MANIFEST_DOMAIN, &manifest)?;
+
+        let evidence_req = pred_plan
+            .signers
+            .iter()
+            .find(|req| req.role == SignerRole::ReleaseEvidence)
+            .context("predecessor plan lacks ReleaseEvidence signer")?;
+        let signing_key = SigningKey::from_bytes(&[55_u8; 32]);
+        let pub_path = temp.path().join("release-evidence.pub");
+        fs::write(&pub_path, signing_key.verifying_key().to_bytes())?;
+        let trusted_key_spec = format!("{}={}", evidence_req.key_ids[0], pub_path.display());
+
+        let request = SigningRequest {
+            schema_version: SIGNING_REQUEST_DOMAIN.to_owned(),
+            request_id: "pred-manifest-sig-1".to_owned(),
+            nonce: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_owned(),
+            registry: pred_plan.registry.clone(),
+            release_id: pred_plan.release_id.clone(),
+            plan_digest: pred_plan_digest,
+            manifest_digest: Some(manifest_digest),
+            role: SignerRole::ReleaseEvidence,
+            key_id: evidence_req.key_ids[0].clone(),
+            provider_revision: evidence_req.provider_revision.clone(),
+            algorithm: SignatureAlgorithm::Ed25519,
+            operation: SigningOperation::SignPayload,
+            context: SigningContext::Payload {
+                artifact_kind: "release-manifest".to_owned(),
+            },
+            payload_digest: manifest_digest,
+            approval_policy_digest: pred_plan.restricted_operator_policy_digest,
+        };
+        let request_digest = request.digest()?;
+        let signature = signing_key.sign(request_digest.as_bytes());
+        let response = SignatureResponse {
+            schema_version: "aos.release.signature-response/v1".to_owned(),
+            request_digest,
+            role: request.role,
+            key_id: request.key_id.clone(),
+            provider_revision: request.provider_revision.clone(),
+            algorithm: request.algorithm,
+            provider_operation_id: "pred-op-1".to_owned(),
+            verification_identity: "pred-key-1".to_owned(),
+            verification_material_digest: Sha256Digest::of_bytes(
+                signing_key.verifying_key().as_bytes(),
+            ),
+            output_digest: None,
+            signature_base64: base64::engine::general_purpose::STANDARD
+                .encode(signature.to_bytes()),
+        };
+        let envelope = ManifestEnvelopeV1 {
+            schema_version: MANIFEST_ENVELOPE_V1.to_owned(),
+            payload: manifest,
+            payload_digest: manifest_digest,
+            signatures: vec![ManifestSignature { request, response }],
+        };
+        fs::write(
+            bundle_dir.join("release-manifest.json"),
+            canonical::to_vec(&envelope)?,
+        )?;
+
+        // 3. Verify valid extraction succeeds and produces all expected surfaces.
+        let mut next_plan =
+            crate::workflow::testing::sample_plan("release-2026.9.0-dev.20260929.2")?;
+        next_plan.qualification_predecessor = Some(QualificationPredecessor {
+            registry: pred_plan.registry.clone(),
+            release_id: pred_plan.release_id.clone(),
+            manifest_digest,
+        });
+        let staging = temp.path().join("staging-ok");
+        fs::create_dir(&staging)?;
+        let extracted = materialize_verified_predecessor_registry(
+            &next_plan,
+            &bundle_dir,
+            std::slice::from_ref(&trusted_key_spec),
+            &staging,
+        )?;
+        assert_eq!(
+            fs::read(extracted.join("packages/a/alpha.toml"))?,
+            b"[package]\nname = \"alpha\"\n"
+        );
+        assert!(
+            extracted
+                .join("store/00/00000000000000000000000000000000")
+                .is_file()
+        );
+        assert!(
+            extracted
+                .join("provenance/a/alpha/x86_64-linux/test.intoto.jsonl")
+                .is_file()
+        );
+        assert!(
+            extracted
+                .join("transparency/package-provenance.jsonl")
+                .is_file()
+        );
+
+        // 4. Fail-closed checks:
+        // (a) Missing `--predecessor-trusted-key`.
+        let staging_no_keys = temp.path().join("staging-no-keys");
+        fs::create_dir(&staging_no_keys)?;
+        assert!(
+            materialize_verified_predecessor_registry(
+                &next_plan,
+                &bundle_dir,
+                &[],
+                &staging_no_keys
+            )
+            .is_err()
+        );
+
+        // (b) Unverified bare directory without `release-manifest.json`.
+        let bare = temp.path().join("bare-dir");
+        fs::create_dir(&bare)?;
+        let staging_bare = temp.path().join("staging-bare");
+        fs::create_dir(&staging_bare)?;
+        assert!(
+            materialize_verified_predecessor_registry(
+                &next_plan,
+                &bare,
+                std::slice::from_ref(&trusted_key_spec),
+                &staging_bare,
+            )
+            .is_err()
+        );
+
+        // (c) Wrong `qualification_predecessor` manifest digest.
+        let mut wrong_pred_plan = next_plan.clone();
+        wrong_pred_plan.qualification_predecessor = Some(QualificationPredecessor {
+            registry: pred_plan.registry.clone(),
+            release_id: pred_plan.release_id.clone(),
+            manifest_digest: Sha256Digest::of_bytes(b"different-manifest"),
+        });
+        let staging_wrong = temp.path().join("staging-wrong-pred");
+        fs::create_dir(&staging_wrong)?;
+        assert!(
+            materialize_verified_predecessor_registry(
+                &wrong_pred_plan,
+                &bundle_dir,
+                std::slice::from_ref(&trusted_key_spec),
+                &staging_wrong,
+            )
+            .is_err()
+        );
+
+        // (d) Tampered `evidence/registry-finalization.json` fails manifest verification.
+        let tampered_bundle = temp.path().join("tampered-bundle");
+        copy_dir_recursive(&bundle_dir, &tampered_bundle)?;
+        fs::write(
+            tampered_bundle.join("evidence/registry-finalization.json"),
+            b"{\"tampered\":true}",
+        )?;
+        let staging_tampered = temp.path().join("staging-tampered");
+        fs::create_dir(&staging_tampered)?;
+        assert!(
+            materialize_verified_predecessor_registry(
+                &next_plan,
+                &tampered_bundle,
+                std::slice::from_ref(&trusted_key_spec),
+                &staging_tampered,
+            )
+            .is_err()
+        );
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn concurrent_provenance_signer_allocates_unique_nonces_across_tasks() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let temp = tempfile::tempdir()?;
+        let dummy_signer = temp.path().join("dummy-signer");
+        fs::write(&dummy_signer, b"#!/bin/sh\nexit 0\n")?;
+        fs::set_permissions(&dummy_signer, fs::Permissions::from_mode(0o700))?;
+
+        let plan = crate::workflow::testing::sample_plan("release-2026.9.0-dev.20260929.1")?;
+        let plan_digest = Sha256Digest::of_bytes(canonical::to_vec(&plan)?);
+        let requirement = plan
+            .signers
+            .iter()
+            .find(|req| req.role == SignerRole::Provenance)
+            .context("sample plan provenance signer")?;
+        let external = ExternalSigner::resolve(Some(&dummy_signer), None, Duration::from_secs(5))?;
+        let signer = ReleaseRegistrySigner {
+            external,
+            plan: &plan,
+            plan_digest,
+            role: SignerRole::Provenance,
+            requirement,
+            key: (
+                requirement.key_ids[0].clone(),
+                "main:Ed25519:AAAA".to_owned(),
+            ),
+            verification_identity: "test-provider",
+            seen_nonces: Mutex::new(BTreeSet::new()),
+        };
+
+        let mut handles = Vec::new();
+        for _ in 0..16 {
+            let signer = &signer;
+            handles.push(async move {
+                let mut local = Vec::with_capacity(64);
+                for _ in 0..64 {
+                    local.push(signer.fresh_nonce()?);
+                    tokio::task::yield_now().await;
+                }
+                Ok::<Vec<String>, anyhow::Error>(local)
+            });
+        }
+        let batches = futures_util::future::try_join_all(handles).await?;
+        let all: BTreeSet<String> = batches.into_iter().flatten().collect();
+        assert_eq!(all.len(), 16 * 64);
+        Ok(())
     }
 }

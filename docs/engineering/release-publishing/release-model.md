@@ -222,11 +222,17 @@ When a cryptographically verified `qualification_predecessor` bundle is
 configured (and `--no-delta-reuse` is not set), planning evaluates per-platform
 Nix inventories in parallel with deterministic ordering, `build` reuses
 verified predecessor `--check` attestations for unchanged reproduced
-derivations, `finalize-cache` reuses active-key-verified `.narinfo` signatures
-for unchanged store paths, and `finalize-image` reuses verified finalized image
-sets when the unsigned assembly digest, platform, and active signing keys match
-exactly. Any single-byte input change, key rotation, or corrupted predecessor
-signature fails closed.
+derivations, `prepare-registry` verifies and carries forward unchanged package
+entries (catalog TOML, active-key-signed DSSE provenance, reachable `store/`
+realisation records, and deterministically chained transparency-log entries)
+from the verified predecessor bundle's finalized registry commit while
+authoring and signing changed packages concurrently under a single publish lock
+with deduplicated `store/` batching and deterministic canonical output,
+`finalize-cache` reuses active-key-verified `.narinfo` signatures for unchanged
+store paths, and `finalize-image` reuses verified finalized image sets when the
+unsigned assembly digest, platform, and active signing keys match exactly. Any
+single-byte input change, metadata or companion-digest drift, key rotation, or
+corrupted predecessor signature fails closed.
 
 Release evaluations pass the planned calendar version dynamically via
 `--argstr releaseVersion <version>` into `default.nix` (`lib/build/mk-system.nix`

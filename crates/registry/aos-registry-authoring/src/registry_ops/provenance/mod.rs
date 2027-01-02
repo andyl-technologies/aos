@@ -32,10 +32,14 @@ pub(super) mod statement;
 mod transparency_log;
 
 pub(in crate::registry_ops) use transparency_log::{
-    PACKAGE_PROVENANCE_TRANSPARENCY_LOG, PackageProvenanceTransparencyLogBody,
-    PackageProvenanceTransparencyLogEntry, append_package_provenance_transparency_log,
-    ensure_transparency_bytes_extend_head, head_package_provenance_transparency_log,
-    parse_package_provenance_transparency_log, read_package_provenance_transparency_log_state,
+    PACKAGE_PROVENANCE_TRANSPARENCY_LOG, PackageProvenanceTransparencyLogEntry,
+    append_package_provenance_transparency_log, ensure_transparency_bytes_extend_head,
+    head_package_provenance_transparency_log, parse_package_provenance_transparency_log,
+    read_package_provenance_transparency_log_state,
+};
+pub(crate) use transparency_log::{
+    PackageProvenanceTransparencyLogBody, PackageProvenanceTransparencySource,
+    PackageProvenanceTransparencyStatement, PendingTransparencyRecord, TransparencyLogBatch,
 };
 
 pub(in crate::registry_ops) const PACKAGE_PROVENANCE_STATEMENT_TYPE: &str =
@@ -69,7 +73,7 @@ impl ProvenanceSigner for LocalPackageProvenanceSigner {
         Some(&self.trusted_key)
     }
 
-    async fn sign_provenance(&mut self, payload: &[u8]) -> Result<ProvenanceSignature> {
+    async fn sign_provenance(&self, payload: &[u8]) -> Result<ProvenanceSignature> {
         let armored_signature = crate::security::sign_payload_signature(
             &self.key_path,
             aos_registry_format::provenance::DSSE_SIGNATURE_NAMESPACE,
@@ -140,7 +144,7 @@ pub(in crate::registry_ops) fn resolve_package_provenance_signer(
     })
 }
 
-pub(in crate::registry_ops) fn validate_external_provenance_signer(
+pub(crate) fn validate_external_provenance_signer(
     dir: &Path,
     signer: &dyn ProvenanceSigner,
 ) -> Result<()> {

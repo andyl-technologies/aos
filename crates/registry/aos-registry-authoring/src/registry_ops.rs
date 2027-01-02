@@ -57,7 +57,7 @@ mod lock;
 mod metadata;
 mod native_artifacts;
 mod output_evidence;
-pub(crate) use output_evidence::{OutputEvidenceTarget, publish_output_evidence};
+pub(crate) use output_evidence::{OutputEvidenceTarget, publish_output_evidence_with_batch};
 mod provenance;
 mod publication_inventory;
 mod publish;
@@ -77,6 +77,7 @@ mod workflow;
 pub use cache_validation::validate;
 pub use channels::run_channel;
 pub use config::local_registry_name;
+pub(crate) use config::registry_content_addressed;
 pub use distribution::{run_cache, run_origin, run_web};
 pub(crate) use git::{
     refresh_registry_object_store, semver_tag_versions, validate_canonical_release_registry_index,
@@ -84,8 +85,9 @@ pub(crate) use git::{
 pub use lifecycle::{
     InitialRoster, LocalRegistry, authoring_clone_precious, create, local_registries,
 };
+pub(crate) use lock::RegistryPublishLock;
 pub(crate) use metadata::record_named_output;
-pub(crate) use native_artifacts::{NativeDocumentsInput, publish_native_documents};
+pub(crate) use native_artifacts::{NativeDocumentsInput, publish_native_documents_with_batch};
 
 /// Identifies one package version on a target platform within a registry.
 #[derive(Clone, Copy, Debug)]
@@ -98,11 +100,15 @@ pub(crate) struct PackageCoordinate<'a> {
     pub platform: &'a str,
 }
 
-pub(crate) use provenance::require_active_registry_key;
+pub(crate) use provenance::{
+    PackageProvenanceTransparencyLogBody, PackageProvenanceTransparencySource,
+    PackageProvenanceTransparencyStatement, PendingTransparencyRecord, TransparencyLogBatch,
+    require_active_registry_key, validate_external_provenance_signer,
+};
 pub(crate) use publish::{
-    CanonicalNamedOutput, CanonicalReleaseEntry, RegistryPublishTarget,
-    preload_canonical_release_entries, publish_canonical_named_output,
-    publish_canonical_release_entry,
+    BatchAuthoringContext, CanonicalNamedOutput, CanonicalReleaseEntry, RegistryPublishTarget,
+    preload_canonical_release_entries, publish_canonical_named_output_with_batch,
+    publish_canonical_release_entry_with_batch,
 };
 pub use publish::{PublishRequest, publish};
 pub use query::{packages, show, verify};

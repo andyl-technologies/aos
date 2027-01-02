@@ -2,7 +2,10 @@
 
 mod isolated;
 mod reuse;
+mod reuse_materialize;
 mod validate;
+
+pub use reuse_materialize::extract_predecessor_registry_commit_tree;
 
 use std::path::Path;
 
@@ -22,6 +25,21 @@ use super::{
 
 use isolated::{PrepareRegistryRequest, prepare_registry};
 use validate::validate_release_identity_and_entries;
+
+/// Optional inputs controlling isolated release preparation.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PrepareRegistryOptions<'a> {
+    /// Exact externally validated container release sidecar bytes.
+    pub container_release: Option<&'a [u8]>,
+    /// Exact complete signed container graph validated after preparation.
+    pub container_graph: Option<&'a aos_registry_format::staging::StageContainerGraph>,
+    /// Verified predecessor registry tree whose unchanged package entries may
+    /// be cryptographically verified and carried forward without re-signing.
+    pub predecessor_registry: Option<&'a Path>,
+    /// Optional explicit worker concurrency override; defaults to a sensible
+    /// bounded multiple of host parallelism.
+    pub authoring_concurrency: Option<usize>,
+}
 
 impl RegistryReleaseIntent {
     /// Authors the intent and returns the exact transaction to review.
@@ -65,6 +83,8 @@ impl RegistryReleaseIntent {
                 source_registry,
                 output,
                 container_release,
+                predecessor_registry: None,
+                authoring_concurrency: None,
                 expected: None,
                 expected_predecessor: None,
             },
@@ -97,6 +117,8 @@ impl RegistryReleaseIntent {
                 source_registry,
                 output,
                 container_release,
+                predecessor_registry: None,
+                authoring_concurrency: None,
                 expected: None,
                 expected_predecessor: None,
             },
@@ -123,16 +145,54 @@ impl RegistryReleaseIntent {
         signer: &mut dyn tuf::RegistryMetadataSigner,
         graph: Option<&aos_registry_format::staging::StageContainerGraph>,
     ) -> Result<(RegistryReleaseTransaction, PreparedRegistryRelease)> {
-        let (mut transaction, mut prepared) = self
-            .prepare_with_metadata_signer(
+        self.prepare_with_options(
+            source_registry,
+            output,
+            author,
+            Some(signer),
+            PrepareRegistryOptions {
+                container_release,
+                container_graph: graph,
+                predecessor_registry: None,
+                authoring_concurrency: None,
+            },
+        )
+        .await
+    }
+
+    /// Authors the intent with optional metadata signing, container binding,
+    /// verified predecessor memoization, and concurrency control.
+    ///
+    /// # Errors
+    ///
+    /// Returns preparation errors, metadata signing errors, or container-graph
+    /// validation errors.
+    pub async fn prepare_with_options(
+        &self,
+        source_registry: &Path,
+        output: &Path,
+        author: &mut dyn RegistryEntryAuthor,
+        metadata_signer: Option<&mut dyn tuf::RegistryMetadataSigner>,
+        options: PrepareRegistryOptions<'_>,
+    ) -> Result<(RegistryReleaseTransaction, PreparedRegistryRelease)> {
+        self.validate()?;
+        let mut prepared = prepare_registry(
+            PrepareRegistryRequest {
+                intent: self,
                 source_registry,
                 output,
-                author,
-                container_release,
-                signer,
-            )
-            .await?;
-        if let Some(graph) = graph {
+                container_release: options.container_release,
+                predecessor_registry: options.predecessor_registry,
+                authoring_concurrency: options.authoring_concurrency,
+                expected: None,
+                expected_predecessor: None,
+            },
+            author,
+            metadata_signer,
+        )
+        .await?;
+        let mut transaction = self.to_transaction(&prepared)?;
+        if let Some(graph) = options.container_graph {
             validate_container_graph(&prepared.directory, &prepared.release, graph)?;
             transaction.container = Some(graph.clone());
             prepared.container = Some(graph.clone());
@@ -224,6 +284,8 @@ impl RegistryReleaseTransaction {
                 source_registry,
                 output,
                 container_release,
+                predecessor_registry: None,
+                authoring_concurrency: None,
                 expected: Some(&self.expected),
                 expected_predecessor: Some(&self.predecessor_commit),
             },

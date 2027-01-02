@@ -14,6 +14,7 @@ mod lock;
 mod prepare;
 
 pub use author::CanonicalRegistryEntryAuthor;
+pub use prepare::{PrepareRegistryOptions, extract_predecessor_registry_commit_tree};
 
 use std::path::{Path, PathBuf};
 
@@ -181,15 +182,32 @@ pub struct FinalizedRegistryRelease {
     pub deltas: Vec<String>,
 }
 
-/// Materializes one planned entry without committing or moving a ref.
+/// Materializes planned entries concurrently without committing or moving a ref.
 #[async_trait]
-pub trait RegistryEntryAuthor {
+pub trait RegistryEntryAuthor: Send + Sync {
     /// Returns the expected publication metadata for `package` when the author
     /// supports skipping unchanged `(package, version, platform)` groups.
     ///
     /// Returning `None` (the default) disables incremental skipping for that
     /// package so every entry is authored unconditionally.
     fn package_publication(&self, _package: &str) -> Option<&RegistryPackagePublication> {
+        None
+    }
+
+    /// Returns the active provenance signing key id when the author signs
+    /// provenance externally.
+    ///
+    /// When present, reuse checks require existing or predecessor provenance
+    /// statements to be signed by this exact active key id so key rotation
+    /// always forces re-signing.
+    fn provenance_key_id(&self) -> Option<&str> {
+        None
+    }
+
+    /// Returns the expected `(nar_hash, nar_size)` for `store_path` when known
+    /// from the frozen build report, allowing fail-closed reuse checks to verify
+    /// exact NAR identity without invoking Nix.
+    fn expected_nar_identity(&self, _store_path: &str) -> Option<(&str, u64)> {
         None
     }
 
@@ -213,15 +231,30 @@ pub trait RegistryEntryAuthor {
 
     /// Writes exactly one entry into `isolated_registry`.
     ///
-    /// Implementations may update package, store, documentation, provenance,
-    /// and transparency files, but must not commit, tag, or upload anything.
+    /// Distinct package names may be authored concurrently; entries belonging
+    /// to the same package execute in deterministic `(version, platform)`
+    /// order. Implementations may update package, store, documentation,
+    /// provenance, and transparency files, but must not commit, tag, or upload
+    /// anything.
     ///
     /// # Errors
     ///
     /// Returns an error when the planned entry cannot be fully materialized.
     async fn author_entry(
-        &mut self,
+        &self,
         isolated_registry: &Path,
         entry: &RegistryReleaseEntry,
     ) -> Result<()>;
+
+    /// Flushes any batched shared state (such as deduplicated `store/` records
+    /// and deterministically ordered transparency-log entries) after all
+    /// concurrent entry authoring completes.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when batched registry records fail validation or
+    /// atomic persistence.
+    fn finish_entries(&mut self, _isolated_registry: &Path) -> Result<()> {
+        Ok(())
+    }
 }
